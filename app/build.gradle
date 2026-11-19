@@ -28,7 +28,7 @@ android {
     defaultConfig {
         // 对外身份用自有域名反写（LSPosed 模块仓库要求反域名可验证）；
         // namespace 仍为代码包名（java_init.list 里的 FQCN 跟它走），两者故意不一致。
-        applicationId "com.juwanh.autoqqpet"
+        applicationId "io.github.ascare.autoqqpet"
         minSdk 26
         //noinspection ExpiredTargetSdkVersion
         targetSdk 34

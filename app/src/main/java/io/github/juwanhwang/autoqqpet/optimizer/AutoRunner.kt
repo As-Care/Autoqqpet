@@ -786,31 +786,41 @@ class AutoRunner(
             reserveGold = config.goldReserve,
             lossBudget = config.attrLossBudget,
             courses = snap.courses.filter { it.canDo }.map { c ->
+                val rawGain = when {
+                    c.attr == studyTargetAttr(snap) -> c.attrGain.toDouble()
+                    c.attr == io.github.juwanhwang.autoqqpet.pet.Attr.RANDOM -> c.attrGain / 3.0
+                    else -> 0.0
+                }
                 OptimalPlanner.CourseIn(
                     c.name, c.subEventType,
-                    targetGain = when {
-                        c.attr == studyTargetAttr(snap) -> c.attrGain.toDouble()
-                        c.attr == io.github.juwanhwang.autoqqpet.pet.Attr.RANDOM -> c.attrGain / 3.0
-                        else -> 0.0
-                    },
+                    // 服务器目录返回的属性加成已按当前疲劳折算，还原为满档基准再交由求解器按各时段折算
+                    targetGain = OptimalPlanner.fullTierValue(rawGain, snap.fatigueMin, c.durationMin),
                     fee = c.fee, staminaCost = c.staminaCost, cleanCost = c.cleanCost, durationMin = c.durationMin,
                 )
             },
             jobs = snap.jobs.filter { it.canDo }.map { j ->
-                // 雇佣价 = 目录本金 + 今日所选好友在该岗位的加成上限（两个数都是服务器标的，
+                // 目录原文（!incomeLearned）来自服务器实时 f8，已按当前疲劳折算，需还原为满档基准；
+                // 结算学习值（incomeLearned）入账时已做过 fullTierEquivalent，不再重复还原。
+                val baseIncomeFull = if (j.incomeKnown) {
+                    if (j.incomeLearned) j.income.toDouble()
+                    else OptimalPlanner.fullTierValue(j.income.toDouble(), snap.fatigueMin, j.durationMin)
+                } else 0.0
+                // 雇佣价 = 满档本金 + 今日所选好友在该岗位的加成上限（两个数都是服务器标的，
                 // 上限由挑人时记进 daily.bonusCaps）；上限还没记到先按本金算——加成只多不少，
                 // 不会低估到自做以下。目录本金也没有时才退回雇佣实收学习值（hc 键、h 键兜底）。
                 val hireGold = if (hirePriced) {
-                    if (j.incomeKnown) (j.income + (daily.bonusCap(j.careerType, j.durationMin) ?: 0)).toDouble()
+                    if (j.incomeKnown) baseIncomeFull + (daily.bonusCap(j.careerType, j.durationMin) ?: 0)
                     else daily.learnedGold("hc${j.careerType}t${j.durationMin}", 1) ?: daily.learnedGold("h${j.subEventType}", 1)
                 } else null
                 val hirePoints = if (hirePriced) daily.learnedPoints("hc${j.careerType}t${j.durationMin}", 1) ?: daily.learnedPoints("h${j.subEventType}", 1) else null
+                // 目录工分同样是服务器按当前疲劳折算后的实时读数，还原为满档基准再交给求解器
+                val catalogPointsFull = if (j.points > 0) OptimalPlanner.fullTierValue(j.points.toDouble(), snap.fatigueMin, j.durationMin) else 0.0
                 OptimalPlanner.JobIn(
                     j.name, j.subEventType,
-                    income = hireGold ?: if (j.incomeKnown) j.income.toDouble() else 0.0,
+                    income = hireGold ?: baseIncomeFull,
                     incomeKnown = hireGold != null || j.incomeKnown,
                     // 工分认目录标称不认学习值（学习值是折后均值，会折两道，见 OptimalPlanner.jobPoints）
-                    points = OptimalPlanner.jobPoints(j.points, hirePoints),
+                    points = if (catalogPointsFull > 0.0) catalogPointsFull else OptimalPlanner.jobPoints(0, hirePoints),
                     staminaCost = j.staminaCost, cleanCost = j.cleanCost, durationMin = j.durationMin,
                 )
             },

@@ -125,6 +125,17 @@ object OptimalPlanner {
     }
 
     /**
+     * 将服务器实时目录返回的“已按当前疲劳折算的读数”（岗位本金 f8、工分 f15、课程属性等）
+     * 还原为满档（100%）基准值再喂入求解器，避免求解器内部再乘一次 [tierFactor] 造成双重折算
+     * （如 12h 后被折成 10% × 10% = 1%，导致净亏刹车误杀全部岗位）。
+     */
+    fun fullTierValue(observed: Double, fatigueStart: Int, durMin: Int): Double {
+        if (durMin <= 0 || fatigueStart < 0 || observed <= 0.0) return observed
+        val f = tierFactor(fatigueStart, durMin)
+        return if (f >= 0.05) observed / f else observed
+    }
+
+    /**
      * 求解器给一个岗位定的工分：目录标称（服务器现读的满档值）优先。
      * 实收学习值是被疲劳档折过的原始均值——拿它当满档值喂进来，求解时还要再乘一次
      * [tierFactor]，等于折两道，长档被压得最狠（2026-11-06 群友实报：工分优先全天跑
@@ -207,7 +218,7 @@ object OptimalPlanner {
                 ActKind.ADVENTURE -> 1
                 else -> 0
             } else when (s.first?.kind) {
-                ActKind.STUDY, ActKind.WORK -> 2
+                ActKind.WORK -> 2
                 ActKind.ADVENTURE -> 1
                 else -> 0
             }
@@ -416,8 +427,8 @@ object OptimalPlanner {
             while (q.isNotEmpty() && offers < maxOffers) {
                 if (timeExpired()) { timeUp = true; truncated = true; break }
                 val s = q.removeFirst()
-                // —— 学习 ——
-                for (c in inp.courses) {
+                // —— 学习（仅属性优先需要展开；金币/工分优先上课只花钱占疲劳且不产目标，与 greedySeed 一致）——
+                if (inp.goal == AutoGoal.ATTR) for (c in inp.courses) {
                     if (c.durationMin <= 0 || s.t + c.durationMin > horizon) continue
                     val f = tierFactor(s.fatigue, c.durationMin)
                     // 属性优先的停课线（用户设置）：学费不打折、收益打折——折得太狠的课不排，

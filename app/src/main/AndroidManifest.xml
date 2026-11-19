@@ -17,11 +17,11 @@
          向命令/同步通道乱发消息（2026-10-19 审计 F1/F2）。合法发送方是模块 App 的通道挂它；
          发送方是 QQ 进程的通道挂不了（QQ 是腾讯签名），逐条决定见各组件注释。 -->
     <permission
-        android:name="com.juwanh.autoqqpet.permission.BROADCAST"
+        android:name="${applicationId}.permission.BROADCAST"
         android:label="@string/perm_broadcast_label"
         android:description="@string/perm_broadcast_desc"
         android:protectionLevel="signature" />
-    <uses-permission android:name="com.juwanh.autoqqpet.permission.BROADCAST" />
+    <uses-permission android:name="${applicationId}.permission.BROADCAST" />
 
     <queries>
         <package android:name="com.tencent.mobileqq" />
@@ -100,7 +100,7 @@
         <receiver
             android:name=".keepalive.BootReceiver"
             android:exported="true"
-            android:permission="com.juwanh.autoqqpet.permission.BROADCAST">
+            android:permission="${applicationId}.permission.BROADCAST">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />

@@ -3,6 +3,7 @@ package io.github.juwanhwang.autoqqpet.store
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import io.github.juwanhwang.autoqqpet.BuildConfig
 import io.github.juwanhwang.autoqqpet.log.PLog
 import org.json.JSONObject
 
@@ -32,7 +33,7 @@ object Store {
      * 反方向（发送方是 QQ 进程）挂不了：QQ 用腾讯的签名，永远拿不到这个权限——那几条通道
      * 的决定与理由见清单注释与 docs/CONTRACT.md §3.4。
      */
-    const val PERMISSION_BROADCAST = "com.juwanh.autoqqpet.permission.BROADCAST"
+    val PERMISSION_BROADCAST: String = "${BuildConfig.APPLICATION_ID}.permission.BROADCAST"
     const val EXTRACT_SETTINGS = "settings_json"
     const val EXTRACT_DAILY = "daily_json"
     /** 好友名单与最近一次 PK 对手也进主存：它们存在 QQ 目录，界面直接读不到（“拉黑刚才那个”需要知道是谁）。 */
@@ -49,7 +50,7 @@ object Store {
     const val EXTRA_ASK = "ask"
 
     /** 模块 App 自己的包名（= applicationId，与 namespace 不同）。 */
-    const val MODULE_PKG = "com.juwanh.autoqqpet"
+    val MODULE_PKG: String = BuildConfig.APPLICATION_ID
 
     /**
      * 需要同步进主存的设置键（与 QQ 进程读的 `autoqqpet_settings` 键同名同型）。

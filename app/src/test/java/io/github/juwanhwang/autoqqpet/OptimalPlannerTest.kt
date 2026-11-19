@@ -387,4 +387,40 @@ class OptimalPlannerTest {
         assertEquals(2L, plan.first?.sub)
         assertEquals(108.0, plan.totalPoints, 1e-9)
     }
+
+    @Test fun fullTierValuePreventsDoubleDiscountAfter12h() {
+        // 12h 后（fatigue=720，10% 档）：服务器实时目录返回折后本金 40、工分 5，
+        // 补给消耗体力 10 + 清洁 10 = 7 金币。若不还原直接喂进求解器会被再乘 0.1 变成 4 < 7 误杀；
+        // 经 fullTierValue 还原为满档基准后，求解器再乘 0.1 正好得 40 >= 7，正常排工。
+        val fullIncome = OptimalPlanner.fullTierValue(40.0, 720, 45)
+        val fullPoints = OptimalPlanner.fullTierValue(5.0, 720, 45)
+        assertEquals(400.0, fullIncome, 1e-6)
+        assertEquals(50.0, fullPoints, 1e-6)
+        val inp = OptimalPlanner.Input(
+            goal = AutoGoal.POINTS, nowMin = 720, fatigueMin = 720, gold = 1000,
+            stamina = 100, clean = 100, dayStartGold = 1000, reserveGold = 0,
+            courses = listOf(OptimalPlanner.CourseIn("课", 1, targetGain = 10.0, fee = 20, staminaCost = 5, cleanCost = 2, durationMin = 10)),
+            jobs = listOf(OptimalPlanner.JobIn("工", 2, income = fullIncome, points = fullPoints, staminaCost = 10, cleanCost = 10, durationMin = 45)),
+            adventures = emptyList(), advPoolLeft = 0.0, biscuitPrice = 5, soapPrice = 2, endMin = 810,
+        )
+        val plan = OptimalPlanner.solve(inp)!!
+        assertEquals("还原后不应误触发净亏刹车：${plan.summary}", OptimalPlanner.ActKind.WORK, plan.first?.kind)
+        assertEquals(0, plan.studies)
+        assertTrue("应正常排工：${plan.summary}", plan.works > 0)
+    }
+
+    @Test fun pointsGoalNeverTriggersStudyWhenAllJobsStopped() {
+        // 工分优先下，即使所有打工岗位真的触发净亏刹车全被拦截，且金币高于底线，
+        // 也绝不能因为 firstPref(STUDY) 误判而花金币去上课。
+        val inp = OptimalPlanner.Input(
+            goal = AutoGoal.POINTS, nowMin = 720, fatigueMin = 720, gold = 2000,
+            stamina = 100, clean = 100, dayStartGold = 1000, reserveGold = 0,
+            courses = listOf(OptimalPlanner.CourseIn("课", 1, targetGain = 10.0, fee = 20, staminaCost = 5, cleanCost = 2, durationMin = 10)),
+            jobs = listOf(OptimalPlanner.JobIn("亏本工", 2, income = 50.0, points = 20.0, staminaCost = 20, cleanCost = 10, durationMin = 45)),
+            adventures = emptyList(), advPoolLeft = 0.0, biscuitPrice = 5, soapPrice = 2, endMin = 810,
+        )
+        val plan = OptimalPlanner.solve(inp)!!
+        assertEquals("工分优先不应触发学习：${plan.summary}", 0, plan.studies)
+        assertEquals("无划算动作时应空闲而非上课：${plan.summary}", null, plan.first)
+    }
 }
