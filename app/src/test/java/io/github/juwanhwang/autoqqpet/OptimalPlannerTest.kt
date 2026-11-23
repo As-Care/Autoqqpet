@@ -423,4 +423,30 @@ class OptimalPlannerTest {
         assertEquals("工分优先不应触发学习：${plan.summary}", 0, plan.studies)
         assertEquals("无划算动作时应空闲而非上课：${plan.summary}", null, plan.first)
     }
+
+    @Test fun effectiveEndMinKeepsDaytimeAndExtendsNearMidnight() {
+        // 白天保持 1440（24:00）不变
+        assertEquals(1440, OptimalPlanner.effectiveEndMin(nowMin = 480, minTaskMin = 10))
+        assertEquals(1440, OptimalPlanner.effectiveEndMin(nowMin = 1350, minTaskMin = 10))
+        // 23:20（1400）和 23:55（1435）保底 60 分钟窗口，避免长档被截断或空转
+        assertEquals(1460, OptimalPlanner.effectiveEndMin(nowMin = 1400, minTaskMin = 10))
+        assertEquals(1495, OptimalPlanner.effectiveEndMin(nowMin = 1435, minTaskMin = 10))
+        // 若最短可用任务超过 60 分钟，则保底到能放下最短任务
+        assertEquals(1555, OptimalPlanner.effectiveEndMin(nowMin = 1435, minTaskMin = 120))
+        // 23:55 求解：使用 effectiveEndMin 后仍能选中高性价比 45 分钟档位而不是空转
+        val now = 23 * 60 + 55
+        val inp = OptimalPlanner.Input(
+            goal = AutoGoal.POINTS, nowMin = now, fatigueMin = 0, gold = 1000,
+            stamina = 100, clean = 100, dayStartGold = 1000, reserveGold = 0,
+            courses = emptyList(),
+            jobs = listOf(
+                OptimalPlanner.JobIn("短工", 1, income = 70.0, points = 10.0, staminaCost = 5, cleanCost = 2, durationMin = 10),
+                OptimalPlanner.JobIn("长工", 2, income = 302.0, points = 54.0, staminaCost = 20, cleanCost = 10, durationMin = 45),
+            ),
+            adventures = emptyList(), advPoolLeft = 0.0, biscuitPrice = 5, soapPrice = 2,
+            endMin = OptimalPlanner.effectiveEndMin(now, 10),
+        )
+        val plan = OptimalPlanner.solve(inp)!!
+        assertEquals("23:55 应正常选中高工分长档：${plan.summary}", 2L, plan.first?.sub)
+    }
 }

@@ -776,15 +776,21 @@ class AutoRunner(
         // （见下方 hireGold）；次数到上限后恢复自做价。雇人不花钱，不看金币留底。
         val hirePriced = config.autoHireFriend &&
             (config.hireMaxPerDay < 0 || daily.count("hire") < config.hireMaxPerDay)
+        val nowMin = lt.hour * 60 + lt.minute
+        val minTaskMin = buildList {
+            if (config.autoGoal == AutoGoal.ATTR) snap.courses.filter { it.canDo && it.durationMin > 0 }.forEach { add(it.durationMin) }
+            snap.jobs.filter { it.canDo && it.durationMin > 0 }.forEach { add(it.durationMin) }
+        }.minOrNull() ?: 0
         return OptimalPlanner.Input(
             goal = config.autoGoal,
             studyMinFactor = when (config.studyBrake) { "full" -> 0.99; "no10" -> 0.24; else -> 0.0 },
-            nowMin = lt.hour * 60 + lt.minute,
+            nowMin = nowMin,
             fatigueMin = snap.fatigueMin,
             gold = snap.gold, stamina = snap.stamina, clean = snap.clean,
             dayStartGold = daily.goldStart().takeIf { it >= 0 } ?: snap.gold,
             reserveGold = config.goldReserve,
             lossBudget = config.attrLossBudget,
+            endMin = OptimalPlanner.effectiveEndMin(nowMin, minTaskMin),
             courses = snap.courses.filter { it.canDo }.map { c ->
                 val rawGain = when {
                     c.attr == studyTargetAttr(snap) -> c.attrGain.toDouble()

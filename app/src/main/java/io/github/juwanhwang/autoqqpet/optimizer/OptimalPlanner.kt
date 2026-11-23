@@ -136,6 +136,18 @@ object OptimalPlanner {
     }
 
     /**
+     * 计算规划截止时刻（分钟）：白天默认到 24:00（1440）；临近午夜（23:00–23:59）时保底留出
+     * 至少 [minWindowMin] 分钟（若最短可用任务更长则以其为准），避免 23:15 后高性价比长档被截断、
+     * 或 23:51–23:59 因剩余时间不足 10 分钟而直接空转停摆。
+     */
+    fun effectiveEndMin(
+        nowMin: Int,
+        minTaskMin: Int = 0,
+        baseEndMin: Int = 1440,
+        minWindowMin: Int = 60,
+    ): Int = maxOf(baseEndMin, nowMin + maxOf(minWindowMin, minTaskMin))
+
+    /**
      * 求解器给一个岗位定的工分：目录标称（服务器现读的满档值）优先。
      * 实收学习值是被疲劳档折过的原始均值——拿它当满档值喂进来，求解时还要再乘一次
      * [tierFactor]，等于折两道，长档被压得最狠（2026-11-06 群友实报：工分优先全天跑
@@ -171,14 +183,17 @@ object OptimalPlanner {
         // 前沿塌缩，预算留给学工组合。上界全部从输入现推：学费按单位时间学费率最高的课铺满
         // 全天，补给按单位时间消耗率最高的学工动作铺满、冒险补给再受池深约束（刷干池子
         // 所需趟数封顶），不写死数字。GOLD 不封顶：金币就是目标本身。
-        val feeRate = inp.courses.filter { it.durationMin > 0 }
-            .maxOfOrNull { it.fee.toDouble() / it.durationMin } ?: 0.0
-        val burnRateSW = maxOf(
+        val feeRate = if (inp.goal == AutoGoal.ATTR) {
             inp.courses.filter { it.durationMin > 0 }
-                .maxOfOrNull { (it.staminaCost + it.cleanCost).toDouble() / it.durationMin } ?: 0.0,
-            inp.jobs.filter { it.durationMin > 0 }
-                .maxOfOrNull { (it.staminaCost + it.cleanCost).toDouble() / it.durationMin } ?: 0.0,
-        )
+                .maxOfOrNull { it.fee.toDouble() / it.durationMin } ?: 0.0
+        } else 0.0
+        val courseBurnRate = if (inp.goal == AutoGoal.ATTR) {
+            inp.courses.filter { it.durationMin > 0 }
+                .maxOfOrNull { (it.staminaCost + it.cleanCost).toDouble() / it.durationMin } ?: 0.0
+        } else 0.0
+        val jobBurnRate = inp.jobs.filter { it.durationMin > 0 }
+            .maxOfOrNull { (it.staminaCost + it.cleanCost).toDouble() / it.durationMin } ?: 0.0
+        val burnRateSW = maxOf(courseBurnRate, jobBurnRate)
         val pricedAdventures = inp.adventures.filter { it.evGold > 0 && it.cycleMin > 0 }
         val advMinEv = pricedAdventures.minOfOrNull { it.evGold }
         val advMinCycle = pricedAdventures.minOfOrNull { it.cycleMin }
@@ -198,10 +213,12 @@ object OptimalPlanner {
         fun cappedGold(s: State): Double =
             if (inp.goal == AutoGoal.GOLD) s.gold else min(s.gold, goldCapGlobal)
 
-        /** A 在每个维度都不差于 B 且时间/疲劳不更多 → B 没必要再展开。金币按封顶口径比（见上）。 */
+        /** A 在每个当前目标关心的维度都不差于 B 且时间/疲劳不更多 → B 没必要再展开。金币按封顶口径比（见上）。 */
         fun dominates(a: State, b: State): Boolean =
             a.t <= b.t && a.fatigue <= b.fatigue && cappedGold(a) >= cappedGold(b) && a.stamina >= b.stamina &&
-                a.clean >= b.clean && a.pool >= b.pool && a.points >= b.points && a.attr >= b.attr
+                a.clean >= b.clean && a.pool >= b.pool &&
+                (inp.goal == AutoGoal.ATTR || a.points >= b.points) &&
+                (inp.goal != AutoGoal.ATTR || a.attr >= b.attr)
 
         // 先手偏好：学/工是正事，冒险是填充。排名里排在金币之前（见 rank）——
         // 只在终局完全同分时才比先手的话，「先冒险后打工」的计划工分不减、
