@@ -140,15 +140,16 @@ internal object QQQuickEntry {
     private fun syncInActivity(activity: Activity) {
         val decor = activity.window?.decorView ?: return
         ensureLayoutWatcher(activity, decor)
-        val candidates = ArrayList<Pair<ViewGroup, ImageView>>()
-        collectPlusButtons(decor, candidates)
-        if (candidates.isEmpty()) return
+        val plusViews = ArrayList<ImageView>()
+        collectPlusButtons(decor, plusViews)
+        if (plusViews.isEmpty()) return
 
         val enabled = isEnabled()
         val dark = isNight(activity)
-        for ((parent, plusView) in candidates) {
-            val existing = parent.findViewWithTag<ImageView>(BUTTON_TAG)
-            val shouldShow = enabled && plusView.visibility == View.VISIBLE
+        for (plusView in plusViews) {
+            val (container, anchor) = resolveAnchor(plusView) ?: continue
+            val existing = container.findViewWithTag<ImageView>(BUTTON_TAG)
+            val shouldShow = enabled && plusView.visibility == View.VISIBLE && anchor.visibility == View.VISIBLE
             if (existing != null) {
                 existing.visibility = if (shouldShow) View.VISIBLE else View.GONE
                 val color = resolveIconColor(plusView, dark)
@@ -156,8 +157,25 @@ internal object QQQuickEntry {
                 continue
             }
             if (!enabled) continue
-            attachBesidePlus(activity, parent, plusView, dark, shouldShow)
+            attachBesidePlus(activity, container, anchor, plusView, dark, shouldShow)
         }
+    }
+
+    /**
+     * QQ 的 `Conversation.initUI` 会用 `RedTouch`（`FrameLayout`）把 `+` 按钮包一层再塞回 `TitleAreaRightLayout`。
+     * 因此需要沿父链向上跳过 `RedTouch` / `FrameLayout` 包装层，拿到真正的横向排布容器（`RelativeLayout` / `LinearLayout`）
+     * 以及在该容器里的直接子 View 作为锚点（`LEFT_OF` / 插入到其前一位）。
+     */
+    private fun resolveAnchor(plusView: ImageView): Pair<ViewGroup, View>? {
+        var anchor: View = plusView
+        repeat(4) {
+            val p = anchor.parent as? ViewGroup ?: return null
+            if (p.javaClass.simpleName == "TitleAreaRightLayout" || p is RelativeLayout || p is LinearLayout) {
+                return p to anchor
+            }
+            anchor = p
+        }
+        return null
     }
 
     private fun ensureLayoutWatcher(activity: Activity, decor: View) {
@@ -179,26 +197,29 @@ internal object QQQuickEntry {
         })
     }
 
-    /** 定位 QQ 消息页顶部栏的「+」按钮：优先匹配 `TitleAreaRightLayout` 里的 `"快捷入口"` ImageView。 */
-    private fun collectPlusButtons(root: View, out: MutableList<Pair<ViewGroup, ImageView>>) {
+    /** 定位 QQ 消息页顶部栏的「+」按钮：匹配 `contentDescription == "快捷入口"`（或在 `TitleAreaRightLayout` 子树内包含 `"快捷入口"`）。 */
+    private fun collectPlusButtons(root: View, out: MutableList<ImageView>, inRightBar: Boolean = false) {
         if (root !is ViewGroup) return
-        val isRightBar = root.javaClass.simpleName == "TitleAreaRightLayout"
+        val rightBar = inRightBar || root.javaClass.simpleName == "TitleAreaRightLayout"
         for (i in 0 until root.childCount) {
             val child = root.getChildAt(i) ?: continue
             if (child is ImageView && child.tag != BUTTON_TAG) {
                 val desc = child.contentDescription?.toString().orEmpty()
-                if (desc == PLUS_DESC || (isRightBar && desc.contains(PLUS_DESC))) {
-                    out.add(root to child)
+                if (desc == PLUS_DESC || (rightBar && desc.contains(PLUS_DESC))) {
+                    out.add(child)
                     continue
                 }
             }
-            if (child is ViewGroup) collectPlusButtons(child, out)
+            if (child is ViewGroup) collectPlusButtons(child, out, rightBar)
         }
     }
+
+    @Volatile private var loggedAttach = false
 
     private fun attachBesidePlus(
         activity: Activity,
         parent: ViewGroup,
+        anchor: View,
         plusView: ImageView,
         dark: Boolean,
         visible: Boolean,
@@ -231,9 +252,9 @@ internal object QQQuickEntry {
 
         val added = when (parent) {
             is RelativeLayout -> {
-                if (plusView.id == View.NO_ID) plusView.id = View.generateViewId()
+                if (anchor.id == View.NO_ID) anchor.id = View.generateViewId()
                 val lp = RelativeLayout.LayoutParams(dp(36f), dp(38f)).apply {
-                    addRule(RelativeLayout.LEFT_OF, plusView.id)
+                    addRule(RelativeLayout.LEFT_OF, anchor.id)
                     addRule(RelativeLayout.CENTER_VERTICAL)
                     rightMargin = dp(4f)
                 }
@@ -241,7 +262,7 @@ internal object QQQuickEntry {
                 true
             }
             is LinearLayout -> {
-                val idx = parent.indexOfChild(plusView).coerceAtLeast(0)
+                val idx = parent.indexOfChild(anchor).coerceAtLeast(0)
                 val lp = LinearLayout.LayoutParams(dp(36f), dp(38f)).apply {
                     gravity = Gravity.CENTER_VERTICAL
                     rightMargin = dp(4f)
@@ -252,7 +273,11 @@ internal object QQQuickEntry {
             else -> false
         }
         if (added) {
-            PLog.i(TAG, "🐾 已挂载 QQ 首页快捷入口图标（容器=${parent.javaClass.simpleName}，visible=$visible）")
+            PLog.i(TAG, "🐾 已挂载 QQ 首页快捷入口图标（容器=${parent.javaClass.simpleName}，锚点=${anchor.javaClass.simpleName}，visible=$visible）")
+            if (!loggedAttach) {
+                loggedAttach = true
+                HostRuntime.logLine("🐾 QQ 首页快捷入口已挂载（${parent.javaClass.simpleName} / ${anchor.javaClass.simpleName}）")
+            }
         }
     }
 
