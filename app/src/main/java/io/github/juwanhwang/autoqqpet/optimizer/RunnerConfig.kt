@@ -53,6 +53,9 @@ data class RunnerConfig(
     val hireReminder: Boolean = false,
     val scheduleJson: String = "",
     val scheduleMode: Boolean = false,
+    /** 最优排班（adv_mode=preset）：直接执行内置低风控预设排班，方案见 [presetSchedule]。 */
+    val presetMode: Boolean = false,
+    val presetSchedule: String = io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_GOLD_SAFE,
     val pkOn: Boolean = true,
     val pkMaxPerDay: Int = 10,
     val settleViewOn: Boolean = true,
@@ -115,8 +118,8 @@ data class RunnerConfig(
     val nightPauseStartMin: Int = PauseGate.DEFAULT_START_MIN,
     val nightPauseEndMin: Int = PauseGate.DEFAULT_END_MIN,
 ) {
-    /** 任务模式原文（mix/work/only/custom）。 */
-    val mode: String get() = when { adventureOnly -> "only"; scheduleMode -> "custom"; solverMode -> "auto"; workFirst -> "work"; else -> "mix" }
+    /** 任务模式原文（preset/auto/mix/work/only/custom）。 */
+    val mode: String get() = when { presetMode -> "preset"; adventureOnly -> "only"; scheduleMode -> "custom"; solverMode -> "auto"; workFirst -> "work"; else -> "mix" }
 
     companion object {
         fun attrOf(name: String): Attr = when (name) { "智力" -> Attr.INTEL; "魅力" -> Attr.CHARM; else -> Attr.STRENGTH }
@@ -152,6 +155,8 @@ data class RunnerConfig(
                 hireReminder = K.bool(sp, K.HIRE_ALERT_ON),
                 scheduleJson = K.string(sp, K.SCHEDULE_JSON),
                 scheduleMode = mode == "custom",
+                presetMode = mode == "preset",
+                presetSchedule = K.string(sp, K.PRESET_SCHEDULE),
                 pkOn = K.bool(sp, K.PK_ON),
                 pkMaxPerDay = K.int(sp, K.PK_MAX),
                 settleViewOn = K.bool(sp, K.SETTLE_VIEW_ON),

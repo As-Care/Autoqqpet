@@ -31,7 +31,10 @@ object ActivityTracker {
                 .setId("autoqqpet_activity_resume")
                 .setExceptionMode(XposedInterface.ExceptionMode.DEFAULT)
                 .intercept { chain ->
-                    (chain.thisObject as? Activity)?.let { ref = WeakReference(it) }
+                    (chain.thisObject as? Activity)?.let {
+                        ref = WeakReference(it)
+                        runCatching { QQQuickEntry.onActivityResumed(it) }
+                    }
                     chain.proceed()
                 }
             PLog.i(TAG, "前台 Activity 跟踪已装")

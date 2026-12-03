@@ -131,7 +131,7 @@ class TaskManager(private val service: QQPetService) {
         val r = PetResult.write { service.story.recall(st.storyId) }
         val o = r.getOrNull()
         if (o != null && !o.empty) { PLog.i(TAG, "🔄 召回 ${st.storyId} → $o"); return "ok gold=${o.gold}" }
-        Thread.sleep(1200)
+        Thread.sleep(io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(1200L))
         val after = currentTask()
         val ok = r.ok && (after == null || after.storyId != st.storyId || after.remainingSeconds <= 0)
         PLog.i(TAG, "🔄 召回 ${st.storyId}(策略=$mode) → ${r.describe()}；复查=${after?.storyId ?: "无"}")

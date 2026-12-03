@@ -134,7 +134,11 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
         val g = anchor ?: return@LaunchedEffect
         val visible = Group.entries.filter { gr -> SettingsRegistry.all.any { it.group == gr && it.visible(env) } }
         val pos = visible.indexOf(g)
-        if (pos >= 0) runCatching { listState.animateScrollToItem(2 + pos * 2) }   // 0=页标题、1=搜索框，之后每组两项
+        if (pos >= 0) {
+            val preceding = visible.take(pos)
+            val index = 2 + preceding.size + preceding.count { it != Group.MANUAL }
+            runCatching { listState.animateScrollToItem(index) }
+        }
         io.github.juwanhwang.autoqqpet.ui.SettingsAnchor.pending = null
     }
 
@@ -149,7 +153,7 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
                 }
                 if (rows.isEmpty()) return@forEach
                 anyMatch = true
-                item(key = "g_" + group.name) { SectionLabel(group.title) }
+                if (group != Group.MANUAL) item(key = "g_" + group.name) { SectionLabel(group.title) }
                 // key 带上数据版本：LazyColumn 的 item 内容不会随外层入参自动重组（2026-10-16 实测：
                 // bump/dataVersion 变了，行内的副标题仍是旧值——名单改完不刷新就是它）。版本一变整卡重建。
                 item(key = "c_" + group.name + "#" + rowVersion) {

@@ -41,8 +41,13 @@ object SettingKeys {
     val ATTR = Def("attr", Type.STRING, "力量", "目标属性", "属性优先时要练的属性，最优调度和旧学习优先都用它；选「均衡」时学习在力量、智力、魅力之间轮着来", choices = listOf("力量", "智力", "魅力", "均衡"))
     val ADV_MODE = Def(
         "adv_mode", Type.STRING, "auto", "怎么干活",
-        "auto=最优调度，按自动目标算今天的最优安排，每趟重算；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
-        choices = listOf("auto", "mix", "work", "only", "custom"),
+        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
+        choices = listOf("preset", "auto", "mix", "work", "only", "custom"),
+    )
+    val PRESET_SCHEDULE = Def(
+        "preset_schedule", Type.STRING, "gold_safe", "最优排班方案",
+        "最优排班选用的低风控预设方案：gold_safe=金币优先·低风控；points_safe=工分优先·低风控；attr_fast=属性优先·速冲版；attr_self=属性优先·自给版；work_4h=极简低频·4小时档",
+        choices = listOf("gold_safe", "points_safe", "attr_fast", "attr_self", "work_4h"),
     )
     val AUTO_GOAL = Def(
         "auto_goal", Type.STRING, "attr", "自动目标",
@@ -90,10 +95,18 @@ object SettingKeys {
     val MAIL_CLAIM_ON = b("mail_claim_on", true, "信箱一键领取", "信箱有附件时一键全部领取，没有可领的就跳过", exp = true)
     val COINBAG_ON = b("coinbag_on", true, "自动领福袋", "自己名下的、好友头像上的福袋都自动领")
     val COINBAG_MAX = i("coinbag_max", -1, "每日领福袋上限", "-1=不限，是默认；正数是每天最多领几个", -1L..1_000_000L)
-    val COINBAG_EVERY_MIN = i("coinbag_every_min", 5, "福袋扫描间隔", "每隔多少分钟扫一次有没有新福袋；到点准时扫，不等手头的任务结束；默认 5 分钟", 1L..60L)
+    val COINBAG_EVERY_MIN = i("coinbag_every_min", 20, "福袋扫描间隔", "每隔多少分钟扫一次有没有新福袋；到点准时扫，不等手头的任务结束；默认 20 分钟", 1L..60L)
     val SVIP_GIFT_ON = b("svip_gift_on", false, "每日领 SVIP 礼包", "每天自动领取 QQ SVIP 每日礼包（点券、饼干等）；不是 SVIP 或今天已领过会跳过")
     val DIARY_LIKE_ON = b("diary_like_on", false, "日记点赞", "每天给最近几篇日记点赞；已经点过的服务器不会理会，不会重复计")
     val DAILY_ITEM_ON = b("daily_item_on", false, "每日领学习道具", "每天领一次免费学习道具（高钙奶×1，出门学习可用）；已经领过会跳过")
+    val DAILY_SHARE_ON = b("daily_share_on", false, "自动每日分享", "按手机本地时间每天 00:10 起，每小时第 10 分钟后台检查一次每日分享并自动领取；当天领完即停，次日 00:10 自动恢复")
+    val DAILY_SHARE_TARGET_UIN = Def("daily_share_target_uin", Type.STRING, "", "每日分享好友 QQ", "每日分享发送卡片的目标好友 QQ 号")
+    val DAILY_SHARE_TARGET_NAME = Def("daily_share_target_name", Type.STRING, "", "每日分享好友昵称", "每日分享目标好友的保存昵称")
+    // —— 好友名片赞（独立于宠物托管主开关，支持同 QQ 切号按账号独立名单）——
+    val PROFILE_LIKE_ON = b("profile_like_on", false, "自动名片赞", "每天按设定时间自动给当前登录 QQ 已勾选的好友点满名片赞（普通 10 次 / SVIP 20 次），独立于宠物托管主开关")
+    val PROFILE_LIKE_AT_MIN = i("profile_like_at_min", 8 * 60 + 30, "自动点赞时间", "每天自动名片赞的触发时间（当天第几分钟，默认 08:30，底层自动附加 30~240 秒随机抖动）", 0L..1439L)
+    val PROFILE_LIKE_TARGETS = Def("profile_like_targets", Type.STRING, "", "名片赞好友名单", "按 QQ 号隔离的已勾选点赞好友名单（JSON 映射：账号UIN → 好友UIN列表）")
+    val QQ_QUICK_ENTRY_ON = b("qq_quick_entry_on", true, "QQ 首页快捷入口", "在 QQ 消息页顶部加号左侧显示快捷入口图标，点开即可一键执行名片赞、踩踩、分享好友、签到领食物与领取学习道具")
     val AD_GIFT_ON = b("ad_gift_on", false, "每日广告福利", "每天领取一次每日广告福利")
     val AD_COIN_ON = b("ad_coin_on", false, "结算广告金币", "打工结算后自动领取结算页的广告金币")
     val AD_BACKGROUND_CLAIM_ON = b("ad_background_claim_on", false, "后台领取广告奖励", "跳过广告播放直接上报完成领取；属于伪造广告曝光，可能触发账号风控或封禁，默认关（正常播放后领取）")
@@ -127,18 +140,18 @@ object SettingKeys {
     val ALARM_CLOCK_ON = b("alarm_clock_on", false, "强力唤醒", "长间隔唤醒改用系统闹钟级别，息屏省电下也准点；状态栏会出现闹钟图标，锁屏会显示下一个闹钟")
     val SCREEN_PAUSE_ON = b("screen_pause_on", false, "息屏时暂停", "屏幕熄灭期间不发任何请求：不派新活、不照顾、不轮询，到期的任务也先不结算")
     val NOTIFY_OPEN = Def("notify_open", Type.STRING, "qq", "点通知打开", "点开模块发的通知（常驻、提醒）时打开哪个应用：qq=QQ（默认，与一直以来的行为相同）；app=模块主界面", choices = listOf("qq", "app"))
-    val NIGHT_PAUSE_ON = b("night_pause_on", false, "夜间暂停", "在设定的夜间时段不发任何请求：不派新活、不照顾、不轮询，到期的任务也先不结算")
+    val NIGHT_PAUSE_ON = b("night_pause_on", true, "夜间暂停", "在设定的夜间时段不发任何请求：不派新活、不照顾、不轮询，到期的任务也先不结算（默认开启 01:30–06:30，降低 24 小时连续发包风控）")
     val NIGHT_PAUSE_START = i("night_pause_start", 90, "夜间暂停开始", "夜间暂停从几点开始，按手机本地时间，默认 01:30；开始晚于结束就是跨过零点，比如 23:00 到 02:00", 0L..1439L)
     val NIGHT_PAUSE_END = i("night_pause_end", 390, "夜间暂停结束", "夜间暂停到几点结束，按手机本地时间，默认 06:30", 0L..1439L)
-    // 键名沿用 short_adv_gap_s（已存的值不丢）：2026-10-16 起语义推广为所有主任务的间隔，默认 20→10 秒
-    val SHORT_ADV_GAP_S = i("short_adv_gap_s", 10, "任务间隔", "一件任务做完后，隔多少秒再开始下一件；0 表示一件接一件不停", 0L..3600L)
+    // 键名沿用 short_adv_gap_s（已存的值不丢）：2026-10-16 起语义推广为所有主任务的间隔，默认 45 秒（降低高频连续发包风控）
+    val SHORT_ADV_GAP_S = i("short_adv_gap_s", 45, "任务间隔", "一件任务做完后，隔多少秒再开始下一件；默认 45 秒，0 表示一件接一件不停", 0L..3600L)
     val SETTLE_BUFFER_S = i("settle_buffer_s", 5, "结算等待", "任务时间到了之后，等多少秒再去结算；设得太小，服务器可能还没结清而拒绝", 0L..300L)
     val LOG_KEEP_DAYS = i("log_keep_days", 3, "日志保留天数", "按天的日志文件保留几天，含今天，1 到 14", 1L..14L)
 
     val ALL: List<Def> = listOf(
-        AUTO_ON, ATTR, ADV_MODE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
+        AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
         GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
-        SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
+        SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
         WORK_ITEM_ON, STUDY_ITEM_ON,
         FRIEND_CARE_ON, FRIEND_CARE_MAX, FRIEND_CARE_FLOOR, FRIEND_ONECLICK_ON, FRIEND_ONECLICK_MAX, DAILY_REPORT_ON,
         MAIL_CLAIM_ON, SETTLE_CLAIM_ON, ATTR_READ_ON, EXP_READ_ON, PK_MARGIN, SPARK_ON, SPARK_MAX, SPARK_PER_ROUND, SPARK_REMIND_ON,

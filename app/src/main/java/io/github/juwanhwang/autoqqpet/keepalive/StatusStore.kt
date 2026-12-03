@@ -11,6 +11,10 @@ object StatusStore {
     @Volatile
     var autoOn: Boolean = false
 
+    /** 连续多次 QQ 请求失败触发的掉线停机状态（模块进程与通知共用，手动重开/暂停后清零）。 */
+    @Volatile
+    var offlineStopped: Boolean = false
+
     /** QQ 进程告知的“下一次唤醒时刻”（墙钟 ms）；0 = 它手上没排程（状态机已停摆）。 */
     @Volatile
     var nextWakeAt: Long = 0L

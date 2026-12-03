@@ -111,8 +111,13 @@ object Commands {
     val ITEM_USE = op("OidbSvcTrpcTcp.0x9d9e_0")
     /** 按道具族 id 查背包：`{1:族id, 2:petId}`；回包 `.1` 重复 `{1:族id, 2:数量, 6:名称, 7:描述}`。抓包 2026-11-11。 */
     val ITEM_INVENTORY = op("OidbSvcTrpcTcp.0x9bd5_1")
-    /** 每日免费学习道具福利列表/领取：`{1:petId}`；调用即领（幂等，已领回状态 2）。抓包 2026-11-11。 */
+    /** 每日免费学习道具福利列表：`{1:petId}`；回包 f1 重复 `GiftStoreItem`（含 `ruleId`/`claimStatus`），实际领取走天璇 WebSSO 0x9377_0。 */
     val DAILY_ITEM = op("OidbSvcTrpcTcp.0x9e9c_1")
+    /**
+     * 每日分享面板状态查询（空 body）。回包 `f1=DailySharePanel{f1=shareKey, f3=RewardInfo, f4=ButtonInfo{f1=status(0待分享/1可领取/2已领取), f2=文案}}`。
+     * QQ 9.3.90 pet_home.apk `DailyShareViewModel` 逆向坐实。
+     */
+    val DAILY_SHARE_PANEL = op("OidbSvcTrpcTcp.0x9f34_1")
     /** 消息/通知中心列表：“01:45 雇佣了 <昵名>，快去看看TA吧！”就在这里（不是推送，要拉）。抓包实测 2026-10-15 01:46:35；请求体几乎空。 */
     val NOTICE_LIST = op("OidbSvcTrpcTcp.0x994a_1")
     // ———————————————— 写入（one-shot，空响应禁止重发）————————————————
@@ -146,6 +151,12 @@ object Commands {
     val MAIL_BATCH_CLAIM = op("OidbSvcTrpcTcp.0x9c19_0")
     /** 代喂后的“我喂了你宠物”推送 Sso_PetFeed_PushFeedMsg `{1:好友uin串, 2:零宽昵称, 4:1, 5:0, 6:"1"}`。静态坐实 + 三个真机样本（回包全空）。 */
     val FEED_PUSH = op("OidbSvcTrpcTcp.0x99ef_1")
+    /** 每日分享：拉取带签名 Ark 卡片 `{1:shareKey}`；回包 `f2=arkJson bytes, f3=shareToken`。 */
+    val DAILY_SHARE_ARK = op("OidbSvcTrpcTcp.0x9ef4_1")
+    /** 每日分享：上报分享成功 `{1:shareToken, 2:好友uin串}`；回包 `f1=更新后的 DailySharePanel`。 */
+    val DAILY_SHARE_REPORT = op("OidbSvcTrpcTcp.0x9ef5_1")
+    /** 每日分享：领取今日分享奖励（空 body）；回包 `f1=更新后的 DailySharePanel, f2=AwardPanel`。 */
+    val DAILY_SHARE_AWARD = op("OidbSvcTrpcTcp.0x9ef6_1")
 
     /** sub 未知的命令按这个顺序试。信箱/签到两次踩坑后定的规矩：**从 0 开始试**（2026-10-15 交接 §9.7）。 */
     val FLEX_SUBS = listOf(0, 1)

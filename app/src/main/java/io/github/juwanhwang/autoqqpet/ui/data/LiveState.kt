@@ -165,10 +165,12 @@ class LiveState(context: Context) {
         val snapFresh = full != null && now - full.at <= PetSnapshot.STALE_MS
         val task = fullTask(now, full) ?: if (snapFresh) null else deriveTask(now, hint, daily, hb.first)
         val autoOn = backend.autoOn
+        val offlineStopped = StatusStore.offlineStopped || backend.bool(ModulePrefs.KEY_OFFLINE_STOPPED, false)
 
         val phase = when {
             enabled == null -> Phase.CHECKING
             enabled == false -> Phase.MODULE_OFF
+            offlineStopped -> Phase.OFFLINE
             !autoOn -> Phase.PAUSED
             hbAt == 0L -> if (task != null) Phase.TASK else Phase.CONNECTING
             now - hbAt > PetSnapshot.STALE_MS -> Phase.LOST
@@ -190,6 +192,7 @@ class LiveState(context: Context) {
             mode = backend.mode,
             advOnlyName = backend.advOnlyName,
             autoGoal = backend.autoGoal,
+            presetSchedule = backend.presetSchedule,
             status = status,
             lastHeartbeatAt = hbAt,
             nextWakeAt = StatusStore.nextWakeAt,

@@ -275,6 +275,37 @@ data class VipGift(val state: Int, val subActId: String, val items: List<String>
     val claimable: Boolean get() = state == 1 && subActId.isNotEmpty()
 }
 
+/**
+ * 道具商店每日福利条目（0x9e9c_1，pet_home.apk `GiftStoreItem` 逆向坐实）：
+ * [tagType] 4=免费每日福利（em_pet_gift_receive）、5=看广告礼包（em_pet_watch_video_receive_gift）；
+ * [ruleId] 领取时作为天璇 `SubActId` 交给 WebSSO 0x9377_0；
+ * [claimStatus] 1=可领取、2=今日已领取、3=礼包已失效。
+ */
+data class DailyGift(
+    val giftId: Long,
+    val name: String,
+    val tagType: Int,
+    val actId: String,
+    val ruleId: String,
+    val aid: String,
+    val claimStatus: Int,
+    val claimRemain: Int = 0,
+) {
+    /** 免费每日福利：运营标签 4，或兜底无标签且无广告 aid。 */
+    val isFree: Boolean get() = tagType == 4 || (tagType == 0 && aid.isEmpty())
+    val claimable: Boolean get() = claimStatus == 1 && ruleId.isNotEmpty()
+    val alreadyClaimed: Boolean get() = claimStatus == 2
+}
+
+/** 天璇 ExecAct（WebSSO 0x9377_0）同步领取回执。 */
+sealed interface TianXuanClaimResult {
+    data class Claimed(val raw: String = "") : TianXuanClaimResult
+    data class AlreadyClaimed(val code: Int = -4020, val msg: String = "") : TianXuanClaimResult
+    data class CaptchaRequired(val code: Int = -1018, val msg: String = "") : TianXuanClaimResult
+    data class Failed(val code: Int, val msg: String) : TianXuanClaimResult
+    data class Transport(val reason: String) : TianXuanClaimResult
+}
+
 /** 0x994a 通知里的“被雇佣”一条：雇主昵名 + 通知时刻（毫秒）。 */
 data class HiredNotice(val employer: String, val atMillis: Long, val scene: Long)
 
@@ -309,3 +340,45 @@ data class StoryOutcome(
     val gold: Long get() = rewards.filter { it.name.contains("金币") }.sumOf { it.amount }.takeIf { it > 0 } ?: recallGold
     val partial: Boolean get() = notice.contains("未获得完整收益")
 }
+
+/** 每日分享面板状态（0x9f34_1 / 0x9ef5_1 / 0x9ef6_1 中 ButtonInfo.f1）。 */
+enum class DailyShareStatus(val code: Int, val label: String) {
+    UNSHARED(0, "待分享"),
+    CLAIMABLE(1, "可领取"),
+    CLAIMED(2, "已领取"),
+    UNKNOWN(-1, "待确认");
+
+    companion object {
+        fun of(code: Int): DailyShareStatus = entries.firstOrNull { it.code == code } ?: UNKNOWN
+    }
+}
+
+/** 每日分享面板信息（0x9f34_1 / 0x9ef5_1 / 0x9ef6_1 的 f1）。 */
+data class DailySharePanel(
+    val shareKey: String,
+    val status: DailyShareStatus,
+    val buttonText: String = "",
+    val rewardCount: String = "",
+    val rewardText: String = "",
+    val shareText: String = "",
+) {
+    val rewardSummary: String
+        get() = when {
+            rewardText.isNotEmpty() && rewardCount.isNotEmpty() -> "$rewardText×$rewardCount"
+            rewardText.isNotEmpty() -> rewardText
+            rewardCount.isNotEmpty() -> rewardCount
+            else -> ""
+        }
+}
+
+/** 每日分享 Ark 卡片与服务端分享凭据（0x9ef4_1 回包）。 */
+data class DailyShareArk(
+    val arkJson: String,
+    val shareToken: String,
+)
+
+/** 每日分享领奖回包（0x9ef6_1）：更新后的面板状态 + 奖励描述列表。 */
+data class DailyShareClaim(
+    val panel: DailySharePanel?,
+    val awards: List<String> = emptyList(),
+)

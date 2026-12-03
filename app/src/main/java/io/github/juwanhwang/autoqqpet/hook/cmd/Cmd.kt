@@ -52,6 +52,7 @@ object CommandRouter {
         CoreCommands.register(this)
         TaskCommands.register(this)
         FriendCommands.register(this)
+        register(ManualCommands.spec)
         io.github.juwanhwang.autoqqpet.hook.ReconHooks.registerDebugCommands(this)
         register(CommandSpec("help", Lane.CMD, "打印全部命令") { c -> table.values.forEach { c.log("  ${it.name}（${it.lane}）— ${it.help}") } })
     }

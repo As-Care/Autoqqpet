@@ -38,6 +38,7 @@ object HostRuntime {
     const val ACTION_STATUS = "io.github.juwanhwang.autoqqpet.STATUS"
 
     @Volatile var service: QQPetService? = null
+    @Volatile var profileLikeApi: io.github.juwanhwang.autoqqpet.pet.service.ProfileLikeApi? = null
     @Volatile var selfUin: String? = null
     @Volatile var policy: FriendPolicy? = null
     @Volatile var friends: FriendManager? = null
@@ -45,10 +46,63 @@ object HostRuntime {
     @Volatile var runner: AutoRunner? = null
     @Volatile var scheduler: Scheduler? = null
     @Volatile var autoEnabled = false
+    /** 因 QQ 多次请求失败自动停止托管（用户手动重新开启或手动暂停时清零）。 */
+    @Volatile var offlineStopped = false
 
     /** 跨 runner 重建保留的提醒与视图（重建只换配置，不该把提醒与最近读数清掉）。 */
     val alerts = Alerts()
     val view = RunnerView()
+    /** 每日分享全局防并发锁（手动操作与定时检查共用，避免并发双发）。 */
+    val dailyShareLock = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 好友名片赞全局防并发锁（手动与定时共用）。 */
+    val profileLikeLock = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 读取当前登录 QQ 号、SVIP 状态与好友列表快照（给 UI 勾选好友用）。 */
+    fun fetchProfileLikeFriendSnapshot(): io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot? {
+        val api = profileLikeApi ?: return null
+        if (!api.isLoggedIn()) return null
+        val uin = api.currentAccountUin() ?: return null
+        val svip = api.isSvip()
+        val merged = LinkedHashMap<String, io.github.juwanhwang.autoqqpet.pet.service.ProfileFriend>()
+        api.fetchAllFriends().forEach { merged[it.uin] = it }
+        // 若 QQNT 接口返回偏少或异常，顺手补齐宠物名册中已知好友（不覆盖已有备注名）
+        runCatching {
+            policy?.roster().orEmpty().forEach { (fuin, name) ->
+                if (fuin != uin && fuin.all(Char::isDigit) && fuin !in merged) {
+                    merged[fuin] = io.github.juwanhwang.autoqqpet.pet.service.ProfileFriend(fuin, name.ifBlank { fuin })
+                }
+            }
+        }
+        return io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot(
+            selfUin = uin,
+            svip = svip,
+            fetchedAt = System.currentTimeMillis(),
+            friends = merged.values.sortedBy { it.name.lowercase() },
+        )
+    }
+
+    /** 执行一轮好友名片赞（按当前登录 QQ 号取其专属名单；普通 10 赞 / SVIP 20 赞）。 */
+    fun runProfileLike(
+        manual: Boolean,
+        overrideTargetsJson: String? = null,
+        onProgress: (String) -> Unit = {},
+    ): io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeRunner.Result {
+        val api = profileLikeApi
+            ?: return io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeRunner.Result(
+                "", false, 0, 0, 0, 0, skipped = true, summary = "QQ 名片赞通道尚未就绪",
+            )
+        val targetsJson = overrideTargetsJson?.takeIf { it.isNotBlank() }
+            ?: settings()?.let { SettingKeys.string(it, SettingKeys.PROFILE_LIKE_TARGETS) }.orEmpty()
+        val nameLookup = runCatching {
+            api.fetchAllFriends().associate { it.uin to it.name }
+        }.getOrDefault(emptyMap())
+        val runner = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeRunner(
+            daily = daily,
+            client = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeRunner.clientOf(api),
+            inFlight = profileLikeLock,
+        )
+        return runner.run(targetsJson = targetsJson, manual = manual, nameLookup = nameLookup, onProgress = onProgress)
+    }
 
     const val ALERT_PREFS = "autoqqpet_alerts"
     private const val KEY_DISMISSED = "dismissed"
@@ -195,6 +249,16 @@ object HostRuntime {
      */
     fun rearmSoon(reason: String) = TickDriver.settingChanged(reason)
 
+    /** 连续多次 QQ 请求失败：彻底停止托管、取消闹钟并通知模块端更新常驻通知文案。 */
+    fun stopForOffline() {
+        offlineStopped = true
+        autoEnabled = false
+        runCatching { scheduler?.cancel() }
+        persist { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
+        logLine("🛑 ${io.github.juwanhwang.autoqqpet.optimizer.TickStatus.OFFLINE_STOP_TEXT}")
+        sendStatus(io.github.juwanhwang.autoqqpet.optimizer.TickStatus.OFFLINE_STOPPED)
+    }
+
     /**
      * 心跳/状态广播：旧 extras 全保留（兼容现有界面与看门狗），新增 `snapshot` JSON（docs/CONTRACT.md §2）。
      * R5：状态串只有一种格式（[TickStatus]），来源前缀（启动·/续跑·）不再进状态；被闸门丢弃的请求不改写状态。
@@ -216,6 +280,7 @@ object HostRuntime {
                     .setPackage(BuildConfig.APPLICATION_ID)
                     .putExtra("state", state)
                     .putExtra("auto_on", autoEnabled)
+                    .putExtra("offline_stopped", offlineStopped || TickStatus.isOfflineStopped(state))
                     .putExtra("next_wake_at", nextWake)
                     .putExtra("net_bad_at", netBad)
                     .putExtra("heartbeat", heartbeat)
@@ -250,6 +315,7 @@ object HostRuntime {
     }
 
     fun advModeCn(m: String): String = when (m) {
+        "preset" -> "最优排班"
         "auto" -> "最优调度"
         "only" -> "只重复冒险"
         "work" -> "工作优先"

@@ -28,6 +28,10 @@ class FriendManager(
         private const val SELF_POWER_TTL_MS = 3600_000L
         /** 火花名册多久全量翻一次（好友上千时一次要翻上百页）。 */
         private const val ROSTER_TTL_MS = 6 * 3600_000L
+        /** 同轮复用好友池缓存时长（避免一轮 tick 内 careRound/coinBagRound/pkOnce 连续 3 次重复拉 0x985d）。 */
+        private const val POOL_SHORT_TTL_MS = 60_000L
+        /** PK 扫完一轮找不到合格对手后的冷却时长（避免每 10 分钟重复扫 5 个好友战力）。 */
+        private const val PK_NO_OPP_COOLDOWN_MS = 30 * 60_000L
 
         /**
          * PK 对手资格集合（纯函数，可单测）：战力已知时只留 ≤ 我方 [marginPct]% 的（资格口径不变）；
@@ -56,6 +60,7 @@ class FriendManager(
     @Volatile private var visitorReadLogged = false
     private var selfPowerAt = 0L
     private val powerCache = HashMap<String, Pair<Long, Long>>()   // petId → (战力, 读取时刻)
+    private var shortPoolCache: Pair<Long, List<FriendApi.Friend>>? = null
 
     /** 我方战力：三属性之和（0x9b62）优先，读不到退回 0x9ad4。 */
     fun selfPower(): Long {
@@ -79,16 +84,25 @@ class FriendManager(
         return p
     }
 
-    private fun pool(): List<FriendApi.Friend> {
+    private fun pool(forceFresh: Boolean = false): List<FriendApi.Friend> {
+        val now = System.currentTimeMillis()
+        if (!forceFresh) {
+            shortPoolCache?.let { (at, list) ->
+                if (list.isNotEmpty() && now - at < POOL_SHORT_TTL_MS) return list
+            }
+        }
         val p = PetResult.read { service.friend.pool() }.getOrNull().orEmpty()
-        if (p.isNotEmpty()) policy.rememberRoster(p.map { it.uin to it.displayName })
+        if (p.isNotEmpty()) {
+            shortPoolCache = now to p
+            policy.rememberRoster(p.map { it.uin to it.displayName })
+        }
         return p
     }
 
     private fun eligible(): List<FriendApi.Friend> = pool().filter { policy.isEligible(it.uin, selfUin) }
 
     /** 主动刷名册（QQ 启动与界面“刷新好友列表”）。 */
-    fun refreshRoster(): Int = pool().size
+    fun refreshRoster(): Int = pool(forceFresh = true).size
 
     internal fun pickOpponent(pool: List<FriendApi.Friend>, marginPct: Int = 90): FriendApi.Friend? {
         val el = pool.filter { policy.isEligible(it.uin, selfUin) }.take(PK_PROBE)
@@ -109,9 +123,18 @@ class FriendManager(
      * **输赢只读结算称号 `.1.18.8`（大获全胜/惜败）**，回包没有就读 0x9874 结算页；绝不拿金币差判（输局也给 15 金币）。
      * 省包：不再前后各读一次数值。输了拉黑（「PK 输了拉黑对方」开着时，用户定的）；读不出输赢不拉黑。
      */
+    @Volatile private var pkNoOppUntilMs: Long = 0L
+
     fun pkOnce(cap: Int = FriendPolicy.DAY_CAP_PK, marginPct: Int = 90): Boolean {
+        if (!Caps.allows(policy.dayCount("pk"), cap)) return false
+        val now = System.currentTimeMillis()
+        if (now < pkNoOppUntilMs) return false
         service.ensurePetId()
-        val opp = pickOpponent(pool(), marginPct) ?: run { log("无通过名单的可用对手"); return false }
+        val opp = pickOpponent(pool(), marginPct) ?: run {
+            pkNoOppUntilMs = now + PK_NO_OPP_COOLDOWN_MS
+            log("无通过名单的可用对手（30 分钟内不再重复探测）")
+            return false
+        }
         if (!policy.tryAcquire("pk", cap)) return false
         val power = friendPower(opp)
         val sid = PetResult.write { service.story.startPk(opp.uin, opp.petId) }.getOrNull()?.storyId.orEmpty()
@@ -301,6 +324,17 @@ class FriendManager(
         return cached
     }
 
+    /** 与火花页「全部好友」同源，手动操作使用本次读取的名册和互踩状态。 */
+    fun manualSparkTargets(): List<String> {
+        val self = selfUin?.takeIf { it.isNotBlank() } ?: service.selfUin()
+        check(self.isNotBlank()) { "还没读到当前帐号" }
+        val roster = service.friend.pool(maxPages = 150, requireComplete = true)
+        val sparks = refreshSparks() ?: error("火花列表读取失败")
+        policy.rememberRoster(roster.map { it.uin to it.displayName })
+        return SparkPolicy.manualTargets(roster.map { it.uin }, sparks, policy.sparkListMode(),
+            policy.sparkBlacklist(), self, policy.pokedToday(), policy.sparkSkipToday(), policy.sparkLastDays())
+    }
+
     /**
      * 火花一轮（2026-10-15 新逻辑）：**默认踩所有好友，除了黑名单**；可选回踩不在好友列表里的陌生人。
      * 规模与风控：每轮最多 [perRound] 人、每次之间 1.5~4s 随机间隔；今天已踩/今天被拒的持久化（重启不重踩）；
@@ -333,14 +367,38 @@ class FriendManager(
         val plan = (targets.map { it to "火花" } + back.map { it to "回踩" }).take(perRound.coerceAtLeast(1))
         if (plan.isEmpty()) return 0
         val names = sparks.associate { it.uin to it.nick } + policy.roster().toMap()
+        val done = executeSparkPlan(plan, dailyCap, now, nameOf = { uin ->
+            names[uin] ?: visitors.firstOrNull { it.uin == uin }?.nick ?: uin
+        })
+        val (x, y) = SparkPolicy.progress(roster, bl, policy.pokedToday(), self)
+        log("👣 火花本轮踩 $done 人（今日已踩 $x / $y）")
+        return done
+    }
+
+    fun manualSparkBatch(batch: List<String>, cap: Int, day: Int): Int {
+        val skip = policy.pokedToday() + policy.sparkSkipToday()
+        val plan = batch.filterNot { it in skip }.map { it to "火花" }
+        return executeSparkPlan(plan, cap, System.currentTimeMillis(), day) { it }
+    }
+
+    private fun executeSparkPlan(
+        plan: List<Pair<String, String>>, dailyCap: Int, now: Long,
+        manualDay: Int? = null, nameOf: (String) -> String,
+    ): Int {
         var done = 0
+        var failed = false
         for (pair in plan) {
             val (uin, why) = pair
+            if (manualDay != null) {
+                pace()
+                if (Day.today() != manualDay) break
+                if (!policy.sparkAllows(uin)) continue
+            }
             if (dailyCap > 0 && !policy.tryAcquire("spark", dailyCap)) break
-            pace()
+            if (manualDay == null) pace()
             val r = PetResult.write { service.friend.poke(uin) }
             val repeat = (r as? PetResult.Rejected)?.code == Proto.CODE_POKE_REPEAT
-            val name = names[uin] ?: visitors.firstOrNull { it.uin == uin }?.nick ?: uin
+            val name = nameOf(uin)
             when {
                 r.ok || repeat -> {
                     policy.markPoked(uin); done++
@@ -348,15 +406,14 @@ class FriendManager(
                 }
                 r is PetResult.Rejected -> { policy.markSparkSkip(uin); log("👣 $why 踩 $name 被拒（${r.code}），今天跳过此人") }
                 else -> {
-                    val wait = policy.noteSparkFailure(now)
+                    failed = true
+                    val wait = policy.noteSparkFailure(if (manualDay == null) now else System.currentTimeMillis())
                     log("👣 $why 踩 $name 未确认（${r.describe()}），本轮停下，${wait / 60_000} 分钟后再试")
                     break
                 }
             }
         }
-        if (done > 0) policy.clearSparkBackoff()
-        val (x, y) = SparkPolicy.progress(roster, bl, policy.pokedToday(), self)
-        log("👣 火花本轮踩 $done 人（今日已踩 $x / $y）")
+        if (done > 0 && (manualDay == null || !failed)) policy.clearSparkBackoff()
         return done
     }
 
@@ -382,10 +439,12 @@ class FriendManager(
         val done = policy.patToday()
         val targets = ArrayList<FriendApi.Friend>()
         if (sparkOnly) {
+            // 兼容旧版 6 字段火花缓存（petId 为空）：缺 petId 时按 uin 从好友池补查，不再静默过滤掉所有火花好友
+            val poolByUin: Map<String, FriendApi.Friend> by lazy { patPool(now).associateBy { it.uin } }
             sparks.forEach { e ->
-                if (e.uin.isNotEmpty() && e.petId.isNotEmpty() && e.uin != self &&
-                    policy.sparkAllows(e.uin) && e.uin !in done
-                ) targets += FriendApi.Friend(e.uin, e.petId, 0, 0, e.nick)
+                if (e.uin.isEmpty() || e.uin == self || !policy.sparkAllows(e.uin) || e.uin in done) return@forEach
+                val petId = e.petId.ifEmpty { poolByUin[e.uin]?.petId.orEmpty() }
+                if (petId.isNotEmpty()) targets += FriendApi.Friend(e.uin, petId, 0, 0, e.nick)
             }
         } else {
             patPool(now).forEach { f ->

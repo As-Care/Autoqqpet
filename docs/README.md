@@ -37,6 +37,6 @@
 - 构建：`./gradlew assembleDebug`（带抓包/调试命令）或 `./gradlew assembleRelease`（不混淆，仅裁剪）。
 - 单元测试：`./gradlew testDebugUnitTest`（含 Robolectric + Roborazzi 截图测试）。
 - 签名：仓库不带任何签名材料。在仓库根放自己的 `keystore.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`）即用你的 key；
-  没有时自动用默认 debug 签名。**自签包与官方包签名不同，从官方版换过来要先卸载再装。**
+  调试构建缺少配置时使用默认 debug 签名。发布构建必须提供与 `app/build.gradle` 中 `releaseCertSha256` 匹配的证书。**自签包与官方包签名不同，从官方版换过来要先卸载再装。**
 - 应用内许可协议：改根目录 `EULA.md` 后运行 `python tools/sync_eula.py` 同步到 `app/src/main/assets/eula.md`（`--check` 校验）。
 - 源码公开版停用了 App 开屏前的协议确认页（代码以注释形式保留在 `ui/App.kt`、`ui/data/Backend.kt`）。

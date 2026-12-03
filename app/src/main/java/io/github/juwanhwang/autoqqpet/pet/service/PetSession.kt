@@ -44,6 +44,8 @@ class PetSession(val bridge: QQPetBridge) {
 
     fun selfUin(): String = runCatching { bridge.getSelfUin() }.getOrDefault("").orEmpty()
 
+    fun isLoggedIn(): Boolean = runCatching { bridge.isLoggedIn() }.getOrDefault(true)
+
     /** 读一次本人资料（拿 petId）。 */
     fun loadProfile(): io.github.juwanhwang.autoqqpet.pet.OwnPetProfile {
         val p = Parsers.ownProfile(bridge.read(Commands.OWN_PROFILE, ByteArray(0)))

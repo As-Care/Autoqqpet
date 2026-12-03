@@ -12,6 +12,7 @@ object Copy {
 
     /** 干活方式：key 是写进 adv_mode 的值（不能改），label/detail 只是呈现。 */
     val modes = listOf(
+        Mode("preset", "最优排班", "内置 5 套低风控排班：前 8 小时吃满收益，疲劳后转 4 小时慢工。"),
         Mode("auto", "最优调度", "按下面选的目标算出今天的最优安排，每做完一趟重新算。"),
         Mode("mix", "学习优先", "旧逻辑，疲惫后转冒险。"),
         Mode("work", "打工优先", "旧逻辑，疲惫后转冒险。"),
@@ -28,8 +29,8 @@ object Copy {
 
     fun autoGoalLabel(key: String): String = autoGoals.firstOrNull { it.key == key }?.label ?: "属性优先"
 
-    /** 主页「怎么干活」只摆日常三挡；学习优先/打工优先是旧逻辑挡，收在设置里（modeLabel 仍认全部）。 */
-    val homeModes = modes.filter { it.key in listOf("auto", "only", "custom") }
+    /** 主页「怎么干活」摆四挡：最优排班、最优调度、只冒险、排班；学习优先/打工优先收在设置里。 */
+    val homeModes = listOf("preset", "auto", "only", "custom").mapNotNull { k -> modes.firstOrNull { it.key == k } }
 
     fun modeLabel(key: String): String = modes.firstOrNull { it.key == key }?.label ?: modes.first().label
 

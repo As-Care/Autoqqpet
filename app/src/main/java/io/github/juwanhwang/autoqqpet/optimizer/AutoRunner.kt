@@ -88,8 +88,11 @@ class AutoRunner(
         private const val ADV_NOGOLD_STREAK = 30
         /** 照顾单轮最多连续补几次（一颗饼干/一块香皂只 +10，与 CareManager.careUntil 的 MAX_ACTIONS 同口径）。 */
         private const val CARE_MAX_ACTIONS = 30
+        /** 同一族任务加成道具当日连续被拒多少次后自动跳过（防止如 135105 每天反复发几十次被拒写包）。 */
+        internal const val ITEM_REJECT_LIMIT = 3
         /** 长任务中途复查间隔：用户提前召回后最多晚 5 分钟发现宠物空了（真机 2026-10-11）。 */
-        private const val RECHECK_MS = 5 * 60_000L
+        /** 忙时复查间隔：拉长到 15 分钟（原 5 分钟），大幅减少长任务（45分/4小时）期间的后台唤醒与读包频率；到期结算/天色/鼓励/福袋仍精确唤醒。 */
+        private const val RECHECK_MS = 15 * 60_000L
         /** 长任务中途重判降效的间隔。 */
         private const val PAY_RECHECK_MS = 30 * 60_000L
         /** 全局 tick 锁：改设置重建出的新 runner 也受它管（真机 2026-10-11 并发双计）。 */
@@ -139,19 +142,30 @@ class AutoRunner(
     private val recall = RecallGuard(service, daily, config, alerts, view, log)
     private val chores = SideTasks(service, daily, friends, config, view, alerts, log)
 
-    private val schedule: Schedule get() = Schedule.parse(liveScheduleJson().ifBlank { config.scheduleJson })
-    private val scheduleActive: Boolean get() = config.scheduleMode && schedule.usable
+    private val schedule: Schedule get() = when {
+        config.presetMode -> Schedule.presetSchedule(
+            key = config.presetSchedule,
+            studyAttr = if (config.balancedStudy) "均衡" else attrCn(config.targetAttr),
+            workCareer = if (config.presetSchedule == Schedule.PRESET_POINTS_SAFE) config.workCareerType else 0L,
+        )
+        else -> Schedule.parse(liveScheduleJson().ifBlank { config.scheduleJson })
+    }
+    private val scheduleActive: Boolean get() = (config.scheduleMode || config.presetMode) && schedule.usable
     private var activeStep: Step? = null
 
     // ———— 唤醒 ————
     private var armed = false
     private fun arm(delayMs: Long, tag: String) = armAt(System.currentTimeMillis() + delayMs, tag)
-    private fun armAt(wallMs: Long, tag: String) {
+    private fun armAt(wallMs: Long, tag: String, maxWallMs: Long = Long.MAX_VALUE) {
         armed = true
+        val now = System.currentTimeMillis()
+        val baseDelay = (wallMs - now).coerceAtLeast(0L)
+        val jitter = HumanJitter.forWake(tag, baseDelay)
+        val targetMs = (wallMs + jitter).coerceAtMost(maxWallMs)
         // 火花“今晚熄灭”检查的时刻比这次唤醒早 → 唤醒对齐到那个时刻（并进现有调度，不新增驱动源）
         val hint = runCatching { chores.wakeHint() }.getOrDefault(0L)
-        if (hint > System.currentTimeMillis() && hint < wallMs) scheduler.scheduleAt(hint, "$tag+spark-tonight")
-        else scheduler.scheduleAt(wallMs, tag)
+        if (hint > now && hint < targetMs) scheduler.scheduleAt(hint, "$tag+spark-tonight")
+        else scheduler.scheduleAt(targetMs, tag)
     }
 
     /**
@@ -166,9 +180,11 @@ class AutoRunner(
         return true
     }
 
-    // ———— “连不上”判定（R4：只看读请求；整轮读全挂才算坏轮；连续 2 轮才报）————
-    private val net = NetHealth(2)
+    // ———— “连不上”判定（R4：只看读请求；整轮读全挂才算坏轮；连续 2 轮告警，连续 3 轮自动停止托管）————
+    private val net = NetHealth(threshold = 2, stopThreshold = NetHealth.DEFAULT_STOP_THRESHOLD)
     val networkStaleAt: Long get() = net.staleAt
+    val offlineStopped: Boolean get() = net.stopped
+    fun resetNetworkHealth() { net.reset() }
 
     /** 最近一次的降效档位（dry-run `plan` 复用，避免两套口径）。 */
     @Volatile var lastPenalizedSubs: Set<Long> = emptySet(); private set
@@ -194,6 +210,14 @@ class AutoRunner(
         try {
             armed = false
             view.lastTickAt = System.currentTimeMillis()
+            // 秒级掉线检测：QQ 已被踢回登录页时不再发任何未登录 OIDB 请求，立刻停机并更新通知
+            if (!service.isLoggedIn()) {
+                scheduler.cancel()
+                armed = true
+                view.noteActivity("offline", TickStatus.OFFLINE_STOP_TEXT)
+                log("🛑 检测到 QQ 未登录：${TickStatus.OFFLINE_STOP_TEXT}")
+                return TickStatus.OFFLINE_STOPPED
+            }
             val io0 = io.github.juwanhwang.autoqqpet.pet.IoStats.snap()
             var netish = false
             val r = try {
@@ -220,6 +244,21 @@ class AutoRunner(
             val bad = NetHealth.isBadRound(io.readOk, io.readFail, notReady = r.startsWith("not-ready"))
             if (net.round(bad)) log("📵 连续 ${net.fails} 轮读请求全部没回来，疑似 QQ 会话/网络断了")
             if (io.writeEmpty + io.writeTimeout > 0) log("ℹ️ 本轮写请求空回包 ${io.writeEmpty} 次 / 无回包 ${io.writeTimeout} 次（不计入连不上判定）")
+            if (bad) {
+                val loggedOut = runCatching { service.selfUin().isBlank() }.getOrDefault(false)
+                if (net.stopped || (loggedOut && net.fails >= 2)) {
+                    scheduler.cancel()
+                    armed = true
+                    view.noteActivity("offline", TickStatus.OFFLINE_STOP_TEXT)
+                    log("🛑 连续 ${net.fails} 轮 QQ 请求全部失败${if (loggedOut) "（未检测到登录账号）" else ""}：${TickStatus.OFFLINE_STOP_TEXT}")
+                    return TickStatus.OFFLINE_STOPPED
+                }
+                // 失败退避（90~110s → 180~210s），避免 QQ 掉线或风控边缘时反复 60s 高频重试
+                val backoff = NetHealth.retryBaseDelayMs(net.fails) + kotlin.random.Random.nextLong(5_000L, 25_000L)
+                view.noteActivity("waiting", "请求失败（${net.fails}/${net.stopThreshold}），${backoff / 1000}s 后重试")
+                log("⏳ 连续失败第 ${net.fails}/${net.stopThreshold} 轮，退避 ${backoff / 1000}s 后重试")
+                arm(backoff, "net-retry")
+            }
             if (!armed) { log("⚠️ 本次 tick 未排下次唤醒($r)，兜底 60s 后再走一轮"); arm(60_000, "fallback") }
             return r
         } finally {
@@ -375,7 +414,16 @@ class AutoRunner(
             chores.runDue().takeIf { it.isNotEmpty() }?.let { log("🧹 杂事：${it.joinToString("；")}") }
         val bagWaitMs = chores.coinBagWaitMs(nowMs)
         val armInMs = minOf(if (recheck) RECHECK_MS else waitMs, encWaitMs, weatherWaitMs, bagWaitMs)
-        armAt(nowMs + armInMs, when { weatherWaitMs != Long.MAX_VALUE && armInMs == weatherWaitMs -> "weather-check"; encWaitMs != Long.MAX_VALUE && armInMs == encWaitMs -> "encourage"; bagWaitMs != Long.MAX_VALUE && armInMs == bagWaitMs -> "coinbag"; recheck -> "recheck"; else -> "settle" })
+        val wakeTag = when {
+            weatherWaitMs != Long.MAX_VALUE && armInMs == weatherWaitMs -> "weather-check"
+            encWaitMs != Long.MAX_VALUE && armInMs == encWaitMs -> "encourage"
+            bagWaitMs != Long.MAX_VALUE && armInMs == bagWaitMs -> "coinbag"
+            recheck -> "recheck"
+            else -> "settle"
+        }
+        // 周期性复查与福袋扫描在 armAt 中自动加拟人抖动，这里用 settle 时刻作上界避免抖动拖延到期结算
+        val ceilingMs = if (wakeTag == "recheck" || wakeTag == "coinbag") nowMs + waitMs else Long.MAX_VALUE
+        armAt(nowMs + armInMs, wakeTag, maxWallMs = ceilingMs)
         if (recheck) {
             // 复查顺手：重判降效（长任务期间降效也能实时发现）、读数值进收益曲线、做到点的杂事
             // 复查降效：30 分钟一次就够（旧版每 5 分钟全量读 ≤7 包）；目录结构走缓存，只读课程 + 一个职业
@@ -1068,8 +1116,8 @@ class AutoRunner(
         val counted = daily.countTaskOnce(sid, tag, durMin, effKind == Kind.ADVENTURE, seconds = durFinal, stepId = activeStep?.id ?: "")
         if (counted) daily.clearUnconfirmedIntent()
         daily.noteStarted(sid)
-        // 均衡学习轮转：真正派出一趟学习（非排班步、非重复登记）后，指针跳到所派课程属性的下一个
-        if (counted && config.balancedStudy && effKind == Kind.STUDY && activeStep == null) {
+        // 均衡学习轮转：真正派出一趟学习（自动模式或最优排班的「均衡」属性步、非重复登记）后，指针跳到所派课程属性的下一个
+        if (counted && config.balancedStudy && effKind == Kind.STUDY && (activeStep == null || activeStep?.attr == "均衡")) {
             val used = snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }?.attr
             if (used != null) daily.setStudyRotationNext(StudyRotation.indexAfter(daily.studyRotationNext(), used))
         }
@@ -1236,7 +1284,7 @@ class AutoRunner(
     private fun verifyStart(kind: Kind, sentAt: Long): Verified? {
         val prefix = when (kind) { Kind.STUDY -> setOf("6100"); Kind.WORK -> setOf("6400", "6500"); else -> setOf("6700") }
         repeat(VERIFY_TRIES) { i ->
-            if (i > 0) runCatching { Thread.sleep(VERIFY_GAP_MS) }
+            if (i > 0) runCatching { Thread.sleep(HumanJitter.forSleep(VERIFY_GAP_MS)) }
             val st = PetResult.read { service.story.status() }.getOrNull()
             if (st != null && st.storyId.isNotEmpty() && st.remainingSeconds > 0 && st.kindPrefix in prefix &&
                 st.storyId != daily.pendingId() && !daily.isSettled(st.storyId)) {
@@ -1256,24 +1304,41 @@ class AutoRunner(
     /**
      * 任务加成道具（2026-11-11 抓包定案）：开工成功后按类型查背包（0x9bd5），有就用一颗（0x9d9e）。
      * 使用命令只传**道具族 id**（学习 356 / 打工 357），服务端按该号背包里的 SKU 扣——不同账号持有什么 SKU 都能用。
-     * 学习每趟限 1 杯（135109），只发一次。任何失败只记日志，不影响任务。
+     * 学习每趟限 1 杯（135109），只发一次。
+     * 若同一族道具当天连续被服务端拒绝（如 135105 不可用/上限）达 [ITEM_REJECT_LIMIT] 次，当天自动跳过不再反复试探，次日恢复。
      */
     private fun maybeUseTaskItem(sid: String, kind: Kind, inferred: Boolean) {
         val family = when (kind) { Kind.STUDY -> ItemFamily.STUDY; Kind.WORK -> ItemFamily.WORK; else -> return }
         val on = if (kind == Kind.STUDY) config.studyItemOn else config.workItemOn
         if (!on || sid.isEmpty() || inferred) return
+        val label = if (kind == Kind.STUDY) "学习" else "打工"
+        val rejectKey = "item_reject_$family"
+        if (daily.count(rejectKey) >= ITEM_REJECT_LIMIT) return
         runCatching {
             val inv = PetResult.read { service.item.inventory(family) }.getOrNull().orEmpty()
             val stock = inv.firstOrNull { it.count > 0 }
             if (stock == null) {
-                log("🍹 任务道具：背包里没有${if (kind == Kind.STUDY) "学习" else "打工"}加成道具，跳过")
+                log("🍹 任务道具：背包里没有${label}加成道具，跳过")
                 return
             }
             when (val r = PetResult.write { service.item.use(family, sid) }) {
-                is PetResult.Ok -> log("🍹 已用一颗${if (kind == Kind.STUDY) "学习" else "打工"}加成道具「${stock.name}」：${r.value}")
-                is PetResult.Rejected ->
-                    if (r.code == 135109) log("🍹 本趟已喝过 1 杯，跳过（${stock.name}）")
-                    else log("🍹 道具使用被拒：${r.describe()}")
+                is PetResult.Ok -> {
+                    daily.setCount(rejectKey, 0)
+                    log("🍹 已用一颗${label}加成道具「${stock.name}」：${r.value}")
+                }
+                is PetResult.Rejected -> {
+                    if (r.code == 135109) {
+                        log("🍹 本趟已喝过 1 杯，跳过（${stock.name}）")
+                    } else {
+                        val fails = daily.count(rejectKey) + 1
+                        daily.setCount(rejectKey, fails)
+                        if (fails >= ITEM_REJECT_LIMIT) {
+                            log("🍹 道具使用连续被拒 $fails 次（${r.describe()}），今日自动跳过${label}加成道具，明天恢复")
+                        } else {
+                            log("🍹 道具使用被拒（$fails/$ITEM_REJECT_LIMIT）：${r.describe()}")
+                        }
+                    }
+                }
                 else -> log("🍹 道具使用未确认：${r.describe()}")
             }
         }.onFailure { log("🍹 自动用道具出错：${it.message}") }

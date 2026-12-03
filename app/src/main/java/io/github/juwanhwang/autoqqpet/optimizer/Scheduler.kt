@@ -7,4 +7,7 @@ interface Scheduler {
 
     /** 固定延迟（相对现在的毫秒）唤醒。 */
     fun scheduleAfter(delayMillis: Long, tag: String)
+
+    /** 取消当前已排定的所有唤醒（手动停机或掉线停机时用）。 */
+    fun cancel() {}
 }

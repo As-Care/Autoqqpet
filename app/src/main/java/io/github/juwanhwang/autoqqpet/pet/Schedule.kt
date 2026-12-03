@@ -231,35 +231,126 @@ data class Schedule(
         fun newStep(kind: StepKind = StepKind.WORK) =
             Step(id = "s" + System.currentTimeMillis() % 100000, kind = kind, goal = GoalType.COUNT, n = 3)
 
-        /**
-         * 预设模板（空态与"从模板开始"用）。
-         * 从零排班对普通用户太难，所以给三条最常见的；模板里的 label 留空 = 每轮现算最优，
-         * 不会因为某天目录改名就失效。
-         */
-        fun templates(): List<Pair<String, Schedule>> = listOf(
-            "打工为主" to Schedule(
-                wrap = Wrap.LOOP,
-                steps = listOf(
-                    Step("t1", StepKind.WORK, goal = GoalType.COUNT, n = 6),
-                    Step("t2", StepKind.STUDY, goal = GoalType.COUNT, n = 2),
-                ),
-            ),
-            "学习为主" to Schedule(
-                wrap = Wrap.LOOP,
-                steps = listOf(
-                    Step("t1", StepKind.STUDY, goal = GoalType.COUNT, n = 6),
-                    Step("t2", StepKind.WORK, goal = GoalType.COUNT, n = 2),
-                ),
-            ),
-            "学工与冒险轮换" to Schedule(
-                wrap = Wrap.LOOP,
-                steps = listOf(
-                    Step("t1", StepKind.STUDY, goal = GoalType.MINUTES, n = 90),
-                    Step("t2", StepKind.WORK, goal = GoalType.MINUTES, n = 60),
-                    Step("t3", StepKind.ADVENTURE, goal = GoalType.COUNT, n = 5),
-                ),
-            ),
+        /** 预设模板条目（名称 + 一句话说明 + 排班模型）。 */
+        data class TemplateSpec(val name: String, val desc: String, val schedule: Schedule)
+
+        /** 主页「最优排班」可选的 5 套低风控方案。 */
+        data class PresetOption(val key: String, val label: String, val shortDesc: String)
+
+        const val PRESET_GOLD_SAFE = "gold_safe"
+        const val PRESET_POINTS_SAFE = "points_safe"
+        const val PRESET_ATTR_FAST = "attr_fast"
+        const val PRESET_ATTR_SELF = "attr_self"
+        const val PRESET_WORK_4H = "work_4h"
+
+        val PRESET_OPTIONS: List<PresetOption> = listOf(
+            PresetOption(PRESET_GOLD_SAFE, "金币优先·低风控", "45分×10 + 10分×3，疲劳后 4小时慢工"),
+            PresetOption(PRESET_POINTS_SAFE, "工分优先·低风控", "45分×11（72/h 最高），疲劳后 4小时慢工"),
+            PresetOption(PRESET_ATTR_FAST, "属性优先·速冲版", "90分×5 + 30分×1，疲劳后 4小时打工"),
+            PresetOption(PRESET_ATTR_SELF, "属性优先·自给版", "45分工×4 + 90分×3 + 30分×1，疲劳后 4小时打工"),
+            PresetOption(PRESET_WORK_4H, "极简低频·4小时档", "全天 4小时慢工，发包最少"),
         )
+
+        fun isAttrPreset(key: String): Boolean = key == PRESET_ATTR_FAST || key == PRESET_ATTR_SELF
+
+        /**
+         * 根据主页「最优排班」所选方案 + 目标属性（力量/智力/魅力/均衡）+ 可选职业方向，
+         * 动态生成对应的排班流水线。
+         * 注意：疲劳后承接 4 小时打工的方案故意不写 PAY_TIRED 规则，避免 8 小时后把 4 小时慢工拦住。
+         */
+        fun presetSchedule(key: String, studyAttr: String = "", workCareer: Long = 0L): Schedule = when (key) {
+            PRESET_POINTS_SAFE -> Schedule(
+                wrap = Wrap.STOP,
+                steps = listOf(
+                    Step("p1", StepKind.WORK, career = workCareer, dur = 45, goal = GoalType.COUNT, n = 11),
+                    Step("p2", StepKind.WORK, career = workCareer, dur = 240, goal = GoalType.FOREVER, n = 0),
+                ),
+            )
+            PRESET_ATTR_FAST -> Schedule(
+                wrap = Wrap.STOP,
+                steps = listOf(
+                    Step("a1", StepKind.STUDY, attr = studyAttr, dur = 90, goal = GoalType.COUNT, n = 5),
+                    Step("a2", StepKind.STUDY, attr = studyAttr, dur = 30, goal = GoalType.COUNT, n = 1),
+                    Step("a3", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                ),
+                rules = listOf(
+                    Rule("r1", RuleWhen.STUDY_FEE_UNAFFORDABLE, then = RuleThen.WORK),
+                    Rule("r2", RuleWhen.GOLD_BELOW, value = 1000, then = RuleThen.WORK),
+                ),
+            )
+            PRESET_ATTR_SELF -> Schedule(
+                wrap = Wrap.STOP,
+                steps = listOf(
+                    Step("s1", StepKind.WORK, dur = 45, goal = GoalType.COUNT, n = 4),
+                    Step("s2", StepKind.STUDY, attr = studyAttr, dur = 90, goal = GoalType.COUNT, n = 3),
+                    Step("s3", StepKind.STUDY, attr = studyAttr, dur = 30, goal = GoalType.COUNT, n = 1),
+                    Step("s4", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                ),
+                rules = listOf(
+                    Rule("r1", RuleWhen.STUDY_FEE_UNAFFORDABLE, then = RuleThen.WORK),
+                ),
+            )
+            PRESET_WORK_4H -> Schedule(
+                wrap = Wrap.STOP,
+                steps = listOf(
+                    Step("u1", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                ),
+            )
+            else -> Schedule(
+                wrap = Wrap.STOP,
+                steps = listOf(
+                    Step("g1", StepKind.WORK, dur = 45, goal = GoalType.COUNT, n = 10),
+                    Step("g2", StepKind.WORK, dur = 10, goal = GoalType.COUNT, n = 3),
+                    Step("g3", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                ),
+            )
+        }
+
+        /**
+         * 预设模板（空态与"套用预设模板"共用）。
+         * 顺序：5 套低风控新模板放前面，原有 3 套通用模板保留在后面；
+         * 每步只钉时长（dur）、不写死职业/课程编号，自动适配所有账号等级与职业。
+         */
+        fun templateSpecs(): List<TemplateSpec> =
+            PRESET_OPTIONS.map { opt -> TemplateSpec(opt.label, opt.shortDesc, presetSchedule(opt.key)) } + listOf(
+                TemplateSpec(
+                    name = "打工为主",
+                    desc = "原有通用模板：6 次自动打工 + 2 次自动学习循环",
+                    schedule = Schedule(
+                        wrap = Wrap.LOOP,
+                        steps = listOf(
+                            Step("t1", StepKind.WORK, goal = GoalType.COUNT, n = 6),
+                            Step("t2", StepKind.STUDY, goal = GoalType.COUNT, n = 2),
+                        ),
+                    ),
+                ),
+                TemplateSpec(
+                    name = "学习为主",
+                    desc = "原有通用模板：6 次自动学习 + 2 次自动打工循环",
+                    schedule = Schedule(
+                        wrap = Wrap.LOOP,
+                        steps = listOf(
+                            Step("t1", StepKind.STUDY, goal = GoalType.COUNT, n = 6),
+                            Step("t2", StepKind.WORK, goal = GoalType.COUNT, n = 2),
+                        ),
+                    ),
+                ),
+                TemplateSpec(
+                    name = "学工与冒险轮换",
+                    desc = "原有通用模板：90 分钟学习 + 60 分钟打工 + 5 次冒险循环",
+                    schedule = Schedule(
+                        wrap = Wrap.LOOP,
+                        steps = listOf(
+                            Step("t1", StepKind.STUDY, goal = GoalType.MINUTES, n = 90),
+                            Step("t2", StepKind.WORK, goal = GoalType.MINUTES, n = 60),
+                            Step("t3", StepKind.ADVENTURE, goal = GoalType.COUNT, n = 5),
+                        ),
+                    ),
+                ),
+            )
+
+        /** 兼容旧调用方（如截图单测）。 */
+        fun templates(): List<Pair<String, Schedule>> = templateSpecs().map { it.name to it.schedule }
 
         private inline fun <reified T : Enum<T>> String.toEnumOrNull(): T? = runCatching {
             enumValueOf<T>(trim().uppercase())

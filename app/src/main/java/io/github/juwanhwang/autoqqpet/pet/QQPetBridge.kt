@@ -8,6 +8,40 @@ import java.util.concurrent.TimeUnit
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import kotlin.random.Random
+
+/**
+ * 全局 OIDB 发包节流器（防毫秒级突发风暴）：
+ * 任意两次 OIDB 发包之间保留随机间隔（默认 550~1150ms），避免单轮 tick 在 2~4 秒内连发数十个包
+ * 触发 QQ 安全风控/踢下线。槽位预约在同步块内完成，休眠在锁外执行，避免长时间占锁。
+ */
+internal class OidbPacer(
+    private val minGapMs: Long = 550L,
+    private val maxGapMs: Long = 1_150L,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val nextGap: () -> Long = { Random.nextLong(minGapMs, maxGapMs + 1) },
+    private val sleeper: (Long) -> Unit = { ms ->
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    },
+) {
+    private var nextAllowedAt = 0L
+
+    fun awaitSlot(): Long {
+        if (maxGapMs <= 0L) return 0L
+        val waitMs = synchronized(this) {
+            val now = clock()
+            val slot = maxOf(now, nextAllowedAt)
+            nextAllowedAt = slot + nextGap().coerceAtLeast(0L)
+            (slot - now).coerceAtLeast(0L)
+        }
+        if (waitMs > 0L) sleeper(waitMs)
+        return waitMs
+    }
+}
 
 /**
  * 进程内 QQ 宠物发包桥。反射调用 QQ 现成的宠物协议委托类：
@@ -124,6 +158,7 @@ class QQPetBridge(private val classLoader: ClassLoader) {
     private val callbackInterface: Class<*> = entry.callback
     private val sendOidbMethod: Method = entry.oidb
     private val delegate: Any = entry.delegate
+    private val pacer = OidbPacer()
 
     /** 给抓包用：发现到的发包方法（OIDB + 可选 SSO）。 */
     fun sendMethodsForHook(): List<Method> = listOf(entry.oidb) + listOfNotNull(entry.sso)
@@ -148,6 +183,26 @@ class QQPetBridge(private val classLoader: ClassLoader) {
     } catch (t: Throwable) {
         PLog.w(TAG, "getSelfUin 失败: ${t.message}")
         null
+    }
+
+    /**
+     * 检查 QQ 当前 AppRuntime 是否处于已登录状态（`isLogin()`）：
+     * 真机验证：QQ 被踢回 LoginActivity 后 `getCurrentAccountUin()` 仍会返回旧 QQ 号，
+     * 只有 `isLogin()` 会立即变为 false。检测到未登录时应直接停机，绝不往未登录会话发 OIDB 包。
+     */
+    fun isLoggedIn(): Boolean = try {
+        val mobileqq = classLoader.loadClass(MOBILEQQ_CLASS)
+        val sMobileQQ = mobileqq.getField("sMobileQQ").get(null) ?: return false
+        val runtime = sMobileQQ.javaClass.getMethod("peekAppRuntime").invoke(sMobileQQ) ?: return false
+        val loginMethod = runCatching { runtime.javaClass.getMethod("isLogin") }.getOrNull()
+        if (loginMethod != null) {
+            (loginMethod.invoke(runtime) as? Boolean) == true
+        } else {
+            getSelfUin() != null
+        }
+    } catch (t: Throwable) {
+        PLog.w(TAG, "isLoggedIn 检查失败（保守放行）: ${t.message}")
+        true
     }
 
     /** 只读命令：空响应可安全重试。 */
@@ -188,6 +243,7 @@ class QQPetBridge(private val classLoader: ClassLoader) {
     }
 
     private fun sendOidb(oidb: Oidb, body: ByteArray, timeoutMs: Long): ByteArray {
+        pacer.awaitSlot()
         val arity = sendOidbMethod.parameterTypes.size
         val result = invoke(timeoutMs) { cb ->
             // 5 参：(body, oidbName, cmd, sub, cb)——9.3.65/9.3.70/9.3.75 都是这条；
@@ -202,6 +258,7 @@ class QQPetBridge(private val classLoader: ClassLoader) {
     /** SSO 发包（新版可能不带这个方法，发现不到时 [entry] 里就是 null）。目前业务走 OIDB，保留供调试。 */
     @Suppress("unused")
     private fun sendSso(cmd: String, body: ByteArray, timeoutMs: Long = DEFAULT_TIMEOUT_MS): ByteArray {
+        pacer.awaitSlot()
         val m = entry.sso ?: throw NotReady("当前 QQ 版本没有 SSO 发包方法（只有 OIDB）")
         return invoke(timeoutMs) { cb -> m.invoke(delegate, body, cmd, cb) }
     }

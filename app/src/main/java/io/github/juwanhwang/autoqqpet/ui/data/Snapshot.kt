@@ -141,6 +141,8 @@ data class PetSnapshot(
     val advOnlyName: String = "",
     /** 最优调度的目标（gold/points/attr），主页「优先什么」用。 */
     val autoGoal: String = "attr",
+    /** 最优排班所选方案（gold_safe/points_safe/attr_fast/attr_self/work_4h），主页「优先什么」用。 */
+    val presetSchedule: String = "gold_safe",
 ) {
     companion object {
         val EMPTY = PetSnapshot(

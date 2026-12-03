@@ -17,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.R
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
 
 /**
@@ -57,6 +58,43 @@ class KeepAliveService : Service() {
         private const val MAX_SILENT_RETRY_MS = 30 * 60_000L   // 退避封顶
         /** 放在进程级：服务被系统重建时不会把同一次事故再提醒一遍。 */
         @Volatile private var incidentAlerted = false
+        /** 当前活跃的服务实例：收到状态更新时立即刷新常驻通知，不等 15 秒轮询。 */
+        @Volatile private var active: KeepAliveService? = null
+
+        data class NotificationCopy(
+            val title: String,
+            val text: String,
+            val statusLine: String,
+            val bigText: String,
+        )
+
+        /** 常驻通知文案拼装（纯函数，单测直接验证）：掉线停机时标题与正文同步切换。 */
+        internal fun formatNotification(
+            autoOn: Boolean,
+            offlineStopped: Boolean,
+            state: String,
+            healthy: Boolean,
+            hbSec: Long,
+            wakeSec: Long,
+        ): NotificationCopy {
+            if (offlineStopped) {
+                return NotificationCopy(
+                    title = "QQ 宠物托管 · 已停止",
+                    text = TickStatus.OFFLINE_STOP_TEXT,
+                    statusLine = "已停止 · 请检查 QQ 在线状态",
+                    bigText = TickStatus.OFFLINE_STOP_TEXT,
+                )
+            }
+            val wakeText = if (wakeSec < 0) "无排程" else "${wakeSec}s 后排下次唤醒"
+            val hbText = if (hbSec < 0) "无心跳" else "心跳 ${hbSec}s 前 · $wakeText"
+            val statusLine = if (healthy) "正常 · $hbText" else "可能已停 · $hbText · 点按恢复"
+            return NotificationCopy(
+                title = "QQ 宠物托管 · ${if (autoOn) "运行中" else "已暂停"}",
+                text = state,
+                statusLine = statusLine,
+                bigText = "$state\n$statusLine",
+            )
+        }
 
         fun start(ctx: Context) {
             val i = Intent(ctx, KeepAliveService::class.java)
@@ -70,6 +108,7 @@ class KeepAliveService : Service() {
         }
 
         fun refresh(ctx: Context) {
+            active?.let { s -> s.handler.post { s.updateNotification() } }
             ctx.sendBroadcast(Intent(ACTION_REFRESH).setPackage(ctx.packageName))
         }
     }
@@ -107,6 +146,11 @@ class KeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        active = this
+        val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        if (!StatusStore.offlineStopped && sp.getBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, false)) {
+            StatusStore.offlineStopped = true
+        }
         createChannel()
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "autoqqpet:keepalive")
@@ -146,6 +190,7 @@ class KeepAliveService : Service() {
     private var lastCheckArmedAt = 0L
 
     override fun onDestroy() {
+        if (active === this) active = null
         handler.removeCallbacks(ticker)
         if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()
@@ -159,7 +204,7 @@ class KeepAliveService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ok = loopHealthy()
         nm.notify(NOTIF_ID, build(StatusStore.status, ok))
-        if (ok) nm.cancel(ALERT_NOTIF_ID)   // 已接回循环就把红色提醒掉，不积垃圾通知
+        if (ok || StatusStore.offlineStopped) nm.cancel(ALERT_NOTIF_ID)   // 已接回循环或已明确掉线停机时，不叠加重复红色提醒
         syncReminder(nm)
         syncSparkAlerts(nm)
     }
@@ -282,6 +327,11 @@ class KeepAliveService : Service() {
      */
     private fun watchdog() {
         val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        if (StatusStore.offlineStopped || sp.getBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, false)) {
+            StatusStore.offlineStopped = true
+            StatusStore.autoOn = false
+            return
+        }
         // auto_on 的真值在 QQ 进程自己的数据目录里（autoqqpet_settings），本进程读不到；
         // 只看 StatusReceiver 每帧镜像回来的这份 + UI 本地记忆。曾在这里读到默认 false，导致看门狗从未触发过。
         val auto = sp.getBoolean(ModulePrefs.KEY_AUTO_ON, false) || StatusStore.autoOn
@@ -316,10 +366,8 @@ class KeepAliveService : Service() {
             return
         }
         if (netBadSec > 0) {
-            // 进程活着、心跳正常，但请求全部回不来：只能静默唤进程 + 补发指令（都不抓前台）。
-            // 曾想再试“绑 QQ 后台服务”把 `:MSF` 网络子进程也拽一下，但 2026-10-13 用 `settimeout ms=1`
-            // 自造超时实测：MsfService / MSFAliveJobService / QQHuaweiPushService **全部 `Not allowed to bind`**（Android 11+ 不可绑），
-            // 同一时刻查 provider 返回 true —— 所以只留 provider 这一条，绑定代码已删。
+            // 状态机自己已经排了退避重试且还没过期：不再叠加静默唤醒和补发 tick，避免在 QQ 掉线/风控边缘放大请求。
+            if (untilWake > -OVERDUE_SEC) return
             if (now - lastSilentWakeAt < silentRetryMs()) return
             lastSilentWakeAt = now
             reviveAttempts++
@@ -409,11 +457,14 @@ class KeepAliveService : Service() {
     }
 
     private fun build(state: String, healthy: Boolean): Notification {
-        val hb = StatusStore.sinceHeartbeatSec()
-        val wake = StatusStore.untilWakeSec()
-        val wakeText = if (wake < 0) "无排程" else "${wake}s 后排下次唤醒"
-        val hbText = if (hb < 0) "无心跳" else "心跳 ${hb}s 前 · $wakeText"
-        val statusLine = if (healthy) "正常 · $hbText" else "可能已停 · $hbText · 点按恢复"
+        val copy = formatNotification(
+            autoOn = StatusStore.autoOn,
+            offlineStopped = StatusStore.offlineStopped,
+            state = state,
+            healthy = healthy,
+            hbSec = StatusStore.sinceHeartbeatSec(),
+            wakeSec = StatusStore.untilWakeSec(),
+        )
         val launch = tapLaunchIntent()
         val pi = if (launch != null)
             PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT or pendingFlagImmutable())
@@ -421,10 +472,10 @@ class KeepAliveService : Service() {
             PendingIntent.getActivity(this, 0, Intent(), PendingIntent.FLAG_UPDATE_CURRENT or pendingFlagImmutable())
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_manage)
-            .setContentTitle("QQ 宠物托管 · ${if (StatusStore.autoOn) "运行中" else "已暂停"}")
-            .setContentText(state)
-            .setContentInfo(statusLine)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$state\n$statusLine"))
+            .setContentTitle(copy.title)
+            .setContentText(copy.text)
+            .setContentInfo(copy.statusLine)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(copy.bigText))
             .setOngoing(true)
             .setContentIntent(pi)
             .setPriority(NotificationCompat.PRIORITY_LOW)

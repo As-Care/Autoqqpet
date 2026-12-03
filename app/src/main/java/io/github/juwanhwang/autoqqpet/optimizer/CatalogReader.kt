@@ -176,8 +176,15 @@ class CatalogReader(
      */
     fun read(extraFocusCareers: Set<Long> = emptySet()): Catalog {
         packets = 0
-        val meta = Meta.decode(runCatching { cache.load() }.getOrDefault(""))
+        val rawCache = runCatching { cache.load() }.getOrDefault("")
+        val meta = Meta.decode(rawCache)
         val today = gameDay(clock())
+        // 进程重启时若磁盘缓存已是当日完整结构，不再重复发起 9 包全量刷新，减少冷启动发包突刺
+        if (coldReason == "启动" && meta.day == today && meta.stage > 0 &&
+            meta.careers.isNotEmpty() && JobCache.decode(rawCache).isNotEmpty()
+        ) {
+            coldReason = ""
+        }
         var full = coldReason.isNotEmpty() || meta.day != today
         val why = when { coldReason.isNotEmpty() -> coldReason; meta.day != today -> "新的一天（5:00 刷新）"; else -> "" }
         if (full) {

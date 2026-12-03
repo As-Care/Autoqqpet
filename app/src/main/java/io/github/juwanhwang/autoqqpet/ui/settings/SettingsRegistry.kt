@@ -36,6 +36,7 @@ import org.json.JSONObject
  * 照着“火花”页的做法——相关的开关、上限、提醒放在一起；火花的全部设置只在火花页里，这里只留入口。
  */
 enum class Group(val title: String) {
+    MANUAL("手动操作"),
     KEEPALIVE("后台运行"),
     PLAN("干活"),
     MONEY("金币与雇佣"),
@@ -191,6 +192,23 @@ private fun sd(d: Def): String = d.default as String
 object SettingsRegistry {
 
     val all: List<Setting> = listOf(
+        Link("manual", Group.MANUAL, "手动操作", Glyphs.Check, Route.MANUAL,
+            summary = { "踩踩好友、签到领食物、领取学习道具、每日分享、一键名片赞" }),
+        Link("profile_like", Group.MANUAL, "好友名片赞", Glyphs.Sparkle, Route.PROFILE_LIKE,
+            summary = { env ->
+                val on = env.backend.bool(K.PROFILE_LIKE_ON.key, false)
+                val min = env.backend.int(K.PROFILE_LIKE_AT_MIN.key, 8 * 60 + 30).coerceIn(0, 1439)
+                val time = "%02d:%02d".format(min / 60, min % 60)
+                val total = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets
+                    .parse(env.backend.profileLikeTargetsJson()).values.sumOf { it.size }
+                if (on) "自动 $time · 已勾 $total 人（独立于宠物托管）" else "手动模式 · 已勾 $total 人（可配多号名单与定时）"
+            }),
+        Toggle(
+            K.QQ_QUICK_ENTRY_ON.key, Group.MANUAL, "QQ 首页快捷入口", Glyphs.Sparkle,
+            on = "在 QQ 消息页顶部「+」左侧显示快捷入口图标，点开即可一键操作名片赞与宠物常用功能。",
+            off = "不在 QQ 顶部栏显示快捷入口图标。",
+            action = Backend.SETOPT, default = bd(K.QQ_QUICK_ENTRY_ON),
+        ),
         // ── 干活 ──
         // “去哪打工”（work_career）已移到主页（打工优先时显示）；这里只显示目录状态，手动刷新在「运行诊断」里
         Link(
@@ -200,11 +218,12 @@ object SettingsRegistry {
         Choice(
             K.ADV_MODE.key, Group.PLAN, "干活方式", Glyphs.Briefcase,
             options = listOf(
-                Option("auto", "最优调度", "按自动目标算今天的最优安排，就是主页选的那挡"),
+                Option("preset", "最优排班", "内置 5 套低风控排班：前 8h 吃满收益，疲劳后转 4h 慢工"),
+                Option("auto", "最优调度", "按自动目标算今天的最优安排"),
+                Option("only", "只冒险", "不学习、不打工，只刷冒险"),
+                Option("custom", "排班", "按排班页自己排好的顺序做"),
                 Option("mix", "学习优先", "旧逻辑，疲惫后转冒险"),
                 Option("work", "工作优先", "旧逻辑，疲惫后转冒险"),
-                Option("only", "只冒险", "不学习、不打工，只刷冒险"),
-                Option("custom", "排班", "按排班页排好的顺序做"),
             ),
             default = sd(K.ADV_MODE), action = Backend.SETOPT,
         ),
@@ -237,7 +256,7 @@ object SettingsRegistry {
         ),
         NumberSetting(
             K.SHORT_ADV_GAP_S.key, Group.PLAN, "任务间隔", Glyphs.Compass,
-            unit = "秒", range = 0..3600, default = id(K.SHORT_ADV_GAP_S), presets = listOf(0, 10, 60, 180),
+            unit = "秒", range = 0..3600, default = id(K.SHORT_ADV_GAP_S), presets = listOf(0, 15, 45, 120),
             summary = { n -> if (n <= 0) "一件接一件不停" else "一件任务做完后，隔 $n 秒再开始下一件" },
             action = Backend.SETOPT,
         ),
@@ -554,7 +573,7 @@ object SettingsRegistry {
         ),
         NumberSetting(
             K.COINBAG_EVERY_MIN.key, Group.FREEBIES, "福袋扫描间隔", Glyphs.Coin,
-            unit = "分钟", range = 1..60, default = id(K.COINBAG_EVERY_MIN), presets = listOf(3, 5, 10, 20),
+            unit = "分钟", range = 1..60, default = id(K.COINBAG_EVERY_MIN), presets = listOf(5, 10, 20, 30),
             summary = { n -> "$n 分钟" },
             action = Backend.SETOPT,
             visible = { env -> env.bool(K.COINBAG_ON.key, bd(K.COINBAG_ON)) },
@@ -956,11 +975,17 @@ object SettingsRegistry {
     }
 
     /** 名册：`uin⋄昵称` 以 ~ 分隔。 */
-    fun roster(env: SettingsEnv): List<Pair<String, String>> =
-        csv(friends(env).optString("roster"), "~").mapNotNull {
+    fun roster(env: SettingsEnv): List<Pair<String, String>> = roster(env.context)
+
+    fun roster(context: Context): List<Pair<String, String>> {
+        val json = runCatching {
+            JSONObject(Store.prefs(context).getString(Store.EXTRACT_FRIENDS, "{}") ?: "{}")
+        }.getOrDefault(JSONObject())
+        return csv(json.optString("roster"), "~").mapNotNull {
             val kv = it.split("⋄")
             if (kv.size < 2 || kv[0].isEmpty()) null else kv[0] to kv[1]
         }.distinctBy { it.first }
+    }
 
     /** 火花页入口的摘要：火花名单人数 + 最近一次读到的火花人数。 */
     fun sparkSummary(env: SettingsEnv): String {

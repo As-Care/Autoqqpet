@@ -25,7 +25,7 @@ class FriendApi(private val s: PetSession) {
      * 好友池 PK_FRIEND_LIST(0x985d_0)：f2=source(6)，翻页带 f1=cursor（原样回传 varint/bytes）。
      * 服务器一页只发 10 人：跟 cursor 翻到 hasMore=0（最多 [maxPages] 页，挡空页与 cursor 不前进）。
      */
-    fun pool(source: Int = 6, maxPages: Int = 20): List<Friend> {
+    fun pool(source: Int = 6, maxPages: Int = 20, requireComplete: Boolean = false): List<Friend> {
         val out = LinkedHashMap<String, Friend>()
         var cursor: ProtoBuf.WireValue? = null
         var page = 0
@@ -39,9 +39,13 @@ class FriendApi(private val s: PetSession) {
                     else -> bytes(1, c.value as ByteArray)
                 }
             }
-            val p = runCatching { Parsers.pkPage(s.read(Commands.PK_FRIEND_LIST, body)) }.getOrNull() ?: break
+            val result = runCatching { Parsers.pkPage(s.read(Commands.PK_FRIEND_LIST, body)) }
+            val p = if (requireComplete) result.getOrThrow() else result.getOrNull() ?: break
             val before = out.size
             p.items.forEach { out.putIfAbsent(it.uin, Friend(it.uin, it.petId, it.powerF3, it.powerF4, it.nick, it.bagId)) }
+            if (requireComplete && p.hasMore) {
+                check(p.cursor != null && p.cursor != cursor && out.size > before && page < maxPages) { "好友列表未读完整" }
+            }
             if (p.cursor == null || !p.hasMore || p.cursor == cursor || out.size == before) break
             cursor = p.cursor
         }

@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import io.github.juwanhwang.autoqqpet.ModulePrefs
@@ -33,6 +34,8 @@ class SettingsSearchTest {
 
     private val ctx: Context get() = ApplicationProvider.getApplicationContext()
 
+    private var destination: Route? = null
+
     @Before fun setUp() {
         ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit().clear().commit()
         ctx.getSharedPreferences(Store.FILE, Context.MODE_PRIVATE).edit().clear().commit()
@@ -42,7 +45,7 @@ class SettingsSearchTest {
         compose.setContent {
             AevumTheme {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
-                    SettingsScreen(live, onBack = {}, onOpen = {})
+                    SettingsScreen(live, onBack = {}, onOpen = { destination = it })
                 }
             }
         }
@@ -52,6 +55,11 @@ class SettingsSearchTest {
     private fun type(q: String) {
         compose.onNodeWithContentDescription("搜索设置").performTextInput(q)
         compose.waitForIdle()
+    }
+
+    @Test fun manualMenuIsVisibleAndNavigates() {
+        compose.onNodeWithText("手动操作").performClick()
+        org.junit.Assert.assertEquals(Route.MANUAL, destination)
     }
 
     @Test fun searchByTitle() {

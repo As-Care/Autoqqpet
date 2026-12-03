@@ -11,6 +11,7 @@ package io.github.juwanhwang.autoqqpet
 object ModulePrefs {
     const val NAME = "autoqqpet_ui"
     const val KEY_AUTO_ON = "auto_on"
+    const val KEY_OFFLINE_STOPPED = "offline_stopped"
     const val KEY_ATTR = "attr"
 
     /** 最近一帧心跳快照（JSON，结构见 CONTRACT §2）——StatusReceiver 每帧写，界面可挂 prefs 监听实时刷新。 */

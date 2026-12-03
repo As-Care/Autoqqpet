@@ -76,10 +76,28 @@ class FriendPolicy(context: Context) {
         }
 
         /** 与 [rememberSparks] 同一编码；界面进程也用它解主存副本。 */
+        fun encodeSparks(items: List<SparkEntry>): String = items.joinToString("~") {
+            listOf(
+                it.uin,
+                it.nick.replace("⋄", "").replace("~", "").ifBlank { it.uin },
+                it.stage.code,
+                it.days,
+                it.gapDays,
+                if (it.pokedToday) 1 else 0,
+                it.petId.replace("⋄", "").replace("~", ""),
+            ).joinToString("⋄")
+        }
+
         fun decodeSparks(text: String): List<SparkEntry> = text.split("~").mapNotNull {
             val f = it.split("⋄")
             if (f.size < 6 || f[0].isEmpty()) null
-            else SparkEntry(f[0], f[1], "", SparkStage.of(f[2].toLongOrNull() ?: 0), f[3].toIntOrNull() ?: 0, f[4].toIntOrNull() ?: -1, f[5] == "1")
+            else SparkEntry(
+                f[0], f[1], f.getOrNull(6).orEmpty(),
+                SparkStage.of(f[2].toLongOrNull() ?: 0),
+                f[3].toIntOrNull() ?: 0,
+                f[4].toIntOrNull() ?: -1,
+                f[5] == "1",
+            )
         }
     }
 
@@ -370,9 +388,7 @@ class FriendPolicy(context: Context) {
 
     /** 火花列表快照交主存给界面看：`uin⋄昵名⋄阶段⋄天数⋄断天数⋄今日已踩`，条目以 ~ 分隔。 */
     fun rememberSparks(items: List<SparkEntry>, at: Long = System.currentTimeMillis()) {
-        val text = items.joinToString("~") {
-            listOf(it.uin, it.nick.replace("⋄", "").replace("~", "").ifBlank { it.uin }, it.stage.code, it.days, it.gapDays, if (it.pokedToday) 1 else 0).joinToString("⋄")
-        }
+        val text = encodeSparks(items)
         prefs.edit().putString(KEY_SPARKS, text).putString(KEY_SPARKS_AT, at.toString()).apply()   // 存串：主存回灌时 JSON 不分 Int/Long
         syncUp()
     }

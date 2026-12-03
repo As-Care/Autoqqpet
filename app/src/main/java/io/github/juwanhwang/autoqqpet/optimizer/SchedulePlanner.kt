@@ -205,7 +205,12 @@ class SchedulePlanner(private val auto: DayPlanner) {
             StepKind.STUDY -> {
                 val pool = s.courses.filter { it.canDo && it.durationMin > 0 }
                 if (pool.isEmpty()) return block(BlockReason.NOT_DOABLE)
-                val group = if (st.attr.isEmpty()) pool else pool.filter { attrCn(it.attr) == st.attr }
+                val group = when {
+                    st.attr.isEmpty() -> pool
+                    st.attr == "均衡" && auto.studyAttrOrder.isNotEmpty() ->
+                        auto.studyAttrOrder.firstNotNullOfOrNull { a -> pool.filter { it.attr == a }.ifEmpty { null } } ?: pool
+                    else -> pool.filter { attrCn(it.attr) == st.attr }
+                }
                 if (group.isEmpty()) return block(BlockReason.NO_SUCH_SUB)
                 val tiered = pinnedPool(st, group, pool, { it.subEventType }, { it.durationMin }, { it.name })
                     ?: return block(BlockReason.NO_SUCH_SUB)

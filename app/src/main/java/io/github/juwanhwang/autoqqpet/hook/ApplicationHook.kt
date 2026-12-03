@@ -57,11 +57,13 @@ class ApplicationHook : XposedModule() {
         if (process == null) PLog.w(TAG, "进程名暂时未知：延后到初始化时再判，并以单实例锁兜底（R10）")
         if (probed) return
         probed = true
+        // 尽早记录前台 Activity（android.app.Activity 在 boot ClassLoader 上），冷启动即可在首页挂上快捷入口。
+        runCatching { ActivityTracker.install(this, param.classLoader) }.onFailure { PLog.w(TAG, "早期 Activity 跟踪安装失败：${it.message}") }
         // 选 loader 不能在这里做：此刻 QQ 的 Application 还没建好，两份 loader 都看起来“没初始化”。
         LoaderProbes.classLoaderRef = param.classLoader
         Thread {
             try {
-                Thread.sleep(PROBE_DELAY_MS)
+                Thread.sleep(PROBE_DELAY_MS + io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(4_000L, 0.5, 2.0))
                 init(param.classLoader)
             } catch (t: Throwable) {
                 PLog.e(TAG, "初始化失败", t)
@@ -93,6 +95,9 @@ class ApplicationHook : XposedModule() {
             PLog.i(TAG, "🗂 主存回信晚到了：按恢复后的设置重建循环")
             SettingKeys.migrate(settings)
             HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("主存恢复")
+            DailyShareScheduler.sync(ctx)
+            ProfileLikeScheduler.sync(ctx)
+            QQQuickEntry.refreshAll()
         }
         if (SideStore.requestRestore(ctx)) PLog.i(TAG, "🗂 已从主存恢复设置")
         SettingKeys.migrate(settings).takeIf { it > 0 }?.let {
@@ -104,12 +109,25 @@ class ApplicationHook : XposedModule() {
         HostRuntime.daily = DailyStore(ctx).also { it.adoptFromStore() }
         HostRuntime.installAlerts(ctx)
         rebuildFriends()
-        runCatching { HostRuntime.friends?.refreshRoster() ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
+        val loggedIn = HostRuntime.service?.isLoggedIn() ?: true
+        if (loggedIn) {
+            runCatching { HostRuntime.friends?.refreshRoster() ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
+        } else {
+            PLog.w(TAG, "🛑 启动检测到 QQ 当前未登录（可能在登录页/已被踢下线），跳过名册刷新与探针")
+        }
         HostRuntime.scheduler = AlarmScheduler(ctx, ACTION_TICK)
         HostRuntime.autoEnabled = SettingKeys.bool(settings, SettingKeys.AUTO_ON)
         HostRuntime.rebuildRunner()
         registerCmdReceiver(ctx)
+        DailyShareScheduler.sync(ctx)
+        ProfileLikeScheduler.sync(ctx)
+        runCatching { QQQuickEntry.install(ctx) }.onFailure { PLog.w(TAG, "QQ 快捷入口安装失败：${it.message}") }
         startHeartbeat()
+        if (!loggedIn) {
+            if (HostRuntime.autoEnabled) HostRuntime.stopForOffline()
+            else HostRuntime.sendStatus("待命")
+            return
+        }
         selfTest()
         if (HostRuntime.autoEnabled) {
             // 续跑：QQ 被杀重开后若自动模式开着，立刻补一个 tick 接回循环（走 tick 专用线程，与闹钟 tick 串行）
@@ -119,6 +137,7 @@ class ApplicationHook : XposedModule() {
     }
 
     private fun buildBridge(loader: ClassLoader) {
+        HostRuntime.profileLikeApi = io.github.juwanhwang.autoqqpet.pet.service.ProfileLikeApi(loader)
         val bridge = QQPetBridge(loader)
         runCatching { ReconHooks.installDelegatePacketLogger(this, bridge.sendMethodsForHook()) }.onFailure { PLog.w(TAG, "原生侧抓包安装失败：${it.message}") }
         HostRuntime.service = QQPetService(bridge)

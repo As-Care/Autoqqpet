@@ -64,6 +64,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.juwanhwang.autoqqpet.BuildConfig
+import io.github.juwanhwang.autoqqpet.pet.Schedule
 import io.github.juwanhwang.autoqqpet.ui.AlertActions
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.SettingsAnchor
@@ -240,6 +241,81 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                             CareerPicker(backend, live.dataVersion) { live.refresh() }
                         }
                         AnimatedVisibility(
+                            visible = snap.mode == "preset",
+                            enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                            exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+                        ) {
+                            Column {
+                                SectionLabel("优先什么")
+                                AevumCard(contentPadding = PaddingValues(vertical = Space.xs)) {
+                                    Schedule.PRESET_OPTIONS.forEachIndexed { idx, opt ->
+                                        val selected = snap.presetSchedule == opt.key
+                                        if (idx > 0) {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = Space.lg)
+                                                    .height(1.dp)
+                                                    .background(c.line),
+                                            )
+                                        }
+                                        val rowSource = remember { MutableInteractionSource() }
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 52.dp)
+                                                .selectable(
+                                                    selected = selected,
+                                                    interactionSource = rowSource,
+                                                    indication = LocalIndication.current,
+                                                    role = Role.RadioButton,
+                                                ) {
+                                                    backend.setPresetSchedule(opt.key)
+                                                    live.refresh()
+                                                }
+                                                .padding(horizontal = Space.lg, vertical = Space.sm),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    opt.label,
+                                                    style = AevumType.bodyStrong,
+                                                    color = if (selected) c.accent else c.ink,
+                                                )
+                                                Text(
+                                                    opt.shortDesc,
+                                                    style = AevumType.caption,
+                                                    color = c.inkMuted,
+                                                )
+                                            }
+                                            if (selected) {
+                                                Spacer(Modifier.width(Space.sm))
+                                                Icon(Glyphs.Check, contentDescription = "已选", tint = c.accent, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                                AnimatedVisibility(visible = Schedule.isAttrPreset(snap.presetSchedule)) {
+                                    Column {
+                                        Spacer(Modifier.height(Space.sm))
+                                        SectionLabel("练什么")
+                                        SegmentedPicker(
+                                            options = Copy.attrs.map { SegmentOption(it, it) },
+                                            selectedKey = snap.attr,
+                                            onSelect = { backend.setAttr(it); live.refresh() },
+                                            contentDescription = "要练的属性",
+                                        )
+                                    }
+                                }
+                                AnimatedVisibility(visible = snap.presetSchedule == Schedule.PRESET_POINTS_SAFE) {
+                                    Column {
+                                        Spacer(Modifier.height(Space.sm))
+                                        CareerPicker(backend, live.dataVersion) { live.refresh() }
+                                    }
+                                }
+                            }
+                        }
+                        AnimatedVisibility(
                             visible = snap.mode == "auto",
                             enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                             exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
@@ -311,7 +387,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
             }
             snap.full?.today?.let { e ->
                 item(key = "earnings") {
-                    Staggered(6) { Column { Spacer(Modifier.height(Space.sm)); EarningsCard(e, earningsHero(snap.mode, snap.autoGoal), snap.attr) } }
+                    Staggered(6) { Column { Spacer(Modifier.height(Space.sm)); EarningsCard(e, earningsHero(snap.mode, snap.autoGoal, snap.presetSchedule), snap.attr) } }
                 }
             }
             item(key = "today") {
@@ -401,8 +477,11 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
             "已 ${Copy.ago(now - s.lastHeartbeatAt).removeSuffix("前")}没有心跳，正在静默尝试接回", 0f, false, null, null,
         )
         Phase.OFFLINE -> StageLook(
-            c.warning, PetMood.WORRIED, "QQ 连不上服务器",
-            "已持续 ${Copy.ago(now - s.netBadAt).removeSuffix("前")}，恢复后自动接着干", null, true, null, null,
+            c.warning, PetMood.WORRIED,
+            if (!s.autoOn) "QQ 貌似掉线了" else "QQ 连不上服务器",
+            if (!s.autoOn) "宠物托管已停止，请检查 QQ 在线状态后重新开启"
+            else "已持续 ${Copy.ago(now - s.netBadAt).removeSuffix("前")}，连续失败将自动停止托管",
+            null, s.autoOn, null, null,
         )
         Phase.CARE -> StageLook(c.care, PetMood.BUSY, "正在照顾", "喂食、洗澡，吃饱洗净再干活", null, true, null, null)
         Phase.EMPLOYED -> StageLook(c.accent, PetMood.BUSY, "被好友雇去打工了", employedSubtitle(s.full?.config), null, true, null, null)

@@ -1,5 +1,5 @@
 name: build
-# 源码公开版：跑单元测试并打一个 release 包。没有 keystore.properties 时用默认 debug 签名（与官方包签名不同）。
+# PR 运行单元测试。推送和手动构建使用正式证书生成发布包。
 on:
   push:
     branches: ["**"]
@@ -33,7 +33,8 @@ jobs:
         run: python3 tools/sync_eula.py --check
       - name: Unit tests
         run: chmod +x gradlew && ./gradlew --no-daemon testDebugUnitTest
-      - name: Setup release signing (optional)
+      - name: Setup release signing
+        if: github.event_name != 'pull_request'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -50,11 +51,14 @@ jobs:
             } > keystore.properties
             echo "Release signing configured from GitHub Secrets."
           else
-            echo "No keystore secrets configured; falling back to default debug signing."
+            echo "::error::Release signing requires KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD."
+            exit 1
           fi
       - name: Assemble release
+        if: github.event_name != 'pull_request'
         run: ./gradlew --no-daemon assembleRelease
       - name: Verify recon capability stripped from release
+        if: github.event_name != 'pull_request'
         # 抓包/调试命令只在 src/debug：release dex 里不应出现这些标记。
         run: |
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
@@ -64,12 +68,14 @@ jobs:
           if [ -n "$HITS" ]; then echo "::error::Release APK still contains debug-only recon classes:"; echo "$HITS"; exit 1; fi
           echo "OK: release dex contains no debug-only recon classes"
       - name: Collect APK
+        if: github.event_name != 'pull_request'
         run: |
           VER=$(grep -oP 'versionName "\K[^"]+' app/build.gradle)
           mkdir -p out
           cp app/build/outputs/apk/release/*.apk "out/autoqqpet-v${VER}-${GITHUB_SHA::7}.apk"
           sha256sum out/*.apk | tee out/SHA256.txt
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: autoqqpet-apk
           path: out/

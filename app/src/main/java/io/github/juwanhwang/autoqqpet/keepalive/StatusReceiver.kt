@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
 
 /**
  * 接收 QQ 进程发来的心跳/状态广播，更新 StatusStore 并确保前台服务在跑。
@@ -19,7 +20,9 @@ class StatusReceiver : BroadcastReceiver() {
         if (intent.action != "io.github.juwanhwang.autoqqpet.STATUS") return
         val state = intent.getStringExtra("state") ?: "运行中"
         val auto = intent.getBooleanExtra("auto_on", StatusStore.autoOn)
+        val offlineStopped = intent.getBooleanExtra("offline_stopped", TickStatus.isOfflineStopped(state))
         StatusStore.autoOn = auto
+        StatusStore.offlineStopped = offlineStopped
         StatusStore.nextWakeAt = intent.getLongExtra("next_wake_at", StatusStore.nextWakeAt)
         StatusStore.alertText = intent.getStringExtra("alert").orEmpty()
         // “连续请求回不来”的标记也每帧带上来：进程活着时光看心跳看不出来它连不上
@@ -28,6 +31,7 @@ class StatusReceiver : BroadcastReceiver() {
         val snap = intent.getStringExtra("snapshot")
         val ed = context.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(ModulePrefs.KEY_AUTO_ON, auto)
+            .putBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, offlineStopped)
         // 新版快照落盘：界面进程重启后也能立刻画出上一帧（旧版 QQ 侧不带这个 extra 时保持原样）
         if (!snap.isNullOrEmpty()) {
             StatusStore.snapshotJson = snap

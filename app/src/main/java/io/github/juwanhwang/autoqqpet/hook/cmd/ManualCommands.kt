@@ -1,0 +1,132 @@
+package io.github.juwanhwang.autoqqpet.hook.cmd
+
+import android.os.Bundle
+import android.os.Message
+import android.os.Messenger
+import io.github.juwanhwang.autoqqpet.hook.DailyShareScheduler
+import io.github.juwanhwang.autoqqpet.hook.HostRuntime
+import io.github.juwanhwang.autoqqpet.optimizer.DailyFreebies
+import io.github.juwanhwang.autoqqpet.optimizer.DailyShareRunner
+import io.github.juwanhwang.autoqqpet.pet.Day
+import io.github.juwanhwang.autoqqpet.pet.ManualAction
+import io.github.juwanhwang.autoqqpet.store.SettingKeys
+
+internal object ManualCommands {
+    // 此标记及所有分批工作都在同一条 tick 线程读写。
+    private var sparkRunning = false
+
+    val spec = CommandSpec(ManualAction.COMMAND, Lane.TICK, "执行设置页手动操作") { c ->
+        @Suppress("DEPRECATION")
+        val receiver = c.intent.getParcelableExtra<Messenger>("reply")
+        fun report(text: String, finished: Boolean = true) {
+            if (finished) HostRuntime.logLine("手动操作 · $text")
+            runCatching {
+                receiver?.send(Message.obtain().apply {
+                    arg1 = if (finished) 1 else 0
+                    data = Bundle().apply { putString("text", text) }
+                })
+            }
+        }
+        val action = ManualAction.entries.find { it.name == c.op } ?: return@CommandSpec
+        report("QQ 已收到请求", false)
+        executeOnTick(
+            action = action,
+            overrideUin = c.str("uin").trim(),
+            overrideName = c.str("name").trim(),
+            overrideTargets = c.str("targets").takeIf { it.isNotBlank() },
+            report = ::report,
+        )
+    }
+
+    /** 供 QQ 首页快捷入口等宿主内 UI 复用：提交到 tick 线程串行执行。 */
+    fun runAsync(action: ManualAction, report: (String, Boolean) -> Unit) {
+        Workers.tick.execute {
+            executeOnTick(action = action) { text, finished ->
+                if (finished) HostRuntime.logLine("快捷入口 · $text")
+                report(text, finished)
+            }
+        }
+    }
+
+    private fun executeOnTick(
+        action: ManualAction,
+        overrideUin: String = "",
+        overrideName: String = "",
+        overrideTargets: String? = null,
+        report: (String, Boolean) -> Unit,
+    ) {
+        runCatching {
+            when (action) {
+                ManualAction.SPARK -> startSpark(report)
+                ManualAction.FOOD, ManualAction.ITEM -> {
+                    val service = HostRuntime.service ?: error("QQ 宠物还未就绪")
+                    val daily = HostRuntime.daily ?: error("托管记录还未就绪")
+                    val reward = if (action == ManualAction.FOOD) DailyFreebies.Reward.FOOD else DailyFreebies.Reward.ITEM
+                    report(DailyFreebies(daily).claim(service, reward, manual = true)!!, true)
+                }
+                ManualAction.DAILY_SHARE -> {
+                    val service = HostRuntime.service ?: error("QQ 宠物还未就绪")
+                    val daily = HostRuntime.daily ?: error("托管记录还未就绪")
+                    val sp = HostRuntime.settings()
+                    val uin = overrideUin.ifEmpty { sp?.let { SettingKeys.string(it, SettingKeys.DAILY_SHARE_TARGET_UIN) }.orEmpty() }
+                    val name = overrideName.ifEmpty { sp?.let { SettingKeys.string(it, SettingKeys.DAILY_SHARE_TARGET_NAME) }.orEmpty() }
+                    val runner = DailyShareRunner(daily, DailyShareRunner.clientOf(service.dailyShare), HostRuntime.dailyShareLock)
+                    val res = runner.run(targetUin = uin, targetName = name, manual = true) { progress ->
+                        report(progress, false)
+                    }
+                    DailyShareScheduler.sync()
+                    report(res.summary, true)
+                }
+                ManualAction.PROFILE_LIKE -> {
+                    val res = HostRuntime.runProfileLike(manual = true, overrideTargetsJson = overrideTargets) { progress ->
+                        report(progress, false)
+                    }
+                    io.github.juwanhwang.autoqqpet.hook.ProfileLikeScheduler.sync()
+                    report(res.summary, true)
+                }
+            }
+        }.onFailure { report("未完成 · ${it.message ?: "请查看当日日志"}", true) }
+    }
+
+    private fun startSpark(report: (String, Boolean) -> Unit) {
+        if (sparkRunning) { report("已有一轮手动踩踩正在进行", true); return }
+        val friends = HostRuntime.friends ?: error("好友列表还未就绪")
+        val policy = HostRuntime.policy ?: error("火花名单还未就绪")
+        val day = Day.today()
+        val targets = friends.manualSparkTargets()
+        if (targets.isEmpty()) { report("今天没有待踩的好友", true); return }
+        var offset = 0
+        var done = 0
+        sparkRunning = true
+
+        // 每批结束把执行权还给同一队列中等待的托管任务。
+        fun batch() {
+            try {
+                val settings = HostRuntime.settings() ?: error("无法读取火花设置")
+                val cap = SettingKeys.int(settings, SettingKeys.SPARK_MAX)
+                val stop = when {
+                    Day.today() != day || HostRuntime.friends !== friends -> "日期或会话已切换"
+                    policy.sparkBackoffUntil() > System.currentTimeMillis() -> "火花请求正在冷却"
+                    offset == targets.size -> null
+                    cap > 0 && policy.dayCount("spark") >= cap -> "已达每日上限"
+                    else -> null
+                }
+                if (stop != null || offset == targets.size) {
+                    sparkRunning = false
+                    report("本次已踩 $done / ${targets.size} 人" + (stop?.let { " · $it" } ?: ""), true)
+                    return
+                }
+                val size = SettingKeys.int(settings, SettingKeys.SPARK_PER_ROUND).coerceIn(1, 6)
+                val end = minOf(offset + size, targets.size)
+                done += friends.manualSparkBatch(targets.subList(offset, end), cap, day)
+                offset = end
+                report("正在踩踩 · 已踩 $done / ${targets.size} 人", false)
+                Workers.tick.execute(::batch)
+            } catch (e: Exception) {
+                sparkRunning = false
+                report("本次已踩 $done 人，未完成 · ${e.message}", true)
+            }
+        }
+        batch()
+    }
+}

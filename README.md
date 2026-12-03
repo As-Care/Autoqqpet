@@ -50,9 +50,9 @@ QQ 更新后想自己适配，命令表、抓包工具和流程都在仓库里�
 - 抓新命令的工具与流程：`tools/pet_recon/`、[docs/capture-guide.md](docs/capture-guide.md)
 
 **自己构建：** `./gradlew assembleDebug`（带抓包/调试命令）或 `./gradlew assembleRelease`。仓库不带任何签名材料：
-在仓库根放你自己的 `keystore.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`）即用你自己的 key 签名，没有时自动用默认 debug 签名。
+在仓库根放你自己的 `keystore.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`）即用你自己的 key 签名，调试构建缺少配置时使用默认 debug 签名。发布构建会核对 `app/build.gradle` 中的 `releaseCertSha256`，缺少配置或证书不匹配就会失败。
 **请用你自己的 key，你的包与官方发布包签名不同**——从官方版换成自己构建的版本（或反过来）需要**先卸载再安装**（卸载会清掉模块自己保存的设置与进度）。
-**fork 后请改包名**：把 `app/build.gradle` 里的 `applicationId "com.juwanh.autoqqpet"` 改成你自己的（如 `io.github.<你的用户名>.autoqqpet`），这样能和官方包共存，用户也不会把你的版本当成官方版。`namespace`（代码包名）不用动，`java_init.list` 里的入口类名跟它走；改完记得在框架里重新勾选作用域。
+**fork 后请改包名**：把 `app/build.gradle` 里的 `releaseCertSha256` 设为你自己的发布证书 SHA-256，并把 `applicationId "io.github.ascare.autoqqpet"` 改成你自己的（如 `io.github.<你的用户名>.autoqqpet`），这样能和官方包共存，用户也不会把你的版本当成官方版。`namespace`（代码包名）不用动，`java_init.list` 里的入口类名跟它走；改完记得在框架里重新勾选作用域。
 源码公开版停用了开屏前的协议确认页（原代码以注释保留），也不包含官方发布包里的加固组件。
 
 ## 为什么用它

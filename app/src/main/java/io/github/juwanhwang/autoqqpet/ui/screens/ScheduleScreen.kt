@@ -29,6 +29,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -148,6 +150,7 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
     var wizard by remember { mutableStateOf<Int?>(null) }      // 正在编辑的步骤序号；-1 = 新增
     var stepMenu by remember { mutableStateOf<Int?>(null) }
     var ruleWizard by remember { mutableStateOf(false) }
+    var templateSheet by remember { mutableStateOf(false) }
 
     // 拖拽状态
     var dragId by remember { mutableStateOf<String?>(null) }
@@ -197,6 +200,17 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                                 live.refresh()
                                 toast.show("已改用排班")
                             }, tone = ButtonTone.SECONDARY)
+                        }
+                    }
+                    AnimatedVisibility(visible = custom) {
+                        Column {
+                            Spacer(Modifier.height(Space.md))
+                            AevumButton("切回最优调度", onClick = {
+                                haptics.confirm()
+                                backend.setMode("auto")
+                                live.refresh()
+                                toast.show("已切回最优调度")
+                            }, tone = ButtonTone.GHOST)
                         }
                     }
                 }
@@ -336,6 +350,12 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                             else -> wizard = -1
                         }
                     })
+                    if (model.steps.isNotEmpty()) {
+                        Spacer(Modifier.height(Space.sm))
+                        AevumButton("切换预设模板", glyph = Glyphs.Calendar, tone = ButtonTone.GHOST, onClick = {
+                            templateSheet = true
+                        })
+                    }
                     if (model.steps.size > 1) {
                         Spacer(Modifier.height(Space.sm))
                         Text(
@@ -434,6 +454,16 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
             commit(model.copy(rules = model.rules + r), "已添加规则")
         }
     }
+    if (templateSheet) {
+        TemplateSheet(
+            onDismiss = { templateSheet = false },
+            onSelect = { tpl, name ->
+                templateSheet = false
+                haptics.confirm()
+                commit(tpl, "已套用「$name」")
+            },
+        )
+    }
 }
 
 /** 当日排班进度（主存里的当日快照）：游标 + 每步 次数/分钟。 */
@@ -471,7 +501,24 @@ private fun stepGroup(s: Step): String = when (s.kind) {
     StepKind.ADVENTURE -> "冒险"
 }
 
-private fun stepItem(s: Step): String = s.itemName.ifBlank { if (s.sub > 0) "#${s.sub}" else "自动选最划算的" }
+private fun stepItem(s: Step): String = when {
+    s.itemName.isNotBlank() && s.dur > 0 -> "${s.itemName} · ${Copy.duration(s.dur)}"
+    s.itemName.isNotBlank() -> s.itemName
+    s.dur > 0 -> "${Copy.duration(s.dur)}档（自动选最划算的）"
+    s.sub > 0 -> "#${s.sub}"
+    else -> "自动选最划算的"
+}
+
+private fun templatePillText(s: Step): String {
+    val kind = Copy.kindLabel(toKind(s.kind))
+    val dur = if (s.dur > 0) " ${Copy.duration(s.dur).replace(" ", "")}" else ""
+    val goal = when (s.goal) {
+        GoalType.FOREVER -> "循环"
+        GoalType.COUNT -> "×${s.n}"
+        GoalType.MINUTES -> Copy.duration(s.n).replace(" ", "")
+    }
+    return "$kind$dur $goal"
+}
 
 private fun stepGoal(s: Step): String = when (s.goal) {
     GoalType.FOREVER -> "一直循环"
@@ -629,6 +676,43 @@ private fun Modifier.reorderHandle(
     },
 )
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TemplateCardList(onTemplate: (Schedule, String) -> Unit, animateStagger: Boolean = true) {
+    val c = Aevum.colors
+    Schedule.templateSpecs().forEachIndexed { i, spec ->
+        val card: @Composable () -> Unit = {
+            AevumCard(
+                modifier = Modifier.fillMaxWidth().padding(bottom = Space.sm),
+                onClick = { onTemplate(spec.schedule, spec.name) },
+                onClickLabel = "套用${spec.name}",
+            ) {
+                Text(spec.name, style = AevumType.bodyStrong, color = c.ink)
+                if (spec.desc.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(spec.desc, style = AevumType.caption, color = c.inkMuted)
+                }
+                Spacer(Modifier.height(Space.xs))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    spec.schedule.steps.forEachIndexed { k, s ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (k > 0) {
+                                Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Pill(templatePillText(s), kindTint(s.kind, c))
+                        }
+                    }
+                }
+            }
+        }
+        if (animateStagger) Staggered(i) { card() } else card()
+    }
+}
+
 @Composable
 private fun EmptySchedule(onTemplate: (Schedule, String) -> Unit) {
     val c = Aevum.colors
@@ -639,23 +723,19 @@ private fun EmptySchedule(onTemplate: (Schedule, String) -> Unit) {
         Text("还没有排班", style = AevumType.title, color = c.ink)
         Text("从一个模板开始，再按需要改。", style = AevumType.caption, color = c.inkMuted)
         Spacer(Modifier.height(Space.lg))
-        Schedule.templates().forEachIndexed { i, (name, tpl) ->
-            Staggered(i) {
-                AevumCard(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = Space.sm),
-                    onClick = { onTemplate(tpl, name) },
-                    onClickLabel = "套用$name",
-                ) {
-                    Text(name, style = AevumType.bodyStrong, color = c.ink)
-                    Spacer(Modifier.height(Space.xs))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        tpl.steps.forEachIndexed { k, s ->
-                            if (k > 0) Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(14.dp))
-                            Pill("${Copy.kindLabel(toKind(s.kind))} ${stepGoal(s)}", kindTint(s.kind, c))
-                        }
-                    }
-                }
-            }
+        TemplateCardList(onTemplate = onTemplate, animateStagger = true)
+    }
+}
+
+@Composable
+private fun TemplateSheet(onDismiss: () -> Unit, onSelect: (Schedule, String) -> Unit) {
+    AevumSheet(
+        onDismiss = onDismiss,
+        title = "预设模板",
+        subtitle = "套用后将替换当前自定义排班；也可直接在主页「怎么干活 → 最优排班」里一键切换。",
+    ) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            TemplateCardList(onTemplate = onSelect, animateStagger = false)
         }
     }
 }
@@ -892,9 +972,18 @@ private fun StepWizard(
                             Triple("0|" + it.name, it.name, it.duration.ifBlank { "${it.minutes} 分钟" } + if (it.canDo) "" else " · 当前不可做")
                         }
                     }
-                    val options = listOf(ChoiceItem("0|", "自动", "每轮在这一组里选当时最划算的一条")) +
+                    val pinnedDurOption = if (draft.kind != StepKind.ADVENTURE && draft.dur > 0 && draft.sub == 0L && draft.itemName.isEmpty()) {
+                        listOf(ChoiceItem("dur|${draft.dur}", "保持 ${Copy.duration(draft.dur)}档", "只钉住时长，在同组内自动选最划算的一条"))
+                    } else emptyList()
+                    val options = pinnedDurOption +
+                        listOf(ChoiceItem("0|", "自动", "每轮在这一组里选当时最划算的一条")) +
                         items.map { ChoiceItem(it.first, it.second, it.third) }
-                    val sel = if (draft.kind == StepKind.ADVENTURE) "0|" + draft.itemName else draft.sub.toString() + "|" + draft.itemName
+                    val sel = when {
+                        draft.kind == StepKind.ADVENTURE -> "0|" + draft.itemName
+                        pinnedDurOption.isNotEmpty() -> "dur|${draft.dur}"
+                        draft.sub == 0L && draft.itemName.isEmpty() -> "0|"
+                        else -> draft.sub.toString() + "|" + draft.itemName
+                    }
                     Column {
                         if (items.isEmpty()) {
                             Text("这一组还没读到可选项，可以先用“自动”，或稍后刷新目录。", style = AevumType.caption, color = c.inkMuted)
@@ -904,7 +993,13 @@ private fun StepWizard(
                             Text("钉住的是这一条的时长，目录里的条目以后换了名字也能接着做。", style = AevumType.caption, color = c.inkMuted)
                             Spacer(Modifier.height(Space.sm))
                         }
-                        ChoiceList(options, selected = if (draft.sub == 0L && draft.itemName.isEmpty()) "0|" else sel) { k ->
+                        ChoiceList(options, selected = sel) { k ->
+                            if (k.startsWith("dur|")) {
+                                val keepDur = k.substringAfter('|').toIntOrNull() ?: draft.dur
+                                draft = draft.copy(sub = 0L, itemName = "", dur = keepDur)
+                                go(WizPage.GOAL)
+                                return@ChoiceList
+                            }
                             val sub = k.substringBefore('|').toLongOrNull() ?: 0L
                             val itemName = k.substringAfter('|', "")
                             // 钉住的是组＋时长：把选中这条的时长一并存下，编号/名字只是当时的快照

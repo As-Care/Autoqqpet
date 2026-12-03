@@ -3,8 +3,16 @@ package io.github.juwanhwang.autoqqpet.ui.data
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.os.Messenger
 import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import io.github.juwanhwang.autoqqpet.pet.ManualAction
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService
 import io.github.juwanhwang.autoqqpet.pet.AdSweepState
@@ -73,6 +81,137 @@ class Backend(context: Context) {
         }
     }
 
+    data class ManualStatus(val text: String, val pending: Boolean)
+    private val manualResults = mutableStateMapOf<ManualAction, ManualStatus>()
+    private val manualRequests = mutableMapOf<ManualAction, Any>()
+
+    fun manualStatus(action: ManualAction): ManualStatus? = manualResults[action]
+
+    fun runManual(action: ManualAction) {
+        if (manualResults[action]?.pending == true) return
+        val token = Any()
+        manualRequests[action] = token
+        manualResults[action] = ManualStatus("正在等待 QQ 回应…", true)
+        val main = Handler(Looper.getMainLooper())
+        val timeout = Runnable {
+            if (manualRequests[action] === token) {
+                manualResults[action] = ManualStatus("暂未收到结果，请查看 QQ 是否在运行及当日日志", false)
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (manualRequests[action] === token) {
+                main.removeCallbacks(timeout)
+                val pending = msg.arg1 == 0
+                manualResults[action] = ManualStatus(msg.data.getString("text").orEmpty(), pending)
+                if (pending) main.postDelayed(timeout, 180_000L) else manualRequests.remove(action)
+            }
+            true
+        })
+        main.postDelayed(timeout, 30_000L)
+        send(ManualAction.COMMAND) {
+            putExtra("op", action.name)
+            putExtra("reply", reply)
+            if (action == ManualAction.DAILY_SHARE) {
+                putExtra("uin", prefs.getString(SettingKeys.DAILY_SHARE_TARGET_UIN.key, "") ?: "")
+                putExtra("name", prefs.getString(SettingKeys.DAILY_SHARE_TARGET_NAME.key, "") ?: "")
+            } else if (action == ManualAction.PROFILE_LIKE) {
+                putExtra("targets", prefs.getString(SettingKeys.PROFILE_LIKE_TARGETS.key, "") ?: "")
+            }
+        }
+    }
+
+    var profileLikeFriendsStatus by androidx.compose.runtime.mutableStateOf<ManualStatus?>(null)
+        private set
+
+    fun lastProfileLikeUin(): String = prefs.getString("profile_like_last_uin", "") ?: ""
+
+    fun cachedProfileFriends(uin: String): io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot? {
+        if (uin.isBlank()) return null
+        return io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot.parse(
+            prefs.getString("profile_like_cache_$uin", ""),
+        )
+    }
+
+    fun profileLikeTargetsJson(): String =
+        prefs.getString(SettingKeys.PROFILE_LIKE_TARGETS.key, "") ?: ""
+
+    fun setProfileLikeTargetsFor(selfUin: String, targets: Collection<String>) = guard {
+        val updated = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.updateFor(
+            profileLikeTargetsJson(), selfUin, targets,
+        )
+        prefs.edit().putString(SettingKeys.PROFILE_LIKE_TARGETS.key, updated).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.PROFILE_LIKE_TARGETS.key to updated))
+        setOpt(SettingKeys.PROFILE_LIKE_TARGETS.key, updated)
+    }
+
+    fun setProfileLikeTime(minutesOfDay: Int) = guard {
+        val clamped = minutesOfDay.coerceIn(0, 1439)
+        prefs.edit().putInt(SettingKeys.PROFILE_LIKE_AT_MIN.key, clamped).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.PROFILE_LIKE_AT_MIN.key to clamped))
+        setOpt(SettingKeys.PROFILE_LIKE_AT_MIN.key, clamped.toString())
+    }
+
+    fun fetchProfileLikeFriends(onDone: (io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot?) -> Unit = {}) {
+        if (profileLikeFriendsStatus?.pending == true) return
+        profileLikeFriendsStatus = ManualStatus("正在向 QQ 读取当前账号好友列表…", true)
+        val main = Handler(Looper.getMainLooper())
+        var finished = false
+        val timeout = Runnable {
+            if (!finished) {
+                finished = true
+                profileLikeFriendsStatus = ManualStatus("读取超时，请确认 QQ 已打开并登录", false)
+                onDone(null)
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (!finished) {
+                finished = true
+                main.removeCallbacks(timeout)
+                val ok = msg.arg1 == 1
+                val text = msg.data.getString("text").orEmpty()
+                val payload = msg.data.getString("payload").orEmpty()
+                val snap = if (ok && payload.isNotEmpty()) {
+                    io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot.parse(payload)
+                } else null
+                if (snap != null) {
+                    prefs.edit()
+                        .putString("profile_like_last_uin", snap.selfUin)
+                        .putString("profile_like_cache_${snap.selfUin}", snap.encode())
+                        .apply()
+                }
+                profileLikeFriendsStatus = ManualStatus(text.ifBlank { if (snap != null) "已刷新好友列表" else "读取失败" }, false)
+                onDone(snap)
+            }
+            true
+        })
+        main.postDelayed(timeout, 15_000L)
+        send("profile_like_friends") {
+            putExtra("reply", reply)
+        }
+    }
+
+    /** 保存每日分享目标好友（写界面 prefs + 合并主存 + 下发给在线的 QQ）。 */
+    fun setDailyShareTarget(uin: String, name: String) = guard {
+        val cleanUin = uin.trim()
+        val cleanName = name.trim()
+        prefs.edit()
+            .putString(SettingKeys.DAILY_SHARE_TARGET_UIN.key, cleanUin)
+            .putString(SettingKeys.DAILY_SHARE_TARGET_NAME.key, cleanName)
+            .apply()
+        touched()
+        Store.mergeSettingsLocal(
+            ctx,
+            mapOf(
+                SettingKeys.DAILY_SHARE_TARGET_UIN.key to cleanUin,
+                SettingKeys.DAILY_SHARE_TARGET_NAME.key to cleanName,
+            ),
+        )
+        setOpt(SettingKeys.DAILY_SHARE_TARGET_UIN.key, cleanUin)
+        setOpt(SettingKeys.DAILY_SHARE_TARGET_NAME.key, cleanName)
+    }
+
     // ── 主页 ─────────────────────────────────────────
 
     val autoOn: Boolean get() = prefs.getBoolean(ModulePrefs.KEY_AUTO_ON, false)
@@ -84,10 +223,20 @@ class Backend(context: Context) {
     /** 最优调度的目标（gold/points/attr）：写 UI 存 + 走通用 setopt 通道让 QQ 侧立即生效。 */
     val autoGoal: String get() = prefs.getString(KEY_AUTO_GOAL, "attr") ?: "attr"
 
+    /** 最优排班所选的低风控预设方案（gold_safe/points_safe/attr_fast/attr_self/work_4h）。 */
+    val presetSchedule: String
+        get() = prefs.getString(KEY_PRESET_SCHEDULE, Schedule.PRESET_GOLD_SAFE) ?: Schedule.PRESET_GOLD_SAFE
+
     fun setAutoGoal(value: String) = guard {
         prefs.edit().putString(KEY_AUTO_GOAL, value).apply()
         touched()
         setOpt(KEY_AUTO_GOAL, value)
+    }
+
+    fun setPresetSchedule(value: String) = guard {
+        prefs.edit().putString(KEY_PRESET_SCHEDULE, value).apply()
+        touched()
+        setOpt(KEY_PRESET_SCHEDULE, value)
     }
 
     fun setAttr(value: String) = guard {
@@ -119,7 +268,9 @@ class Backend(context: Context) {
 
     /** 开启托管：先拉起 QQ（接收器是动态注册的，进程不在收不到），再下发，再起保活。 */
     fun startAuto() = guard {
-        prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, true).apply()
+        prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, true).putBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, false).apply()
+        io.github.juwanhwang.autoqqpet.keepalive.StatusStore.offlineStopped = false
+        io.github.juwanhwang.autoqqpet.keepalive.StatusStore.autoOn = true
         touched()
         runCatching {
             ctx.packageManager.getLaunchIntentForPackage(QQ)
@@ -127,13 +278,17 @@ class Backend(context: Context) {
         }
         send("auto") { putExtra("attr", attr) }
         KeepAliveService.start(ctx)
+        KeepAliveService.refresh(ctx)
     }
 
     fun stopAuto() {
         // 停止永远放行：哪怕协议改版尚未重新确认，也必须能把正在跑的托管关掉
-        prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, false).apply()
+        prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, false).putBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, false).apply()
+        io.github.juwanhwang.autoqqpet.keepalive.StatusStore.offlineStopped = false
+        io.github.juwanhwang.autoqqpet.keepalive.StatusStore.autoOn = false
         touched()
         send("autooff")
+        KeepAliveService.refresh(ctx)
     }
 
     // ── 设置 ─────────────────────────────────────────
@@ -316,6 +471,7 @@ class Backend(context: Context) {
         const val KEY_MODE = "adv_mode"
         const val KEY_ADV_ONLY_NAME = "adv_only_name"
         const val KEY_AUTO_GOAL = "auto_goal"
+        const val KEY_PRESET_SCHEDULE = "preset_schedule"
         const val SETOPT = "setopt"
         const val KEY_ALERT_DISMISSED = "alert_dismissed"
         const val PROJECT_URL = "https://github.com/Juwan-Hwang/Autoqqpet"

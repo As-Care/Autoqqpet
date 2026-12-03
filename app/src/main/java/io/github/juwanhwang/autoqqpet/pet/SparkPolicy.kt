@@ -38,6 +38,16 @@ object SparkPolicy {
         )
     }
 
+    /** 手动操作以火花页的名册与火花记录并集为准，沿用火花名单和当天的去重记录。 */
+    fun manualTargets(
+        roster: List<String>, sparks: List<SparkEntry>, mode: String, list: Set<String>,
+        self: String, poked: Set<String>, skipped: Set<String>, lastDays: Map<String, Int>,
+    ): List<String> {
+        val all = roster + sparks.map { it.uin }
+        val excluded = all.filterNot { FriendPolicy.listAllows(mode, list, it) }.toSet()
+        return dailyTargets(all, excluded, poked, self, sparks, skipped, lastDays)
+    }
+
     /**
      * 回踩对象：今天来踩过我的人 − 黑名单 − 自己 − 今天已踩。
      * [dailyOn]=每天自动踩好友开着 → 好友已经在每日计划里，回踩只管**非好友访客**（排除名册）；

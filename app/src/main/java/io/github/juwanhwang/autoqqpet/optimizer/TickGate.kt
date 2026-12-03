@@ -88,11 +88,17 @@ class Debouncer(
  * “连不上”判定（R4）。只有**读请求整轮都失败**（一次成功的读都没有，且是超时/传输层失败或 READY 读不到）才算坏的一轮；
  * 写请求空回包/没回包一律不算（重复写服务端会回空包，这是已知行为，不代表会话断了）。连续 [threshold] 个坏轮才报。
  */
-class NetHealth(private val threshold: Int = 2, private val clock: () -> Long = System::currentTimeMillis) {
+class NetHealth(
+    private val threshold: Int = 2,
+    val stopThreshold: Int = DEFAULT_STOP_THRESHOLD,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
     var fails = 0; private set
     @Volatile var staleAt = 0L; private set
+    /** 连续坏轮达到 [stopThreshold]：视为 QQ 疑似掉线，应停止托管不再重试。 */
+    val stopped: Boolean get() = fails >= stopThreshold
 
-    /** @return true = 本次刚刚跨过阈值（调用方据此记一次日志）。 */
+    /** @return true = 本次刚刚跨过告警阈值（调用方据此记一次日志）。 */
     @Synchronized
     fun round(bad: Boolean): Boolean {
         if (!bad) { fails = 0; staleAt = 0L; return false }
@@ -101,7 +107,23 @@ class NetHealth(private val threshold: Int = 2, private val clock: () -> Long = 
         return false
     }
 
+    @Synchronized
+    fun reset() {
+        fails = 0
+        staleAt = 0L
+    }
+
     companion object {
+        /** 连续多少轮整轮读失败后自动停止托管（默认 3 轮，约 4~5 分钟连续全挂）。 */
+        const val DEFAULT_STOP_THRESHOLD = 3
+
+        /** 失败退避基础延迟（ms）：第 1 轮 90s，第 2 轮 180s，避免在 QQ 掉线/风控边缘高频重击。 */
+        fun retryBaseDelayMs(fails: Int): Long = when {
+            fails <= 1 -> 90_000L
+            fails == 2 -> 180_000L
+            else -> 300_000L
+        }
+
         /** 一轮是不是“读全挂了”：本轮至少一次读失败（超时/传输层/未就绪），且没有任何一次读成功。 */
         fun isBadRound(readOk: Int, readFail: Int, notReady: Boolean): Boolean =
             readOk == 0 && (readFail > 0 || notReady)
@@ -130,9 +152,17 @@ object TickStatus {
         return s
     }
 
+    const val OFFLINE_STOPPED = "offline-stopped"
+    const val OFFLINE_STOP_TEXT = "QQ貌似掉线了，宠物托管已停止，请检查QQ在线状态"
+
     fun error(msg: String?): String = "error:${(msg ?: "未知").take(60)}"
     fun netRetry(msg: String?): String = "net-retry:${(msg ?: "读超时").take(60)}"
     fun skipped(why: String): String = "skipped:$why"
+    fun isOfflineStopped(s: String?): Boolean = s == OFFLINE_STOPPED
+
+    /** 网络或会话未就绪时，保留尚未到点的重试闹钟。若它已经到点并被合并，则仍需补跑。 */
+    fun awaitingRetry(result: String, nextWakeAt: Long, now: Long): Boolean =
+        nextWakeAt > now && (result.startsWith("net-retry:") || result == "not-ready")
 
     /** 被丢弃的请求不应改写对外状态。 */
     fun isSkip(s: String): Boolean = s.startsWith("skipped:")

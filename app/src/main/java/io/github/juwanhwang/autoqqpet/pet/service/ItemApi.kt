@@ -2,9 +2,16 @@ package io.github.juwanhwang.autoqqpet.pet.service
 
 import io.github.juwanhwang.autoqqpet.net.Commands
 import io.github.juwanhwang.autoqqpet.net.ProtoBuf
+import io.github.juwanhwang.autoqqpet.net.WebSsoDirect
 import io.github.juwanhwang.autoqqpet.net.pb
+import io.github.juwanhwang.autoqqpet.pet.DailyGift
 import io.github.juwanhwang.autoqqpet.pet.ItemStack
+import io.github.juwanhwang.autoqqpet.pet.TianXuanClaimResult
 import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
+import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
 /**
@@ -37,6 +44,85 @@ class ItemApi(private val s: PetSession) {
         str(5, "${System.currentTimeMillis()}_${Random.nextInt(100_000, 10_000_000)}")
     } })
 
-    /** 0x9e9c：每日免费学习道具（调用即领，幂等），回包是福利列表。 */
-    fun claimDaily(): String = Parsers.describe(s.write(Commands.DAILY_ITEM) { pb { str(1, s.ensurePetId()) } })
+    /** 0x9e9c_1：读取道具商店每日福利列表 `{1:petId}`（含免费每日福利的 `ruleId` 与 `claimStatus`）。 */
+    fun dailyGifts(): List<DailyGift> = Parsers.dailyGifts(
+        s.read(Commands.DAILY_ITEM, pb { str(1, s.ensurePetId()) }),
+    )
+
+    /**
+     * 通过天璇 ExecAct（WebSSO `0x9377_0`）同步领取每日免费学习道具。
+     * pet_home.apk `GiftClaimMgr` (`Lt8/a;.c` → `Lx/p;.b`) 实锤：领取请求只需 `SubActId = ruleId` + `ActReqData = "{}"`。
+     */
+    fun claimDailyGift(ruleId: String, timeoutMs: Long = 8_000L): TianXuanClaimResult {
+        if (ruleId.isBlank()) return TianXuanClaimResult.Failed(-1, "缺少 ruleId")
+        val data = JSONObject().apply {
+            put("SubActId", ruleId)
+            put("ActReqData", "{}")
+            put("ExtInfo", JSONObject().apply { put("0", "1"); put("2", "1") })
+            put("ClientPlat", 1)
+        }
+        val params = JSONObject().apply {
+            put("cmd", "MQUpdateSvc_com_qq_vip.web.OidbSvcTrpcJsapiTcp.0x9377_0")
+            put("data", data)
+            put("withoutLogin", 0)
+            put("timeout", (timeoutMs / 1000L).coerceAtLeast(6L).toInt())
+        }
+        val latch = CountDownLatch(1)
+        val replyJson = AtomicReference<String?>(null)
+        val sendRet = WebSsoDirect.send(params.toString()) { args ->
+            replyJson.set(extractWebSsoJson(args))
+            latch.countDown()
+        }
+        if (sendRet.startsWith("失败") || sendRet.startsWith("拿不到")) {
+            return TianXuanClaimResult.Transport(sendRet)
+        }
+        if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            return TianXuanClaimResult.Transport("天璇领取超时")
+        }
+        return parseTianXuanClaim(replyJson.get().orEmpty())
+    }
+
+    /** 兼容调试入口：先读 0x9e9c_1 拿到免费福利，再走天璇领取。 */
+    fun claimDaily(): String {
+        val gifts = dailyGifts()
+        val free = gifts.firstOrNull { it.isFree && it.claimable }
+            ?: gifts.firstOrNull { it.isFree }
+            ?: return "未找到免费每日福利（列表共 ${gifts.size} 条）"
+        if (free.alreadyClaimed) return "${free.name.ifEmpty { "每日福利" }}今日已领取"
+        if (!free.claimable) return "${free.name.ifEmpty { "每日福利" }}暂不可领（status=${free.claimStatus}）"
+        return when (val r = claimDailyGift(free.ruleId)) {
+            is TianXuanClaimResult.Claimed -> "领取成功：${free.name.ifEmpty { "每日福利" }}"
+            is TianXuanClaimResult.AlreadyClaimed -> "${free.name.ifEmpty { "每日福利" }}今日已领取（${r.code}）"
+            is TianXuanClaimResult.CaptchaRequired -> "需要验证码（${r.code}）"
+            is TianXuanClaimResult.Failed -> "领取被拒：code=${r.code} ${r.msg}".trim()
+            is TianXuanClaimResult.Transport -> "发送异常：${r.reason}"
+        }
+    }
+
+    companion object {
+        private fun extractWebSsoJson(args: Array<Any?>?): String {
+            val bytes = args?.filterIsInstance<ByteArray>()?.maxByOrNull { it.size } ?: return ""
+            return runCatching { ProtoBuf.firstString(ProtoBuf.parseMessage(bytes), 4) }.getOrDefault("")
+        }
+
+        internal fun parseTianXuanClaim(json: String): TianXuanClaimResult {
+            if (json.isBlank()) return TianXuanClaimResult.Transport("回包为空")
+            val obj = runCatching { JSONObject(json) }.getOrNull()
+                ?: return TianXuanClaimResult.Transport("回包非 JSON")
+            val code = when {
+                obj.has("Code") -> obj.optInt("Code", Int.MIN_VALUE)
+                obj.has("code") -> obj.optInt("code", Int.MIN_VALUE)
+                else -> Int.MIN_VALUE
+            }
+            val msg = obj.optString("Msg").ifEmpty { obj.optString("message") }.trim()
+            return when {
+                code == 0 -> TianXuanClaimResult.Claimed(json)
+                code == -4020 || msg.contains("日限制") || msg.contains("已领") ->
+                    TianXuanClaimResult.AlreadyClaimed(code, msg)
+                code == -1018 -> TianXuanClaimResult.CaptchaRequired(code, msg)
+                code == Int.MIN_VALUE -> TianXuanClaimResult.Transport("回包缺少 Code")
+                else -> TianXuanClaimResult.Failed(code, msg)
+            }
+        }
+    }
 }

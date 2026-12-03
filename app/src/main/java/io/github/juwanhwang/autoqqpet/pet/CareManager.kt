@@ -185,5 +185,7 @@ class CareManager(
         }
     }
 
-    private fun pause() = try { Thread.sleep(SETTLE_MS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+    private fun pause() = try {
+        Thread.sleep(io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(SETTLE_MS, 0.9, 1.9))
+    } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
 }

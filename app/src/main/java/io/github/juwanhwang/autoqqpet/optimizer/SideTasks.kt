@@ -44,15 +44,17 @@ class SideTasks(
         /** 日记点赞每天给最近几天点赞（服务器会忽略已点的，多给几天兜住漏跑）。 */
         private const val DIARY_LIKE_TAIL = 3
         private val last = HashMap<String, Long>()   // 跨 runner 重建保留（companion）
+        private val nextDue = HashMap<String, Long>() // 每类杂事加随机漂移后的下次到点时刻
         @Volatile private var lastNoticeAt = 0L
         /** 今晚火花提醒槽里挂着的事件键（跨 runner 重建保留）。 */
         @Volatile private var tonightKey: String? = null
 
         @Synchronized
         private fun due(key: String, everyMs: Long, now: Long = System.currentTimeMillis()): Boolean {
-            val t = last[key] ?: 0L
-            if (now - t < everyMs) return false
+            val next = nextDue[key] ?: 0L
+            if (next > 0L && now < next) return false
             last[key] = now
+            nextDue[key] = now + everyMs + HumanJitter.forInterval(everyMs)
             return true
         }
 
@@ -69,18 +71,22 @@ class SideTasks(
         if (!config.coinBagOn || friends == null) return Long.MAX_VALUE
         val cap = config.coinBagMaxPerDay
         if (cap > 0 && daily.count("coinbag") >= cap) return Long.MAX_VALUE
+        val next = nextDue["coinbag"] ?: 0L
+        if (next > 0L) return (next - now).coerceAtLeast(0L)
         val every = config.coinBagEveryMin.coerceAtLeast(1) * 60_000L
         return waitUntil(last["coinbag"] ?: 0L, every, now)
     }
+
+    private val freebies = DailyFreebies(daily)
 
     /** 跑一轮到点的杂事；返回做了什么（日志/状态用）。 */
     fun runDue(): List<String> {
         val done = ArrayList<String>()
         fun step(on: Boolean, block: () -> String?) { if (on) runCatching { block()?.let { done += it } }.onFailure { log("🧹 杂事出错：${it.message}") } }
-        step(config.checkinFoodOn && daily.count("checkin_try") == 0) { checkin() }
+        step(config.checkinFoodOn) { freebies.claim(service, DailyFreebies.Reward.FOOD, manual = false) }
         step(config.svipGiftOn && daily.count("svip_try") == 0) { svipGift() }
         step(config.diaryLikeOn && daily.count("diary_like_try") == 0) { diaryLike() }
-        step(config.dailyItemOn && daily.count("daily_item_try") == 0) { dailyItem() }
+        step(config.dailyItemOn) { freebies.claim(service, DailyFreebies.Reward.ITEM, manual = false) }
         step(config.adGiftOn && daily.count("ad_gift_try") == 0) { adGift() }
         step((config.mailClaimOn || config.mailCheckOn) && due("mail", MAIL_EVERY_MS) && mailDue()) { mail() }
         step(config.attrReadOn && due("attrs", READ_EVERY_MS)) { readAttrs() }
@@ -161,27 +167,6 @@ class SideTasks(
         if (last > 0 && nowH - last < (MAIL_EVERY_MS / 3600_000L).toInt()) return false
         daily.setCount("mail-last-h", nowH)
         return true
-    }
-
-    /** 签到领食物：每天一次；回包 f1 = 领后库存，空回包 = 今天已领（交接 §9.7）。 */
-    fun checkin(): String? {
-        daily.increment("checkin_try")
-        val r = PetResult.write { service.inventory.claimCheckinFood() }
-        return when {
-            r is PetResult.Ok && r.value != null -> { daily.increment("checkin"); log("📅 签到领食物成功，饼干现有 ${r.value}"); "签到领食物" }
-            r is PetResult.Ok -> { log("📅 签到食物今天已领过（空回包）"); null }
-            else -> { log("📅 签到领食物未确认：${r.describe()}；明天再试"); null }
-        }
-    }
-
-    /** 每日免费学习道具（0x9e9c，2026-11-11 定案）：调用即领、幂等（已领回状态 2），每天一次。 */
-    fun dailyItem(): String? {
-        daily.increment("daily_item_try")
-        val r = PetResult.write { service.item.claimDaily() }
-        return when {
-            r is PetResult.Ok -> { daily.increment("daily_item"); log("🍼 每日学习道具：已领取（高钙奶，出门学习可用）"); "每日学习道具" }
-            else -> { log("🍼 每日学习道具领取未确认：${r.describe()}，明天再试"); null }
-        }
     }
 
     /**

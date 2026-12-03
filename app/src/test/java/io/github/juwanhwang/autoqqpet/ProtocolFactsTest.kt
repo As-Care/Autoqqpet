@@ -128,9 +128,13 @@ class ProtocolFactsTest {
     }
 
     @Test fun sparkCacheRoundTrip() {
-        val e = SparkEntry("123", "名字", "", SparkStage.REKINDLE, 9, 3, true)
-        val text = listOf(e.uin, e.nick, e.stage.code, e.days, e.gapDays, 1).joinToString("⋄")
-        assertEquals(listOf(e), FriendPolicy.decodeSparks(text))
+        // 旧版 6 字段缓存向后兼容
+        val legacy = SparkEntry("123", "名字", "", SparkStage.REKINDLE, 9, 3, true)
+        val legacyText = listOf(legacy.uin, legacy.nick, legacy.stage.code, legacy.days, legacy.gapDays, 1).joinToString("⋄")
+        assertEquals(listOf(legacy), FriendPolicy.decodeSparks(legacyText))
+        // 新版 7 字段缓存完整保留 petId（修复 pat_spark_only 读不到 petId 导致摸好友静默跳过）
+        val withPet = SparkEntry("456", "小宠", "pet_456", SparkStage.LIT, 12, -1, false)
+        assertEquals(listOf(withPet), FriendPolicy.decodeSparks(FriendPolicy.encodeSparks(listOf(withPet))))
         assertTrue(FriendPolicy.decodeSparks("").isEmpty())
     }
 

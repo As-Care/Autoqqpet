@@ -1,5 +1,6 @@
 package io.github.juwanhwang.autoqqpet.pet
 
+import io.github.juwanhwang.autoqqpet.pet.service.DailyShareApi
 import io.github.juwanhwang.autoqqpet.pet.service.DebugApi
 import io.github.juwanhwang.autoqqpet.pet.service.FriendApi
 import io.github.juwanhwang.autoqqpet.pet.service.InventoryApi
@@ -34,6 +35,8 @@ class QQPetService(bridge: QQPetBridge) {
     val vip = VipApi(session)
     val diary = DiaryApi(session)
     val item = ItemApi(session)
+    /** 每日分享（0x9f34/0x9ef4/0x9ef5/0x9ef6 + QQNT 后台发 Ark 卡片）。 */
+    val dailyShare = DailyShareApi(session, bridge.classLoader())
     /** 激励视频（daily gift / 结算加金币）；宿主版本不匹配时内部静默降级。 */
     val rewardAd = RewardAdApi(bridge.classLoader())
     val debug = DebugApi(session)
@@ -43,6 +46,9 @@ class QQPetService(bridge: QQPetBridge) {
 
     /** 本人 UIN（用于把自己从好友候选里排除）。 */
     fun selfUin(): String = session.selfUin()
+
+    /** QQ 宿主当前是否已登录（被踢回 LoginActivity 时立即返回 false）。 */
+    fun isLoggedIn(): Boolean = session.isLoggedIn()
 
     /** 发包入口类名（按形状发现的）；只供日志与“版本不适配”提示用。 */
     val entryName: String = bridge.entryName

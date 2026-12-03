@@ -21,20 +21,52 @@ object CoreCommands {
             val sp = HostRuntime.settings()
             val attrChanged = attr != null && sp?.getString(SettingKeys.ATTR.key, null) != attr
             HostRuntime.persist { ed -> ed.putBoolean(SettingKeys.AUTO_ON.key, true); if (attr != null) ed.putString(SettingKeys.ATTR.key, attr) }
+            HostRuntime.offlineStopped = false
             HostRuntime.autoEnabled = true
             // 已经开着且设置没变（看门狗补发的 auto 多半是这种）就不重建 runner：重建会丢掉进程内节流状态
             if (!wasOn || attrChanged || HostRuntime.runner == null) HostRuntime.rebuildRunner()
+            else HostRuntime.runner?.resetNetworkHealth()
             c.log("▶️ 自动模式开启${if (wasOn) "（本来就开着）" else ""}")
             // 本来就开着且没改设置（看门狗/界面重复补发）→ 当“补一轮”处理：状态机已排好唤醒就不另起（D2）
             TickDriver.request(if (wasOn && !attrChanged) "auto-resend" else "auto")
         },
         CommandSpec("autooff", Lane.CMD, "关闭自动托管") { c ->
             HostRuntime.persist { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
+            HostRuntime.offlineStopped = false
             HostRuntime.autoEnabled = false
+            runCatching { HostRuntime.scheduler?.cancel() }
             c.log("⏹ 自动模式关闭"); HostRuntime.sendStatus("已暂停")
         },
         CommandSpec("tick", Lane.CMD, "闹钟驱动的一轮（auto 关着时忽略；带 src=alarm 与代号的才是状态机自己排的）") { c ->
             TickDriver.request(c.str(AlarmScheduler.EXTRA_SRC, "tick").ifBlank { "tick" }, c.int(AlarmScheduler.EXTRA_GEN, -1))
+        },
+        CommandSpec(io.github.juwanhwang.autoqqpet.hook.DailyShareScheduler.ACTION_DAILY_SHARE_TICK, Lane.CMD, "每日分享定时闹钟触发（独立于主托管开关）") { c ->
+            io.github.juwanhwang.autoqqpet.hook.DailyShareScheduler.onTick(c.int(AlarmScheduler.EXTRA_GEN, -1))
+        },
+        CommandSpec(io.github.juwanhwang.autoqqpet.hook.ProfileLikeScheduler.ACTION_PROFILE_LIKE_TICK, Lane.CMD, "好友名片赞定时闹钟触发（独立于主托管开关）") { c ->
+            HostRuntime.appContext()?.let { io.github.juwanhwang.autoqqpet.hook.ProfileLikeScheduler.onTickBroadcast(it, c.intent) }
+        },
+        CommandSpec("profile_like_friends", Lane.CMD, "读取当前登录 QQ 号、SVIP 状态与好友名单（通过 reply Messenger 回传）") { c ->
+            @Suppress("DEPRECATION")
+            val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
+            fun reply(ok: Boolean, text: String, payload: String = "") {
+                runCatching {
+                    receiver?.send(android.os.Message.obtain().apply {
+                        arg1 = if (ok) 1 else 0
+                        data = android.os.Bundle().apply {
+                            putString("text", text)
+                            if (payload.isNotEmpty()) putString("payload", payload)
+                        }
+                    })
+                }
+            }
+            val snap = HostRuntime.fetchProfileLikeFriendSnapshot()
+            if (snap == null) {
+                reply(false, "QQ 当前未登录或好友服务未就绪，请先登录 QQ")
+            } else {
+                val vipTag = if (snap.svip) "SVIP · 20赞/人" else "普通 · 10赞/人"
+                reply(true, "已加载账号 ${snap.selfUin}（$vipTag）好友 ${snap.friends.size} 人", snap.encode())
+            }
         },
         CommandSpec("refresh", Lane.TICK, "立即刷新：auto 开着就请求跑一轮（经闸门）；关着只读数值/任务并推一帧快照（不开任务）") { c ->
             if (HostRuntime.autoEnabled) {
@@ -56,11 +88,11 @@ object CoreCommands {
             if (!HostRuntime.setOption(SettingKeys.ATTR.key, v)) { c.log("⚠️ 属性值不合法：$v"); return@CommandSpec }
             HostRuntime.rebuildRunner(); c.log("🎯 目标属性已改为 $v"); HostRuntime.rearmSoon("目标属性")
         },
-        CommandSpec("adv", Lane.CMD, "任务模式 op=auto|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
+        CommandSpec("adv", Lane.CMD, "任务模式 op=preset|auto|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
             when (c.op) {
-                // 五挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
+                // 六挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
                 // 界面显示最优调度、实际跑学习优先，还连带后面切只冒险/排班滑回）
-                "auto", "mix", "only", "work", "custom" -> HostRuntime.setOption(SettingKeys.ADV_MODE.key, c.op)
+                "preset", "auto", "mix", "only", "work", "custom" -> HostRuntime.setOption(SettingKeys.ADV_MODE.key, c.op)
                 "limit" -> HostRuntime.setOption(SettingKeys.ADV_MAX.key, c.n.coerceAtLeast(0).toString())
                 else -> { c.log("⚠️ 未知任务模式：${c.op}"); return@CommandSpec }
             }
@@ -77,6 +109,15 @@ object CoreCommands {
             if (!HostRuntime.setOption(key, value)) { c.log("⚠️ setopt 拒绝：键 '$key' 未登记或值 '$value' 不合法"); return@CommandSpec }
             if (key == SettingKeys.HIRE_ALERT_ON.key && value.lowercase() in setOf("false", "0", "off")) HostRuntime.alerts.clear(Alerts.RECALL)
             HostRuntime.rebuildRunner(); c.log("⚙️ $key=$value 已生效"); HostRuntime.rearmSoon(key)
+            if (key == SettingKeys.DAILY_SHARE_ON.key || key == SettingKeys.DAILY_SHARE_TARGET_UIN.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
+                io.github.juwanhwang.autoqqpet.hook.DailyShareScheduler.sync()
+            }
+            if (key == SettingKeys.PROFILE_LIKE_ON.key || key == SettingKeys.PROFILE_LIKE_AT_MIN.key || key == SettingKeys.PROFILE_LIKE_TARGETS.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
+                io.github.juwanhwang.autoqqpet.hook.ProfileLikeScheduler.sync()
+            }
+            if (key == SettingKeys.QQ_QUICK_ENTRY_ON.key) {
+                io.github.juwanhwang.autoqqpet.hook.QQQuickEntry.refreshAll()
+            }
             HostRuntime.sendStatus(HostRuntime.lastState)
         },
         CommandSpec("getopts", Lane.CMD, "打印全部登记设置的当前值") { c ->

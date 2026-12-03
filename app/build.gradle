@@ -3,8 +3,8 @@ apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
 // 正式签名从仓库根的 keystore.properties 读取（storeFile / storePassword / keyAlias / keyPassword）。
-// 源码公开版不带任何签名材料：没有 keystore.properties 时自动回退为 Android 默认 debug 签名，不报错。
-// fork 者请用自己的 key；自签包与官方包签名不同，从官方版换过来需先卸载再安装。
+// 这个 fork 的发布证书指纹是公开值；私钥只从本地配置或 CI Secrets 读取。
+def releaseCertSha256 = '778e782981d206c8ee793e5839afaf119b5f38baadc127eb9aa2a3061041ab33'
 def ksProps = new Properties()
 def ksFile = rootProject.file("keystore.properties")
 if (ksFile.exists()) ksFile.withInputStream { ksProps.load(it) }
@@ -32,8 +32,8 @@ android {
         minSdk 26
         //noinspection ExpiredTargetSdkVersion
         targetSdk 34
-        versionCode 65
-        versionName "2.2.1"
+        versionCode 70
+        versionName "2.2.6"
         // 界面文案是硬编码中文：只打包中文资源，把 AndroidX 自带的 80+ 语言翻译全部剔出 APK
         resourceConfigurations += ["zh"]
     }
@@ -54,8 +54,12 @@ android {
             shrinkResources true
             // R8 只做裁剪/优化、不混淆（-dontobfuscate，见 proguard-rules.pro）+ 资源裁剪
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            // 缺 keystore.properties 时回退为默认 debug 签名，assembleRelease 不报错且产物可直接安装
-            signingConfig ksReady ? signingConfigs.release : signingConfigs.debug
+            signingConfig signingConfigs.release
+        }
+        shareTrace {
+            initWith release
+            matchingFallbacks = ['release']
+            versionNameSuffix '-share-trace'
         }
     }
 
@@ -101,6 +105,23 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+def verifyReleaseKey = tasks.register('verifyReleaseKey') {
+    doLast {
+        if (!['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].every { ksProps.getProperty(it)?.trim() }) {
+            throw new GradleException('发布构建需要完整的 keystore.properties，请配置正式签名。')
+        }
+        def store = java.security.KeyStore.getInstance(rootProject.file(ksProps.getProperty('storeFile')),
+                ksProps.getProperty('storePassword').toCharArray())
+        def alias = ksProps.getProperty('keyAlias')
+        def cert = store.getCertificate(alias)
+        if (!store.isKeyEntry(alias) || cert == null ||
+                java.security.MessageDigest.getInstance('SHA-256').digest(cert.encoded).encodeHex().toString() != releaseCertSha256) {
+            throw new GradleException('发布证书指纹不匹配，请检查 keystore 和 keyAlias。')
+        }
+    }
+}
+tasks.matching { it.name in ['preReleaseBuild', 'preShareTraceBuild'] }.configureEach { dependsOn verifyReleaseKey }
 
 dependencies {
     // libxposed API 102：目标进程内的模块入口用 compileOnly；模块 App 进程用 service 探测启用状态
