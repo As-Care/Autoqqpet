@@ -7,9 +7,18 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasAnySibling
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToKey
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.pet.ManualAction
@@ -32,6 +41,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w400dp-h1200dp-xxhdpi")
@@ -52,6 +62,26 @@ class ManualDailyShareUiTest {
         // 写入模拟好友名册
         val friends = JSONObject().put("roster", "10001⋄小团子~20002⋄测试好友").toString()
         Store.prefs(ctx).edit().putString(Store.EXTRACT_FRIENDS, friends).commit()
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w360dp-h740dp-xxhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun quickSparkShowsInputsAndCanScrollToLastFriend() {
+        val live = LiveState(ctx)
+        live.backend.setQuickSparkTargetsFor("90000", (10001..10030).map(Int::toString))
+        compose.setContent { AevumTheme { ManualScreen(live, onBack = {}) } }
+        compose.onNodeWithText("快捷踩踩多号名单").performClick()
+
+        for (hint in listOf("输入副号 QQ 切换配置", "手填要踩的 QQ 号（可逗号分隔）")) {
+            compose.onNode(hasSetTextAction() and hasAnySibling(hasText(hint)))
+                .assertIsDisplayed().assertWidthIsAtLeast(120.dp)
+        }
+        compose.onNodeWithText("10001").assertIsDisplayed()
+
+        val list = compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("输入副号 QQ 切换配置")))
+        list.performScrollToKey("10030")
+        compose.onNodeWithText("10030").assertIsDisplayed()
     }
 
     @Test
