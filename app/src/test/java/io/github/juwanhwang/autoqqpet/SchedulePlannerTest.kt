@@ -457,5 +457,42 @@ class SchedulePlannerTest {
         assertEquals(Kind.STUDY, advSelfRes.decision.kind)
         assertEquals("巨星自我修养", advSelfRes.decision.detail)
         assertEquals(1, advSelfRes.cursor)
+
+        // 中途切进「最优排班」且当日总学工疲劳已满 480m：即使本方案自身步进度为 0，也应直接衔接 4h 慢工，不再顶着疲劳上课
+        val switchedFatigued = planner.decide(
+            advFast, 0,
+            { st -> Schedule.presetProgress(st, 0 to 0, totalFatigueMin = 480) },
+            advSnap.copy(fatigueMin = 480, studyWorkTired = true),
+        )
+        assertEquals(Kind.WORK, switchedFatigued.decision.kind)
+        assertEquals("潜入深海梦域", switchedFatigued.decision.detail)
+        assertEquals(1, switchedFatigued.cursor)
+
+        // 未满 480m（例如 450m）时，工分优先第 11 趟 45m 仍正常执行；满 480m 后再转 4h
+        val ptsTpl = Schedule.presetSchedule(Schedule.PRESET_POINTS_SAFE, workCareer = 6L)
+        val pts11th = planner.decide(
+            ptsTpl, 0,
+            { st -> Schedule.presetProgress(st, if (st.id == "p1") 10 to 450 else 0 to 0, totalFatigueMin = 450) },
+            freshSnap.copy(fatigueMin = 450),
+        )
+        assertEquals(Kind.WORK, pts11th.decision.kind)
+        assertEquals("修补破碎梦境", pts11th.decision.detail)
+
+        // 工分优先指定职业在当前账号不可用（目录中无 career=99）时，自动回退全职业横比，不 IDLE 停摆
+        val fallbackCareer = Schedule.resolvePresetCareer(Schedule.PRESET_POINTS_SAFE, preferredCareer = 99L, doableCareers = setOf(6L))
+        assertEquals(0L, fallbackCareer)
+        val fallbackPts = Schedule.presetSchedule(Schedule.PRESET_POINTS_SAFE, workCareer = fallbackCareer)
+        val fallbackRes = planner.decide(fallbackPts, 0, { 0 to 0 }, freshSnap)
+        assertEquals(Kind.WORK, fallbackRes.decision.kind)
+        assertEquals("修补破碎梦境", fallbackRes.decision.detail)
+
+        // GOLD_BELOW 前置护栏：attr_fast 金币 800（虽高于 goldReserve 300 + 学费 162，但低于 1000）应提前切打工回血
+        val lowGoldSnap = advSnap.copy(gold = 800)
+        val lowGoldRes = planner.decide(advFast, 0, { 0 to 0 }, lowGoldSnap)
+        assertEquals(Kind.WORK, lowGoldRes.decision.kind)
+        // 金币恢复到 1200 后恢复上课
+        val okGoldRes = planner.decide(advFast, 0, { 0 to 0 }, advSnap.copy(gold = 1200))
+        assertEquals(Kind.STUDY, okGoldRes.decision.kind)
+        assertEquals("巨星自我修养", okGoldRes.decision.detail)
     }
 }

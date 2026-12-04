@@ -171,14 +171,22 @@ class AutoRunner(
     private val recall = RecallGuard(service, daily, config, alerts, view, log)
     private val chores = SideTasks(service, daily, friends, config, view, alerts, log)
 
-    private val schedule: Schedule get() = when {
-        config.presetMode -> Schedule.presetSchedule(
-            key = config.presetSchedule,
-            studyAttr = if (config.balancedStudy) "均衡" else attrCn(config.targetAttr),
-            workCareer = if (config.presetSchedule == Schedule.PRESET_POINTS_SAFE) config.workCareerType else 0L,
-        )
+    private fun effectiveSchedule(snap: Snapshot? = null): Schedule = when {
+        config.presetMode -> {
+            val doableCareers = snap?.jobs?.filter { it.canDo && it.durationMin > 0 }?.map { it.careerType }?.toSet().orEmpty()
+            val resolvedCareer = Schedule.resolvePresetCareer(config.presetSchedule, config.workCareerType, doableCareers)
+            if (snap != null && config.presetSchedule == Schedule.PRESET_POINTS_SAFE && config.workCareerType > 0L && resolvedCareer == 0L) {
+                log("⚠️ 最优排班指定职业 type=${config.workCareerType} 当前不可用，本轮回退全职业横比")
+            }
+            Schedule.presetSchedule(
+                key = config.presetSchedule,
+                studyAttr = if (config.balancedStudy) "均衡" else attrCn(config.targetAttr),
+                workCareer = resolvedCareer,
+            )
+        }
         else -> Schedule.parse(liveScheduleJson().ifBlank { config.scheduleJson })
     }
+    private val schedule: Schedule get() = effectiveSchedule()
     private val scheduleActive: Boolean get() = (config.scheduleMode || config.presetMode) && schedule.usable
     private var activeStep: Step? = null
 
@@ -954,11 +962,17 @@ class AutoRunner(
             config.solverMode -> solverDecision(snap)
             !scheduleActive -> planner.decide(snap)
             else -> {
+                val schNow = effectiveSchedule(snap)
                 val storedCursor = daily.scheduleCursor()
-                // 最优排班内置方案永远从第 1 步重算：已达标的前置步会按当日台账进度自动跳过，
-                // 临时缺钱/目录抖动时不会把游标永久锁死在末尾 4 小时慢工上，跨天更保证从头跑。
+                // 最优排班内置方案永远从第 1 步重算，且前置步联动当日总学工疲劳（满 8h 自动转末尾 4h 慢工）：
+                // 已达标的前置步会按当日台账进度自动跳过，临时缺钱/目录抖动时不会把游标永久锁死在末尾 4 小时慢工上。
                 val before = if (config.presetMode) 0 else storedCursor
-                val r = SchedulePlanner(planner).decide(schedule, before, { st -> daily.stepProgress(st.id) }, snap)
+                val progressFn: (Step) -> Pair<Int, Int> = if (config.presetMode) {
+                    { st -> Schedule.presetProgress(st, daily.stepProgress(st.id), snap.fatigueMin, FATIGUE_CAP_MIN) }
+                } else {
+                    { st -> daily.stepProgress(st.id) }
+                }
+                val r = SchedulePlanner(planner).decide(schNow, before, progressFn, snap)
                 if (r.wrapped) {
                     // 换轮：做完的步留在旧轮作废；没做完的步把台账归属改写到新一轮，别让它前面做的次数白费
                     val nextRound = daily.scheduleRound() + 1

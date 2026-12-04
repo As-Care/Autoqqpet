@@ -113,15 +113,22 @@ class SchedulePlanner(private val auto: DayPlanner) {
             }
             val tiredBlock = s.studyWorkTired && st.kind != StepKind.ADVENTURE &&
                 sch.rules.any { it.cond == RuleWhen.PAY_TIRED }
-            val pick = if (tiredBlock) null else entryFor(st, s)
+            val goldGuardRule = if (!tiredBlock && st.kind == StepKind.STUDY) {
+                sch.rules.firstOrNull { it.cond == RuleWhen.GOLD_BELOW && s.gold < it.value }
+            } else null
+            val pick = if (tiredBlock || goldGuardRule != null) null else entryFor(st, s)
             if (pick != null) {
                 val (c, m) = progressOf(st)
                 val tag = "排班 第${idx + 1}/${steps.size}步（${st.summary()}，已 ${st.progressText(c, m)}）"
                 return Result(pick.decision.copy(reason = pick.decision.reason + " ｜ " + tag), idx, st, wrapped, blocked = blocked)
             }
-            val why = if (tiredBlock) BlockReason.PAY_TIRED else lastBlock
+            val why = when {
+                tiredBlock -> BlockReason.PAY_TIRED
+                goldGuardRule != null -> BlockReason.NO_MONEY
+                else -> lastBlock
+            }
             blocked = why
-            val rule = sch.rules.firstOrNull { fires(it, st, s, why) }
+            val rule = goldGuardRule ?: sch.rules.firstOrNull { fires(it, st, s, why) }
             val then = rule?.then ?: RuleThen.SKIP_STEP     // 没写规则时的默认：跳过，绝不空转
             when (then) {
                 RuleThen.PAUSE -> return Result(

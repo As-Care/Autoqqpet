@@ -254,6 +254,25 @@ data class Schedule(
         fun isAttrPreset(key: String): Boolean = key == PRESET_ATTR_FAST || key == PRESET_ATTR_SELF
 
         /**
+         * 最优排班的步进度换算：前置步（非 FOREVER）只服务于前 8 小时（480 分钟）满档窗口；
+         * 当日总学工疲劳已满 480 分钟时（例如上午先跑了其他模式/方案，中午切进最优排班），
+         * 视同前置步已达标，直接平滑衔接到末尾 4 小时慢工，避免顶着疲劳再重跑一轮前 8 小时。
+         */
+        fun presetProgress(step: Step, raw: Pair<Int, Int>, totalFatigueMin: Int, fatigueCapMin: Int = 480): Pair<Int, Int> {
+            if (step.goal == GoalType.FOREVER || totalFatigueMin < fatigueCapMin) return raw
+            return maxOf(raw.first, step.n) to maxOf(raw.second, step.n)
+        }
+
+        /**
+         * 为「工分优先·低风控」解析生效的职业方向：指定职业在当前目录不可用（如换号/未解锁）时，
+         * 自动回退为 0（全职业横比），避免排班两步全部报 NO_SUCH_SUB 停摆。
+         */
+        fun resolvePresetCareer(key: String, preferredCareer: Long, doableCareers: Set<Long>): Long {
+            if (key != PRESET_POINTS_SAFE || preferredCareer <= 0L) return 0L
+            return if (doableCareers.isEmpty() || preferredCareer in doableCareers) preferredCareer else 0L
+        }
+
+        /**
          * 根据主页「最优排班」所选方案 + 目标属性（力量/智力/魅力/均衡）+ 可选职业方向，
          * 动态生成对应的排班流水线。
          * 注意：
