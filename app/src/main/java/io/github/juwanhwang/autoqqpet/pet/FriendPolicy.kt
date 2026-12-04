@@ -186,6 +186,11 @@ class FriendPolicy(context: Context) {
             if (obj.has(k)) ed.putString(k, dayList(k, obj.optString(k, "")))
         }
         obj.keys().forEach { k ->
+            if (k.startsWith("${KEY_SPARK_POKED}_") || k.startsWith("${KEY_SPARK_SKIP}_")) {
+                ed.putString(k, dayList(k, obj.optString(k, "")))
+            }
+        }
+        obj.keys().forEach { k ->
             if (k.startsWith("cap:") && obj.has(k)) {
                 val lp = (prefs.getString(k, "") ?: "").split(";"); val bp = obj.optString(k, "").split(";")
                 if (lp.size == 2 && bp.size == 2 && lp[0] == bp[0]) {
@@ -360,8 +365,14 @@ class FriendPolicy(context: Context) {
         return changes.size
     }
 
-    fun sparkSkipToday(): Set<String> = daySet(KEY_SPARK_SKIP)
-    fun markSparkSkip(uin: String) = putDaySet(KEY_SPARK_SKIP, sparkSkipToday() + uin)
+    private fun pokedKey(accountUin: String): String =
+        accountUin.trim().takeIf { it.isNotEmpty() }?.let { "${KEY_SPARK_POKED}_$it" } ?: KEY_SPARK_POKED
+
+    private fun skipKey(accountUin: String): String =
+        accountUin.trim().takeIf { it.isNotEmpty() }?.let { "${KEY_SPARK_SKIP}_$it" } ?: KEY_SPARK_SKIP
+
+    fun sparkSkipToday(accountUin: String = ""): Set<String> = daySet(skipKey(accountUin))
+    fun markSparkSkip(uin: String, accountUin: String = "") = putDaySet(skipKey(accountUin), sparkSkipToday(accountUin) + uin)
 
     /** 今天已摸过的好友（0x96a6，每人每天一次）。 */
     fun patToday(): Set<String> = daySet(KEY_PAT_DONE)
@@ -392,18 +403,19 @@ class FriendPolicy(context: Context) {
         prefs.edit().putString(key, (listOf(today().toString()) + set.toList()).joinToString(";")).apply()
     }
 
-    /** 今天已踩过的人（按好友逐个记，跨天自动失效）。 */
-    fun pokedToday(): Set<String> {
-        val parts = (prefs.getString(KEY_SPARK_POKED, "") ?: "").split(";")
+    /** 今天已踩过的人（按当前 QQ 号隔离、跨天自动失效；accountUin 留空兼容旧单号键）。 */
+    fun pokedToday(accountUin: String = ""): Set<String> {
+        val parts = (prefs.getString(pokedKey(accountUin), "") ?: "").split(";")
         return if (parts.firstOrNull() == today().toString()) parts.drop(1).filter { it.isNotEmpty() }.toSet() else emptySet()
     }
 
-    /** 记“今天踩过”（不再截 300：好友可能上千，重启也不能重踩）+ 上次互动日。 */
-    fun markPoked(uin: String) {
-        val cur = pokedToday() + uin
+    /** 记“今天踩过”（不再截 300：好友可能上千，重启也不能重踩；按 QQ 号隔离，避免 A/B 切号互挡）+ 上次互动日。 */
+    fun markPoked(uin: String, accountUin: String = "") {
+        val key = pokedKey(accountUin)
+        val cur = pokedToday(accountUin) + uin
         val last = LinkedHashMap(sparkLastDays()); last.remove(uin); last[uin] = today()
         val lastText = last.entries.toList().takeLast(3000).joinToString(",") { "${it.key}:${it.value}" }
-        prefs.edit().putString(KEY_SPARK_POKED, (listOf(today().toString()) + cur.toList()).joinToString(";"))
+        prefs.edit().putString(key, (listOf(today().toString()) + cur.toList()).joinToString(";"))
             .putString(KEY_SPARK_LAST, lastText).apply()
         syncUp()
     }

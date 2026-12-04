@@ -116,6 +116,8 @@ class Backend(context: Context) {
                 putExtra("name", prefs.getString(SettingKeys.DAILY_SHARE_TARGET_NAME.key, "") ?: "")
             } else if (action == ManualAction.PROFILE_LIKE) {
                 putExtra("targets", prefs.getString(SettingKeys.PROFILE_LIKE_TARGETS.key, "") ?: "")
+            } else if (action == ManualAction.SPARK) {
+                putExtra("quick_spark_targets", prefs.getString(SettingKeys.QUICK_SPARK_TARGETS.key, "") ?: "")
             }
         }
     }
@@ -174,6 +176,32 @@ class Backend(context: Context) {
 
     fun profileLikeTargetsJson(): String =
         prefs.getString(SettingKeys.PROFILE_LIKE_TARGETS.key, "") ?: ""
+
+    fun quickSparkTargetsJson(): String =
+        prefs.getString(SettingKeys.QUICK_SPARK_TARGETS.key, "") ?: ""
+
+    fun setQuickSparkTargetsFor(selfUin: String, targets: Collection<String>) = guard {
+        val updated = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.updateFor(
+            quickSparkTargetsJson(), selfUin, targets,
+        )
+        prefs.edit().putString(SettingKeys.QUICK_SPARK_TARGETS.key, updated).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.QUICK_SPARK_TARGETS.key to updated))
+        setOpt(SettingKeys.QUICK_SPARK_TARGETS.key, updated)
+    }
+
+    /** 已知的本机 QQ 号列表（汇总最近登录号、名片赞名单、快捷踩踩名单及已缓存的好友快照）。 */
+    fun knownAccountUins(): List<String> {
+        val out = LinkedHashSet<String>()
+        lastProfileLikeUin().takeIf { it.isNotBlank() && it.all(Char::isDigit) }?.let { out += it }
+        io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.parse(quickSparkTargetsJson()).keys.forEach { out += it }
+        io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.parse(profileLikeTargetsJson()).keys.forEach { out += it }
+        prefs.all.keys.filter { it.startsWith("profile_like_cache_") }.forEach { k ->
+            val u = k.removePrefix("profile_like_cache_")
+            if (u.isNotBlank() && u.all(Char::isDigit)) out += u
+        }
+        return out.toList()
+    }
 
     fun setProfileLikeTargetsFor(selfUin: String, targets: Collection<String>) = guard {
         val updated = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.updateFor(

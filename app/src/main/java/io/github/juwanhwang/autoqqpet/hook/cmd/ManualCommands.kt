@@ -34,6 +34,7 @@ internal object ManualCommands {
             overrideUin = c.str("uin").trim(),
             overrideName = c.str("name").trim(),
             overrideTargets = c.str("targets").takeIf { it.isNotBlank() },
+            overrideQuickSparkTargets = c.str("quick_spark_targets").takeIf { it.isNotBlank() },
             report = ::report,
         )
     }
@@ -53,11 +54,12 @@ internal object ManualCommands {
         overrideUin: String = "",
         overrideName: String = "",
         overrideTargets: String? = null,
+        overrideQuickSparkTargets: String? = null,
         report: (String, Boolean) -> Unit,
     ) {
         runCatching {
             when (action) {
-                ManualAction.SPARK -> startSpark(report)
+                ManualAction.SPARK -> startSpark(report, overrideQuickSparkTargets)
                 ManualAction.FOOD, ManualAction.ITEM -> {
                     val service = HostRuntime.service ?: error("QQ 宠物还未就绪")
                     val daily = HostRuntime.daily ?: error("托管记录还未就绪")
@@ -88,13 +90,23 @@ internal object ManualCommands {
         }.onFailure { report("未完成 · ${it.message ?: "请查看当日日志"}", true) }
     }
 
-    private fun startSpark(report: (String, Boolean) -> Unit) {
+    private fun startSpark(report: (String, Boolean) -> Unit, overrideQuickTargets: String? = null) {
         if (sparkRunning) { report("已有一轮手动踩踩正在进行", true); return }
         val friends = HostRuntime.friends ?: error("好友列表还未就绪")
         val policy = HostRuntime.policy ?: error("火花名单还未就绪")
+        val sp = HostRuntime.settings()
+        val quickJson = overrideQuickTargets ?: sp?.let { SettingKeys.string(it, SettingKeys.QUICK_SPARK_TARGETS) }
         val day = Day.today()
-        val targets = friends.manualSparkTargets()
-        if (targets.isEmpty()) { report("今天没有待踩的好友", true); return }
+        val plan = friends.manualSparkPlan(quickJson)
+        val targets = plan.targets
+        val acctTag = "账号 ${plan.selfUin}"
+        if (targets.isEmpty()) {
+            report(
+                if (plan.customMode) "$acctTag 专属踩踩好友今天已全部踩完" else "$acctTag 今天没有待踩的好友",
+                true,
+            )
+            return
+        }
         var offset = 0
         var done = 0
         sparkRunning = true
@@ -108,23 +120,23 @@ internal object ManualCommands {
                     Day.today() != day || HostRuntime.friends !== friends -> "日期或会话已切换"
                     policy.sparkBackoffUntil() > System.currentTimeMillis() -> "火花请求正在冷却"
                     offset == targets.size -> null
-                    cap > 0 && policy.dayCount("spark") >= cap -> "已达每日上限"
+                    !plan.customMode && cap > 0 && policy.dayCount("spark") >= cap -> "已达每日上限"
                     else -> null
                 }
                 if (stop != null || offset == targets.size) {
                     sparkRunning = false
-                    report("本次已踩 $done / ${targets.size} 人" + (stop?.let { " · $it" } ?: ""), true)
+                    report("$acctTag · 本次已踩 $done / ${targets.size} 人" + (stop?.let { " · $it" } ?: ""), true)
                     return
                 }
                 val size = SettingKeys.int(settings, SettingKeys.SPARK_PER_ROUND).coerceIn(1, 6)
                 val end = minOf(offset + size, targets.size)
-                done += friends.manualSparkBatch(targets.subList(offset, end), cap, day)
+                done += friends.manualSparkBatch(targets.subList(offset, end), cap, day, accountUin = plan.selfUin, customMode = plan.customMode)
                 offset = end
-                report("正在踩踩 · 已踩 $done / ${targets.size} 人", false)
+                report("正在踩踩（$acctTag）· 已踩 $done / ${targets.size} 人", false)
                 Workers.tick.execute(::batch)
             } catch (e: Exception) {
                 sparkRunning = false
-                report("本次已踩 $done 人，未完成 · ${e.message}", true)
+                report("$acctTag · 本次已踩 $done 人，未完成 · ${e.message}", true)
             }
         }
         batch()

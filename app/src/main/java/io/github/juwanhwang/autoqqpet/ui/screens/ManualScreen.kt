@@ -1,6 +1,7 @@
 package io.github.juwanhwang.autoqqpet.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,7 +25,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,8 +39,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets
 import io.github.juwanhwang.autoqqpet.pet.ManualAction
+import io.github.juwanhwang.autoqqpet.pet.service.ProfileFriend
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
 import io.github.juwanhwang.autoqqpet.ui.components.AevumButton
 import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
@@ -74,11 +78,13 @@ fun ManualScreen(live: LiveState, onBack: () -> Unit, onOpen: (io.github.juwanhw
     val haptics = rememberHaptics()
     val toast = rememberToast()
     var showFriendSheet by remember { mutableStateOf(false) }
-    var showFatigueSheet by remember { mutableStateOf(false) }
+    var showQuickSparkSheet by remember { mutableStateOf(false) }
 
     // 订阅设置与主存名册变化
-    val snap = live.snapshot
     val dataVersion = live.dataVersion
+    val quickSparkMap = remember(dataVersion, backend.observe()) {
+        ProfileLikeTargets.parse(backend.quickSparkTargetsJson())
+    }
     val targetUin = backend.string(SettingKeys.DAILY_SHARE_TARGET_UIN.key, "")
     val savedTargetName = backend.string(SettingKeys.DAILY_SHARE_TARGET_NAME.key, "")
     val autoShareOn = backend.bool(SettingKeys.DAILY_SHARE_ON.key, false)
@@ -113,28 +119,18 @@ fun ManualScreen(live: LiveState, onBack: () -> Unit, onOpen: (io.github.juwanhw
                             onClick = { backend.runManual(action) },
                         )
                     }
-                }
-            }
-
-            item(key = "fatigue_align_label") { SectionLabel("疲劳值校准") }
-
-            item(key = "fatigue_align_card") {
-                val fatigueStatus = backend.alignFatigueStatus
-                val today = snap.today
-                val planningMin = today?.planningStudyWorkMinutes?.takeIf { it >= 0 }
-                val doneMin = today?.studyWorkMinutes ?: 0
-                val defaultSummary = when {
-                    planningMin != null -> "当前疲劳 ${fmtFatigueMin(planningMin)} · 已完成学工 ${fmtFatigueMin(doneMin)}；可一键按实际对齐或手动校准。"
-                    else -> "按今日实际完成与进行中的学工时长对齐疲劳值，清理被拒/召回残留或跨设备校准。"
-                }
-                AevumCard(contentPadding = PaddingValues(0.dp)) {
+                    Hairline(inset = 62.dp)
+                    val quickSummary = if (quickSparkMap.isEmpty()) {
+                        "按 QQ 号单独配置要踩的固定好友（适合副号只踩 3~4 人）；留空账号默认沿用宠物好友列表。"
+                    } else {
+                        "已配专属名单：" + quickSparkMap.entries.joinToString(" ｜ ") { "${it.key}（${it.value.size}人）" } + "；其余账号沿用宠物好友列表。"
+                    }
                     ListRow(
-                        title = "对齐当日疲劳值",
-                        summary = fatigueStatus?.text ?: defaultSummary,
-                        glyph = Glyphs.Clock,
-                        glyphTint = if (today?.tired == true) c.care else c.accent,
-                        enabled = fatigueStatus?.pending != true,
-                        onClick = { showFatigueSheet = true },
+                        title = "快捷踩踩多号名单",
+                        summary = quickSummary,
+                        glyph = Glyphs.Users,
+                        glyphTint = c.accent,
+                        onClick = { showQuickSparkSheet = true },
                         trailing = {
                             Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
                         },
@@ -271,34 +267,291 @@ fun ManualScreen(live: LiveState, onBack: () -> Unit, onOpen: (io.github.juwanhw
         )
     }
 
-    if (showFatigueSheet) {
-        val today = snap.today
-        val planningMin = today?.planningStudyWorkMinutes?.takeIf { it >= 0 } ?: (today?.studyWorkMinutes ?: 0)
-        val doneMin = today?.studyWorkMinutes ?: 0
-        AlignFatigueSheet(
-            planningMin = planningMin,
-            doneMin = doneMin,
-            tired = today?.tired == true,
-            onDismiss = { showFatigueSheet = false },
-            onAutoAlign = {
-                showFatigueSheet = false
-                backend.alignFatigue(-1) { msg ->
-                    live.refresh()
-                    toast.show(msg)
-                }
-            },
-            onSetExact = { mins ->
-                showFatigueSheet = false
-                backend.alignFatigue(mins) { msg ->
-                    live.refresh()
-                    toast.show(msg)
-                }
+    if (showQuickSparkSheet) {
+        QuickSparkTargetsSheet(
+            backend = backend,
+            onDismiss = { showQuickSparkSheet = false },
+            onSaved = { msg ->
+                live.refresh()
+                toast.show(msg)
             },
         )
     }
 }
 
-private fun fmtFatigueMin(min: Int): String {
+@Composable
+private fun QuickSparkTargetsSheet(
+    backend: Backend,
+    onDismiss: () -> Unit,
+    onSaved: (String) -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    @Suppress("UNUSED_VARIABLE") val prefsVer = backend.observe()
+    val accounts = remember(prefsVer) { backend.knownAccountUins() }
+    var selectedAccount by remember(accounts) { mutableStateOf(accounts.firstOrNull().orEmpty()) }
+    var customAccountInput by remember { mutableStateOf("") }
+    var addFriendInput by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
+    var friendSnap by remember(selectedAccount) { mutableStateOf(backend.cachedProfileFriends(selectedAccount)) }
+
+    val quickJson = backend.quickSparkTargetsJson()
+    val likeJson = backend.profileLikeTargetsJson()
+    val selectedTargets = remember(quickJson, selectedAccount) {
+        ProfileLikeTargets.targetsFor(quickJson, selectedAccount).toSet()
+    }
+    val likeTargetsForAccount = remember(likeJson, selectedAccount) {
+        ProfileLikeTargets.targetsFor(likeJson, selectedAccount)
+    }
+    val displayFriends = remember(friendSnap, selectedTargets, query) {
+        val map = LinkedHashMap<String, ProfileFriend>()
+        friendSnap?.friends.orEmpty().forEach { map[it.uin] = it }
+        selectedTargets.forEach { u -> if (u !in map) map[u] = ProfileFriend(u, u) }
+        val filtered = if (query.isBlank()) map.values.toList() else {
+            map.values.filter { it.name.contains(query, ignoreCase = true) || it.uin.contains(query) }
+        }
+        filtered.sortedWith(compareByDescending<ProfileFriend> { it.uin in selectedTargets }.thenBy { it.name.lowercase() })
+    }
+
+    fun saveFor(acct: String, next: Collection<String>, msg: String) {
+        if (acct.isBlank() || !acct.all(Char::isDigit)) return
+        backend.setQuickSparkTargetsFor(acct, next)
+        onSaved(msg)
+    }
+
+    AevumSheet(
+        onDismiss = onDismiss,
+        sheetGesturesEnabled = false,
+        title = "快捷踩踩多号名单",
+        subtitle = "按 QQ 号独立保存；某号配了专属好友后，切到该号点「一键踩踩」只精准踩这几人（不走宠物好友列表）；留空则沿用宠物好友列表。",
+    ) {
+        // 账号切换条
+        Text("选择要配置的 QQ 号", style = AevumType.label, color = c.inkMuted)
+        Spacer(Modifier.height(Space.xs))
+        if (accounts.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+            ) {
+                accounts.forEach { acct ->
+                    val active = acct == selectedAccount
+                    val cnt = ProfileLikeTargets.targetsFor(quickJson, acct).size
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (active) c.accent else c.sunken)
+                            .selectable(selected = active, role = Role.RadioButton) {
+                                haptics.tick()
+                                selectedAccount = acct
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (cnt > 0) "$acct（${cnt}人）" else acct,
+                            style = AevumType.caption,
+                            color = if (active) c.surface else c.ink,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(Space.sm))
+        }
+
+        // 添加未出现过的副号 QQ 或刷新当前登录号
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(Radius.md))
+                    .background(c.sunken)
+                    .padding(horizontal = Space.md, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1f)) {
+                    if (customAccountInput.isEmpty()) Text("输入副号 QQ 切换配置", style = AevumType.caption, color = c.inkMuted)
+                    BasicTextField(
+                        value = customAccountInput,
+                        onValueChange = { s -> customAccountInput = s.filter(Char::isDigit).take(15) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        textStyle = AevumType.body.copy(color = c.ink),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            AevumButton(
+                "切换",
+                enabled = customAccountInput.length >= 5,
+                tone = ButtonTone.SECONDARY,
+                onClick = {
+                    haptics.tick()
+                    selectedAccount = customAccountInput
+                    customAccountInput = ""
+                },
+            )
+        }
+
+        Spacer(Modifier.height(Space.sm))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+            Box(Modifier.weight(1f)) {
+                AevumButton(
+                    "读取当前号好友",
+                    tone = ButtonTone.SECONDARY,
+                    glyph = Glyphs.Refresh,
+                    onClick = {
+                        haptics.tick()
+                        backend.fetchProfileLikeFriends { snap ->
+                            if (snap != null) {
+                                selectedAccount = snap.selfUin
+                                friendSnap = snap
+                                onSaved("已加载账号 ${snap.selfUin} 好友 ${snap.friends.size} 人")
+                            } else {
+                                onSaved("未读到当前登录 QQ 好友，请确认 QQ 已登录")
+                            }
+                        }
+                    },
+                )
+            }
+            if (selectedAccount.isNotEmpty() && likeTargetsForAccount.isNotEmpty()) {
+                Box(Modifier.weight(1f)) {
+                    AevumButton(
+                        "导入名片赞（${likeTargetsForAccount.size}人）",
+                        tone = ButtonTone.SECONDARY,
+                        onClick = {
+                            haptics.confirm()
+                            val merged = (selectedTargets + likeTargetsForAccount).distinct()
+                            saveFor(selectedAccount, merged, "已为 $selectedAccount 导入 ${merged.size} 位好友")
+                        },
+                    )
+                }
+            }
+        }
+
+        if (selectedAccount.isNotEmpty()) {
+            Spacer(Modifier.height(Space.md))
+            // 直接手动输入要踩的好友 QQ 号（支持空格/逗号批量添加）
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(Radius.md))
+                        .background(c.sunken)
+                        .padding(horizontal = Space.md, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        if (addFriendInput.isEmpty()) Text("手填要踩的 QQ 号（可逗号分隔）", style = AevumType.caption, color = c.inkMuted)
+                        BasicTextField(
+                            value = addFriendInput,
+                            onValueChange = { addFriendInput = it },
+                            singleLine = true,
+                            textStyle = AevumType.body.copy(color = c.ink),
+                            cursorBrush = SolidColor(c.accent),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                AevumButton(
+                    "添加",
+                    enabled = addFriendInput.any(Char::isDigit),
+                    onClick = {
+                        val added = addFriendInput.split(Regex("[,，\\s]+"))
+                            .map { it.trim() }
+                            .filter { it.length >= 5 && it.all(Char::isDigit) && it != selectedAccount }
+                        if (added.isNotEmpty()) {
+                            haptics.confirm()
+                            val next = (selectedTargets + added).distinct()
+                            saveFor(selectedAccount, next, "账号 $selectedAccount 已保存 ${next.size} 位踩踩好友")
+                            addFriendInput = ""
+                        }
+                    },
+                )
+            }
+
+            if (displayFriends.isNotEmpty()) {
+                Spacer(Modifier.height(Space.sm))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(Radius.md))
+                        .background(c.sunken)
+                        .padding(horizontal = Space.md, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Glyphs.Search, null, tint = c.inkMuted, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(Space.sm))
+                    Box(Modifier.weight(1f)) {
+                        if (query.isEmpty()) Text("搜昵称或 QQ 号（当前已选 ${selectedTargets.size} 人）", style = AevumType.caption, color = c.inkMuted)
+                        BasicTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            singleLine = true,
+                            textStyle = AevumType.body.copy(color = c.ink),
+                            cursorBrush = SolidColor(c.accent),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(Space.xs))
+                LazyColumn(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(if (displayFriends.size >= 5) Modifier.height(260.dp) else Modifier.heightIn(max = 260.dp)),
+                ) {
+                    items(displayFriends, key = { it.uin }) { f ->
+                        val checked = f.uin in selectedTargets
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(Radius.sm))
+                                .toggleable(value = checked, role = Role.Checkbox) {
+                                    haptics.tick()
+                                    val next = selectedTargets.toMutableSet()
+                                    if (checked) next.remove(f.uin) else next.add(f.uin)
+                                    saveFor(selectedAccount, next, "账号 $selectedAccount 已选 ${next.size} 人")
+                                }
+                                .padding(horizontal = Space.sm, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(f.name.ifBlank { f.uin }, style = AevumType.bodyStrong, color = c.ink)
+                                Text(f.uin, style = AevumType.caption, color = c.inkMuted)
+                            }
+                            if (checked) {
+                                Icon(Glyphs.Check, contentDescription = "已选", tint = c.accent, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (selectedTargets.isNotEmpty()) {
+                Spacer(Modifier.height(Space.sm))
+                AevumButton(
+                    "清空该号专属名单（改用宠物好友列表）",
+                    tone = ButtonTone.GHOST,
+                    onClick = {
+                        haptics.tick()
+                        saveFor(selectedAccount, emptyList(), "已清空账号 $selectedAccount 专属名单，改用宠物好友列表")
+                    },
+                )
+            }
+        }
+    }
+}
+
+internal fun fmtFatigueMin(min: Int): String {
     val m = min.coerceAtLeast(0)
     val h = m / 60
     val rem = m % 60
@@ -310,7 +563,7 @@ private fun fmtFatigueMin(min: Int): String {
 }
 
 @Composable
-private fun AlignFatigueSheet(
+internal fun AlignFatigueSheet(
     planningMin: Int,
     doneMin: Int,
     tired: Boolean,

@@ -254,4 +254,27 @@ class DailyStoreJournalTest {
         assertEquals(270, a4)
         assertEquals(270, s.fatigueMinutes())
     }
+
+    /** A/B 双号切换踩踩：按当前 QQ 号隔离今日已踩与跳过记录，A 号踩过的好友不得挡住 B 号。 */
+    @Test fun sparkPokedAndSkipAreIsolatedPerAccountUin() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        ctx.getSharedPreferences("autoqqpet_friends", Context.MODE_PRIVATE).edit().clear().commit()
+        val fp = io.github.juwanhwang.autoqqpet.pet.FriendPolicy(ctx)
+
+        val acctA = "235703780"
+        val acctB = "1603088717"
+        fp.markPoked("10001", acctA)
+        fp.markPoked("10002", acctA)
+        fp.markSparkSkip("10003", acctA)
+
+        assertEquals(setOf("10001", "10002"), fp.pokedToday(acctA))
+        assertEquals(setOf("10003"), fp.sparkSkipToday(acctA))
+        // B 号完全不受 A 号已踩/跳过记录影响
+        assertEquals(emptySet<String>(), fp.pokedToday(acctB))
+        assertEquals(emptySet<String>(), fp.sparkSkipToday(acctB))
+
+        fp.markPoked("10001", acctB)
+        assertEquals(setOf("10001"), fp.pokedToday(acctB))
+        assertEquals(setOf("10001", "10002"), fp.pokedToday(acctA))
+    }
 }

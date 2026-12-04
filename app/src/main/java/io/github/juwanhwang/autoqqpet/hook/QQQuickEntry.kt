@@ -511,7 +511,7 @@ internal object QQQuickEntry {
         // 一级菜单：宠物
         addSectionTitle("宠物", 14f)
         body.addView(buildGroupCard(listOf(
-            Triple("一键踩踩", sparkSummary()) { trigger("一键踩踩", ManualAction.SPARK) },
+            Triple("一键踩踩", sparkSummary(selfUin)) { trigger("一键踩踩", ManualAction.SPARK) },
             Triple("分享好友", dailyShareSummary()) { trigger("分享好友", ManualAction.DAILY_SHARE) },
             Triple("签到领食物", "领取今日签到饼干") { trigger("签到领食物", ManualAction.FOOD) },
             Triple("领取学习道具", "领取今日免费高钙奶 ×1") { trigger("领取学习道具", ManualAction.ITEM) },
@@ -577,7 +577,13 @@ internal object QQQuickEntry {
         return if (count > 0) "当前账号已选 $count 位好友 · 自动点满赞" else "当前账号尚未勾选好友（请先在模块内勾选）"
     }
 
-    private fun sparkSummary(): String {
+    private fun sparkSummary(selfUin: String): String {
+        val sp = HostRuntime.settings()
+        if (sp != null && selfUin.isNotEmpty()) {
+            val quickJson = SettingKeys.string(sp, SettingKeys.QUICK_SPARK_TARGETS)
+            val customCount = ProfileLikeTargets.targetsFor(quickJson, selfUin).size
+            if (customCount > 0) return "当前账号已配 $customCount 位专属好友 · 精准直踩"
+        }
         val policy = HostRuntime.policy ?: return "按已设置的火花名单与上限执行"
         val list = policy.sparkBlacklist()
         val mode = policy.sparkListMode()

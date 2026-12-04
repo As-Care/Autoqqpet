@@ -334,16 +334,39 @@ class FriendManager(
         return cached
     }
 
-    /** 与火花页「全部好友」同源，手动操作使用本次读取的名册和互踩状态。 */
-    fun manualSparkTargets(): List<String> {
-        val self = selfUin?.takeIf { it.isNotBlank() } ?: service.selfUin()
+    /** 优先取 QQ 当前实际登录的 UIN（支持运行中切号），读不到再回退构造时的 selfUin。 */
+    private fun liveSelfUin(): String =
+        runCatching { service.selfUin() }.getOrDefault("").takeIf { it.isNotBlank() && it != "0" }
+            ?: selfUin.orEmpty()
+
+    /** 手动一键踩踩计划：[customMode]=true 表示命中了当前 QQ 号的专属快捷名单，不走宠物好友池。 */
+    data class ManualSparkPlan(val selfUin: String, val targets: List<String>, val customMode: Boolean)
+
+    /**
+     * 解析当前登录 QQ 的一键踩踩计划：
+     *  1. 若该账号配置了「快捷踩踩多号名单」（不为空），直接精准只踩这些 QQ 号（按该账号独立去重），
+     *     不拉宠物好友列表也不覆盖主号名册（适合副号只踩固定 3~4 人）；
+     *  2. 若该账号未配专属名单，沿用原有全量宠物好友池（最多 2000 人）+ 火花白/黑名单。
+     */
+    fun manualSparkPlan(quickTargetsJson: String? = null): ManualSparkPlan {
+        val self = liveSelfUin()
         check(self.isNotBlank()) { "还没读到当前帐号" }
+        val custom = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.targetsFor(quickTargetsJson, self)
+            .filter { it != self }
+        if (custom.isNotEmpty()) {
+            val skip = policy.pokedToday(self) + policy.sparkSkipToday(self)
+            return ManualSparkPlan(self, custom.filterNot { it in skip }, customMode = true)
+        }
         val roster = service.friend.pool(maxPages = FULL_ROSTER_MAX_PAGES, requireComplete = true)
         val sparks = refreshSparks() ?: error("火花列表读取失败")
         policy.rememberRoster(roster.map { it.uin to it.displayName }, full = true)
-        return SparkPolicy.manualTargets(roster.map { it.uin }, sparks, policy.sparkListMode(),
-            policy.sparkBlacklist(), self, policy.pokedToday(), policy.sparkSkipToday(), policy.sparkLastDays())
+        val targets = SparkPolicy.manualTargets(roster.map { it.uin }, sparks, policy.sparkListMode(),
+            policy.sparkBlacklist(), self, policy.pokedToday(self), policy.sparkSkipToday(self), policy.sparkLastDays())
+        return ManualSparkPlan(self, targets, customMode = false)
     }
+
+    /** 与火花页「全部好友」同源，手动操作使用本次读取的名册和互踩状态。 */
+    fun manualSparkTargets(): List<String> = manualSparkPlan(null).targets
 
     /**
      * 火花一轮（2026-10-15 新逻辑）：**默认踩所有好友，除了黑名单**；可选回踩不在好友列表里的陌生人。
@@ -358,13 +381,13 @@ class FriendManager(
         if (!dailyOn && !returnOn) return 0
         val until = policy.sparkBackoffUntil()
         if (until > now) return 0
-        val self = selfUin.orEmpty()
-        val poked = policy.pokedToday()
+        val self = liveSelfUin()
+        val poked = policy.pokedToday(self)
         val roster = sparkRoster(now)
         // SparkPolicy 吃的是“排除集”：按火花名单模式把名单换算成这批名册里要排除的人
         val bl = roster.filter { !policy.sparkAllows(it) }.toSet()
         // 总开关关、回踩开：只跑回踩（好友也算进回踩对象）
-        val targets = if (dailyOn) SparkPolicy.dailyTargets(roster, bl, poked, self, sparks, policy.sparkSkipToday(), policy.sparkLastDays()) else emptyList()
+        val targets = if (dailyOn) SparkPolicy.dailyTargets(roster, bl, poked, self, sparks, policy.sparkSkipToday(self), policy.sparkLastDays()) else emptyList()
         // 被踩明细只在本轮还有空位时才读：好友多时，回踩要等当天好友踩完才开始（省一包，见 DEV-NOTES）
         val visitors = if (returnOn && targets.size < perRound) PetResult.read { service.friend.likeVisitors() }.let { r ->
             r.getOrNull() ?: run { log("👣 读被踩明细失败：${r.describe()}"); emptyList() }
@@ -373,27 +396,27 @@ class FriendManager(
             visitorReadLogged = true
             log("👣 被踩明细读通了：访客共 ${visitors.size} 人，其中今日 ${visitors.count { it.today }} 人")
         }
-        val back = SparkPolicy.returnTargets(returnOn, visitors, roster.toSet(), bl, poked + targets + policy.sparkSkipToday(), self, dailyOn)
+        val back = SparkPolicy.returnTargets(returnOn, visitors, roster.toSet(), bl, poked + targets + policy.sparkSkipToday(self), self, dailyOn)
         val plan = (targets.map { it to "火花" } + back.map { it to "回踩" }).take(perRound.coerceAtLeast(1))
         if (plan.isEmpty()) return 0
         val names = sparks.associate { it.uin to it.nick } + policy.roster().toMap()
-        val done = executeSparkPlan(plan, dailyCap, now, nameOf = { uin ->
+        val done = executeSparkPlan(plan, dailyCap, now, accountUin = self, nameOf = { uin ->
             names[uin] ?: visitors.firstOrNull { it.uin == uin }?.nick ?: uin
         })
-        val (x, y) = SparkPolicy.progress(roster, bl, policy.pokedToday(), self)
+        val (x, y) = SparkPolicy.progress(roster, bl, policy.pokedToday(self), self)
         log("👣 火花本轮踩 $done 人（今日已踩 $x / $y）")
         return done
     }
 
-    fun manualSparkBatch(batch: List<String>, cap: Int, day: Int): Int {
-        val skip = policy.pokedToday() + policy.sparkSkipToday()
+    fun manualSparkBatch(batch: List<String>, cap: Int, day: Int, accountUin: String = liveSelfUin(), customMode: Boolean = false): Int {
+        val skip = policy.pokedToday(accountUin) + policy.sparkSkipToday(accountUin)
         val plan = batch.filterNot { it in skip }.map { it to "火花" }
-        return executeSparkPlan(plan, cap, System.currentTimeMillis(), day) { it }
+        return executeSparkPlan(plan, cap, System.currentTimeMillis(), manualDay = day, accountUin = accountUin, customMode = customMode) { it }
     }
 
     private fun executeSparkPlan(
         plan: List<Pair<String, String>>, dailyCap: Int, now: Long,
-        manualDay: Int? = null, nameOf: (String) -> String,
+        manualDay: Int? = null, accountUin: String = "", customMode: Boolean = false, nameOf: (String) -> String,
     ): Int {
         var done = 0
         var failed = false
@@ -402,19 +425,19 @@ class FriendManager(
             if (manualDay != null) {
                 pace()
                 if (Day.today() != manualDay) break
-                if (!policy.sparkAllows(uin)) continue
+                if (!customMode && !policy.sparkAllows(uin)) continue
             }
-            if (dailyCap > 0 && !policy.tryAcquire("spark", dailyCap)) break
+            if (!customMode && dailyCap > 0 && !policy.tryAcquire("spark", dailyCap)) break
             if (manualDay == null) pace()
             val r = PetResult.write { service.friend.poke(uin) }
             val repeat = (r as? PetResult.Rejected)?.code == Proto.CODE_POKE_REPEAT
             val name = nameOf(uin)
             when {
                 r.ok || repeat -> {
-                    policy.markPoked(uin); done++
+                    policy.markPoked(uin, accountUin); done++
                     daily?.increment(if (why == "回踩") "spark_return" else "spark_poke")
                 }
-                r is PetResult.Rejected -> { policy.markSparkSkip(uin); log("👣 $why 踩 $name 被拒（${r.code}），今天跳过此人") }
+                r is PetResult.Rejected -> { policy.markSparkSkip(uin, accountUin); log("👣 $why 踩 $name 被拒（${r.code}），今天跳过此人") }
                 else -> {
                     failed = true
                     val wait = policy.noteSparkFailure(if (manualDay == null) now else System.currentTimeMillis())
@@ -493,8 +516,8 @@ class FriendManager(
     fun sparkBlacklist(): Set<String> = policy.sparkBlacklist()
     fun sparkAllows(uin: String): Boolean = policy.sparkAllows(uin)
     fun sparkRosterCached(): List<String> = policy.roster().map { it.first }
-    fun pokedToday(): Set<String> = policy.pokedToday()
-    fun selfUinOrEmpty(): String = selfUin.orEmpty()
+    fun pokedToday(): Set<String> = policy.pokedToday(liveSelfUin())
+    fun selfUinOrEmpty(): String = liveSelfUin()
 
     /**
      * 好友写请求的共用节流器（火花踩、福袋共用）：任意两次好友写之间至少隔 1.5~4s 随机，跨轮也算

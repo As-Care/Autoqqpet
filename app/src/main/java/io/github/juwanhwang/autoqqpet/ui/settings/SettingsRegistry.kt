@@ -65,6 +65,8 @@ interface SettingsEnv {
     fun navigate(route: Route)
     fun dialog(spec: DialogSpec)
     fun openFriendList(which: String)
+    fun openFatigueAlign() {}
+    val today: io.github.juwanhwang.autoqqpet.ui.data.TodayStats? get() = null
     fun note(text: String)
 }
 
@@ -208,6 +210,22 @@ object SettingsRegistry {
             on = "在 QQ 消息页顶部「+」左侧显示快捷入口图标，点开即可一键操作名片赞与宠物常用功能。",
             off = "不在 QQ 顶部栏显示快捷入口图标。",
             action = Backend.SETOPT, default = bd(K.QQ_QUICK_ENTRY_ON),
+        ),
+        Action(
+            "align_fatigue", Group.MANUAL, "疲劳值校准", Glyphs.Clock,
+            summary = { env ->
+                env.backend.alignFatigueStatus?.text ?: run {
+                    val t = env.today
+                    val planning = t?.planningStudyWorkMinutes?.takeIf { it >= 0 }
+                    val done = t?.studyWorkMinutes ?: 0
+                    if (planning != null) {
+                        "当前疲劳 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(planning)} · 已完成学工 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(done)}（点击对齐或校准）"
+                    } else {
+                        "对齐当日疲劳值：一键清理被拒/提前召回残留，或手动校准今日已学工时长。"
+                    }
+                }
+            },
+            run = { env -> env.openFatigueAlign() },
         ),
         // ── 干活 ──
         // “去哪打工”（work_career）已移到主页（打工优先时显示）；这里只显示目录状态，手动刷新在「运行诊断」里
