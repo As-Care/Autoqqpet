@@ -29,14 +29,7 @@ jobs:
             echo "::error::Signed APK not found for tag ${TAG}"
             exit 1
           fi
-          SHA=$(sha256sum "$APK" | awk '{print $1}')
-          TAG_NOTES=$(git tag -l --format='%(contents)' "$TAG")
-          {
-            if [ -n "$TAG_NOTES" ]; then
-              printf '%s\n\n' "$TAG_NOTES"
-            fi
-            printf '### 校验信息\n- 文件：`%s`\n- SHA-256：`%s`\n' "$(basename "$APK")" "$SHA"
-          } > /tmp/release_notes.md
+          git tag -l --format='%(contents)' "$TAG" > /tmp/release_notes.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK" --clobber
