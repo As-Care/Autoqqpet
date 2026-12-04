@@ -1,6 +1,7 @@
 package io.github.juwanhwang.autoqqpet.ui.screens
 
 import io.github.juwanhwang.autoqqpet.ui.theme.animateFloatIn
+import io.github.juwanhwang.autoqqpet.ui.theme.rememberHaptics
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandVertically
@@ -149,7 +150,18 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                         }
                     },
                 ) {
-                    Staggered(1) { Stage(snap, now, onDiagnose = { onOpen(Route.DIAGNOSTICS) }) }
+                    Staggered(1) {
+                        Stage(
+                            snap = snap,
+                            now = now,
+                            onDiagnose = { onOpen(Route.DIAGNOSTICS) },
+                            onSync = {
+                                backend.refreshNow()
+                                live.refresh()
+                                toast.show("正在同步当前状态…")
+                            },
+                        )
+                    }
                 }
             }
             item(key = "alert") {
@@ -518,10 +530,13 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
 }
 
 @Composable
-private fun Stage(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit) {
+private fun Stage(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit, onSync: () -> Unit = {}) {
     val c = Aevum.colors
+    val haptics = rememberHaptics()
     val l = look(snap, now, c)
     val tint by animateColorAsState(l.tint, snappySpring(), label = "stage_tint")
+    var syncCooldownUntil by remember { mutableStateOf(0L) }
+    val syncing = now < syncCooldownUntil
     AevumCard(
         modifier = Modifier.fillMaxWidth().padding(top = Space.md),
         shape = RoundedCornerShape(Radius.xl),
@@ -548,6 +563,33 @@ private fun Stage(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit) {
                 leaf = c.adventure,
                 modifier = Modifier.size(132.dp),
             )
+            Row(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .clip(RoundedCornerShape(50))
+                    .background(c.sunken)
+                    .clickable(enabled = !syncing, role = Role.Button) {
+                        haptics.tick()
+                        syncCooldownUntil = System.currentTimeMillis() + 3_000L
+                        onSync()
+                    }
+                    .semantics { contentDescription = "同步当前状态" }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Glyphs.Refresh,
+                    contentDescription = null,
+                    tint = if (syncing) c.accent else c.inkMuted,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (syncing) "同步中" else "同步",
+                    style = AevumType.caption,
+                    color = if (syncing) c.accent else c.inkMuted,
+                )
+            }
         }
         Spacer(Modifier.height(Space.md))
         Column(

@@ -57,7 +57,7 @@ object TickDriver {
      * 请求跑一轮。[gen] 只对 `alarm` 有意义。[after] 在 tick 线程上、拿到结果后调用（日志用）。
      * @return 是否真的会跑（false = 被丢弃/合并）。
      */
-    fun request(source: String, gen: Int = -1, after: (String) -> Unit = {}): Boolean {
+    fun request(source: String, gen: Int = -1, force: Boolean = false, after: (String) -> Unit = {}): Boolean {
         if (!HostRuntime.autoEnabled) { PLog.i(TAG, "⏸ auto 未开启，$source 忽略"); return false }
         val alarm = source == AlarmScheduler.SRC_ALARM
         val sch = HostRuntime.scheduler as? AlarmScheduler
@@ -75,7 +75,7 @@ object TickDriver {
                 return false
             }
         }
-        when (gate.offer(source, exempt = alarm || source == "merged")) {
+        when (gate.offer(source, exempt = alarm || source == "merged" || force)) {
             TickGate.Verdict.MERGED -> { note("⏭ $source：已有一轮在跑/排着，合并本次唤醒"); return false }
             TickGate.Verdict.TOO_SOON -> { note("⏭ $source：距上一轮不足 ${gate.minIntervalMs / 1000}s，丢弃（上一轮已排好下次唤醒）"); return false }
             TickGate.Verdict.RUN -> Unit

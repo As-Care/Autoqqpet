@@ -68,19 +68,25 @@ object CoreCommands {
                 reply(true, "已加载账号 ${snap.selfUin}（$vipTag）好友 ${snap.friends.size} 人", snap.encode())
             }
         },
-        CommandSpec("refresh", Lane.TICK, "立即刷新：auto 开着就请求跑一轮（经闸门）；关着只读数值/任务并推一帧快照（不开任务）") { c ->
-            if (HostRuntime.autoEnabled) {
-                if (!TickDriver.request("refresh")) HostRuntime.sendStatus(HostRuntime.lastState)
-                return@CommandSpec
-            }
-            val s = c.service() ?: return@CommandSpec
-            PetResult.read { s.readValues() }.getOrNull()?.let { HostRuntime.view.noteValues(it); HostRuntime.daily?.noteGold(it.gold.toInt()) }
-            PetResult.read { s.story.status() }.getOrNull()?.let { st ->
-                val d = HostRuntime.daily
-                val filled = io.github.juwanhwang.autoqqpet.pet.StoryStatus.fillStoryId(st, d?.pendingId().orEmpty(), d?.pendingKind().orEmpty())
-                HostRuntime.view.noteStory(filled.takeIf { it.storyId.isNotEmpty() || it.remainingSeconds > 0 }, d?.isMine(filled.storyId))
+        CommandSpec("refresh", Lane.TICK, "立即同步状态：先从 QQ 现读数值/任务并立刻推快照，托管开着时跳过冷却补跑一轮") { c ->
+            val s = c.service()
+            val d = HostRuntime.daily
+            if (s != null) {
+                PetResult.read { s.readValues() }.getOrNull()?.let { HostRuntime.view.noteValues(it); d?.noteGold(it.gold.toInt()) }
+                val st = PetResult.read { s.story.status() }.getOrNull()
+                val live = st?.takeIf { it.storyId.isNotEmpty() || it.remainingSeconds > 0 }
+                    ?.let { io.github.juwanhwang.autoqqpet.pet.StoryStatus.fillStoryId(it, d?.pendingId().orEmpty(), d?.pendingKind().orEmpty()) }
+                if (live != null && live.remainingSeconds > 0) {
+                    HostRuntime.view.noteStory(live, d?.isMine(live.storyId))
+                } else {
+                    // 服务器已无进行中任务：立刻撤掉可能残留的旧“正在打工”展示
+                    HostRuntime.view.noteStory(null, null)
+                }
             }
             HostRuntime.sendStatus(HostRuntime.lastState)
+            if (HostRuntime.autoEnabled) {
+                TickDriver.request("refresh", force = true)
+            }
         },
         CommandSpec("snapshot", Lane.CMD, "立刻推一帧状态快照（不发网络请求）") { _ -> HostRuntime.sendStatus(HostRuntime.lastState) },
         CommandSpec("align_fatigue", Lane.TICK, "对齐当日学工疲劳值：--ei minutes <目标分钟，-1=按今日实际台账自动对齐>") { c ->
