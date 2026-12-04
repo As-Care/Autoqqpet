@@ -1,0 +1,46 @@
+name: release
+# 推送 v* 标签时自动创建 GitHub Release，并附带仓库内已签名的发布 APK。
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          APK="releases/Autoqqpet-${TAG}-signed.apk"
+          if [ ! -f "$APK" ]; then
+            APK=$(ls releases/Autoqqpet-*-signed.apk 2>/dev/null | tail -n 1 || true)
+          fi
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::Signed APK not found for tag ${TAG}"
+            exit 1
+          fi
+          SHA=$(sha256sum "$APK" | awk '{print $1}')
+          TAG_NOTES=$(git tag -l --format='%(contents)' "$TAG")
+          {
+            if [ -n "$TAG_NOTES" ]; then
+              printf '%s\n\n' "$TAG_NOTES"
+            fi
+            printf '### 校验信息\n- 文件：`%s`\n- SHA-256：`%s`\n' "$(basename "$APK")" "$SHA"
+          } > /tmp/release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --title "Autoqqpet ${TAG}" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" "$APK" --title "Autoqqpet ${TAG}" --notes-file /tmp/release_notes.md
+          fi
