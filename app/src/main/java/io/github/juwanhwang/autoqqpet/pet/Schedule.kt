@@ -246,8 +246,8 @@ data class Schedule(
         val PRESET_OPTIONS: List<PresetOption> = listOf(
             PresetOption(PRESET_GOLD_SAFE, "金币优先·低风控", "45分×10 + 10分×3，疲劳后 4小时慢工"),
             PresetOption(PRESET_POINTS_SAFE, "工分优先·低风控", "45分×11（72/h 最高），疲劳后 4小时慢工"),
-            PresetOption(PRESET_ATTR_FAST, "属性优先·速冲版", "90分×5 + 30分×1，疲劳后 4小时打工"),
-            PresetOption(PRESET_ATTR_SELF, "属性优先·自给版", "45分工×4 + 90分×3 + 30分×1，疲劳后 4小时打工"),
+            PresetOption(PRESET_ATTR_FAST, "属性优先·速冲版", "前8小时自动选最优课，疲劳后 4小时打工"),
+            PresetOption(PRESET_ATTR_SELF, "属性优先·自给版", "45分工×4 + 学习5小时，疲劳后 4小时打工"),
             PresetOption(PRESET_WORK_4H, "极简低频·4小时档", "全天 4小时慢工，发包最少"),
         )
 
@@ -256,7 +256,10 @@ data class Schedule(
         /**
          * 根据主页「最优排班」所选方案 + 目标属性（力量/智力/魅力/均衡）+ 可选职业方向，
          * 动态生成对应的排班流水线。
-         * 注意：疲劳后承接 4 小时打工的方案故意不写 PAY_TIRED 规则，避免 8 小时后把 4 小时慢工拦住。
+         * 注意：
+         *  1. 疲劳后承接 4 小时打工的方案故意不写 PAY_TIRED 规则，避免 8 小时后把 4 小时慢工拦住；
+         *  2. 学习步不写死 90/30 分钟（高阶学院课程是 45/135 分钟，写死时长会导致升学后匹配不到课、直接跳过进入 4h 打工），
+         *     统一用 `dur = 0`（同属性组内自动挑单位收益最高的课）+ `GoalType.MINUTES` 吃满 8 小时窗口。
          */
         fun presetSchedule(key: String, studyAttr: String = "", workCareer: Long = 0L): Schedule = when (key) {
             PRESET_POINTS_SAFE -> Schedule(
@@ -269,9 +272,8 @@ data class Schedule(
             PRESET_ATTR_FAST -> Schedule(
                 wrap = Wrap.STOP,
                 steps = listOf(
-                    Step("a1", StepKind.STUDY, attr = studyAttr, dur = 90, goal = GoalType.COUNT, n = 5),
-                    Step("a2", StepKind.STUDY, attr = studyAttr, dur = 30, goal = GoalType.COUNT, n = 1),
-                    Step("a3", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                    Step("a1", StepKind.STUDY, attr = studyAttr, dur = 0, goal = GoalType.MINUTES, n = 480),
+                    Step("a2", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
                 ),
                 rules = listOf(
                     Rule("r1", RuleWhen.STUDY_FEE_UNAFFORDABLE, then = RuleThen.WORK),
@@ -282,9 +284,8 @@ data class Schedule(
                 wrap = Wrap.STOP,
                 steps = listOf(
                     Step("s1", StepKind.WORK, dur = 45, goal = GoalType.COUNT, n = 4),
-                    Step("s2", StepKind.STUDY, attr = studyAttr, dur = 90, goal = GoalType.COUNT, n = 3),
-                    Step("s3", StepKind.STUDY, attr = studyAttr, dur = 30, goal = GoalType.COUNT, n = 1),
-                    Step("s4", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                    Step("s2", StepKind.STUDY, attr = studyAttr, dur = 0, goal = GoalType.MINUTES, n = 300),
+                    Step("s3", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
                 ),
                 rules = listOf(
                     Rule("r1", RuleWhen.STUDY_FEE_UNAFFORDABLE, then = RuleThen.WORK),

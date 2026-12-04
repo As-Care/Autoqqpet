@@ -37,6 +37,8 @@ class FriendPolicy(context: Context) {
         /** 失败退避：`下次允许的毫秒;连续失败次数`。 */
         const val KEY_SPARK_BACKOFF = "spark_backoff"
         const val KEY_ROSTER_AT = "roster_at"
+        /** 全量好友名册（maxPages=200，覆盖上千好友）最近一次拉取时间戳，防止 20 页短池把 200+ 好友截断。 */
+        const val KEY_ROSTER_FULL_AT = "roster_full_at"
         const val KEY_SPARK_BL = "spark_bl"
         const val KEY_SPARK_POKED = "spark_poked"
         const val KEY_SPARKS = "sparks"
@@ -201,6 +203,7 @@ class FriendPolicy(context: Context) {
         }
         if (obj.has(KEY_ROSTER_AT) && rosterAt() > (obj.optString(KEY_ROSTER_AT, "").toLongOrNull() ?: 0L)) {
             ed.putString("roster", prefs.getString("roster", "") ?: "").putString(KEY_ROSTER_AT, rosterAt().toString())
+            if (fullRosterAt() > 0L) ed.putString(KEY_ROSTER_FULL_AT, fullRosterAt().toString())
         }
         if (obj.has("sparks_at") && (prefs.getString("sparks_at", "")?.toLongOrNull() ?: 0L) >
             (obj.optString("sparks_at", "").toLongOrNull() ?: 0L)) {
@@ -228,12 +231,30 @@ class FriendPolicy(context: Context) {
 
     /**
      * 存一份服务器好友池的 `uin⋄昵称` 清单（条目之间用 ~，字段之间用 ⋄；同一个字符分隔两级会把解析搞乱）。
-     * 每次读到列表都覆盖一次；交给主存后界面就能按名字选人。
+     * [full]=true 表示来自全量翻页（火花/主动刷新），允许直接覆盖并刷新 [KEY_ROSTER_FULL_AT]；
+     * [full]=false 表示来自 PK/福袋/代照顾的 20 页短池（最多 200 人）：若本地已有更全的名册，只合并更新昵称与新好友，
+     * 绝不把 500+ 人的全量名册截回 200 人，也不刷新 [KEY_ROSTER_FULL_AT]（否则火花会一直以为全量缓存没过期、卡死在 200 人）。
      */
-    fun rememberRoster(items: List<Pair<String, String>>) {
+    fun rememberRoster(items: List<Pair<String, String>>, full: Boolean = false) {
         if (items.isEmpty()) return       // 空回包不清掉已有的名册
-        val text = items.joinToString("~") { (uin, nick) -> "$uin⋄${nick.replace("⋄", "").replace("~", "").ifBlank { uin }}" }
-        prefs.edit().putString("roster", text).putString(KEY_ROSTER_AT, System.currentTimeMillis().toString()).apply()
+        val merged: List<Pair<String, String>> = if (full) {
+            items
+        } else {
+            val existing = roster()
+            if (existing.size <= items.size) {
+                items
+            } else {
+                val map = LinkedHashMap<String, String>(existing.size + items.size)
+                existing.forEach { (u, n) -> map[u] = n }
+                items.forEach { (u, n) -> map[u] = n.ifBlank { map[u].orEmpty() } }
+                map.entries.map { it.key to it.value }
+            }
+        }
+        val text = merged.joinToString("~") { (uin, nick) -> "$uin⋄${nick.replace("⋄", "").replace("~", "").ifBlank { uin }}" }
+        val nowStr = System.currentTimeMillis().toString()
+        val ed = prefs.edit().putString("roster", text).putString(KEY_ROSTER_AT, nowStr)
+        if (full) ed.putString(KEY_ROSTER_FULL_AT, nowStr)
+        ed.apply()
         syncUp()
     }
 
@@ -361,6 +382,7 @@ class FriendPolicy(context: Context) {
     fun clearSparkBackoff() { if (prefs.contains(KEY_SPARK_BACKOFF)) prefs.edit().remove(KEY_SPARK_BACKOFF).apply() }
 
     fun rosterAt(): Long = prefs.getString(KEY_ROSTER_AT, "")?.toLongOrNull() ?: 0L
+    fun fullRosterAt(): Long = prefs.getString(KEY_ROSTER_FULL_AT, "")?.toLongOrNull() ?: 0L
 
     private fun daySet(key: String): Set<String> {
         val parts = (prefs.getString(key, "") ?: "").split(";")

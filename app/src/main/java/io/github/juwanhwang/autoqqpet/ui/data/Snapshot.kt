@@ -216,7 +216,7 @@ internal object LedgerParser {
                 clock = "%02d:%02d".format(time.hour, time.minute),
                 kind = kind,
                 minutes = minutes,
-                duplicate = !keep || f.drop(4).any { it.contains("重复") },
+                duplicate = !keep || f.drop(4).any { it.contains("重复") || it.trim() == "提前召回" },
                 seconds = seconds,
             )
         }.sortedBy { it.at }

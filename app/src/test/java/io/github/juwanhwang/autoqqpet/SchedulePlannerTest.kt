@@ -383,12 +383,12 @@ class SchedulePlannerTest {
         )
         val multiSnap = Snapshot(2000, 80, 80, 0, multiAttrCourses, emptyList(), 10, 10, adventures = listOf(walk))
         val intelPreset = Schedule.presetSchedule(Schedule.PRESET_ATTR_FAST, studyAttr = "智力")
-        assertEquals("梦境编剧课", planner.decide(intelPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
+        assertEquals("爪爪算法课", planner.decide(intelPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
         val charmPreset = Schedule.presetSchedule(Schedule.PRESET_ATTR_FAST, studyAttr = "魅力")
-        assertEquals("舞台导演课", planner.decide(charmPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
+        assertEquals("魅力穿搭课", planner.decide(charmPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
         val balancedPreset = Schedule.presetSchedule(Schedule.PRESET_ATTR_FAST, studyAttr = "均衡")
         val rotPlanner = SchedulePlanner(DayPlanner(Attr.STRENGTH, studyAttrOrder = listOf(Attr.CHARM, Attr.STRENGTH, Attr.INTEL)))
-        assertEquals("舞台导演课", rotPlanner.decide(balancedPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
+        assertEquals("魅力穿搭课", rotPlanner.decide(balancedPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
 
         // 模拟真实岗位与课程目录，验证「金币优先·低风控」前 8h 与疲劳后 4h 无缝衔接
         val jobs = listOf(
@@ -429,16 +429,33 @@ class SchedulePlannerTest {
         val attrTpl = specs.first { it.name == "属性优先·速冲版" }.schedule
         val ra1 = planner.decide(attrTpl, 0, { 0 to 0 }, freshSnap)
         assertEquals(Kind.STUDY, ra1.decision.kind)
-        assertEquals("梦境编剧课", ra1.decision.detail)
+        assertEquals("爪爪算法课", ra1.decision.detail)
 
-        val ra3 = planner.decide(attrTpl, 1, { st ->
+        val ra3 = planner.decide(attrTpl, 0, { st ->
             when (st.id) {
-                "a1" -> 5 to 450
-                "a2" -> 1 to 30
+                "a1" -> 16 to 480
                 else -> 0 to 0
             }
         }, tiredSnap)
         assertEquals(Kind.WORK, ra3.decision.kind)
         assertEquals("潜入深海梦域", ra3.decision.detail)
+
+        // 高阶学院（进修 45m/135m 课，无 30m/90m 课）不得因时长不匹配直接跳过进 4h 打工
+        val advancedCourses = listOf(
+            CourseInfo("巨星自我修养", 6142001, Attr.CHARM, 32, 162, 15, 10, 45, 2700, true),
+            CourseInfo("云顶夏令营", 6142002, Attr.CHARM, 80, 486, 33, 28, 135, 8100, true),
+        )
+        val advSnap = Snapshot(2000, 80, 80, 0, advancedCourses, jobs, 10, 10, adventures = listOf(walk))
+        val advFast = Schedule.presetSchedule(Schedule.PRESET_ATTR_FAST, studyAttr = "魅力")
+        val advFastRes = planner.decide(advFast, 0, { 0 to 0 }, advSnap)
+        assertEquals(Kind.STUDY, advFastRes.decision.kind)
+        assertEquals("巨星自我修养", advFastRes.decision.detail)
+        assertEquals(0, advFastRes.cursor)
+
+        val advSelf = Schedule.presetSchedule(Schedule.PRESET_ATTR_SELF, studyAttr = "魅力")
+        val advSelfRes = planner.decide(advSelf, 0, { st -> if (st.id == "s1") 4 to 180 else 0 to 0 }, advSnap)
+        assertEquals(Kind.STUDY, advSelfRes.decision.kind)
+        assertEquals("巨星自我修养", advSelfRes.decision.detail)
+        assertEquals(1, advSelfRes.cursor)
     }
 }

@@ -433,9 +433,9 @@ class DailyStore(context: Context) {
             TodayTally.parse(it, java.time.LocalDate.ofEpochDay(day.toLong()))
         })
 
-    /** 今日已开工某类任务的趟数（结算被拒的不算——它从没真正完成过开工）。 */
+    /** 今日已开工某类任务的趟数（结算被拒或手动提前召回的不算——它们没有真正完成开工）。 */
     internal fun journalStarted(tag: String, day: Int = today()): Int =
-        journalEntries(day).count { it.tag == tag && !it.rejected }
+        journalEntries(day).count { it.tag == tag && !it.rejected && !it.earlyRecalled }
 
     /** 台账里全部条目的实收汇总（名称在写入时已归一）。[lines] 缺省今天台账；归档昨日报告时传昨日行。 */
     internal fun journalRewards(lines: List<String> = ledger()): Map<String, Int> {
@@ -492,6 +492,27 @@ class DailyStore(context: Context) {
     }
 
     /**
+     * 检测到任务远早于预期到期时间结束（例如用户在 QQ 中手动召回 4h 打工）：
+     * 把台账行的时长由标称时长（如 240m）改写为实际耗时 [actualSeconds]，防止“启动 3 次 4h、召回 3 次 → 计成 12h”。
+     * [markAborted]=true 时追加「提前召回」标：不计今日完成次数/时长、不耗排班步进度、疲劳按实际整分钟向下取整（<60s 计 0 分）。
+     */
+    fun markEarlyRecalled(storyId: String, actualSeconds: Long, markAborted: Boolean): Boolean {
+        rollDayIfNeeded()
+        val sec = actualSeconds.coerceAtLeast(1L)
+        val ok = rewriteLedgerLine(storyId) { f ->
+            val dur = if (sec % 60 != 0L) "${sec}s" else "${sec / 60}m"
+            if (f.size >= 3) f[2] = dur
+            if (markAborted) {
+                if (f.none { it == "提前召回" }) f += "提前召回"
+            } else {
+                if (f.none { it == "结" }) f += "结"
+            }
+        }
+        if (ok) syncUpNow()
+        return ok
+    }
+
+    /**
      * 把一趟的结算实收记到它自己的台账行上（「赏=」字段，名称先归一、脏名丢弃——与 [addRewards] 同一过滤）。
      * 行还没落账（结算补记在同一流程后段才写行）时先存进缓冲，写行时由 [drainRewardBuffer] 并入。
      */
@@ -535,8 +556,13 @@ class DailyStore(context: Context) {
     fun fatigueMinutes(): Int {
         rollDayIfNeeded()
         var sum = 0
-        // 每行按开工时的分钟口径向上取整（与旧版 minutes 参数一致：90 秒的一趟旧记 2 分钟）
-        for (e in journalEntries()) if (e.tag == "study" || e.tag == "work") sum += ((e.seconds + 59) / 60).toInt()
+        // 正常/进行中/满时被拒行按开工时的分钟口径向上取整（与旧版一致：90 秒的一趟记 2 分钟）；
+        // 提前召回行已改写为实际耗时，按整分钟向下取整（<60s 秒撤计 0 分钟，绝不把 4h 标称时长虚算进疲劳）。
+        for (e in journalEntries()) {
+            if (e.tag == "study" || e.tag == "work") {
+                sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
+            }
+        }
         return sum + prefs.getInt("fatigue", 0)
     }
 
@@ -688,7 +714,7 @@ class DailyStore(context: Context) {
         val round = scheduleRound()
         var count = 0; var minutes = 0
         for (e in journalEntries()) {
-            if (e.stepId != stepId || e.stepRound != round || e.rejected) continue
+            if (e.stepId != stepId || e.stepRound != round || e.rejected || e.earlyRecalled) continue
             count++
             minutes += when {
                 e.tag == "adventure" -> if (e.finished) ((e.seconds + 59) / 60).toInt() else 0
@@ -718,7 +744,7 @@ class DailyStore(context: Context) {
     fun stepTagSummary(): String {
         val byId = LinkedHashMap<String, Pair<Int, Int>>()
         for (e in journalEntries()) {
-            if (e.stepId.isEmpty() || e.rejected) continue
+            if (e.stepId.isEmpty() || e.rejected || e.earlyRecalled) continue
             val (c, m) = byId[e.stepId] ?: (0 to 0)
             val add = when {
                 e.tag == "adventure" -> if (e.finished) ((e.seconds + 59) / 60).toInt() else 0

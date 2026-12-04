@@ -26,6 +26,8 @@ class FriendManager(
         private const val PK_PROBE = 8
         private const val POWER_TTL_MS = 6 * 3600_000L
         private const val SELF_POWER_TTL_MS = 3600_000L
+        /** 火花/全量刷新最多翻页数（每页 10 人，200 页 = 2000 好友上限，彻底突破 200 人短池限制）。 */
+        private const val FULL_ROSTER_MAX_PAGES = 200
         /** 火花名册多久全量翻一次（好友上千时一次要翻上百页）。 */
         private const val ROSTER_TTL_MS = 6 * 3600_000L
         /** 同轮复用好友池缓存时长（避免一轮 tick 内 careRound/coinBagRound/pkOnce 连续 3 次重复拉 0x985d）。 */
@@ -94,15 +96,23 @@ class FriendManager(
         val p = PetResult.read { service.friend.pool() }.getOrNull().orEmpty()
         if (p.isNotEmpty()) {
             shortPoolCache = now to p
-            policy.rememberRoster(p.map { it.uin to it.displayName })
+            policy.rememberRoster(p.map { it.uin to it.displayName }, full = false)
         }
         return p
     }
 
     private fun eligible(): List<FriendApi.Friend> = pool().filter { policy.isEligible(it.uin, selfUin) }
 
-    /** 主动刷名册（QQ 启动与界面“刷新好友列表”）。 */
-    fun refreshRoster(): Int = pool(forceFresh = true).size
+    /** 主动刷名册（QQ 启动与界面“刷新好友列表”）：走全量翻页（最多 2000 人），避免 500+ 好友列表只看到前 200 人。 */
+    fun refreshRoster(): Int {
+        val p = PetResult.read { service.friend.pool(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull().orEmpty()
+        if (p.isNotEmpty()) {
+            shortPoolCache = System.currentTimeMillis() to p
+            policy.rememberRoster(p.map { it.uin to it.displayName }, full = true)
+            return p.size
+        }
+        return policy.roster().size
+    }
 
     internal fun pickOpponent(pool: List<FriendApi.Friend>, marginPct: Int = 90): FriendApi.Friend? {
         val el = pool.filter { policy.isEligible(it.uin, selfUin) }.take(PK_PROBE)
@@ -313,14 +323,14 @@ class FriendManager(
     }
 
     /**
-     * 火花名册：好友列表 0x985d（不含陌生人）。好友可能上千 → **6 小时才全量翻一次页**（最多 150 页），平时用落盘的名册，
-     * 不让每轮火花都去翻几十页（R2：绝不放大请求量）。
+     * 火花名册：好友列表 0x985d（不含陌生人）。好友可能上千 → **6 小时才全量翻一次页**（最多 200 页 / 2000 人），
+     * 平时用落盘的全量名册（按 [FriendPolicy.fullRosterAt] 判过期，不被 PK/福袋 20 页短池顶掉）。
      */
     fun sparkRoster(now: Long = System.currentTimeMillis()): List<String> {
         val cached = policy.roster().map { it.first }
-        if (cached.isNotEmpty() && now - policy.rosterAt() < ROSTER_TTL_MS) return cached
-        val p = PetResult.read { service.friend.pool(maxPages = 150) }.getOrNull().orEmpty()
-        if (p.isNotEmpty()) { policy.rememberRoster(p.map { it.uin to it.displayName }); return p.map { it.uin } }
+        if (cached.isNotEmpty() && now - policy.fullRosterAt() < ROSTER_TTL_MS) return cached
+        val p = PetResult.read { service.friend.pool(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull().orEmpty()
+        if (p.isNotEmpty()) { policy.rememberRoster(p.map { it.uin to it.displayName }, full = true); return p.map { it.uin } }
         return cached
     }
 
@@ -328,9 +338,9 @@ class FriendManager(
     fun manualSparkTargets(): List<String> {
         val self = selfUin?.takeIf { it.isNotBlank() } ?: service.selfUin()
         check(self.isNotBlank()) { "还没读到当前帐号" }
-        val roster = service.friend.pool(maxPages = 150, requireComplete = true)
+        val roster = service.friend.pool(maxPages = FULL_ROSTER_MAX_PAGES, requireComplete = true)
         val sparks = refreshSparks() ?: error("火花列表读取失败")
-        policy.rememberRoster(roster.map { it.uin to it.displayName })
+        policy.rememberRoster(roster.map { it.uin to it.displayName }, full = true)
         return SparkPolicy.manualTargets(roster.map { it.uin }, sparks, policy.sparkListMode(),
             policy.sparkBlacklist(), self, policy.pokedToday(), policy.sparkSkipToday(), policy.sparkLastDays())
     }

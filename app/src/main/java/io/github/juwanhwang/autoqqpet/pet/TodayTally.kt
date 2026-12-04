@@ -12,10 +12,10 @@ import java.time.ZoneId
  * 旧口径是另一份完成计数（DoneLedger），出门记录对账补记、未确认后再核对等多个入口各自累加，和台账脱节。
  *
  * 规则：
- *  - 台账行 `HH:mm:ss|tag|Nm 或 Ns|storyId[|重复进账][|补记][|步=<stepId>@<round>][|赏=<名>:<量>,...][|结][|被拒]`；
+ *  - 台账行 `HH:mm:ss|tag|Nm 或 Ns|storyId[|重复进账][|补记][|步=<stepId>@<round>][|赏=<名>:<量>,...][|结][|被拒][|提前召回]`；
  *  - 标了“重复”的行不算；同一 storyId 只算第一条；同种类、开始相差 < [SAME_START_MS] **且时间段真重叠**的视为同一条（storyId 缺失/换号时兜底）——45 秒短冒险背靠背时开始只差约 55 秒但不重叠，是两趟，不能合并（真机 2026-10-16：364 趟冒险被算成 150 趟）；
  *  - **进行中（开始 + 时长 > now）不算**，只算已完成；
- *  - 标了“被拒”的行不算（结算被服务器明确拒绝 = 根本没完成，旧版按行尾时长到点硬算成完成）；
+ *  - 标了“被拒”或“提前召回”的行不算（结算被拒/用户提前手动召回 = 没完成，不计入今日完成次数与标称时长）；
  *  - 只认 study/work/adventure（PK、照顾不进这里）。
  *
  * 统一账本（2.1.13）：行尾的「步=」是这趟的排班归属、「赏=」是它的结算实收、「结」是完成已确认
@@ -37,6 +37,8 @@ object TodayTally {
         val rejected: Boolean = false,
         /** 完成已确认：到期结算、提前结束或补记写入时打上；冒险步分钟只认带此标记的行。 */
         val finished: Boolean = false,
+        /** 远早于预期到期时间结束（如用户手动召回 4h 打工）：不计完成、不计步进度，时长已改写为实际耗时。 */
+        val earlyRecalled: Boolean = false,
     ) {
         val endMs: Long get() = startMs + seconds * 1000L
     }
@@ -57,7 +59,7 @@ object TodayTally {
         val seconds = if (dur.endsWith("s")) dur.removeSuffix("s").toLongOrNull() ?: 0L else (dur.removeSuffix("m").toLongOrNull() ?: 0L) * 60L
         var stepId = ""; var stepRound = -1
         var rewards: Map<String, Int> = emptyMap()
-        var rejected = false; var finished = false
+        var rejected = false; var finished = false; var earlyRecalled = false
         for (mark in f.drop(4)) {
             val m = mark.trim()
             when {
@@ -77,6 +79,7 @@ object TodayTally {
                 }
                 m == "被拒" -> rejected = true
                 m == "结" -> finished = true
+                m == "提前召回" -> earlyRecalled = true
             }
         }
         return Entry(
@@ -85,7 +88,7 @@ object TodayTally {
             storyId = f.getOrNull(3)?.trim().orEmpty(),
             duplicate = f.drop(4).any { it.contains("重复") },
             stepId = stepId, stepRound = stepRound, rewards = rewards,
-            rejected = rejected, finished = finished,
+            rejected = rejected, finished = finished, earlyRecalled = earlyRecalled,
         )
     }
 
@@ -96,7 +99,7 @@ object TodayTally {
         for (e in entries.sortedBy { it.startMs }) {
             if (e.duplicate) continue
             if (e.storyId.isNotEmpty() && !seenIds.add(e.storyId)) continue
-            if (kept.any { it.tag == e.tag && kotlin.math.abs(it.startMs - e.startMs) < SAME_START_MS && it.startMs < e.endMs && e.startMs < it.endMs }) continue
+            if (!e.earlyRecalled && kept.any { !it.earlyRecalled && it.tag == e.tag && kotlin.math.abs(it.startMs - e.startMs) < SAME_START_MS && it.startMs < e.endMs && e.startMs < it.endMs }) continue
             kept += e
         }
         return kept
@@ -108,7 +111,7 @@ object TodayTally {
     fun tallyEntries(entries: List<Entry>, now: Long): Tally {
         var st = 0; var wk = 0; var adv = 0; var sw = 0L; var advSec = 0L
         for (e in dedupe(entries)) {
-            if (e.rejected) continue     // 结算被拒 = 没完成（旧版到点硬算，是“次数虚增”的一条来源）
+            if (e.rejected || e.earlyRecalled) continue     // 结算被拒或手动提前召回 = 没完成，不计入今日完成次数与时长
             if (e.endMs > now) continue   // 进行中不算（用户规则：「今天」只算已完成）
             when (e.tag) {
                 "study" -> { st++; sw += e.seconds }

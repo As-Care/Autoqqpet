@@ -124,6 +124,35 @@ class AutoRunner(
          * 回包为空/未确认（[PetResult.Unverified]）不算拒绝，仍走原有明细读取路径确认。
          */
         internal fun settleRejection(r: PetResult<*>?): PetResult.Rejected? = r as? PetResult.Rejected
+
+        internal data class SettleDuration(val actualSec: Long, val earlyEnd: Boolean, val abortedEarly: Boolean)
+
+        /**
+         * 计算结算/结案时的实际有效时长与是否属于提前结束（例如用户在 QQ 中手动召回 4h 打工）。
+         *  - [earlyEnd]：正在等待的任务在预期到期前超过 60 秒即已结束/消失；
+         *  - [actualSec]：提前结束时按 `nowMs - startMs` 实算（夹在 `1..nominalSec`），正常到期沿用标称时长；
+         *  - [abortedEarly]：标称 ≥10 分钟且实际耗时不足一半的提前结束，判为提前召回/取消（不计完成与步进度）。
+         */
+        internal fun resolveSettleDuration(
+            nominalSec: Long,
+            pendEndMs: Long,
+            startMs: Long,
+            nowMs: Long,
+            isPending: Boolean,
+        ): SettleDuration {
+            val nom = nominalSec.coerceAtLeast(0L)
+            val earlyEnd = isPending && pendEndMs > 0L && nowMs < pendEndMs - 60_000L
+            if (!earlyEnd) return SettleDuration(nom, earlyEnd = false, abortedEarly = false)
+            val effStart = when {
+                startMs > 0L -> startMs
+                nom > 0L -> pendEndMs - nom * 1000L
+                else -> 0L
+            }
+            val cap = nom.coerceAtLeast(1L)
+            val actual = if (effStart > 0L && nowMs > effStart) ((nowMs - effStart) / 1000L).coerceIn(1L, cap) else 1L
+            val aborted = nom >= 600L && actual < nom / 2L
+            return SettleDuration(actual, earlyEnd = true, abortedEarly = aborted)
+        }
     }
 
     /** 每次现建（很便宜）：PK 是否可选要看当日 PK 次数，满了就别再提 PK（否则会每 20s 空转一次“已达上限”）。 */
@@ -390,10 +419,23 @@ class AutoRunner(
             ?.let { StoryStatus.fillStoryId(it, daily.pendingId(), daily.pendingKind()) }
 
     private fun busy(story: StoryStatus): String {
+        val now0 = System.currentTimeMillis()
+        val prevId = daily.pendingId()
+        if (prevId.isNotEmpty() && prevId != story.storyId) {
+            val prevNominal = daily.pendingDurationSec()
+            val prevDur = resolveSettleDuration(prevNominal, daily.pendingEnd(), daily.pendingDispatchedAt(), now0, isPending = true)
+            if (prevDur.earlyEnd) {
+                daily.markEarlyRecalled(prevId, prevDur.actualSec, markAborted = prevDur.abortedEarly)
+                log("↩️ 上一任务 $prevId 已被新任务 ${story.storyId} 替代（标称 ${prevNominal / 60}m → 实际 ${prevDur.actualSec}s），已修正台账时长")
+            }
+            daily.markSettled(prevId)
+            daily.clearPending()
+        }
         val waitMs = story.remainingSeconds * 1000L + config.settleBufferMs
         if (daily.pendingId().isEmpty()) daily.setPending(story.storyId, kindTag(story),
-            TaskClock.endAt(story.startedAt, story.durationSeconds, System.currentTimeMillis(), story.remainingSeconds), (story.remainingSeconds / 60).toInt(),
-            durationSec = story.durationSeconds, name = externalInfo[story.storyId]?.first.orEmpty())
+            TaskClock.endAt(story.startedAt, story.durationSeconds, now0, story.remainingSeconds), (story.remainingSeconds / 60).toInt(),
+            durationSec = story.durationSeconds, name = externalInfo[story.storyId]?.first.orEmpty(),
+            dispatchedAtMs = if (story.startedAt > 0) story.startedAt * 1000L else 0L)
         val label = daily.pendingName().ifBlank { externalInfo[story.storyId]?.first.orEmpty() }.ifBlank { story.kindPrefix }
         view.noteActivity(kindTag(story).ifBlank { "busy" }, "进行中「$label」剩 ${story.remainingSeconds}s")
         // 天色不对检查（模块派出的冒险，查到有结论为止）：到点且命中就当场召回结案，本轮到此为止
@@ -555,6 +597,13 @@ class AutoRunner(
             if (pendingId.isNotEmpty()) daily.clearPending()
             return
         }
+        val nowMs = System.currentTimeMillis()
+        val isPending = target == pendingId
+        val nominalSec = story?.takeIf { it.storyId == target && it.durationSeconds > 0 }?.durationSeconds
+            ?: if (isPending) daily.pendingDurationSec() else 0L
+        val startMs = story?.takeIf { it.storyId == target && it.startedAt > 0 }?.startedAt?.times(1000L)
+            ?: if (isPending) daily.pendingDispatchedAt() else 0L
+        val dur = resolveSettleDuration(nominalSec, if (isPending) daily.pendingEnd() else 0L, startMs, nowMs, isPending)
         var pre: io.github.juwanhwang.autoqqpet.pet.StoryOutcome? = null
         var rejected: PetResult.Rejected? = null
         if (story?.storyId == target && config.settleClaimOn) {
@@ -571,49 +620,61 @@ class AutoRunner(
             // 回包为空/未验证（Unverified）不算拒绝，不走这里，仍按原有路径读明细确认。
             log("🧾 结算被拒 code=${rejected.code} ${rejected.message}（$target）：未结算成功，不记实收、不计完成")
             // 耗时口径与奖励口径分开：奖励不记，但这趟实打实占掉的墙钟要记（不记完成数）
-            if (target == pendingId && daily.pendingKind() == "adventure") noteAdventurePace(completed = false)
+            if (isPending && daily.pendingKind() == "adventure") noteAdventurePace(completed = false)
+            if (dur.earlyEnd) {
+                daily.markEarlyRecalled(target, dur.actualSec, markAborted = dur.abortedEarly)
+                log("↩️ 任务提前结束且结算被拒：$target 标称 ${nominalSec / 60}m → 改按实际 ${dur.actualSec}s 记账")
+            }
             daily.markLedgerRejected(target)   // 统一账本：台账行打「被拒」标，完成数与步进度从此不认它（旧版要靠各计数点自觉不记，漏一处就虚增）
             daily.markSettled(target)
             daily.noteTaskEnd()
             armTaskGapWake()   // 这趟已结案：按任务间隔精确排下一件的唤醒
-            if (pendingId.isEmpty() || target == pendingId || daily.pendingEnd() <= System.currentTimeMillis()) daily.clearPending()
+            if (pendingId.isEmpty() || isPending || daily.pendingEnd() <= System.currentTimeMillis()) daily.clearPending()
             else log("🧾 本次被拒的是 $target，登记中的 $pendingId 未到期，保留登记")
             return
         }
         if (pre?.hiredSide == true) daily.increment("hired_settled")
-        pre?.let { o -> io.github.juwanhwang.autoqqpet.pet.FatigueText.detect(o.notice, o.title)?.let { noteTiredText(if (target == pendingId) daily.pendingSub() else 0L, it, "结算回包") } }
+        pre?.let { o -> io.github.juwanhwang.autoqqpet.pet.FatigueText.detect(o.notice, o.title)?.let { noteTiredText(if (isPending) daily.pendingSub() else 0L, it, "结算回包") } }
         // 种类：登记的 > 状态读到的 > storyId 前缀（6100/6400/6700）。以前三者都缺时“今天”会漏记（B3：今日学习只记到 1 次）
         // 提前算：readSettlement 也要按真实种类记冒险金币累计（它单靠 pendingKind 认延迟结算会认错趟）。
-        val tag = (if (target == pendingId && daily.pendingKind().isNotEmpty()) daily.pendingKind() else story?.takeIf { it.storyId == target }?.let { kindTag(it) }.orEmpty())
+        val tag = (if (isPending && daily.pendingKind().isNotEmpty()) daily.pendingKind() else story?.takeIf { it.storyId == target }?.let { kindTag(it) }.orEmpty())
             .ifEmpty { io.github.juwanhwang.autoqqpet.pet.OutingKind.ofStoryId(target).tag.takeIf { it != "pk" }.orEmpty() }
         if (config.settleViewOn) readSettlement(target, pre, tag)
-        // “今天”统计：到期结算 = 完成，时长按任务总时长（同一 storyId 只记一次）
-        val sec = story?.takeIf { it.storyId == target && it.durationSeconds > 0 }?.durationSeconds
-            ?: if (target == pendingId) daily.pendingDurationSec() else 0L
+        // “今天”统计：到期结算按总时长；提前结束（如用户手动召回 4h 打工）按实际耗时改写，避免把未跑完的 4h 虚算进当日时长/疲劳
+        val sec = dur.actualSec
         // 昨天就已结束的旧任务不算今天的完成（2026-10-16 幻影记录的另一扇门）：状态会把“最近一趟”
         // 一直挂着，跨天后 settled/done 去重集已清，旧 id 会被当成今天刚完成的记进 done 计数。
         // 只拦“不是本模块在等的、且按它自己的开始+时长在今天 0 点前就已结束”的；
         // 跨午夜完成的在等任务（target == pendingId）不在此列，照常计入。
-        val stale = target != pendingId && story?.takeIf { it.storyId == target }?.let { st ->
+        val stale = !isPending && story?.takeIf { it.storyId == target }?.let { st ->
             st.startedAt > 0 && st.durationSeconds > 0 &&
                 (st.startedAt + st.durationSeconds) * 1000 < java.time.LocalDate.ofEpochDay(io.github.juwanhwang.autoqqpet.pet.Day.today().toLong())
                     .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
         } == true
-        if (stale) log("🧾 $target 在今天开始前就已结束（旧任务），不计入今天完成数")
-        else daily.noteDone(target, tag.ifEmpty { if (pre?.hiredSide == true) "work" else "" }, sec)   // 种类认不出就不记
+        when {
+            stale -> log("🧾 $target 在今天开始前就已结束（旧任务），不计入今天完成数")
+            dur.abortedEarly -> {
+                daily.markEarlyRecalled(target, sec, markAborted = true)
+                log("↩️ 检测到任务提前结束（疑似手动召回）：$target 标称 ${nominalSec / 60}m → 实际 ${sec}s，不计入完成与完整时长")
+            }
+            else -> {
+                if (dur.earlyEnd) log("↩️ 检测到任务提前结束：$target 标称 ${nominalSec / 60}m → 按实际 ${sec}s 记账")
+                daily.noteDone(target, tag.ifEmpty { if (pre?.hiredSide == true) "work" else "" }, sec)   // 种类认不出就不记
+            }
+        }
         // 从没进过账的一趟（开工未确认漏登记/外部开的）：趁结算当口用真实开始时间补进台账，
         // 免得台账缺行、疲劳少算，事后再被对账补记借时间（2026-10-16 幻影案的源头链）。
         // 统一账本后补行即补齐所有口径；这趟若正是排班步派的（未确认开工对得上），归属一并写进行里。
-        if (!stale) {
+        if (!stale && !dur.abortedEarly) {
             story?.takeIf { it.storyId == target }?.let { st ->
                 if (st.startedAt > 0 && sec > 0) {
                     val intent = daily.unconfirmedIntent()
-                    val startMs = st.startedAt * 1000
+                    val stStartMs = st.startedAt * 1000
                     val intentStep = if (intent != null && intent.tag == tag &&
-                        startMs >= intent.sentAtMs - 120_000 && startMs <= intent.sentAtMs + 15 * 60_000
+                        stStartMs >= intent.sentAtMs - 120_000 && stStartMs <= intent.sentAtMs + 15 * 60_000
                     ) intent.stepId else ""
                     if (!daily.inLedger(target)) {
-                        if (daily.noteSettledUncounted(target, tag, startMs, sec, intentStep)) {
+                        if (daily.noteSettledUncounted(target, tag, stStartMs, sec, intentStep)) {
                             log("🧾 $target 此前未登记，已按真实开始时间补进台账（结算补记）")
                             if (intentStep.isNotEmpty()) log("🧾 $target 与此前未确认的开工对得上，排班归属已一并补记（结算补记）")
                         }
@@ -625,16 +686,16 @@ class AutoRunner(
             }
         }
         // 本模块派出的冒险跑完并结算：整趟墙钟记完成一笔（求解器实测耗时的样本）
-        if (tag == "adventure" && target == pendingId && !stale) noteAdventurePace(completed = true)
+        if (tag == "adventure" && isPending && !stale) noteAdventurePace(completed = !dur.abortedEarly)
         // 排班冒险步的分钟：台账行的时长已由 noteDone 按任务总时长落账、stepProgress 按「结」行现算，
         // 不再单独补记（统一账本 2.1.13；召回趟走天气/被雇路径，那边 noteDone 传的是实际进行秒数）。
         daily.markSettled(target)
-        maybeWatchSettleAd(target, tag, stale)
+        if (!dur.abortedEarly) maybeWatchSettleAd(target, tag, stale)
         daily.noteTaskEnd()   // 任务间隔的起算点（上一件任务到此为止）
         armTaskGapWake()   // 结案这一笔就按「结案时刻 + 设定间隔」钉住下一次唤醒，不等周期 tick
         // 只清“就是这一趟”的登记：结算的若是另一趟（延迟结算），别把还在跑的登记任务一起清掉
         // （2026-10-16 01:51 实测：延迟结算后登记被清，下一轮误判空闲又去开工、被 135054 挡回）。
-        if (pendingId.isEmpty() || target == pendingId || daily.pendingEnd() <= System.currentTimeMillis()) daily.clearPending()
+        if (pendingId.isEmpty() || isPending || daily.pendingEnd() <= System.currentTimeMillis()) daily.clearPending()
         else log("🧾 本次结算的是 $target，登记中的 $pendingId 未到期，保留登记")
     }
 
@@ -893,14 +954,17 @@ class AutoRunner(
             config.solverMode -> solverDecision(snap)
             !scheduleActive -> planner.decide(snap)
             else -> {
-                val before = daily.scheduleCursor()
+                val storedCursor = daily.scheduleCursor()
+                // 最优排班内置方案永远从第 1 步重算：已达标的前置步会按当日台账进度自动跳过，
+                // 临时缺钱/目录抖动时不会把游标永久锁死在末尾 4 小时慢工上，跨天更保证从头跑。
+                val before = if (config.presetMode) 0 else storedCursor
                 val r = SchedulePlanner(planner).decide(schedule, before, { st -> daily.stepProgress(st.id) }, snap)
                 if (r.wrapped) {
                     // 换轮：做完的步留在旧轮作废；没做完的步把台账归属改写到新一轮，别让它前面做的次数白费
                     val nextRound = daily.scheduleRound() + 1
                     r.incompleteOnWrap.forEach { id -> daily.retagStepRound(id, nextRound) }
                     daily.setSchedule(r.cursor, nextRound)
-                } else if (r.cursor != before) daily.setSchedule(r.cursor)
+                } else if (r.cursor != storedCursor) daily.setSchedule(r.cursor)
                 activeStep = r.step
                 // 步进度倒退哨兵（只记日志、不改行为）：同轮同位的步进度只许涨不许跌；跌了多半是排班被另一份副本
                 // 覆盖、步 id 变了（2026-11-10 Hey 实报 187→0 当时无从定位）。高水位按步位存，id 变了也照样比得出。

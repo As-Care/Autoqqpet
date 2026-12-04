@@ -92,7 +92,10 @@ object CoreCommands {
             when (c.op) {
                 // 六挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
                 // 界面显示最优调度、实际跑学习优先，还连带后面切只冒险/排班滑回）
-                "preset", "auto", "mix", "only", "work", "custom" -> HostRuntime.setOption(SettingKeys.ADV_MODE.key, c.op)
+                "preset", "auto", "mix", "only", "work", "custom" -> {
+                    HostRuntime.setOption(SettingKeys.ADV_MODE.key, c.op)
+                    if (c.op == "preset") HostRuntime.daily?.setSchedule(0, 0)
+                }
                 "limit" -> HostRuntime.setOption(SettingKeys.ADV_MAX.key, c.n.coerceAtLeast(0).toString())
                 else -> { c.log("⚠️ 未知任务模式：${c.op}"); return@CommandSpec }
             }
@@ -108,6 +111,7 @@ object CoreCommands {
             if (key == SettingKeys.AUTO_ON.key) { c.log("⚠️ auto_on 请用 auto/autooff 命令"); return@CommandSpec }
             if (!HostRuntime.setOption(key, value)) { c.log("⚠️ setopt 拒绝：键 '$key' 未登记或值 '$value' 不合法"); return@CommandSpec }
             if (key == SettingKeys.HIRE_ALERT_ON.key && value.lowercase() in setOf("false", "0", "off")) HostRuntime.alerts.clear(Alerts.RECALL)
+            if (key == SettingKeys.PRESET_SCHEDULE.key) HostRuntime.daily?.setSchedule(0, 0)
             HostRuntime.rebuildRunner(); c.log("⚙️ $key=$value 已生效"); HostRuntime.rearmSoon(key)
             if (key == SettingKeys.DAILY_SHARE_ON.key || key == SettingKeys.DAILY_SHARE_TARGET_UIN.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.DailyShareScheduler.sync()

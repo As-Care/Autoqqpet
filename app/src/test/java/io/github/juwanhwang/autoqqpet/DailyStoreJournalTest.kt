@@ -124,4 +124,97 @@ class DailyStoreJournalTest {
         // 与执行侧现算口径一致
         assertEquals(2 to 2, s.stepProgress("s1"))
     }
+
+    /**
+     * 启动 3 次 4h 打工、每次都被用户手动召回：台账必须改写为实际秒数并打「提前召回」标，
+     * 绝不能按 3×4h = 12h 虚算进今日打工时长、疲劳或排班步进度。
+     */
+    @Test fun earlyRecalledFourHourWorksDoNotAccumulateTwelveHours() {
+        val s = freshStore()
+        s.countTaskOnce("6400_r1", "work", 240, seconds = 14400, stepId = "g3")
+        assertEquals(240, s.fatigueMinutes())
+        assertTrue(s.markEarlyRecalled("6400_r1", actualSeconds = 30L, markAborted = true))
+
+        s.countTaskOnce("6400_r2", "work", 240, seconds = 14400, stepId = "g3")
+        assertTrue(s.markEarlyRecalled("6400_r2", actualSeconds = 45L, markAborted = true))
+
+        s.countTaskOnce("6400_r3", "work", 240, seconds = 14400, stepId = "g3")
+        assertTrue(s.markEarlyRecalled("6400_r3", actualSeconds = 90L, markAborted = true))
+
+        // 30s(0m) + 45s(0m) + 90s(1m) = 1 分钟，绝不是 720 分钟（12 小时）
+        assertEquals(1, s.fatigueMinutes())
+        assertEquals(0 to 0, s.stepProgress("g3"))
+        assertEquals(0, s.counts()["work"])
+        val tally = s.doneTally(Long.MAX_VALUE)
+        assertEquals(0, tally.work)
+        assertEquals(0, tally.studyWorkSec)
+        val parsed = io.github.juwanhwang.autoqqpet.ui.data.LedgerParser.parse(s.ledger(), 30)
+        assertTrue("提前召回行在时间线应标记隐藏，与「今天」口径一致", parsed.all { it.duplicate })
+    }
+
+    @Test fun resolveSettleDurationHandlesEarlyRecallAndNormalCompletion() {
+        val start = 1_700_000_000_000L
+        val fourHoursSec = 14400L
+        val pendEnd = start + fourHoursSec * 1000L
+
+        // 正常到期（允许 60s 内的时钟抖动）
+        val normal = io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.resolveSettleDuration(
+            fourHoursSec, pendEnd, start, pendEnd - 15_000L, isPending = true,
+        )
+        assertEquals(fourHoursSec, normal.actualSec)
+        assertEquals(false, normal.earlyEnd)
+        assertEquals(false, normal.abortedEarly)
+
+        // 开工 40 秒后被手动召回 → 判为提前召回，实际时长 40s
+        val quickRecall = io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.resolveSettleDuration(
+            fourHoursSec, pendEnd, start, start + 40_000L, isPending = true,
+        )
+        assertEquals(40L, quickRecall.actualSec)
+        assertEquals(true, quickRecall.earlyEnd)
+        assertEquals(true, quickRecall.abortedEarly)
+
+        // 跑了 2.5 小时后提前召回（超过一半）→ 按实际 9000s 记账而非 14400s
+        val lateRecall = io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.resolveSettleDuration(
+            fourHoursSec, pendEnd, start, start + 9_000_000L, isPending = true,
+        )
+        assertEquals(9000L, lateRecall.actualSec)
+        assertEquals(true, lateRecall.earlyEnd)
+        assertEquals(false, lateRecall.abortedEarly)
+
+        // startMs 缺失时仍能从 pendEnd - nominal 反推实际耗时
+        val inferredStart = io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.resolveSettleDuration(
+            fourHoursSec, pendEnd, 0L, start + 120_000L, isPending = true,
+        )
+        assertEquals(120L, inferredStart.actualSec)
+        assertEquals(true, inferredStart.earlyEnd)
+        assertEquals(true, inferredStart.abortedEarly)
+    }
+
+    /** 20 页短池（200 人）不得覆盖 550 人的全量好友名册，且不得刷新 fullRosterAt 导致火花永久卡在 200 人。 */
+    @Test fun partialFriendPoolDoesNotTruncateFullRosterFor500PlusFriends() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        ctx.getSharedPreferences("autoqqpet_friends", Context.MODE_PRIVATE).edit().clear().commit()
+        val fp = io.github.juwanhwang.autoqqpet.pet.FriendPolicy(ctx)
+
+        // 先落盘一次 200 人短池：fullRosterAt 必须保持为 0，这样火花仍会去拉全量 2000 人
+        val short200 = (1..200).map { "1000$it" to "好友$it" }
+        fp.rememberRoster(short200, full = false)
+        assertEquals(200, fp.roster().size)
+        assertEquals(0L, fp.fullRosterAt())
+
+        // 拉取全量 550 人名册后，fullRosterAt 生效
+        val full550 = (1..550).map { "1000$it" to "好友$it" }
+        fp.rememberRoster(full550, full = true)
+        assertEquals(550, fp.roster().size)
+        val fullAt = fp.fullRosterAt()
+        assertTrue(fullAt > 0L)
+
+        // 随后 PK/福袋再次写 200 人短池（更新部分昵称），名册仍保持 550 人，不截断、不改写 fullRosterAt
+        val refreshed200 = (1..200).map { "1000$it" to "新昵称$it" }
+        fp.rememberRoster(refreshed200, full = false)
+        assertEquals(550, fp.roster().size)
+        assertEquals("新昵称1", fp.roster().first().second)
+        assertEquals("好友550", fp.roster().last().second)
+        assertEquals(fullAt, fp.fullRosterAt())
+    }
 }
