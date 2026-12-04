@@ -83,6 +83,36 @@ object CoreCommands {
             HostRuntime.sendStatus(HostRuntime.lastState)
         },
         CommandSpec("snapshot", Lane.CMD, "立刻推一帧状态快照（不发网络请求）") { _ -> HostRuntime.sendStatus(HostRuntime.lastState) },
+        CommandSpec("align_fatigue", Lane.TICK, "对齐当日学工疲劳值：--ei minutes <目标分钟，-1=按今日实际台账自动对齐>") { c ->
+            @Suppress("DEPRECATION")
+            val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
+            fun reply(text: String) {
+                runCatching {
+                    receiver?.send(android.os.Message.obtain().apply {
+                        arg1 = 1
+                        data = android.os.Bundle().apply { putString("text", text) }
+                    })
+                }
+            }
+            val daily = HostRuntime.daily
+            if (daily == null) {
+                reply("托管记录还未就绪，请稍后再试")
+                return@CommandSpec
+            }
+            val targetMin = c.intent.getIntExtra("minutes", -1)
+            val (before, after) = daily.alignFatigue(targetMin)
+            val tired = after >= io.github.juwanhwang.autoqqpet.optimizer.FATIGUE_CAP_MIN
+            daily.setCount(io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.KEY_PAY_TIRED_NOW, if (tired) 1 else 0)
+            daily.setSchedule(0, 0)
+            daily.syncUpNow()
+            fun fmtMin(m: Int): String = if (m >= 60) "${m / 60}小时${if (m % 60 > 0) "${m % 60}分" else ""}" else "${m}分"
+            val modeText = if (targetMin < 0) "按今日实际自动对齐" else "手动校准"
+            val msg = "已$modeText：${fmtMin(before)} → ${fmtMin(after)}" + if (tired) "（已达 8h 疲劳线）" else "（未疲劳）"
+            c.log("🧭 当日疲劳值$msg")
+            HostRuntime.sendStatus(HostRuntime.lastState)
+            HostRuntime.rearmSoon("对齐疲劳")
+            reply(msg)
+        },
         CommandSpec("setattr", Lane.CMD, "只改目标属性 --es attr") { c ->
             val v = c.str("attr", "力量")
             if (!HostRuntime.setOption(SettingKeys.ATTR.key, v)) { c.log("⚠️ 属性值不合法：$v"); return@CommandSpec }

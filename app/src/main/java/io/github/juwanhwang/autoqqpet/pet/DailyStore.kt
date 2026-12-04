@@ -77,8 +77,18 @@ class DailyStore(context: Context) {
             for (k in listOf("counts", "rewards", "dec_stats")) {
                 if (obj.has(k)) ed.putString(k, mergePairsMax(prefs.getString(k, "") ?: "", obj.optString(k, "")))
             }
-            for (k in listOf("fatigue", "adv_minutes")) {
-                if (obj.has(k)) ed.putInt(k, maxOf(prefs.getInt(k, 0), obj.optInt(k, 0)))
+            if (obj.has("fatigue")) {
+                val localF = prefs.getInt("fatigue", 0)
+                val backupF = obj.optInt("fatigue", 0)
+                // 允许负值人工校准偏移保留：本地已有非零校准优先保留本地，否则取备份
+                val mergedF = when {
+                    localF < 0 || backupF < 0 -> if (localF != 0) localF else backupF
+                    else -> maxOf(localF, backupF)
+                }
+                ed.putInt("fatigue", mergedF)
+            }
+            if (obj.has("adv_minutes")) {
+                ed.putInt("adv_minutes", maxOf(prefs.getInt("adv_minutes", 0), obj.optInt("adv_minutes", 0)))
             }
             for (k in listOf("ledger_ids", "done_ids", "settled", "counted_ids", "started_ids")) {
                 if (obj.has(k)) ed.putString(k, unionCsv(prefs.getString(k, "") ?: "", obj.optString(k, "")))
@@ -160,6 +170,21 @@ class DailyStore(context: Context) {
                 if (id.isEmpty() || id !in seen) { kept += line; if (id.isNotEmpty()) seen += id }
             }
             return kept.takeLast(LEDGER_CAP).joinToString("\n")
+        }
+
+        /** 按台账行 + 人工偏移计算规划口径的当日学工疲劳分钟（供 DailyStore 与 UI 降级解析共用）。 */
+        internal fun fatigueMinutesFromLines(
+            lines: List<String>,
+            offset: Int,
+            day: java.time.LocalDate = java.time.LocalDate.ofEpochDay(Day.today().toLong()),
+        ): Int {
+            var sum = 0
+            for (e in TodayTally.dedupe(lines.mapNotNull { TodayTally.parse(it, day) })) {
+                if (e.tag == "study" || e.tag == "work") {
+                    sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
+                }
+            }
+            return (sum + offset).coerceAtLeast(0)
         }
 
         /** 金币曲线按时间戳并集（同戳本地优先），按时间升序。 */
@@ -563,7 +588,7 @@ class DailyStore(context: Context) {
                 sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
             }
         }
-        return sum + prefs.getInt("fatigue", 0)
+        return (sum + prefs.getInt("fatigue", 0)).coerceAtLeast(0)
     }
 
     fun addFatigue(min: Int) {
@@ -575,7 +600,50 @@ class DailyStore(context: Context) {
     fun setFatigue(min: Int) {
         rollDayIfNeeded()
         val adj = prefs.getInt("fatigue", 0)
-        prefs.edit().putInt("fatigue", min - (fatigueMinutes() - adj)).apply()
+        val raw = (fatigueMinutes() - adj).coerceAtLeast(0)
+        prefs.edit().putInt("fatigue", min.coerceAtLeast(0) - raw).apply()
+    }
+
+    /**
+     * 对齐当日学工疲劳值（用户手动校准入口）：
+     *  1. 先清理今日台账里未标记「提前召回」的历史「被拒」学工行（如旧版被手动召回留下的 `240m|被拒`），
+     *     将其时长压为 `1s` 并打上「提前召回」标，避免虚算时长污染台账与疲劳；
+     *  2. [targetMin] < 0（自动对齐）：清空人工偏移，直接按清理后的实际台账分钟计；
+     *     [targetMin] >= 0（手动指定分钟）：将今日疲劳值精确对齐到 [targetMin]（0..1440）。
+     * @return (对齐前分钟, 对齐后分钟)
+     */
+    fun alignFatigue(targetMin: Int = -1): Pair<Int, Int> {
+        rollDayIfNeeded()
+        val before = fatigueMinutes()
+        val lines = ledger().toMutableList()
+        var changed = false
+        for (i in lines.indices) {
+            val f = lines[i].split('|').toMutableList()
+            if (f.size < 4) continue
+            val tag = f[1].trim()
+            if (tag != "study" && tag != "work") continue
+            val marks = f.drop(4).map { it.trim() }
+            if ("被拒" in marks && "提前召回" !in marks) {
+                f[2] = "1s"
+                f += "提前召回"
+                lines[i] = f.joinToString("|")
+                changed = true
+            }
+        }
+        if (changed) prefs.edit().putString("ledger", lines.joinToString("\n")).apply()
+        if (targetMin < 0) {
+            prefs.edit().remove("fatigue").apply()
+        } else {
+            val clamped = targetMin.coerceIn(0, 24 * 60)
+            // 先归零偏移再按清理后台账计算目标偏移
+            prefs.edit().remove("fatigue").apply()
+            val cleanBase = fatigueMinutes()
+            val diff = clamped - cleanBase
+            if (diff != 0) prefs.edit().putInt("fatigue", diff).apply()
+        }
+        val after = fatigueMinutes()
+        syncUpNow()
+        return before to after
     }
 
     /** 今日冒险累计分钟（台账现算：各冒险行时长之和，结算后按实际时长修正）；adv_minutes 键只存人工偏移。 */

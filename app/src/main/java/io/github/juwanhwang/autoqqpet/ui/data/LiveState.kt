@@ -254,6 +254,7 @@ class LiveState(context: Context) {
             tired = full.health.payTired,
             studyWorkSec = t.studyWorkSec,
             adventureSec = t.adventureSec,
+            planningStudyWorkMinutes = t.planningStudyWorkMin,
         )
     }
 
@@ -322,6 +323,9 @@ class LiveState(context: Context) {
             studyWorkMinutes = t.studyWorkMin,
             adventureMinutes = t.adventureMin,
             studyWorkSec = t.studyWorkSec, adventureSec = t.adventureSec,
+            planningStudyWorkMinutes = io.github.juwanhwang.autoqqpet.pet.DailyStore.fatigueMinutesFromLines(
+                ledger, o.optInt("fatigue", 0), LocalDate.now(),
+            ),
             recalls = counts["recall"] ?: 0,
             tired = (counts["pay-tired"] ?: 0) > 0,
         )

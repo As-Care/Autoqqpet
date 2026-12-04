@@ -217,4 +217,41 @@ class DailyStoreJournalTest {
         assertEquals("好友550", fp.roster().last().second)
         assertEquals(fullAt, fp.fullRosterAt())
     }
+
+    /** 对齐当日疲劳值：自动对齐清理历史被拒 240m 虚算行并归零偏移；手动校准可设任意值（含归零与大于台账）。 */
+    @Test fun alignFatigueCleansRejectedRowsAndSupportsManualTarget() {
+        val s = freshStore()
+        // 模拟真机现场：30m 学习 + 240m 正常打工 + 2 条不同时刻的历史 240m|被拒（未带提前召回标）= 750m
+        s.noteSettledUncounted("6100_ok", "study", todayAt(60), 1800)
+        s.noteSettledUncounted("6400_ok", "work", todayAt(120), 14400)
+        s.noteSettledUncounted("6400_rej1", "work", todayAt(380), 14400)
+        s.markLedgerRejected("6400_rej1")
+        s.noteSettledUncounted("6400_rej2", "work", todayAt(400), 14400)
+        s.markLedgerRejected("6400_rej2")
+        assertEquals(750, s.fatigueMinutes())
+
+        // 一键按今日实际自动对齐 → 两条 240m|被拒被清理，回到真实 270m（4h30m）
+        val (before, after) = s.alignFatigue(-1)
+        assertEquals(750, before)
+        assertEquals(270, after)
+        assertEquals(270, s.fatigueMinutes())
+
+        // 手动校准到 480m（满 8h）
+        val (b2, a2) = s.alignFatigue(480)
+        assertEquals(270, b2)
+        assertEquals(480, a2)
+        assertEquals(480, s.fatigueMinutes())
+
+        // 手动归零（0m）
+        val (b3, a3) = s.alignFatigue(0)
+        assertEquals(480, b3)
+        assertEquals(0, a3)
+        assertEquals(0, s.fatigueMinutes())
+
+        // 再次自动对齐 → 清除人工偏移，恢复实际台账 270m
+        val (b4, a4) = s.alignFatigue(-1)
+        assertEquals(0, b4)
+        assertEquals(270, a4)
+        assertEquals(270, s.fatigueMinutes())
+    }
 }

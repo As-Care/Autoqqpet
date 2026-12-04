@@ -123,6 +123,46 @@ class Backend(context: Context) {
     var profileLikeFriendsStatus by androidx.compose.runtime.mutableStateOf<ManualStatus?>(null)
         private set
 
+    var alignFatigueStatus by androidx.compose.runtime.mutableStateOf<ManualStatus?>(null)
+        private set
+    private var alignFatigueToken: Any? = null
+
+    /**
+     * 对齐当日学工疲劳值：[targetMin] < 0 为按今日实际台账自动对齐（清理历史被拒虚算行并归零偏移），
+     * >= 0 为手动校准到指定分钟数。结果经 Messenger 回传并立刻请求一帧新快照。
+     */
+    fun alignFatigue(targetMin: Int = -1, onDone: (String) -> Unit = {}) {
+        if (alignFatigueStatus?.pending == true) return
+        val token = Any()
+        alignFatigueToken = token
+        alignFatigueStatus = ManualStatus("正在向 QQ 同步对齐当日疲劳值…", true)
+        val main = Handler(Looper.getMainLooper())
+        val timeout = Runnable {
+            if (alignFatigueToken === token) {
+                val msg = "暂未收到 QQ 回应，请确认 QQ 在运行后重试"
+                alignFatigueStatus = ManualStatus(msg, false)
+                alignFatigueToken = null
+                onDone(msg)
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (alignFatigueToken === token) {
+                main.removeCallbacks(timeout)
+                val text = msg.data.getString("text").orEmpty().ifBlank { "已对齐当日疲劳值" }
+                alignFatigueStatus = ManualStatus(text, false)
+                alignFatigueToken = null
+                askSnapshot()
+                onDone(text)
+            }
+            true
+        })
+        main.postDelayed(timeout, 20_000L)
+        send("align_fatigue") {
+            putExtra("minutes", targetMin)
+            putExtra("reply", reply)
+        }
+    }
+
     fun lastProfileLikeUin(): String = prefs.getString("profile_like_last_uin", "") ?: ""
 
     fun cachedProfileFriends(uin: String): io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot? {

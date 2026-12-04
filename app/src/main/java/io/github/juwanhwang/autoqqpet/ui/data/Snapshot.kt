@@ -110,6 +110,8 @@ data class TodayStats(
     /** 已完成任务的精确秒数（区分“0”与“不到 1 分钟”）；-1 = 旧版没给。 */
     val studyWorkSec: Int = -1,
     val adventureSec: Int = -1,
+    /** 规划口径的当日学工疲劳分钟（-1 = 旧版没给）。 */
+    val planningStudyWorkMinutes: Int = -1,
 )
 
 /**

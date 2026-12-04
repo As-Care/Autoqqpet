@@ -90,6 +90,8 @@ data class FullSnapshot(
         /** 已完成任务精确秒数（-1 = 旧版没给）。短冒险 45 秒，不能用分钟口径。 */
         val studyWorkSec: Int = -1,
         val adventureSec: Int = -1,
+        /** 规划口径的当日学工疲劳分钟（含进行中与人工校准偏移；-1 = 旧版没给）。 */
+        val planningStudyWorkMin: Int = -1,
     ) {
         fun count(k: String): Int = counts[k] ?: 0
     }
@@ -242,6 +244,7 @@ data class FullSnapshot(
                 curve = curve(o.optJSONArray("gold_curve")),
                 studyWorkSec = if (o.has("study_work_sec")) o.optInt("study_work_sec") else -1,
                 adventureSec = if (o.has("adventure_sec")) o.optInt("adventure_sec") else -1,
+                planningStudyWorkMin = if (o.has("planning_study_work_min")) o.optInt("planning_study_work_min") else -1,
             )
         }
 
