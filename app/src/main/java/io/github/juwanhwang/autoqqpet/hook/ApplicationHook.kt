@@ -252,7 +252,7 @@ class ApplicationHook : XposedModule() {
         val kickReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
-                val detail = formatKickIntent(intent)
+                val detail = formatKickIntent(context ?: ctx, intent)
                 HostRuntime.logLine("🚨 收到 QQ 账号下线广播（$action）：$detail")
             }
         }
@@ -263,23 +263,33 @@ class ApplicationHook : XposedModule() {
         }.onFailure { PLog.w(TAG, "账号下线日志监听器注册失败：${it.message}") }
     }
 
-    private fun formatKickIntent(intent: Intent): String = runCatching {
+    private fun formatKickIntent(ctx: Context, intent: Intent): String = runCatching {
+        // QQ 的 ACCOUNT_KICKED 广播带自定义 Parcelable，必须先挂宿主 ClassLoader 否则 keySet() 会抛 BadParcelableException
+        val hostLoader = LoaderProbes.classLoaderRef ?: ctx.classLoader
+        runCatching { intent.setExtrasClassLoader(hostLoader) }
         val extras = intent.extras ?: return@runCatching "无附加信息"
+        runCatching { extras.classLoader = hostLoader }
         val secretKeys = listOf("token", "key", "sig", "stweb", "skey", "a2", "d2", "pwd", "pass")
         val parts = ArrayList<String>()
-        for (k in extras.keySet().sorted()) {
+        val keys = runCatching { extras.keySet().sorted() }.getOrElse {
+            // 极端情况下整个 Bundle 含无法反序列化的对象：退回到常见字符串/布尔键逐个尝试
+            listOf("title", "msg", "reason", "uin", "isSameDevice", "isTokenExpired", "type", "errCode", "errorMsg", "kickInfo")
+        }
+        for (k in keys) {
             val lower = k.lowercase()
             if (secretKeys.any { lower.contains(it) }) continue
-            @Suppress("DEPRECATION")
-            val v = extras.get(k) ?: continue
-            val text = when (v) {
-                is ByteArray -> "<${v.size}B>"
-                else -> v.toString().replace('\n', ' ').trim().take(120)
-            }
+            val text = runCatching {
+                @Suppress("DEPRECATION")
+                val v = extras.get(k) ?: return@runCatching ""
+                when (v) {
+                    is ByteArray -> "<${v.size}B>"
+                    else -> v.toString().replace('\n', ' ').trim().take(160)
+                }
+            }.getOrDefault("")
             if (text.isNotEmpty()) parts += "$k=$text"
         }
         if (parts.isEmpty()) "无可读字段" else parts.joinToString(" | ")
-    }.getOrElse { "读取附加信息失败(${it.javaClass.simpleName})" }
+    }.getOrElse { "读取附加信息失败(${it.javaClass.simpleName}: ${it.message?.take(60)})" }
 
     /**
      * 心跳：auto 开着就每 60s 报一帧（30 分钟一节课期间本来就没动静，只靠 tick 播报看门狗会误判挂死）。

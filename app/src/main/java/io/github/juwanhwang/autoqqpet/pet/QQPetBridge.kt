@@ -16,8 +16,8 @@ import kotlin.random.Random
  * 触发 QQ 安全风控/踢下线。槽位预约在同步块内完成，休眠在锁外执行，避免长时间占锁。
  */
 internal class OidbPacer(
-    private val minGapMs: Long = 550L,
-    private val maxGapMs: Long = 1_150L,
+    private val minGapMs: Long = 750L,
+    private val maxGapMs: Long = 1_650L,
     private val clock: () -> Long = System::currentTimeMillis,
     private val nextGap: () -> Long = { Random.nextLong(minGapMs, maxGapMs + 1) },
     private val sleeper: (Long) -> Unit = { ms ->

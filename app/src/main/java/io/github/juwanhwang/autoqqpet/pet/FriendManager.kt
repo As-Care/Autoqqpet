@@ -32,8 +32,8 @@ class FriendManager(
         private const val ROSTER_TTL_MS = 6 * 3600_000L
         /** 同轮复用好友池缓存时长（避免一轮 tick 内 careRound/coinBagRound/pkOnce 连续 3 次重复拉 0x985d）。 */
         private const val POOL_SHORT_TTL_MS = 60_000L
-        /** PK 扫完一轮找不到合格对手后的冷却时长（避免每 10 分钟重复扫 5 个好友战力）。 */
-        private const val PK_NO_OPP_COOLDOWN_MS = 30 * 60_000L
+        /** PK 扫完一轮找不到合格对手后的冷却时长（拉长到 2 小时，避免反复扫 5 个好友战力 0x9b62）。 */
+        private const val PK_NO_OPP_COOLDOWN_MS = 120 * 60_000L
 
         /**
          * PK 对手资格集合（纯函数，可单测）：战力已知时只留 ≤ 我方 [marginPct]% 的（资格口径不变）；
@@ -168,7 +168,7 @@ class FriendManager(
         service.ensurePetId()
         val opp = pickOpponent(pool(), marginPct) ?: run {
             pkNoOppUntilMs = now + PK_NO_OPP_COOLDOWN_MS
-            log("无通过名单的可用对手（30 分钟内不再重复探测）")
+            log("无通过名单的可用对手（2 小时内不再重复探测）")
             return false
         }
         if (!policy.tryAcquire("pk", cap)) return false

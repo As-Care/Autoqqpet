@@ -36,8 +36,8 @@ object TickDriver {
     @Volatile private var lastRunGen = 0
     /** 这些来源只是“补一轮”：状态机手上有新鲜排程时不另起。 */
     private val PASSIVE = setOf("watchdog", "auto-resend", "tick")
-    /** 最近一轮超过这么久没跑过，就算排程看着还在也放行补一轮（排程可能被系统吞了）。 */
-    private const val STALE_TICK_MS = 20 * 60_000L
+    /** 最近一轮超过这么久没跑过，就算排程看着还在也放行补一轮（排程可能被系统吞了；与 30min 复查周期匹配）。 */
+    private const val STALE_TICK_MS = 45 * 60_000L
     private const val WAKE_TIMEOUT_MS = 90_000L
 
     /**
@@ -85,6 +85,12 @@ object TickDriver {
             var res = "no-runner"
             val wl = acquireWake()
             try {
+                // 反整分节拍器：部分国产 ROM（如 ColorOS）会把 Doze 下的不精确闹钟批量对齐到 :00 整分触发；
+                // 在闹钟唤醒真正发第一个 OIDB 包前加 1.5~18s 随机打散，消除整分规律发包特征。
+                if (alarm) {
+                    val preJitter = kotlin.random.Random.nextLong(1_500L, 18_000L)
+                    try { Thread.sleep(preJitter) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                }
                 res = HostRuntime.runner?.tick() ?: "no-runner"
                 after(res)
                 PLog.i(TAG, "⏱ [$source] tick → $res")

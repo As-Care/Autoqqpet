@@ -121,10 +121,10 @@ class AutoRunner(
         /** 同一族任务加成道具当日连续被拒多少次后自动跳过（防止如 135105 每天反复发几十次被拒写包）。 */
         internal const val ITEM_REJECT_LIMIT = 3
         /** 长任务中途复查间隔：用户提前召回后最多晚 5 分钟发现宠物空了（真机 2026-10-11）。 */
-        /** 忙时复查间隔：拉长到 15 分钟（原 5 分钟），大幅减少长任务（45分/4小时）期间的后台唤醒与读包频率；到期结算/天色/鼓励/福袋仍精确唤醒。 */
-        private const val RECHECK_MS = 15 * 60_000L
-        /** 长任务中途重判降效的间隔（进程级时间戳，改设置重建 runner 也不会清零，防止连续 setopt 反复刷目录包）。 */
-        private const val PAY_RECHECK_MS = 30 * 60_000L
+        /** 忙时复查间隔：拉长到 30 分钟，显著降低 4 小时等长任务期间的后台唤醒与发包频率；到期结算/天色/鼓励仍精确唤醒。 */
+        private const val RECHECK_MS = 30 * 60_000L
+        /** 长任务中途重判降效的间隔（60 分钟，且已确认疲劳后当天不再重复刷目录；进程级时间戳，重建 runner 不清零）。 */
+        private const val PAY_RECHECK_MS = 60 * 60_000L
         @Volatile private var lastPayRecheckGlobal = 0L
         /** 全局 tick 锁：改设置重建出的新 runner 也受它管（真机 2026-10-11 并发双计）。 */
         private val TICK_LOCK = java.util.concurrent.locks.ReentrantLock()
@@ -497,26 +497,22 @@ class AutoRunner(
         val encWaitMs = if (encNextAt == Long.MAX_VALUE) Long.MAX_VALUE else (encNextAt - nowMs).coerceAtLeast(1_000L)
         val recheck = waitMs > RECHECK_MS
         val weatherWaitMs = weatherCheckWaitMs(story, nowMs)
-        // 福袋扫描到点（v2.1.6）：不等复查/结算，这一轮就扫（杂事各自按间隔把关，重复调用无害）；
-        // 扫完再算下一次，把唤醒提前到扫描点——与鼓励/天色同一套“提前唤醒办点事”的口径
-        if (chores.coinBagWaitMs(nowMs) <= 0L)
-            chores.runDue().takeIf { it.isNotEmpty() }?.let { log("🧹 杂事：${it.joinToString("；")}") }
-        val bagWaitMs = chores.coinBagWaitMs(nowMs)
-        val armInMs = minOf(if (recheck) RECHECK_MS else waitMs, encWaitMs, weatherWaitMs, bagWaitMs)
+        // 福袋扫描并入 30 分钟复查与任务结算统一执行，不再把长任务切碎成 5~10 分钟一次的额外后台唤醒（大幅降噪降风控）
+        val armInMs = minOf(if (recheck) RECHECK_MS else waitMs, encWaitMs, weatherWaitMs)
         val wakeTag = when {
             weatherWaitMs != Long.MAX_VALUE && armInMs == weatherWaitMs -> "weather-check"
             encWaitMs != Long.MAX_VALUE && armInMs == encWaitMs -> "encourage"
-            bagWaitMs != Long.MAX_VALUE && armInMs == bagWaitMs -> "coinbag"
             recheck -> "recheck"
             else -> "settle"
         }
-        // 周期性复查与福袋扫描在 armAt 中自动加拟人抖动，这里用 settle 时刻作上界避免抖动拖延到期结算
-        val ceilingMs = if (wakeTag == "recheck" || wakeTag == "coinbag") nowMs + waitMs else Long.MAX_VALUE
+        // 周期性复查在 armAt 中自动加拟人抖动，这里用 settle 时刻作上界避免抖动拖延到期结算
+        val ceilingMs = if (wakeTag == "recheck") nowMs + waitMs else Long.MAX_VALUE
         armAt(nowMs + armInMs, wakeTag, maxWallMs = ceilingMs)
         if (recheck) {
             // 复查顺手：重判降效（长任务期间降效也能实时发现）、读数值进收益曲线、做到点的杂事
-            // 复查降效：30 分钟一次就够（旧版每 5 分钟全量读 ≤7 包）；目录结构走缓存，只读课程 + 一个职业
-            if (daily.pendingKind() != "adventure" && System.currentTimeMillis() - lastPayRecheckGlobal >= PAY_RECHECK_MS) {
+            // 已确认今日全部降效（疲劳）后当天不再重复拉目录，避免 4 小时任务里反复刷 0x975a/0x9b60
+            if (daily.pendingKind() != "adventure" && daily.count(KEY_PAY_TIRED_NOW) == 0 &&
+                System.currentTimeMillis() - lastPayRecheckGlobal >= PAY_RECHECK_MS) {
                 lastPayRecheckGlobal = System.currentTimeMillis()
                 runCatching { applyPay(catalogReader.read().let { assessPay(it.courses, it.jobs) }) }
             }
@@ -530,8 +526,6 @@ class AutoRunner(
                     "busy:${story.storyId} 剩${story.remainingSeconds}s（${armInMs / 1000}s 后查天色）"
                 encWaitMs != Long.MAX_VALUE && armInMs == encWaitMs ->
                     "busy:${story.storyId} 剩${story.remainingSeconds}s（${armInMs / 1000}s 后补鼓励）"
-                bagWaitMs != Long.MAX_VALUE && armInMs == bagWaitMs ->
-                    "busy:${story.storyId} 剩${story.remainingSeconds}s（${armInMs / 1000}s 后扫福袋）"
                 else -> "busy:${story.storyId} 剩${story.remainingSeconds}s（${RECHECK_MS / 60_000}min 后复查）"
             }
         }
