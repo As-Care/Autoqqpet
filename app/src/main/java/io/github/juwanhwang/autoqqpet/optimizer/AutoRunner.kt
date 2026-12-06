@@ -123,8 +123,9 @@ class AutoRunner(
         /** 长任务中途复查间隔：用户提前召回后最多晚 5 分钟发现宠物空了（真机 2026-10-11）。 */
         /** 忙时复查间隔：拉长到 15 分钟（原 5 分钟），大幅减少长任务（45分/4小时）期间的后台唤醒与读包频率；到期结算/天色/鼓励/福袋仍精确唤醒。 */
         private const val RECHECK_MS = 15 * 60_000L
-        /** 长任务中途重判降效的间隔。 */
+        /** 长任务中途重判降效的间隔（进程级时间戳，改设置重建 runner 也不会清零，防止连续 setopt 反复刷目录包）。 */
         private const val PAY_RECHECK_MS = 30 * 60_000L
+        @Volatile private var lastPayRecheckGlobal = 0L
         /** 全局 tick 锁：改设置重建出的新 runner 也受它管（真机 2026-10-11 并发双计）。 */
         private val TICK_LOCK = java.util.concurrent.locks.ReentrantLock()
         /** 有请求在锁忙时被丢弃过（R2：只留一个标记，由驱动方排一次补跑）。 */
@@ -259,7 +260,6 @@ class AutoRunner(
     private var lastPayNotes: List<String> = emptyList()
     private var lastSettingsPull = 0L
     private var lastCatalogPush = 0L
-    private var lastPayRecheck = 0L
 
     fun scheduleStatus(): String = if (!scheduleActive) "" else daily.scheduleStatus(schedule.steps)
 
@@ -516,8 +516,8 @@ class AutoRunner(
         if (recheck) {
             // 复查顺手：重判降效（长任务期间降效也能实时发现）、读数值进收益曲线、做到点的杂事
             // 复查降效：30 分钟一次就够（旧版每 5 分钟全量读 ≤7 包）；目录结构走缓存，只读课程 + 一个职业
-            if (daily.pendingKind() != "adventure" && System.currentTimeMillis() - lastPayRecheck >= PAY_RECHECK_MS) {
-                lastPayRecheck = System.currentTimeMillis()
+            if (daily.pendingKind() != "adventure" && System.currentTimeMillis() - lastPayRecheckGlobal >= PAY_RECHECK_MS) {
+                lastPayRecheckGlobal = System.currentTimeMillis()
                 runCatching { applyPay(catalogReader.read().let { assessPay(it.courses, it.jobs) }) }
             }
             PetResult.read { service.readValues() }.getOrNull()?.let { view.noteValues(it); noteGoldObserved(it.gold.toInt()) }

@@ -1,44 +1,71 @@
 package io.github.juwanhwang.autoqqpet.hook
 
 import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.os.Bundle
 import io.github.juwanhwang.autoqqpet.log.PLog
-import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 记录 QQ 进程里最近一个 onResume 的 Activity。
  *
- * 为什么要它：激励视频的 `VasAdvSupport` 需要真实 Activity 启动 GDT 播放页，
- * 而自动流程跑在后台线程、没有页面引用。`ActivityThread.mActivities` 在 Android 14
- * 上受 hidden API 限制，反射不一定通，所以直接在 `Activity.onResume` 上留一个弱引用。
- * 只记引用，不改生命周期、不拦截返回值。
+ * 反检测设计（v2.2.15）：
+ * 此前通过 `XposedModule.hook(android.app.Activity.onResume)` 记录前台 Activity，是 Release 包中
+ * 唯一一个 Xposed 方法钩子，会修改系统类 `Activity.onResume` 的 `ArtMethod` 入口，容易被 QQ `QSec/FEKit`
+ * 完整性扫描命中。现改为 100% 纯 Android 官方 API `Application.registerActivityLifecycleCallbacks`，
+ * 使 Release 包对 QQ 进程实现 **零 Xposed 方法 Hook**。
  */
 object ActivityTracker {
 
     private const val TAG = "ActivityTracker"
 
     @Volatile private var ref: WeakReference<Activity>? = null
-    @Volatile private var installed = false
+    private val installed = AtomicBoolean(false)
+    private val earlyAttaching = AtomicBoolean(false)
 
-    fun install(module: XposedModule, loader: ClassLoader) {
-        if (installed) return
-        installed = true
-        runCatching {
-            val cls = loader.loadClass("android.app.Activity")
-            val onResume = cls.getDeclaredMethod("onResume")
-            module.hook(onResume)
-                .setId("autoqqpet_activity_resume")
-                .setExceptionMode(XposedInterface.ExceptionMode.DEFAULT)
-                .intercept { chain ->
-                    (chain.thisObject as? Activity)?.let {
-                        ref = WeakReference(it)
-                        runCatching { QQQuickEntry.onActivityResumed(it) }
-                    }
-                    chain.proceed()
+    /** 尽早（冷启动阶段）挂载 `ActivityLifecycleCallbacks`，纯原生 API、零 Xposed Hook。 */
+    fun installEarly() {
+        if (installed.get() || !earlyAttaching.compareAndSet(false, true)) return
+        Thread {
+            try {
+                repeat(20) {
+                    if (installed.get()) return@Thread
+                    val ctx = HostRuntime.appContext()
+                    if (ctx != null && install(ctx)) return@Thread
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) { return@Thread }
                 }
-            PLog.i(TAG, "前台 Activity 跟踪已装")
-        }.onFailure { PLog.w(TAG, "前台 Activity 跟踪装不上：${it.javaClass.simpleName}: ${it.message}") }
+            } finally {
+                earlyAttaching.set(false)
+            }
+        }.apply { name = "Autoqqpet-LifecycleAttach"; isDaemon = true; start() }
+    }
+
+    fun install(ctx: Context): Boolean {
+        val app = ctx.applicationContext as? Application ?: return false
+        if (!installed.compareAndSet(false, true)) return true
+        return runCatching {
+            app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(a: Activity, s: Bundle?) {}
+                override fun onActivityStarted(a: Activity) {}
+                override fun onActivityResumed(a: Activity) {
+                    ref = WeakReference(a)
+                    runCatching { QQQuickEntry.onActivityResumed(a) }
+                }
+                override fun onActivityPaused(a: Activity) {}
+                override fun onActivityStopped(a: Activity) {}
+                override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) {}
+                override fun onActivityDestroyed(a: Activity) {
+                    if (ref?.get() === a) ref = null
+                }
+            })
+            PLog.i(TAG, "前台 Activity 跟踪已装（原生 LifecycleCallbacks，零 Xposed Hook）")
+            true
+        }.onFailure {
+            installed.set(false)
+            PLog.w(TAG, "前台 Activity 跟踪装不上：${it.javaClass.simpleName}: ${it.message}")
+        }.getOrDefault(false)
     }
 
     fun current(): Activity? = ref?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }

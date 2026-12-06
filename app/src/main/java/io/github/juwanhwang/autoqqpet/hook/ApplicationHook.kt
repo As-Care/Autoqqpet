@@ -59,8 +59,8 @@ class ApplicationHook : XposedModule() {
         if (process == null) PLog.w(TAG, "进程名暂时未知：延后到初始化时再判，并以单实例锁兜底（R10）")
         if (probed) return
         probed = true
-        // 尽早记录前台 Activity（android.app.Activity 在 boot ClassLoader 上），冷启动即可在首页挂上快捷入口。
-        runCatching { ActivityTracker.install(this, param.classLoader) }.onFailure { PLog.w(TAG, "早期 Activity 跟踪安装失败：${it.message}") }
+        // 尽早通过原生 Application.registerActivityLifecycleCallbacks 记录前台 Activity（零 Xposed 方法 Hook）。
+        runCatching { ActivityTracker.installEarly() }.onFailure { PLog.w(TAG, "早期 Activity 跟踪安装失败：${it.message}") }
         // 选 loader 不能在这里做：此刻 QQ 的 Application 还没建好，两份 loader 都看起来“没初始化”。
         LoaderProbes.classLoaderRef = param.classLoader
         Thread {
@@ -87,7 +87,7 @@ class ApplicationHook : XposedModule() {
         val loader = LoaderProbes.pick(fallback) ?: fallback
         LoaderProbes.classLoaderRef = loader
         buildBridge(loader)
-        runCatching { ActivityTracker.install(this, loader) }.onFailure { PLog.w(TAG, "Activity 跟踪安装失败：${it.message}") }
+        runCatching { ActivityTracker.install(ctx0) }.onFailure { PLog.w(TAG, "Activity 跟踪安装失败：${it.message}") }
         runCatching { ReconHooks.installPacketLogger(this, loader) }.onFailure { PLog.w(TAG, "抓包 hook 安装失败：${it.message}") }
         val ctx = HostRuntime.appContext() ?: run { PLog.w(TAG, "拿不到 Application context"); return }
         val settings = ctx.getSharedPreferences(HostRuntime.SETTINGS, Context.MODE_PRIVATE)
@@ -231,12 +231,55 @@ class ApplicationHook : XposedModule() {
             // 进程内通道（QQ 自己 → 自己：闹钟 tick）：不导出。同应用发送照常送达，
             // 模块 App 与其它应用都进不来，它们各有自己的路（App 走上面那条）。
             androidx.core.content.ContextCompat.registerReceiver(ctx, tickReceiver, IntentFilter(ACTION_TICK), androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+            registerAccountKickLogger(ctx)
             receiverRegistered = true
             PLog.i(TAG, "已注册命令广播接收器: $ACTION_CMD（${CommandRouter.names().size} 条命令）")
         } catch (t: Throwable) {
             PLog.e(TAG, "注册广播失败", t)
         }
     }
+
+    /**
+     * 只读记录 QQ 进程内下发的账号被踢/强制下线/过期广播（纯标准 BroadcastReceiver，零 Xposed Hook），
+     * 过滤掉敏感凭据字段，仅把 title/msg/reason/sameDevice 等原因写入日志，便于定位真实下线原因。
+     */
+    private fun registerAccountKickLogger(ctx: Context) {
+        val filter = IntentFilter().apply {
+            addAction("mqq.intent.action.ACCOUNT_KICKED")
+            addAction("mqq.intent.action.FORCE_LOGOUT")
+            addAction("mqq.intent.action.ACCOUNT_EXPIRED")
+        }
+        val kickReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val detail = formatKickIntent(intent)
+                HostRuntime.logLine("🚨 收到 QQ 账号下线广播（$action）：$detail")
+            }
+        }
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                ctx, kickReceiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onFailure { PLog.w(TAG, "账号下线日志监听器注册失败：${it.message}") }
+    }
+
+    private fun formatKickIntent(intent: Intent): String = runCatching {
+        val extras = intent.extras ?: return@runCatching "无附加信息"
+        val secretKeys = listOf("token", "key", "sig", "stweb", "skey", "a2", "d2", "pwd", "pass")
+        val parts = ArrayList<String>()
+        for (k in extras.keySet().sorted()) {
+            val lower = k.lowercase()
+            if (secretKeys.any { lower.contains(it) }) continue
+            @Suppress("DEPRECATION")
+            val v = extras.get(k) ?: continue
+            val text = when (v) {
+                is ByteArray -> "<${v.size}B>"
+                else -> v.toString().replace('\n', ' ').trim().take(120)
+            }
+            if (text.isNotEmpty()) parts += "$k=$text"
+        }
+        if (parts.isEmpty()) "无可读字段" else parts.joinToString(" | ")
+    }.getOrElse { "读取附加信息失败(${it.javaClass.simpleName})" }
 
     /**
      * 心跳：auto 开着就每 60s 报一帧（30 分钟一节课期间本来就没动静，只靠 tick 播报看门狗会误判挂死）。
