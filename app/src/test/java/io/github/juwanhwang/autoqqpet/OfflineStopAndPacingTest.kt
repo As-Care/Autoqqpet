@@ -8,7 +8,9 @@ import io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService
 import io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver
 import io.github.juwanhwang.autoqqpet.keepalive.StatusStore
 import io.github.juwanhwang.autoqqpet.optimizer.AutoRunner
+import io.github.juwanhwang.autoqqpet.optimizer.LoginGuard
 import io.github.juwanhwang.autoqqpet.optimizer.NetHealth
+import io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeSchedule
 import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
 import io.github.juwanhwang.autoqqpet.pet.OidbPacer
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
@@ -197,6 +199,57 @@ class OfflineStopAndPacingTest {
 
             val sleep = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(800L, 0.9, 1.9, rng)
             assertTrue("sleep=$sleep", sleep in 720L until 1_520L)
+
+            val loginRecheck = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("login-recheck", 60_000L, rng)
+            assertTrue("loginRecheck=$loginRecheck", loginRecheck in 5_000L until 15_000L)
         }
+    }
+
+    @Test
+    fun loginGuardRequiresTwoConsecutiveLoggedOutChecksAndResetsOnRecovery() {
+        val guard = LoginGuard(confirmStrikes = 2)
+        // 第 1 次瞬态未登录：不直接停机，进入 60s 复检
+        assertFalse(guard.onCheck(loggedIn = false))
+        assertEquals(1, guard.streak)
+        // 复检恢复在线：立刻清零，后续再次偶发也不会叠加
+        assertFalse(guard.onCheck(loggedIn = true))
+        assertEquals(0, guard.streak)
+        // 连续两次未登录：确认真掉线，停机
+        assertFalse(guard.onCheck(loggedIn = false))
+        assertEquals(1, guard.streak)
+        assertTrue(guard.onCheck(loggedIn = false))
+        assertEquals(2, guard.streak)
+        // 手动重置清零
+        guard.reset()
+        assertEquals(0, guard.streak)
+    }
+
+    @Test
+    fun profileLikeScheduleStaggersAwayFromDailyShareCollision() {
+        val shareAt = 1_000_000_000L
+        // 撞车（完全同秒）：必须推迟至少 4 分钟 + extraMs
+        val collided = ProfileLikeSchedule.staggerAwayFrom(
+            targetMillis = shareAt,
+            avoidMillis = shareAt,
+            minGapMs = 240_000L,
+            extraMs = 60_000L,
+        )
+        assertEquals(shareAt + 300_000L, collided)
+
+        // 相距 2 分钟（不足 4 分钟）：同样推迟到 shareAt + 4 分钟起
+        val near = ProfileLikeSchedule.staggerAwayFrom(
+            targetMillis = shareAt - 120_000L,
+            avoidMillis = shareAt,
+            minGapMs = 240_000L,
+            extraMs = 30_000L,
+        )
+        assertEquals(shareAt + 270_000L, near)
+
+        // 原本就相距 30 分钟：保持原排程不变
+        val farTarget = shareAt + 30 * 60_000L
+        assertEquals(
+            farTarget,
+            ProfileLikeSchedule.staggerAwayFrom(farTarget, shareAt, minGapMs = 240_000L, extraMs = 60_000L),
+        )
     }
 }

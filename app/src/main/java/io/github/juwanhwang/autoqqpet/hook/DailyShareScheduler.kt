@@ -169,6 +169,10 @@ object DailyShareScheduler {
                     HostRuntime.logLine("📤 自动每日分享：QQ 宠物服务尚未就绪，顺延至下一小时第 10 分钟")
                     return@execute
                 }
+                if (!service.isLoggedIn()) {
+                    HostRuntime.logLine("📤 自动每日分享：QQ 当前未处于已登录态，跳过发包，顺延至下一小时第 10 分钟")
+                    return@execute
+                }
                 val uin = SettingKeys.string(sp, SettingKeys.DAILY_SHARE_TARGET_UIN)
                 val name = SettingKeys.string(sp, SettingKeys.DAILY_SHARE_TARGET_NAME)
                 val runner = DailyShareRunner(daily, DailyShareRunner.clientOf(service.dailyShare), HostRuntime.dailyShareLock)

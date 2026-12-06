@@ -25,7 +25,7 @@ object CoreCommands {
             HostRuntime.autoEnabled = true
             // 已经开着且设置没变（看门狗补发的 auto 多半是这种）就不重建 runner：重建会丢掉进程内节流状态
             if (!wasOn || attrChanged || HostRuntime.runner == null) HostRuntime.rebuildRunner()
-            else HostRuntime.runner?.resetNetworkHealth()
+            else if (c.str("src") != "watchdog") HostRuntime.runner?.resetNetworkHealth()
             c.log("▶️ 自动模式开启${if (wasOn) "（本来就开着）" else ""}")
             // 本来就开着且没改设置（看门狗/界面重复补发）→ 当“补一轮”处理：状态机已排好唤醒就不另起（D2）
             TickDriver.request(if (wasOn && !attrChanged) "auto-resend" else "auto")

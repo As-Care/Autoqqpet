@@ -36,9 +36,11 @@ class ApplicationHook : XposedModule() {
         const val ACTION_TICK = "io.github.juwanhwang.autoqqpet.TICK"
         private const val PROBE_DELAY_MS = 8_000L
         private const val HEARTBEAT_MS = 60_000L
+        private val STARTUP_LOGIN_GRACE_MS = longArrayOf(8_000L, 20_000L, 40_000L)
         @Volatile private var probed = false
         @Volatile private var receiverRegistered = false
         @Volatile private var heartBeating = false
+        private val startupLoginGraceRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
@@ -111,9 +113,9 @@ class ApplicationHook : XposedModule() {
         rebuildFriends()
         val loggedIn = HostRuntime.service?.isLoggedIn() ?: true
         if (loggedIn) {
-            runCatching { HostRuntime.friends?.refreshRoster() ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
+            runCatching { HostRuntime.friends?.refreshRosterIfStale() ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
         } else {
-            PLog.w(TAG, "🛑 启动检测到 QQ 当前未登录（可能在登录页/已被踢下线），跳过名册刷新与探针")
+            PLog.w(TAG, "⏳ 启动检测到 QQ 暂未进入已登录态（冷启动常见，跳过名册刷新与探针，稍后宽限复检）")
         }
         HostRuntime.scheduler = AlarmScheduler(ctx, ACTION_TICK)
         HostRuntime.autoEnabled = SettingKeys.bool(settings, SettingKeys.AUTO_ON)
@@ -124,8 +126,12 @@ class ApplicationHook : XposedModule() {
         runCatching { QQQuickEntry.install(ctx) }.onFailure { PLog.w(TAG, "QQ 快捷入口安装失败：${it.message}") }
         startHeartbeat()
         if (!loggedIn) {
-            if (HostRuntime.autoEnabled) HostRuntime.stopForOffline()
-            else HostRuntime.sendStatus("待命")
+            if (HostRuntime.autoEnabled) {
+                HostRuntime.sendStatus("等待 QQ 登录态恢复…")
+                scheduleStartupLoginGrace()
+            } else {
+                HostRuntime.sendStatus("待命")
+            }
             return
         }
         selfTest()
@@ -134,6 +140,43 @@ class ApplicationHook : XposedModule() {
             PLog.i(TAG, "♻️ 检测到自动模式开启，QQ 启动续跑 tick")
             TickDriver.request("resume") { r -> PLog.i(TAG, "续跑 tick → $r") }
         } else HostRuntime.sendStatus("待命")
+    }
+
+    /**
+     * QQ 冷启动时 `Application.onCreate` 阶段 `AppRuntime.isLogin()` 常需数秒才异步恢复；
+     * 不能同步直接 `stopForOffline()` 误杀托管，先在后台做 8s → 20s → 40s 三次宽限复检（期间零发包）：
+     * 一旦恢复登录即补做只读探针与续跑 tick；连续 ~68s 仍未登录才判定真掉线并自动停止托管。
+     */
+    private fun scheduleStartupLoginGrace() {
+        if (!startupLoginGraceRunning.compareAndSet(false, true)) return
+        Thread {
+            try {
+                for ((idx, waitMs) in STARTUP_LOGIN_GRACE_MS.withIndex()) {
+                    try { Thread.sleep(waitMs) } catch (_: InterruptedException) { return@Thread }
+                    if (!HostRuntime.autoEnabled) return@Thread
+                    val svc = HostRuntime.service
+                    if (svc != null && svc.isLoggedIn()) {
+                        PLog.i(TAG, "✅ 冷启动登录态已恢复（第 ${idx + 1} 次复检），恢复探针并续跑托管")
+                        val uin = runCatching { svc.selfUin() }.getOrDefault("")
+                        if (uin.isNotBlank()) HostRuntime.selfUin = uin
+                        runCatching { HostRuntime.friends?.refreshRosterIfStale() ?: 0 }
+                            .onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
+                        selfTest()
+                        if (HostRuntime.autoEnabled) {
+                            TickDriver.request("resume") { r -> PLog.i(TAG, "续跑 tick → $r") }
+                        }
+                        return@Thread
+                    }
+                    PLog.w(TAG, "⏳ 冷启动登录复检第 ${idx + 1}/${STARTUP_LOGIN_GRACE_MS.size} 次仍未登录（零发包）")
+                }
+                if (HostRuntime.autoEnabled && HostRuntime.service?.isLoggedIn() == false) {
+                    PLog.w(TAG, "🛑 冷启动宽限 ${STARTUP_LOGIN_GRACE_MS.sum() / 1000} 秒后 QQ 仍未登录，自动停止托管")
+                    HostRuntime.stopForOffline()
+                }
+            } finally {
+                startupLoginGraceRunning.set(false)
+            }
+        }.apply { name = "Autoqqpet-LoginGrace"; isDaemon = true; start() }
     }
 
     private fun buildBridge(loader: ClassLoader) {

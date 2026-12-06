@@ -63,6 +63,22 @@ class FriendManager(
     private var selfPowerAt = 0L
     private val powerCache = HashMap<String, Pair<Long, Long>>()   // petId → (战力, 读取时刻)
     private var shortPoolCache: Pair<Long, List<FriendApi.Friend>>? = null
+    @Volatile private var cachedAccountUin: String = selfUin.orEmpty()
+
+    /** 检测运行中是否切换了 QQ 账号；若已切号则清空内存级好友/战力缓存，防止拿上一账号缓存跨号操作。 */
+    private fun ensureAccountCachesFresh(): String {
+        val cur = liveSelfUin()
+        if (cur.isNotEmpty() && cachedAccountUin.isNotEmpty() && cur != cachedAccountUin) {
+            shortPoolCache = null
+            patPoolCache = null
+            selfPowerCache = -1L
+            selfPowerAt = 0L
+            powerCache.clear()
+            log("🔄 好友缓存检测到 QQ 切号（$cachedAccountUin → $cur），已清空旧账号内存缓存")
+        }
+        if (cur.isNotEmpty()) cachedAccountUin = cur
+        return cur
+    }
 
     /** 我方战力：三属性之和（0x9b62）优先，读不到退回 0x9ad4。 */
     fun selfPower(): Long {
@@ -87,6 +103,7 @@ class FriendManager(
     }
 
     private fun pool(forceFresh: Boolean = false): List<FriendApi.Friend> {
+        ensureAccountCachesFresh()
         val now = System.currentTimeMillis()
         if (!forceFresh) {
             shortPoolCache?.let { (at, list) ->
@@ -103,8 +120,9 @@ class FriendManager(
 
     private fun eligible(): List<FriendApi.Friend> = pool().filter { policy.isEligible(it.uin, selfUin) }
 
-    /** 主动刷名册（QQ 启动与界面“刷新好友列表”）：走全量翻页（最多 2000 人），避免 500+ 好友列表只看到前 200 人。 */
+    /** 主动刷名册（界面“刷新好友列表”）：走全量翻页（最多 2000 人），避免 500+ 好友列表只看到前 200 人。 */
     fun refreshRoster(): Int {
+        ensureAccountCachesFresh()
         val p = PetResult.read { service.friend.pool(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull().orEmpty()
         if (p.isNotEmpty()) {
             shortPoolCache = System.currentTimeMillis() to p
@@ -112,6 +130,14 @@ class FriendManager(
             return p.size
         }
         return policy.roster().size
+    }
+
+    /** QQ 冷启动用：仅在本地尚无全量名册或距上次全量刷新已超过 6 小时时才翻页，避免每次冷启动突发上百条 0x985d。 */
+    fun refreshRosterIfStale(now: Long = System.currentTimeMillis()): Int {
+        ensureAccountCachesFresh()
+        val cached = policy.roster()
+        if (cached.isNotEmpty() && now - policy.fullRosterAt() < ROSTER_TTL_MS) return 0
+        return refreshRoster()
     }
 
     internal fun pickOpponent(pool: List<FriendApi.Friend>, marginPct: Int = 90): FriendApi.Friend? {
@@ -222,6 +248,10 @@ class FriendManager(
         else eligible().shuffled().take(ROUND_FRIENDS)
         var done = 0
         for (f in targets) {
+            if (!service.isLoggedIn()) {
+                log("⚠️ 代照顾中止：检测到 QQ 已离线")
+                break
+            }
             if (f.petId.isEmpty()) continue
             val v = friendValues(f.petId) ?: continue
             val needFeed = v.hunger < floor
@@ -229,6 +259,7 @@ class FriendManager(
             if (!needFeed && !needBath) continue
             if (oneClick) {
                 if (!policy.tryAcquire("foneclick", oneClickCap)) break
+                pace()
                 val r = PetResult.write { service.friend.oneClickCare(f.petId) }
                 sleepRandom(800, 1500)
                 val after = friendValues(f.petId)
@@ -241,6 +272,7 @@ class FriendManager(
                 val stock = PetResult.read { service.inventory.biscuits() }.getOrNull() ?: 0L
                 if (stock <= 0) log("🍪 自己没饼干了，不代喂 ${f.displayName}")
                 else if (policy.tryAcquire("fcare", cap)) {
+                    pace()
                     val r = PetResult.write { service.inventory.feedFriend(f.uin, f.petId) }
                     sleepRandom(700, 1200)
                     val after = friendValues(f.petId)
@@ -253,9 +285,11 @@ class FriendManager(
                 }
             }
             if (needBath && Caps.allows(policy.dayCount("fcare"), cap)) {
+                if (!service.isLoggedIn()) break
                 val soap = PetResult.read { service.inventory.soap() }.getOrNull() ?: 0L
                 if (soap <= 0) log("🧼 自己没香皂了，不代洗 ${f.displayName}")
                 else if (policy.tryAcquire("fcare", cap)) {
+                    pace()
                     val r = PetResult.write { service.inventory.bath(Proto.SOAP_ITEM_ID, 1, f.uin, f.petId) }
                     sleepRandom(700, 1200)
                     val after = friendValues(f.petId)
@@ -286,6 +320,10 @@ class FriendManager(
 
         // 领一袋。@return 还能不能继续（每轮上限或每日上限用完 → false，停下）
         fun claim(ownerPetId: String, label: String, bag: String): Boolean {
+            if (!service.isLoggedIn()) {
+                log("⚠️ 领福袋中止：检测到 QQ 已离线")
+                return false
+            }
             if (policy.bagSeen(bag)) return true
             if (opened >= budget) return false
             policy.markBag(bag)
@@ -421,6 +459,10 @@ class FriendManager(
         var done = 0
         var failed = false
         for (pair in plan) {
+            if (!service.isLoggedIn()) {
+                log("⚠️ 踩踩中止：检测到 QQ 已离线")
+                break
+            }
             val (uin, why) = pair
             if (manualDay != null) {
                 pace()
@@ -488,6 +530,10 @@ class FriendManager(
         val names = sparks.associate { it.uin to it.nick } + policy.roster().toMap()
         var n = 0
         for (f in targets.take(perRound.coerceAtLeast(1))) {
+            if (!service.isLoggedIn()) {
+                log("⚠️ 摸好友中止：检测到 QQ 已离线")
+                break
+            }
             pace()
             val r = PetResult.write { service.friend.pat(f.uin, f.petId, now) }
             val name = f.displayName.ifBlank { names[f.uin] ?: f.uin }

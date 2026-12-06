@@ -358,7 +358,7 @@ class KeepAliveService : Service() {
             lastSilentWakeAt = now
             reviveAttempts++
             wakeQqSilently()
-            sendBroadcast(Intent(ACTION_CMD).setPackage(QQ).putExtra("action", "auto").putExtra("attr", attr))
+            sendBroadcast(Intent(ACTION_CMD).setPackage(QQ).putExtra("action", "auto").putExtra("attr", attr).putExtra("src", "watchdog"))
             StatusStore.note("看门狗：已静默唤醒 QQ 并补发auto")
             PLog.w(TAG, "🚨 看门狗触发（$why）→ 静默唤进程 + 补发auto（第 $reviveAttempts 次，下次间隔 ${silentRetryMs() / 1000}s）")
             // 静默唤了好几轮仍无心跳：只发通知让用户自己点，绝不抢前台

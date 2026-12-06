@@ -39,6 +39,9 @@ class PetSession(val bridge: QQPetBridge) {
         private set
 
     @Volatile
+    private var petIdOwnerUin: String = ""
+
+    @Volatile
     var petName: String = ""
         private set
 
@@ -46,17 +49,27 @@ class PetSession(val bridge: QQPetBridge) {
 
     fun isLoggedIn(): Boolean = runCatching { bridge.isLoggedIn() }.getOrDefault(true)
 
-    /** 读一次本人资料（拿 petId）。 */
+    /** 读一次本人资料（拿 petId），并绑定所属 QQ 号，避免切号后拿着上一账号的 petId 发包。 */
     fun loadProfile(): io.github.juwanhwang.autoqqpet.pet.OwnPetProfile {
+        val uin = selfUin()
         val p = Parsers.ownProfile(bridge.read(Commands.OWN_PROFILE, ByteArray(0)))
             ?: throw QQPetBridge.NotReady("服务器未返回本人宠物资料或缺 petId（账号可能未开通 QQ 宠物）")
         petId = p.petId
+        petIdOwnerUin = uin
         petName = p.petName
         return p
     }
 
     fun ensurePetId(): String {
-        if (petId.isEmpty()) loadProfile()
+        val curUin = selfUin()
+        val switched = curUin.isNotEmpty() && petIdOwnerUin.isNotEmpty() && curUin != petIdOwnerUin
+        if (petId.isEmpty() || switched) {
+            if (switched) {
+                PLog.i("PetSession", "🔄 检测到当前 QQ 账号已切换（$petIdOwnerUin → $curUin），清空旧 petId 并重新获取")
+                petId = ""
+            }
+            loadProfile()
+        }
         return petId
     }
 

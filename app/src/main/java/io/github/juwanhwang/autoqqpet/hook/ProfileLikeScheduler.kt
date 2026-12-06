@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import io.github.juwanhwang.autoqqpet.hook.cmd.Workers
 import io.github.juwanhwang.autoqqpet.log.PLog
 import io.github.juwanhwang.autoqqpet.optimizer.HumanJitter
@@ -29,6 +30,7 @@ internal object ProfileLikeScheduler {
     private const val REQUEST_CODE = 1003
     private const val FAST_MAX_MS = 5 * 60_000L
     private const val FAST_GRACE_MS = 30_000L
+    private const val WAKE_TIMEOUT_MS = 90_000L
     private val FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
 
     private val handler by lazy { Handler(Looper.getMainLooper()) }
@@ -66,7 +68,12 @@ internal object ProfileLikeScheduler {
         val doneToday = forceTomorrow || (selfUin.isNotEmpty() && (HostRuntime.daily?.count(ProfileLikeRunner.doneKey(selfUin)) ?: 0) > 0)
         val now = System.currentTimeMillis()
         val baseAt = ProfileLikeSchedule.nextTriggerAtMillis(now, atMin, doneToday)
-        val at = baseAt + HumanJitter.forDailyShare()
+        val rawAt = baseAt + HumanJitter.forDailyShare()
+        val at = ProfileLikeSchedule.staggerAwayFrom(
+            targetMillis = rawAt,
+            avoidMillis = DailyShareScheduler.nextCheckAt,
+            extraMs = kotlin.random.Random.nextLong(0L, 4 * 60_000L),
+        )
         val alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
         scheduleLocked(appCtx, am, at, alarmClock, doneToday)
     }
@@ -141,7 +148,8 @@ internal object ProfileLikeScheduler {
             fastTask = null
         }
         Workers.tick.execute {
-            runCatching {
+            val wl = acquireWake(ctx)
+            try {
                 val sp = HostRuntime.settings() ?: return@execute
                 if (!SettingKeys.bool(sp, SettingKeys.PROFILE_LIKE_ON)) {
                     sync(ctx)
@@ -152,10 +160,18 @@ internal object ProfileLikeScheduler {
                     HostRuntime.logLine("👍 自动名片赞 · ${res.summary}")
                 }
                 sync(ctx, forceTomorrow = !res.skipped && res.sentTargets > 0)
-            }.onFailure {
-                PLog.w(TAG, "自动名片赞执行异常：${it.message}")
+            } catch (t: Throwable) {
+                PLog.w(TAG, "自动名片赞执行异常：${t.message}")
                 runCatching { sync(ctx, forceTomorrow = true) }
+            } finally {
+                runCatching { if (wl?.isHeld == true) wl.release() }
             }
         }
     }
+
+    private fun acquireWake(ctx: Context): PowerManager.WakeLock? = runCatching {
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "autoqqpet:profile_like")
+            .apply { setReferenceCounted(false); acquire(WAKE_TIMEOUT_MS) }
+    }.onFailure { PLog.w(TAG, "名片赞唤醒锁获取失败：${it.message}") }.getOrNull()
 }

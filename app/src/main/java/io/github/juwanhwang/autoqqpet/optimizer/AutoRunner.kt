@@ -57,6 +57,36 @@ internal fun startRetryDelayMs(streak: Int): Long = when (streak.coerceAtLeast(1
     else -> 600_000L
 }
 
+/**
+ * 登录态二次确认守卫（纯逻辑，可单测）：
+ * 防止 QQ 冷启动异步恢复会话、切号过渡、或进程瞬间重连时 `isLoggedIn()` 偶发返回一次 false 就直接停机；
+ * 只有连续 [confirmStrikes] 次（默认 2 次，间隔约 60 秒）均确认未登录才判定为真掉线停机，
+ * 且首次未登录期间不发任何 OIDB 包，既不向未登录会话发包也不误杀托管。
+ */
+class LoginGuard(val confirmStrikes: Int = DEFAULT_CONFIRM_STRIKES) {
+    companion object {
+        const val DEFAULT_CONFIRM_STRIKES = 2
+        const val RECHECK_DELAY_MS = 60_000L
+    }
+
+    var streak: Int = 0
+        private set
+
+    /** @return true 表示已连续确认掉线，应立即停机；false 表示在线或暂处首轮复检宽限期。 */
+    fun onCheck(loggedIn: Boolean): Boolean {
+        if (loggedIn) {
+            streak = 0
+            return false
+        }
+        streak++
+        return streak >= confirmStrikes
+    }
+
+    fun reset() {
+        streak = 0
+    }
+}
+
 class AutoRunner(
     private val service: QQPetService,
     private val daily: DailyStore,
@@ -219,9 +249,10 @@ class AutoRunner(
 
     // ———— “连不上”判定（R4：只看读请求；整轮读全挂才算坏轮；连续 2 轮告警，连续 3 轮自动停止托管）————
     private val net = NetHealth(threshold = 2, stopThreshold = NetHealth.DEFAULT_STOP_THRESHOLD)
+    private val loginGuard = LoginGuard()
     val networkStaleAt: Long get() = net.staleAt
     val offlineStopped: Boolean get() = net.stopped
-    fun resetNetworkHealth() { net.reset() }
+    fun resetNetworkHealth() { net.reset(); loginGuard.reset() }
 
     /** 最近一次的降效档位（dry-run `plan` 复用，避免两套口径）。 */
     @Volatile var lastPenalizedSubs: Set<Long> = emptySet(); private set
@@ -247,14 +278,22 @@ class AutoRunner(
         try {
             armed = false
             view.lastTickAt = System.currentTimeMillis()
-            // 秒级掉线检测：QQ 已被踢回登录页时不再发任何未登录 OIDB 请求，立刻停机并更新通知
+            // 二次确认掉线检测：未登录时绝不发任何 OIDB 请求；首次命中先等 ~60s 复检（过滤冷启动/切号/重连瞬态），连续 2 次未登录才停机
             if (!service.isLoggedIn()) {
+                val confirmedOffline = loginGuard.onCheck(loggedIn = false)
+                if (!confirmedOffline) {
+                    view.noteActivity("waiting", "QQ 暂未就绪（登录复检 ${loginGuard.streak}/${loginGuard.confirmStrikes}），60 秒后复检")
+                    log("⚠️ 检测到 QQ 暂未处于已登录态（第 ${loginGuard.streak}/${loginGuard.confirmStrikes} 次，可能正在冷启动/切号/重连），不发包，60 秒后复检")
+                    arm(LoginGuard.RECHECK_DELAY_MS, "login-recheck")
+                    return TickStatus.netRetry("login-recheck")
+                }
                 scheduler.cancel()
                 armed = true
                 view.noteActivity("offline", TickStatus.OFFLINE_STOP_TEXT)
-                log("🛑 检测到 QQ 未登录：${TickStatus.OFFLINE_STOP_TEXT}")
+                log("🛑 连续 ${loginGuard.streak} 次检测到 QQ 未登录：${TickStatus.OFFLINE_STOP_TEXT}")
                 return TickStatus.OFFLINE_STOPPED
             }
+            loginGuard.onCheck(loggedIn = true)
             val io0 = io.github.juwanhwang.autoqqpet.pet.IoStats.snap()
             var netish = false
             val r = try {

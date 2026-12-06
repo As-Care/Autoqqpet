@@ -26,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -290,7 +291,12 @@ private fun QuickSparkTargetsSheet(
     val haptics = rememberHaptics()
     @Suppress("UNUSED_VARIABLE") val prefsVer = backend.observe()
     val accounts = remember(prefsVer) { backend.knownAccountUins() }
-    var selectedAccount by remember(accounts) { mutableStateOf(accounts.firstOrNull().orEmpty()) }
+    var selectedAccount by remember { mutableStateOf(accounts.firstOrNull().orEmpty()) }
+    LaunchedEffect(accounts) {
+        if (selectedAccount.isBlank() && accounts.isNotEmpty()) {
+            selectedAccount = accounts.first()
+        }
+    }
     var customAccountInput by remember { mutableStateOf("") }
     var addFriendInput by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }

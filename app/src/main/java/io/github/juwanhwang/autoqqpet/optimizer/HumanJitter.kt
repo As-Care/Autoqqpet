@@ -30,6 +30,7 @@ object HumanJitter {
         "encourage" -> rng.nextLong(3_000L, 15_000L)
         "after-feed", "after-bath", "after-recall", "after-weather-recall" -> rng.nextLong(2_000L, 10_000L)
         "bypass", "care", "probe", "pending-guard", "adv-pace", "care-ban", "recallcheck" -> rng.nextLong(5_000L, 25_000L)
+        "login-recheck" -> rng.nextLong(5_000L, 15_000L)
         "net-retry", "err", "notready", "fallback", "retry", "startretry", "unconfirmed", "backoff" -> rng.nextLong(10_000L, 45_000L)
         else -> rng.nextLong(2_000L, 12_000L)
     }

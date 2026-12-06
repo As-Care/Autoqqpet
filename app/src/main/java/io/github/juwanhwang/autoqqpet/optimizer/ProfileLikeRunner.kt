@@ -109,6 +109,8 @@ data class ProfileFriendSnapshot(
 
 /** 每日自动名片赞的纯时间计算（按用户设定的「几点几分」，今日已点完或已过点则跳到明天）。 */
 object ProfileLikeSchedule {
+    const val MIN_STAGGER_GAP_MS = 4 * 60_000L
+
     fun nextTriggerAtMillis(
         nowMillis: Long,
         atMinutesOfDay: Int,
@@ -122,6 +124,24 @@ object ProfileLikeSchedule {
         val todaySlot = now.toLocalDate().atTime(hour, minute).atZone(zone).toInstant().toEpochMilli()
         if (!doneToday && todaySlot > nowMillis) return todaySlot
         return now.toLocalDate().plusDays(1).atTime(hour, minute).atZone(zone).toInstant().toEpochMilli()
+    }
+
+    /**
+     * 错峰保护：若目标触发时刻与另一独立后台任务（如每日分享 `00:10`）相距不足 [minGapMs]（默认 4 分钟），
+     * 则自动顺延到 `max(targetMillis, avoidMillis) + minGapMs + extraMs`，防止多条后台协议同秒撞车发包。
+     */
+    fun staggerAwayFrom(
+        targetMillis: Long,
+        avoidMillis: Long,
+        minGapMs: Long = MIN_STAGGER_GAP_MS,
+        extraMs: Long = 0L,
+    ): Long {
+        if (avoidMillis <= 0L || minGapMs <= 0L) return targetMillis
+        return if (kotlin.math.abs(targetMillis - avoidMillis) < minGapMs) {
+            maxOf(targetMillis, avoidMillis) + minGapMs + extraMs.coerceAtLeast(0L)
+        } else {
+            targetMillis
+        }
     }
 }
 
@@ -208,7 +228,7 @@ class ProfileLikeRunner(
                 onProgress("正在给 $label 点赞（${idx + 1}/${targets.size}，$vipTag）…")
                 var ok = true
                 for ((bIdx, cnt) in batches.withIndex()) {
-                    if (bIdx > 0) sleeper(rng.nextLong(800L, 1_500L))
+                    if (bIdx > 0) sleeper(rng.nextLong(1_100L, 2_000L))
                     when (client.sendFavoriteBatch(friendUin, cnt)) {
                         is ProfileLikeSendResult.Sent -> Unit
                         is ProfileLikeSendResult.Failed -> { ok = false; break }
@@ -216,7 +236,7 @@ class ProfileLikeRunner(
                 }
                 if (ok) sent++ else failed++
                 if (idx < targets.lastIndex) {
-                    sleeper(rng.nextLong(1_200L, 2_800L))
+                    sleeper(rng.nextLong(1_800L, 3_800L))
                 }
             }
             if (sent > 0) daily?.increment(dKey)
