@@ -108,6 +108,9 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `spark_tonight_on` 🧪 | bool | false | 到 `spark_tonight_at` 后每 30 分钟查一次：在燃（阶段 1）但今天没双向互踩的好友（火花名单排除范围外）→ INFO 提醒 `spark_tonight`（前 3 人 + 其余人数）；一天只响一次、互踩完自动撤、读不到数据不提醒 | U,Q / R |
 | `spark_tonight_at` | int 0..1439 | 1260 | 今晚火花提醒时刻（当天第几分钟，本机时区；默认 21:00） | U,Q / R |
 | `spark_return_on` 🧪 | bool | false | 回踩：0x985e 今天踩了你的人当天回踩一次（每人每天一次，排除火花名单排除范围）。`spark_on` 开时只回踩**非好友**（好友已在每日计划里）；关时好友和非好友都算 | U,Q / R |
+| `quick_spark_targets` | string | `""` | 快捷踩踩多号名单（JSON：`账号UIN → 好友UIN列表`）；某账号留空时回退沿用宠物好友列表与火花名单 | U,Q / ManualCommands |
+| `daily_spark_on` | bool | false | 定时自动踩一踩（独立于 `auto_on`）：每天到 `daily_spark_at_min` 自动执行一轮踩一踩（优先按多号专属名单，自动跳过今天已踩好友，并与每日分享/名片赞错峰） | U,Q / DailySparkScheduler |
+| `daily_spark_at_min` | int 0..1439 | 500 | 定时自动踩一踩触发时刻（当天第几分钟，本机时区；默认 08:20，底层附加 30~240 秒随机抖动） | U,Q / DailySparkScheduler |
 | `hired_poll_on` | bool | true | 每 10 分钟拉 0x994a 找“雇佣了”（服务器不推送），用于被雇提醒；关掉后不再定时拉，但自动召回需要确认被雇时仍会现拉一次（确认用途与本开关解耦，2.1.10） | U,Q / R |
 | `feed_push_on` | bool | false | 替好友喂食成功后补发 0x99ef“我喂了你宠物”通知 | U,Q / R |
 | `alarm_clock_on` | bool | false | v2.1：长短唤醒的系统闹钟改用 `setAlarmClock`（Doze 不节流；状态栏有闹钟图标）。关时用 `setExactAndAllowWhileIdle`（QQ 无精确闹钟权限时退 `setAndAllowWhileIdle`） | U,Q / HostRuntime→AlarmScheduler |
@@ -218,7 +221,8 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
     "process": "com.tencent.mobileqq", "pid": 12345, // 发这帧的 QQ 进程（R10：应只有主进程）
     "cfg_check": { "ok": true, "at": 1760449000000, "text": "一致",          // 配置自检（R10），5 分钟一次；null=还没查过
                    "disk_vs_memory": [], "runner_vs_disk": [] },           // 不一致时：["recall_on: 磁盘=true 内存=false"] / ["召回=best_split → 召回=关"]
-    "entry": "com.tencent.mobileqq.qqpet.delegate.QQPetPbDelegate", "pet_ready": true
+    "entry": "com.tencent.mobileqq.qqpet.delegate.QQPetPbDelegate", "pet_ready": true,
+    "loader": "zygisk"                               // 注入模式：zygisk / xposed
   },
   "alerts": [ { "id": "recall", "level": "action", "text": "…", "at": 1760449000000,
                 "incident": "6400_ab…",   // 事件键：划掉时回传（默认 "d<日号>"=当天；recall=storyId；spark_tonight=当天事件键）

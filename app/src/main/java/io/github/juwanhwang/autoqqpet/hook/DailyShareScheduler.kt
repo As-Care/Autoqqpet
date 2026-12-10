@@ -41,7 +41,7 @@ object DailyShareScheduler {
     private var fastTask: Runnable? = null
 
     private fun tickIntent(ctx: Context, gen: Int): Intent =
-        Intent(ApplicationHook.ACTION_TICK).setPackage(ctx.packageName)
+        Intent(HostEntry.ACTION_TICK).setPackage(ctx.packageName)
             .putExtra("action", ACTION_DAILY_SHARE_TICK)
             .putExtra(AlarmScheduler.EXTRA_GEN, gen)
 

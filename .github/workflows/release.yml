@@ -29,11 +29,16 @@ jobs:
             echo "::error::Signed APK not found for tag ${TAG}"
             exit 1
           fi
+          ZYGISK_ZIP="releases/Autoqqpet-Zygisk-${TAG}.zip"
+          ASSETS=("$APK")
+          if [ -f "$ZYGISK_ZIP" ]; then
+            ASSETS+=("$ZYGISK_ZIP")
+          fi
           git tag -l --format='%(contents)' "$TAG" > /tmp/release_notes.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" --title "Autoqqpet ${TAG}" --notes-file /tmp/release_notes.md
           else
-            gh release create "$TAG" "$APK" --title "Autoqqpet ${TAG}" --notes-file /tmp/release_notes.md
+            gh release create "$TAG" "${ASSETS[@]}" --title "Autoqqpet ${TAG}" --notes-file /tmp/release_notes.md
           fi

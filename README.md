@@ -49,7 +49,7 @@ QQ 更新后想自己适配，命令表、抓包工具和流程都在仓库里�
 - 模块在用的命令表：[docs/commands-in-use.md](docs/commands-in-use.md)；全量逆向总表：[docs/pet-commands.md](docs/pet-commands.md)；已知命令号清单：`tools/pet_recon/known_cmds.txt`
 - 抓新命令的工具与流程：`tools/pet_recon/`、[docs/capture-guide.md](docs/capture-guide.md)
 
-**自己构建：** `./gradlew assembleDebug`（带抓包/调试命令）或 `./gradlew assembleRelease`。仓库不带任何签名材料：
+**自己构建：** `./gradlew assembleDebug`（带抓包/调试命令）或 `./gradlew assembleRelease`；如需编译 Zygisk 零 Hook 注入模块，配置 Android NDK 后执行 `bash zygisk/build_zygisk.sh` 即可生成 `releases/Autoqqpet-Zygisk-v<版本号>.zip`。仓库不带任何签名材料：
 在仓库根放你自己的 `keystore.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`）即用你自己的 key 签名，调试构建缺少配置时使用默认 debug 签名。发布构建会核对 `app/build.gradle` 中的 `releaseCertSha256`，缺少配置或证书不匹配就会失败。
 **请用你自己的 key，你的包与官方发布包签名不同**——从官方版换成自己构建的版本（或反过来）需要**先卸载再安装**（卸载会清掉模块自己保存的设置与进度）。
 **fork 后请改包名**：把 `app/build.gradle` 里的 `releaseCertSha256` 设为你自己的发布证书 SHA-256，并把 `applicationId "io.github.ascare.autoqqpet"` 改成你自己的（如 `io.github.<你的用户名>.autoqqpet`），这样能和官方包共存，用户也不会把你的版本当成官方版。`namespace`（代码包名）不用动，`java_init.list` 里的入口类名跟它走；改完记得在框架里重新勾选作用域。
@@ -78,7 +78,7 @@ QQ 更新后想自己适配，命令表、抓包工具和流程都在仓库里�
 | **雇好友一起干**（默认关） | 250 金币只在第一次雇时扣，当天复用不再花钱；只在预期多赚够 250 的长单上新雇；开工前先问服务器对方能不能雇。 |
 | **被雇走自动召回**（默认开） | 确认被好友雇走（服务器通知里有“雇佣了”）后，进度到 71% 叫回来，拿满基础工资和 75% 分成；可改成“立刻召回”。 |
 | **属性与经验** | 主页显示力量、智力、魅力、战力和今日经验；PK 按真实战力只挑弱一截的对手，胜负按服务器结算称号判断。 |
-| **火花** | 你定每天踩谁、谁永远不踩；每天各踩一次不断线，快断了提醒你。可选回踩（默认关）。 |
+| **火花** | 你定每天踩谁、谁永远不踩；每天各踩一次不断线，快断了提醒你。可选回踩（默认关）。「手动操作」页另支持按 QQ 号配置**快捷踩踩多号名单**以及独立的**定时自动踩一踩**开关与时间（与主托管开关解耦，自动与每日分享/名片赞错峰）。 |
 | **每日白捡** | 签到领食物（默认开）、信箱一键领取（实验，默认开）、福袋（默认关，自己名下的也能领）。 |
 | **照顾好友**（默认关） | 好友饿了脏了，用你的饼干香皂帮一把；或用一键照顾。都有阈值和每日上限。 |
 | **好友互动** | 任务间隙 PK（只挑比自己弱的，输一次永久拉黑）、访问、踩踩，带黑名单与白名单和每日上限。 |
@@ -92,7 +92,7 @@ QQ 更新后想自己适配，命令表、抓包工具和流程都在仓库里�
 | 项目 | 要求 |
 | --- | --- |
 | Android | 8.0 及以上 |
-| 注入框架 | LSPosed 或 Vector（需要 Root 或相应的内核补丁） |
+| 注入框架 | **Zygisk（推荐）**：KernelSU / Magisk / APatch + Zygisk Next（或内置 Zygisk），零 Hook、加载后自动卸载 `.so`，无需 LSPosed；也兼容传统 **LSPosed / Vector** |
 | 手机 QQ | **9.3.75**（当前真机验证版本）。9.3.70 / 9.3.65 的入口发现与调用路径未变，但 9.3.65 未回归实测 |
 | 账号 | 已开通 QQ 宠物并保持登录 |
 
@@ -105,11 +105,24 @@ certutil -hashfile autoqqpet-v<版本号>.apk SHA256   # Windows
 shasum -a 256 autoqqpet-v<版本号>.apk                # macOS / Linux
 ```
 
+### 方式一：Zygisk 零 Hook 模式（推荐，大幅降低环境检测掉线风险）
+
+1. 从 Releases 下载并安装主程序 APK（`Autoqqpet-v<版本号>-signed.apk`），以及对应的 Zygisk 刷机包（`Autoqqpet-Zygisk-v<版本号>.zip`）。
+2. 若之前使用过 LSPosed：**请先在 LSPosed 中停用 Autoqqpet（或取消勾选 QQ），切勿双重注入**。
+3. 打开 **KernelSU / Magisk / APatch** → 模块 → 刷入 `Autoqqpet-Zygisk-v<版本号>.zip` 并重启手机（使用 Zygisk Next 时也支持其软重启）。
+4. 重启后打开一次手机 QQ 并停留 10~15 秒，再打开 **Autoqqpet → 运行诊断**，看到「已通过 Zygisk 注入（零 Hook · 卸载式）」即表示已生效。
+5. **后续更新免重刷**：Zygisk 模块会自动从已安装的 Autoqqpet APK 内存中读取最新逻辑，日后升级只需直接覆盖安装新版 APK 并强行停止重开 QQ，无需重刷模块或重启手机。
+
+### 方式二：LSPosed / Vector 模式
+
 1. 从 [模块仓库 Releases](https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases/latest) 下载最新 APK 并安装（LSPosed / Vector 商店里点“下载”也是这里）。升级直接覆盖安装，设置与当日进度都在。
 2. 打开 LSPosed / Vector，启用 **Autoqqpet**，作用域勾选 **QQ**。
 3. **彻底关掉 QQ 再打开**（模块只在 QQ 启动时加载）。
-4. 打开 Autoqqpet，读完首启说明与许可协议，允许通知。
-5. **省电设置很关键**：系统设置 → 电池 → QQ → 不受限制 / 允许后台活动；并在最近任务里锁定 QQ。App 里的「运行诊断」会帮你逐项核对。
+
+### 通用配置
+
+4. 打开 Autoqqpet，允许通知。
+5. **省电设置很关键**：系统设置 → 电池 → QQ 和 Autoqqpet 均设为不受限制 / 允许后台活动；并在最近任务里锁定 QQ。App 里的「运行诊断」会帮你逐项核对。
 6. 回到主页，选好干活方式与要练的属性，打开 **托管**。
 
 不需要“悬浮窗 / 显示在其他应用上层”权限。

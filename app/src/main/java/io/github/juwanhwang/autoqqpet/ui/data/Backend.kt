@@ -221,6 +221,14 @@ class Backend(context: Context) {
         setOpt(SettingKeys.PROFILE_LIKE_AT_MIN.key, clamped.toString())
     }
 
+    fun setDailySparkTime(minutesOfDay: Int) = guard {
+        val clamped = minutesOfDay.coerceIn(0, 1439)
+        prefs.edit().putInt(SettingKeys.DAILY_SPARK_AT_MIN.key, clamped).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.DAILY_SPARK_AT_MIN.key to clamped))
+        setOpt(SettingKeys.DAILY_SPARK_AT_MIN.key, clamped.toString())
+    }
+
     fun fetchProfileLikeFriends(onDone: (io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot?) -> Unit = {}) {
         if (profileLikeFriendsStatus?.pending == true) return
         profileLikeFriendsStatus = ManualStatus("正在向 QQ 读取当前账号好友列表…", true)

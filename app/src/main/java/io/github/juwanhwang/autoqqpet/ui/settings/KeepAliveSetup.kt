@@ -42,7 +42,7 @@ object KeepAliveSetup {
     const val HELP = "要让托管在息屏、无人操作时一直跑，不用把 QQ 拉到前台：\n\n" +
         "① 本模块和 QQ 都设为电池“不受限制”，在系统设置 → 应用里分别选“电池 → 不受限制”；两者的当前状态和跳转入口在「运行诊断」页里。三星还要把两者从“休眠应用/深度休眠应用”里移出。\n" +
         "② QQ 的“闹钟和提醒”保持允许，也就是精确闹钟：模块在 QQ 进程里排的唤醒靠它准点。\n" +
-        "③ LSPosed 里本模块作用域只勾 QQ，包名 com.tencent.mobileqq；装新版后作用域可能被清，记得重勾并强行停止 QQ 一次。\n" +
+        "③ 推荐通过 Zygisk 模式注入（在 KernelSU / Magisk 刷入 Autoqqpet Zygisk 模块，并把 QQ 从 LSPosed 作用域取消勾选，避免双重注入）；若仍用 LSPosed，作用域只勾 QQ（com.tencent.mobileqq）并强行停止 QQ 一次。\n" +
         "④ 最近任务里把 QQ 锁定，可选，能减少被系统清理。\n\n" +
         "仍有停摆时可打开“强力唤醒”，状态栏会出现闹钟图标。"
 }

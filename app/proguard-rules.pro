@@ -8,9 +8,11 @@
 -dontobfuscate
 -keepattributes SourceFile,LineNumberTable
 
-# --- (a) Xposed / LSPosed module entry -------------------------------------
-# The framework loads this exact FQCN from META-INF/xposed/java_init.list.
+# --- (a) Xposed / LSPosed & Zygisk module entries ----------------------------
+# The framework loads ApplicationHook from META-INF/xposed/java_init.list,
+# and Zygisk InMemoryDexClassLoader invokes ZygiskEntry.start() via JNI.
 -keep class io.github.juwanhwang.autoqqpet.hook.ApplicationHook { *; }
+-keep class io.github.juwanhwang.autoqqpet.hook.ZygiskEntry { *; }
 -keep class * extends io.github.libxposed.api.XposedModule { *; }
 -dontwarn io.github.libxposed.**
 

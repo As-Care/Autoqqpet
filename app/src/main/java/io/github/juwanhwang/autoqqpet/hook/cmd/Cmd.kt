@@ -36,8 +36,8 @@ class CommandSpec(val name: String, val lane: Lane, val help: String, val run: (
 
 /** 执行器：见 HostRuntime 头部的线程模型说明。 */
 object Workers {
-    val tick = Executors.newSingleThreadExecutor { r -> Thread(r, "Autoqqpet-Tick").apply { isDaemon = true } }
-    val cmd = Executors.newFixedThreadPool(2) { r -> Thread(r, "Autoqqpet-Cmd").apply { isDaemon = true } }
+    val tick = Executors.newSingleThreadExecutor { r -> Thread(r, "AsyncWorker-1").apply { isDaemon = true } }
+    val cmd = Executors.newFixedThreadPool(2) { r -> Thread(r, "AsyncWorker-2").apply { isDaemon = true } }
 }
 
 /**
@@ -53,7 +53,9 @@ object CommandRouter {
         TaskCommands.register(this)
         FriendCommands.register(this)
         register(ManualCommands.spec)
-        io.github.juwanhwang.autoqqpet.hook.ReconHooks.registerDebugCommands(this)
+        if (io.github.juwanhwang.autoqqpet.hook.ReconHooks.PRESENT) {
+            runCatching { io.github.juwanhwang.autoqqpet.hook.ReconHooks.registerDebugCommands(this) }
+        }
         register(CommandSpec("help", Lane.CMD, "打印全部命令") { c -> table.values.forEach { c.log("  ${it.name}（${it.lane}）— ${it.help}") } })
     }
 

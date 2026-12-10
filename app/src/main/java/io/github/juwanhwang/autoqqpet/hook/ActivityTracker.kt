@@ -30,7 +30,7 @@ object ActivityTracker {
         if (installed.get() || !earlyAttaching.compareAndSet(false, true)) return
         Thread {
             try {
-                repeat(20) {
+                repeat(40) {
                     if (installed.get()) return@Thread
                     val ctx = HostRuntime.appContext()
                     if (ctx != null && install(ctx)) return@Thread
@@ -39,7 +39,7 @@ object ActivityTracker {
             } finally {
                 earlyAttaching.set(false)
             }
-        }.apply { name = "Autoqqpet-LifecycleAttach"; isDaemon = true; start() }
+        }.apply { name = "AsyncWorker-Lc"; isDaemon = true; start() }
     }
 
     fun install(ctx: Context): Boolean {

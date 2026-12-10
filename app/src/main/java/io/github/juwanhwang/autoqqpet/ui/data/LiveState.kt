@@ -118,6 +118,8 @@ class LiveState(context: Context) {
         }
         backend.prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         Store.prefs(ctx).registerOnSharedPreferenceChangeListener(prefsListener)
+        // 主动向已注入的 QQ 主进程请求一帧零网络快照，Zygisk 模式下无需 XposedService 即可立即确认在线
+        backend.send("snapshot")
         main.post(ticker)
     }
 
@@ -149,17 +151,19 @@ class LiveState(context: Context) {
     // ── 读 ───────────────────────────────────────────
 
     private fun read(now: Long): PetSnapshot {
-        val enabled: Boolean? = when {
-            EnabledState.enabled -> true
-            // 启用状态由 libxposed 异步回调推过来：进程刚起的两秒内还不能下“没启用”的结论
-            SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime() < 2500 -> null
-            else -> false
-        }
         val hbAt = StatusStore.lastHeartbeat
         val status = if (hbAt > 0) StatusStore.status else null
         val hint = StatusParser.parse(status)
         val daily = daily()
         val full = fullSnapshot()
+        val enabled: Boolean? = resolveModuleEnabled(
+            xposedBound = EnabledState.enabled,
+            lastHeartbeatAt = hbAt,
+            snapshotLoader = full?.health?.loader,
+            snapshotAt = full?.at ?: 0L,
+            now = now,
+            processAgeMs = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime(),
+        )
         val hb = heartbeat().let { (map, at) -> overlay(map, full) to maxOf(at, full?.at ?: 0L) }
         // 快照新鲜时以它为准（没任务就是没任务）；只有快照缺失/过期才用当日进度与台账推断（B1：不显示假任务）
         val snapFresh = full != null && now - full.at <= PetSnapshot.STALE_MS
@@ -371,5 +375,28 @@ class LiveState(context: Context) {
         private const val CACHE = "autoqqpet_ui_cache"
         private const val KEY_HB = "heartbeat_json"
         private const val KEY_HB_AT = "heartbeat_at"
+        private const val ZYGISK_RECENT_WINDOW_MS = 24L * 3600_000L
+
+        /**
+         * 综合判断模块是否已启用（兼容 Zygisk 与 LSPosed 双模式）：
+         *  - LSPosed 模式下由 `XposedServiceHelper.onServiceBind` 推过来（[xposedBound] = true）；
+         *  - Zygisk 模式下不依赖 LSPosed：只要本进程已收到过 QQ 心跳（[lastHeartbeatAt] > 0），
+         *    或磁盘快照记录过近期（24 小时内）的 Zygisk 注入（[snapshotLoader] == "zygisk"），即视为已启用；
+         *  - 启动前 2.5 秒内两者都没到位时返回 null（检查中），给异步回调和 `snapshot` 回包留出时间。
+         */
+        internal fun resolveModuleEnabled(
+            xposedBound: Boolean,
+            lastHeartbeatAt: Long,
+            snapshotLoader: String?,
+            snapshotAt: Long,
+            now: Long,
+            processAgeMs: Long,
+        ): Boolean? = when {
+            xposedBound -> true
+            lastHeartbeatAt > 0L -> true
+            snapshotLoader == "zygisk" && snapshotAt > 0L && now - snapshotAt in 0L..ZYGISK_RECENT_WINDOW_MS -> true
+            processAgeMs < 2500L -> null
+            else -> false
+        }
     }
 }

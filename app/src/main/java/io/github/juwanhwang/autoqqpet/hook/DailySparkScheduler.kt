@@ -1,0 +1,201 @@
+package io.github.juwanhwang.autoqqpet.hook
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import io.github.juwanhwang.autoqqpet.hook.cmd.ManualCommands
+import io.github.juwanhwang.autoqqpet.hook.cmd.Workers
+import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.optimizer.HumanJitter
+import io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeSchedule
+import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+/**
+ * 每日定时自动踩一踩调度器（与宠物托管开关 `auto_on` 解耦）：
+ *  - 每天在用户设定的 `daily_spark_at_min`（默认 08:20）+ 拟人随机抖动（+30~240s）自动触发；
+ *  - 与每日分享（1002）、好友名片赞（1003）自动错峰，避免同分钟并发脉冲；
+ *  - 执行逻辑与「手动踩踩」完全同源：已配置「快捷踩踩多号名单」的账号按专属名单踩，未配置账号沿用宠物好友列表，自动跳过当天已踩好友；
+ *  - 独立使用 `REQUEST_CODE = 1004`，不与其它闹钟冲突。
+ */
+internal object DailySparkScheduler {
+
+    private const val TAG = "DailySparkSch"
+    const val ACTION_DAILY_SPARK_TICK = "daily_spark_tick"
+    private const val REQUEST_CODE = 1004
+    private const val FAST_MAX_MS = 5 * 60_000L
+    private const val FAST_GRACE_MS = 30_000L
+    private const val WAKE_TIMEOUT_MS = 180_000L
+    private val FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
+
+    private val handler by lazy { Handler(Looper.getMainLooper()) }
+    @Volatile private var generation = 0
+    @Volatile private var lastRunGen = 0
+    @Volatile var nextCheckAt: Long = 0L
+        private set
+    private var fastTask: Runnable? = null
+
+    fun doneKey(uin: String): String = "daily_spark_done_${uin.trim()}"
+
+    private fun tickIntent(ctx: Context, gen: Int): Intent =
+        Intent(HostEntry.ACTION_TICK).setPackage(ctx.packageName)
+            .putExtra("action", ACTION_DAILY_SPARK_TICK)
+            .putExtra(AlarmScheduler.EXTRA_GEN, gen)
+
+    private fun pendingIntent(ctx: Context, gen: Int): PendingIntent {
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        return PendingIntent.getBroadcast(ctx, REQUEST_CODE, tickIntent(ctx, gen), flags)
+    }
+
+    private fun currentSelfUin(): String =
+        runCatching { HostRuntime.service?.selfUin()?.takeIf { it.isNotBlank() } }.getOrNull()
+            ?: HostRuntime.selfUin.orEmpty()
+
+    @Synchronized
+    fun sync(ctx: Context? = HostRuntime.appContext(), forceTomorrow: Boolean = false) {
+        val appCtx = ctx ?: return
+        val sp = HostRuntime.settings() ?: return
+        val on = SettingKeys.bool(sp, SettingKeys.DAILY_SPARK_ON)
+        val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        if (!on) {
+            val wasScheduled = nextCheckAt > 0L
+            cancelLocked(appCtx, am)
+            if (wasScheduled) HostRuntime.logLine("⏹ 定时自动踩一踩已关闭，已取消后台定时")
+            return
+        }
+        val atMin = SettingKeys.int(sp, SettingKeys.DAILY_SPARK_AT_MIN)
+        val selfUin = currentSelfUin()
+        val doneToday = forceTomorrow || (selfUin.isNotEmpty() && (HostRuntime.daily?.count(doneKey(selfUin)) ?: 0) > 0)
+        val now = System.currentTimeMillis()
+        val baseAt = ProfileLikeSchedule.nextTriggerAtMillis(now, atMin, doneToday)
+        val rawAt = baseAt + HumanJitter.forDailyShare()
+        // 依次避开每日分享与好友名片赞的触发窗口，避免同分钟并发发包
+        val afterShare = ProfileLikeSchedule.staggerAwayFrom(
+            targetMillis = rawAt,
+            avoidMillis = DailyShareScheduler.nextCheckAt,
+            extraMs = kotlin.random.Random.nextLong(0L, 4 * 60_000L),
+        )
+        val at = ProfileLikeSchedule.staggerAwayFrom(
+            targetMillis = afterShare,
+            avoidMillis = ProfileLikeScheduler.nextCheckAt,
+            extraMs = kotlin.random.Random.nextLong(0L, 4 * 60_000L),
+        )
+        val alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
+        scheduleLocked(appCtx, am, at, alarmClock, doneToday)
+    }
+
+    @Synchronized
+    private fun cancelLocked(ctx: Context, am: AlarmManager) {
+        val my = ++generation
+        fastTask?.let { handler.removeCallbacks(it) }
+        fastTask = null
+        nextCheckAt = 0L
+        runCatching { am.cancel(pendingIntent(ctx, my)) }
+    }
+
+    @Synchronized
+    private fun scheduleLocked(ctx: Context, am: AlarmManager, at: Long, alarmClock: Boolean, doneToday: Boolean) {
+        val my = ++generation
+        fastTask?.let { handler.removeCallbacks(it) }
+        fastTask = null
+        nextCheckAt = at
+        val delay = (at - System.currentTimeMillis()).coerceAtLeast(1_000L)
+        if (delay <= FAST_MAX_MS) {
+            val task = Runnable { if (my == generation) fireFast(ctx, my) }
+            fastTask = task
+            handler.postDelayed(task, delay)
+        }
+        val alarmAt = if (delay <= FAST_MAX_MS) at + FAST_GRACE_MS else at
+        val kind = setAlarm(am, alarmAt, pendingIntent(ctx, my), alarmClock)
+        val label = Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()).format(FMT)
+        val reason = if (doneToday) "今日已踩完，明日继续" else "按设定时间自动踩踩"
+        PLog.i(TAG, "⏰ 定时自动踩一踩已排程：$label（$reason，gen=$my，$kind）")
+    }
+
+    private fun fireFast(ctx: Context, gen: Int) {
+        runCatching {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            am?.cancel(pendingIntent(ctx, gen))
+        }
+        runCatching { ctx.sendBroadcast(tickIntent(ctx, gen)) }
+            .onFailure { PLog.w(TAG, "快路径定时踩踩广播失败：${it.message}") }
+    }
+
+    private fun setAlarm(am: AlarmManager, at: Long, op: PendingIntent, alarmClock: Boolean): String {
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            runCatching { am.canScheduleExactAlarms() }.getOrDefault(false)
+        if (alarmClock && canExact) {
+            return runCatching {
+                am.setAlarmClock(AlarmManager.AlarmClockInfo(at, op), op)
+                "alarmClock"
+            }.getOrElse { setIdleFallback(am, at, op, canExact) }
+        }
+        return setIdleFallback(am, at, op, canExact)
+    }
+
+    private fun setIdleFallback(am: AlarmManager, at: Long, op: PendingIntent, canExact: Boolean): String {
+        if (canExact) {
+            runCatching { am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, op); return "exactIdle" }
+        }
+        runCatching { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, op); return "inexactIdle" }
+        runCatching { am.set(AlarmManager.RTC_WAKEUP, at, op); return "inexact" }
+        return "failed"
+    }
+
+    fun onTickBroadcast(ctx: Context, intent: Intent) {
+        val gen = intent.getIntExtra(AlarmScheduler.EXTRA_GEN, 0)
+        synchronized(this) {
+            if (gen != 0 && (gen < generation || gen <= lastRunGen)) {
+                PLog.i(TAG, "跳过过期定时踩踩闹钟（gen=$gen, cur=$generation, last=$lastRunGen）")
+                return
+            }
+            if (gen != 0) lastRunGen = gen
+            fastTask?.let { handler.removeCallbacks(it) }
+            fastTask = null
+        }
+        Workers.tick.execute {
+            val wl = acquireWake(ctx)
+            try {
+                val sp = HostRuntime.settings()
+                if (sp == null || !SettingKeys.bool(sp, SettingKeys.DAILY_SPARK_ON)) {
+                    sync(ctx)
+                    releaseWake(wl)
+                    return@execute
+                }
+                if (HostRuntime.service?.isLoggedIn() == false) {
+                    HostRuntime.logLine("⏳ 定时自动踩踩跳过：QQ 当前未登录（零发包）")
+                    sync(ctx, forceTomorrow = true)
+                    releaseWake(wl)
+                    return@execute
+                }
+                ManualCommands.runScheduledSpark { summary, _, _ ->
+                    HostRuntime.logLine("🔥 定时自动踩踩 · $summary")
+                    sync(ctx, forceTomorrow = true)
+                    releaseWake(wl)
+                }
+            } catch (t: Throwable) {
+                PLog.w(TAG, "定时自动踩踩执行异常：${t.message}")
+                runCatching { sync(ctx, forceTomorrow = true) }
+                releaseWake(wl)
+            }
+        }
+    }
+
+    private fun acquireWake(ctx: Context): PowerManager.WakeLock? = runCatching {
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "autoqqpet:daily_spark")
+            .apply { setReferenceCounted(false); acquire(WAKE_TIMEOUT_MS) }
+    }.onFailure { PLog.w(TAG, "定时踩踩唤醒锁获取失败：${it.message}") }.getOrNull()
+
+    private fun releaseWake(wl: PowerManager.WakeLock?) {
+        runCatching { if (wl?.isHeld == true) wl.release() }
+    }
+}

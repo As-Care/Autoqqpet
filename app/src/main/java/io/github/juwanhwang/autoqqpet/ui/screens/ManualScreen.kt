@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,6 +58,7 @@ import io.github.juwanhwang.autoqqpet.ui.components.GlyphBadge
 import io.github.juwanhwang.autoqqpet.ui.components.Glyphs
 import io.github.juwanhwang.autoqqpet.ui.components.Hairline
 import io.github.juwanhwang.autoqqpet.ui.components.ListRow
+import io.github.juwanhwang.autoqqpet.ui.components.NumberStepper
 import io.github.juwanhwang.autoqqpet.ui.components.Page
 import io.github.juwanhwang.autoqqpet.ui.components.SectionLabel
 import io.github.juwanhwang.autoqqpet.ui.components.ToastHost
@@ -81,12 +83,16 @@ fun ManualScreen(live: LiveState, onBack: () -> Unit, onOpen: (io.github.juwanhw
     val toast = rememberToast()
     var showFriendSheet by remember { mutableStateOf(false) }
     var showQuickSparkSheet by remember { mutableStateOf(false) }
+    var showDailySparkTimeSheet by remember { mutableStateOf(false) }
 
     // 订阅设置与主存名册变化
     val dataVersion = live.dataVersion
     val quickSparkMap = remember(dataVersion, backend.observe()) {
         ProfileLikeTargets.parse(backend.quickSparkTargetsJson())
     }
+    val dailySparkOn = backend.bool(SettingKeys.DAILY_SPARK_ON.key, false)
+    val dailySparkMin = backend.int(SettingKeys.DAILY_SPARK_AT_MIN.key, 8 * 60 + 20).coerceIn(0, 1439)
+    val dailySparkTime = formatManualMinutes(dailySparkMin)
     val targetUin = backend.string(SettingKeys.DAILY_SHARE_TARGET_UIN.key, "")
     val savedTargetName = backend.string(SettingKeys.DAILY_SHARE_TARGET_NAME.key, "")
     val autoShareOn = backend.bool(SettingKeys.DAILY_SHARE_ON.key, false)
@@ -133,6 +139,53 @@ fun ManualScreen(live: LiveState, onBack: () -> Unit, onOpen: (io.github.juwanhw
                         glyph = Glyphs.Users,
                         glyphTint = c.accent,
                         onClick = { showQuickSparkSheet = true },
+                        trailing = {
+                            Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
+                        },
+                    )
+                    Hairline(inset = 62.dp)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 64.dp)
+                            .toggleable(
+                                value = dailySparkOn,
+                                role = Role.Switch,
+                                onValueChange = { v ->
+                                    if (v) haptics.toggleOn() else haptics.toggleOff()
+                                    backend.setToggle(SettingKeys.DAILY_SPARK_ON.key, v, Backend.SETOPT)
+                                    toast.show(if (v) "已开启定时自动踩一踩（每天 $dailySparkTime）" else "已关闭定时自动踩一踩")
+                                },
+                            )
+                            .semantics { stateDescription = if (dailySparkOn) "已开启" else "已关闭" }
+                            .padding(horizontal = Space.lg, vertical = Space.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        GlyphBadge(Glyphs.Flame, if (dailySparkOn) c.accent else c.ink, size = 34.dp, background = c.sunken)
+                        Spacer(Modifier.width(Space.md))
+                        Column(Modifier.weight(1f)) {
+                            Text("定时自动踩一踩", style = AevumType.bodyStrong, color = c.ink)
+                            Spacer(Modifier.height(2.dp))
+                            FadingText(
+                                if (dailySparkOn) {
+                                    "每天 $dailySparkTime 自动踩一踩（独立于托管；已配专属名单优先按名单踩，自动跳过今天已踩好友）。"
+                                } else {
+                                    "关闭后仅手动触发；开启后每天到点自动踩一踩，不受主托管开关影响。"
+                                },
+                                AevumType.caption,
+                                c.inkMuted,
+                            )
+                        }
+                        Spacer(Modifier.width(Space.md))
+                        AevumSwitch(dailySparkOn)
+                    }
+                    Hairline(inset = 62.dp)
+                    ListRow(
+                        title = "定时踩踩时间",
+                        summary = "每天 $dailySparkTime 触发（自动附加随机抖动，并与名片赞/每日分享错峰）",
+                        glyph = Glyphs.Clock,
+                        glyphTint = if (dailySparkOn) c.accent else c.inkMuted,
+                        onClick = { showDailySparkTimeSheet = true },
                         trailing = {
                             Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
                         },
@@ -278,6 +331,60 @@ fun ManualScreen(live: LiveState, onBack: () -> Unit, onOpen: (io.github.juwanhw
                 toast.show(msg)
             },
         )
+    }
+
+    if (showDailySparkTimeSheet) {
+        DailySparkTimeSheet(
+            initialMin = dailySparkMin,
+            onDismiss = { showDailySparkTimeSheet = false },
+            onSave = { m ->
+                showDailySparkTimeSheet = false
+                backend.setDailySparkTime(m)
+                live.refresh()
+                toast.show("定时踩踩时间已设为 ${formatManualMinutes(m)}")
+            },
+        )
+    }
+}
+
+private fun formatManualMinutes(min: Int): String {
+    val clamped = min.coerceIn(0, 1439)
+    return "%02d:%02d".format(clamped / 60, clamped % 60)
+}
+
+@Composable
+private fun DailySparkTimeSheet(initialMin: Int, onDismiss: () -> Unit, onSave: (Int) -> Unit) {
+    val c = Aevum.colors
+    var hour by remember(initialMin) { mutableIntStateOf((initialMin / 60).coerceIn(0, 23)) }
+    var minute by remember(initialMin) { mutableIntStateOf((initialMin % 60).coerceIn(0, 59)) }
+    val presets = listOf(15, 7 * 60 + 30, 8 * 60 + 20, 21 * 60)
+
+    AevumSheet(
+        onDismiss = onDismiss,
+        title = "定时踩踩时间",
+        subtitle = "到点后自动附加 30～240 秒随机抖动，并避开每日分享与名片赞时间窗。",
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(Space.sm), modifier = Modifier.fillMaxWidth()) {
+            presets.forEach { p ->
+                val active = hour * 60 + minute == p
+                AevumButton(
+                    text = formatManualMinutes(p),
+                    tone = if (active) ButtonTone.PRIMARY else ButtonTone.SECONDARY,
+                    modifier = Modifier.weight(1f),
+                    onClick = { hour = p / 60; minute = p % 60 },
+                )
+            }
+        }
+        Spacer(Modifier.height(Space.lg))
+        Text("小时", style = AevumType.caption, color = c.inkMuted)
+        Spacer(Modifier.height(Space.xs))
+        NumberStepper(hour, 0..23, "时", onChange = { hour = it }, presets = listOf(0, 7, 8, 21), step = 1)
+        Spacer(Modifier.height(Space.md))
+        Text("分钟", style = AevumType.caption, color = c.inkMuted)
+        Spacer(Modifier.height(Space.xs))
+        NumberStepper(minute, 0..59, "分", onChange = { minute = it }, presets = listOf(0, 15, 30, 45), step = 5)
+        Spacer(Modifier.height(Space.lg))
+        AevumButton("保存（${formatManualMinutes(hour * 60 + minute)}）", onClick = { onSave(hour * 60 + minute) })
     }
 }
 

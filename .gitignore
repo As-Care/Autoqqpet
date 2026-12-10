@@ -2,6 +2,7 @@
 .gradle/
 .kotlin/
 build/
+zygisk/build/
 local.properties
 .idea/
 .DS_Store

@@ -36,6 +36,11 @@ object HostRuntime {
     private const val TAG = "Autoqqpet"
     const val SETTINGS = "autoqqpet_settings"
     const val ACTION_STATUS = "io.github.juwanhwang.autoqqpet.STATUS"
+    const val LOADER_ZYGISK = "zygisk"
+    const val LOADER_XPOSED = "xposed"
+
+    /** 当前注入模式（zygisk / xposed），随心跳快照上报给界面与诊断页。 */
+    @Volatile var loaderMode: String = LOADER_XPOSED
 
     @Volatile var service: QQPetService? = null
     @Volatile var profileLikeApi: io.github.juwanhwang.autoqqpet.pet.service.ProfileLikeApi? = null

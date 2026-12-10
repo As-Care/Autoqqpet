@@ -137,4 +137,39 @@ class ManualDailyShareUiTest {
         }
         assertEquals("true", setoptIntent.getStringExtra("value"))
     }
+
+    @Test
+    fun dailySparkToggleAndTimePickerPersistAndBroadcast() {
+        val live = LiveState(ctx)
+        compose.setContent {
+            AevumTheme {
+                CompositionLocalProvider(LocalReducedMotion provides true) {
+                    ManualScreen(live, onBack = {})
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        assertFalse(live.backend.bool(SettingKeys.DAILY_SPARK_ON.key, false))
+        compose.onNodeWithText("定时自动踩一踩").performClick()
+        compose.waitForIdle()
+        assertTrue(live.backend.bool(SettingKeys.DAILY_SPARK_ON.key, false))
+        val toggleIntent = shadowOf(app).broadcastIntents.last {
+            it.getStringExtra("action") == Backend.SETOPT && it.getStringExtra("key") == SettingKeys.DAILY_SPARK_ON.key
+        }
+        assertEquals("true", toggleIntent.getStringExtra("value"))
+
+        compose.onNodeWithText("定时踩踩时间").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("00:15").performClick()
+        compose.onNodeWithText("保存（00:15）").performClick()
+        compose.waitForIdle()
+
+        assertEquals(15, live.backend.int(SettingKeys.DAILY_SPARK_AT_MIN.key, 0))
+        assertEquals(15, Store.settingsJson(ctx).optInt(SettingKeys.DAILY_SPARK_AT_MIN.key))
+        val timeIntent = shadowOf(app).broadcastIntents.last {
+            it.getStringExtra("action") == Backend.SETOPT && it.getStringExtra("key") == SettingKeys.DAILY_SPARK_AT_MIN.key
+        }
+        assertEquals("15", timeIntent.getStringExtra("value"))
+    }
 }

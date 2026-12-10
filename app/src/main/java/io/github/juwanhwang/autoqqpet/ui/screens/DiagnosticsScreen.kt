@@ -338,10 +338,15 @@ private fun checks(
         if (s.agreed) "已同意当前版本（指纹 ${EulaTerms.digest(context).take(8)}）" else "当前版本尚未同意",
         if (s.agreed) Verdict.OK else Verdict.FAIL,
     )
+    val loader = s.full?.health?.loader
     out += when (s.moduleEnabled) {
-        true -> Check("LSPosed 模块", "已启用", Verdict.OK)
-        false -> Check("LSPosed 模块", "未启用。在 LSPosed 里启用 Autoqqpet、勾选 QQ，然后重启 QQ。", Verdict.FAIL)
-        null -> Check("LSPosed 模块", "正在确认…", Verdict.UNKNOWN)
+        true -> when {
+            loader == "zygisk" -> Check("注入模块", "已通过 Zygisk 注入（零 Hook · 卸载式）", Verdict.OK)
+            !io.github.juwanhwang.autoqqpet.EnabledState.enabled -> Check("注入模块", "已连接 QQ 进程（Zygisk 模式）", Verdict.OK)
+            else -> Check("注入模块", "已启用（LSPosed）", Verdict.OK)
+        }
+        false -> Check("注入模块", "未检测到注入。Zygisk 模式请在管理器刷入 Autoqqpet Zygisk 重启后打开一次 QQ；LSPosed 模式请启用并勾选 QQ。", Verdict.FAIL)
+        null -> Check("注入模块", "正在确认…", Verdict.UNKNOWN)
     }
     val qq = runCatching {
         @Suppress("DEPRECATION")

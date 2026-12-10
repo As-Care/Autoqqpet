@@ -150,6 +150,8 @@ data class FullSnapshot(
         val alarmKind: String? = null,
         val exactAlarmOk: Boolean? = null,
         val lastTickAt: Long = 0,
+        /** 注入模式：zygisk / xposed（旧版没报为 null）。 */
+        val loader: String? = null,
     )
 
     companion object {
@@ -296,6 +298,7 @@ data class FullSnapshot(
             alarmKind = o?.str("alarm_kind"),
             exactAlarmOk = if (o == null || !o.has("exact_alarm_ok") || o.isNull("exact_alarm_ok")) null else o.optBoolean("exact_alarm_ok"),
             lastTickAt = o?.optLong("last_tick_at", 0) ?: 0,
+            loader = o?.str("loader"),
         )
 
         private fun rewards(o: JSONObject?): List<Pair<String, Long>> {

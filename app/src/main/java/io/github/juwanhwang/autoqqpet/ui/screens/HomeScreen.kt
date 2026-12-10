@@ -169,8 +169,8 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                 AlertStrip(snap, dismissed, onAct = { b, id, incident ->
                     when (b.act) {
                         AlertActions.Act.MODULE_HELP -> dialog = DialogSpec(
-                            title = "在 LSPosed 里启用",
-                            message = "1. 打开 LSPosed（或 Vector），启用 Autoqqpet\n2. 作用域勾选 QQ\n3. 彻底关掉 QQ 再打开\n\n回到这里，状态会自动更新。",
+                            title = "如何启用注入模块",
+                            message = "【推荐 · Zygisk 零 Hook 模式】\n1. 在 KernelSU / Magisk / APatch 刷入 Autoqqpet Zygisk 模块并重启手机\n2. 请确认已在 LSPosed 中停用或取消勾选 Autoqqpet（避免重复注入）\n3. 打开一次 QQ 并等约 10 秒，回到这里即自动连接\n\n【传统 · LSPosed 模式】\n1. 打开 LSPosed（或 Vector），启用 Autoqqpet 并勾选 QQ\n2. 彻底关掉 QQ 再打开",
                             confirm = "知道了",
                         )
                         AlertActions.Act.DISMISS -> { if (id != null) { backend.dismissAlert(id, incident); dismissBump++ } }
@@ -480,8 +480,8 @@ private data class StageLook(
 private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
     val task = s.task
     return when (s.phase) {
-        Phase.CHECKING -> StageLook(c.rest, PetMood.AWAKE, "正在检查", "确认模块是否已在 LSPosed 启用", null, true, null, null)
-        Phase.MODULE_OFF -> StageLook(c.danger, PetMood.WORRIED, "模块还没启用", "在 LSPosed 里启用 Autoqqpet 并勾选 QQ", 0f, false, null, null)
+        Phase.CHECKING -> StageLook(c.rest, PetMood.AWAKE, "正在检查", "确认模块是否已注入 QQ", null, true, null, null)
+        Phase.MODULE_OFF -> StageLook(c.danger, PetMood.WORRIED, "模块还没启用", "刷入 Zygisk 模块后打开 QQ，或在 LSPosed 中启用", 0f, false, null, null)
         Phase.PAUSED -> StageLook(c.rest, PetMood.SLEEP, "托管已暂停", "已暂停，不会安排任务", 0f, false, null, null)
         Phase.CONNECTING -> StageLook(c.accent, PetMood.AWAKE, "正在连接 QQ", "等它的第一次心跳，通常不超过一分钟", null, true, null, null)
         Phase.LOST -> StageLook(

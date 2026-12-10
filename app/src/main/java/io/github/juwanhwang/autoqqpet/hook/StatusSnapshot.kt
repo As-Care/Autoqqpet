@@ -125,7 +125,8 @@ object StatusSnapshot {
                     .put("disk_vs_memory", JSONArray(c.diskVsMemory)).put("runner_vs_disk", JSONArray(c.runnerVsDisk))
             } ?: JSONObject.NULL)
             .put("entry", rt.service?.entryName.orEmpty())
-            .put("pet_ready", rt.service?.petId?.isNotEmpty() == true))
+            .put("pet_ready", rt.service?.petId?.isNotEmpty() == true)
+            .put("loader", rt.loaderMode))
         o.put("alerts", JSONArray().apply {
             rt.alerts.all().forEach { a -> put(JSONObject().put("id", a.id).put("level", a.level.name.lowercase()).put("text", a.text).put("at", a.at)
                 .put("incident", a.incident).put("src", a.src)) }

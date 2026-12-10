@@ -46,6 +46,9 @@ object CoreCommands {
         CommandSpec(io.github.juwanhwang.autoqqpet.hook.ProfileLikeScheduler.ACTION_PROFILE_LIKE_TICK, Lane.CMD, "好友名片赞定时闹钟触发（独立于主托管开关）") { c ->
             HostRuntime.appContext()?.let { io.github.juwanhwang.autoqqpet.hook.ProfileLikeScheduler.onTickBroadcast(it, c.intent) }
         },
+        CommandSpec(io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.ACTION_DAILY_SPARK_TICK, Lane.CMD, "每日定时自动踩一踩闹钟触发（独立于主托管开关）") { c ->
+            HostRuntime.appContext()?.let { io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.onTickBroadcast(it, c.intent) }
+        },
         CommandSpec("profile_like_friends", Lane.CMD, "读取当前登录 QQ 号、SVIP 状态与好友名单（通过 reply Messenger 回传）") { c ->
             @Suppress("DEPRECATION")
             val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
@@ -154,6 +157,9 @@ object CoreCommands {
             }
             if (key == SettingKeys.PROFILE_LIKE_ON.key || key == SettingKeys.PROFILE_LIKE_AT_MIN.key || key == SettingKeys.PROFILE_LIKE_TARGETS.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.ProfileLikeScheduler.sync()
+            }
+            if (key == SettingKeys.DAILY_SPARK_ON.key || key == SettingKeys.DAILY_SPARK_AT_MIN.key || key == SettingKeys.QUICK_SPARK_TARGETS.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
+                io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.sync()
             }
             if (key == SettingKeys.QQ_QUICK_ENTRY_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.QQQuickEntry.refreshAll()

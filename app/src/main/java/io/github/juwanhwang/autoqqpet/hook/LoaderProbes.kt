@@ -36,10 +36,15 @@ object LoaderProbes {
         java.io.File("/proc/self/cmdline").readBytes().let { b -> parseCmdline(b) }
     }.getOrNull()
 
-    /** 纯函数（可单测）：cmdline 字节 → 进程名；空/只有 NUL → null。 */
+    /** 纯函数（可单测）：cmdline 字节 → 进程名；空/预初始化或 Zygote 尚未 setArgV0 时的占位名 → null。 */
     fun parseCmdline(b: ByteArray): String? {
         val end = b.indexOf(0.toByte()).let { if (it < 0) b.size else it }
-        return String(b, 0, end, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() && it != "<pre-initialized>" }
+        val name = String(b, 0, end, Charsets.UTF_8).trim()
+        if (name.isEmpty()) return null
+        if (name == "<pre-initialized>" || name == "zygote" || name == "zygote64" || name == "usap32" || name == "usap64") {
+            return null
+        }
+        return name
     }
 
     /** 是否允许在本进程跑循环：名字确定且不是主进程 → 否；名字未知 → 交给 [RunnerLock] 再判。 */
