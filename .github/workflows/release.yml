@@ -34,6 +34,8 @@ jobs:
           if [ -f "$ZYGISK_ZIP" ]; then
             ASSETS+=("$ZYGISK_ZIP")
           fi
+          # actions/checkout 在 tag 事件下可能只拉取到指向提交的轻量引用，显式拉取完整注释标签对象以读取正文
+          git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}" --force
           git tag -l --format='%(contents)' "$TAG" > /tmp/release_notes.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then
