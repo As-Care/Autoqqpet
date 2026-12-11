@@ -141,6 +141,8 @@ data class PetSnapshot(
     val full: FullSnapshot? = null,
     /** 只冒险模式固定刷的冒险名（空=自动），主页「刷哪个」用。 */
     val advOnlyName: String = "",
+    /** 最优调度需要冒险时固定派的冒险名（空=自动），主页「冒险选哪个」用。 */
+    val autoAdvName: String = "",
     /** 最优调度的目标（gold/points/attr），主页「优先什么」用。 */
     val autoGoal: String = "attr",
     /** 最优排班所选方案（gold_safe/points_safe/attr_fast/attr_self/work_4h），主页「优先什么」用。 */

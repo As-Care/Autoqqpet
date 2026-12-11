@@ -378,6 +378,29 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                         CareerPicker(backend, live.dataVersion) { live.refresh() }
                                     }
                                 }
+                                Spacer(Modifier.height(Space.sm))
+                                SectionLabel("冒险选哪个")
+                                val autoAdvCatalog = androidx.compose.runtime.remember(live.dataVersion) { backend.adventureCatalog() }
+                                val autoAdvOptions = listOf(SegmentOption("", "自动")) +
+                                    autoAdvCatalog.map { SegmentOption(it.name, "${it.name}·${it.duration.ifBlank { "${it.minutes}分钟" }}") } +
+                                    (if (snap.autoAdvName.isNotBlank() && autoAdvCatalog.none { it.name == snap.autoAdvName })
+                                        listOf(SegmentOption(snap.autoAdvName, snap.autoAdvName)) else emptyList())
+                                SegmentedPicker(
+                                    options = autoAdvOptions,
+                                    selectedKey = snap.autoAdvName,
+                                    onSelect = { backend.setAutoAdvName(it); live.refresh() },
+                                    contentDescription = "最优调度需要冒险时选哪个冒险",
+                                )
+                                Spacer(Modifier.height(Space.xs))
+                                FadingText(
+                                    if (snap.autoAdvName.isBlank()) {
+                                        "默认按每分钟净金币自动挑；想减少短冒险频次可选「诗和远方·2小时」（低心情恢复仍走短冒险）"
+                                    } else {
+                                        "最优调度派冒险时只走「${snap.autoAdvName}」（低心情自动恢复仍走短冒险，临近 0 点不跨天）"
+                                    },
+                                    AevumType.caption, c.inkMuted,
+                                    modifier = Modifier.padding(horizontal = Space.xs),
+                                )
                             }
                         }
                         AnimatedVisibility(

@@ -336,6 +336,15 @@ class Backend(context: Context) {
         setOpt(KEY_ADV_ONLY_NAME, value)
     }
 
+    /** 最优调度需要冒险时固定派的冒险名（空=自动）：写 UI 存 + 走通用 setopt 通道让 QQ 侧立即生效。 */
+    val autoAdvName: String get() = prefs.getString(KEY_AUTO_ADV_NAME, "") ?: ""
+
+    fun setAutoAdvName(value: String) = guard {
+        prefs.edit().putString(KEY_AUTO_ADV_NAME, value).apply()
+        touched()
+        setOpt(KEY_AUTO_ADV_NAME, value)
+    }
+
     /** 冒险目录（与排班选冒险同一份，QQ 侧读到后回传主存）：给主页「刷哪个」拼选项。 */
     fun adventureCatalog(): List<io.github.juwanhwang.autoqqpet.pet.JobCatalog.AdventureTier> =
         io.github.juwanhwang.autoqqpet.pet.JobCatalog.decodeAdventures(
@@ -546,6 +555,7 @@ class Backend(context: Context) {
         const val QQ = "com.tencent.mobileqq"
         const val KEY_MODE = "adv_mode"
         const val KEY_ADV_ONLY_NAME = "adv_only_name"
+        const val KEY_AUTO_ADV_NAME = "auto_adv_name"
         const val KEY_AUTO_GOAL = "auto_goal"
         const val KEY_PRESET_SCHEDULE = "preset_schedule"
         const val SETOPT = "setopt"

@@ -66,6 +66,10 @@ object SettingKeys {
         "adv_only_name", Type.STRING, "", "只冒险刷哪个",
         "只冒险模式固定刷哪一个冒险，按名字存，与排班里选冒险是同一份目录，比如「附近走走」45 秒、「诗和远方」2 小时。空着就是自动，每轮选当时最划算的一条；选的那个一时做不了就回退自动。主页选了「只冒险」时可直接切换",
     )
+    val AUTO_ADV_NAME = Def(
+        "auto_adv_name", Type.STRING, "", "最优调度冒险选哪个",
+        "最优调度需要冒险时固定派哪个冒险（空=自动按每分钟净金币选）；比如选「诗和远方」让学工满 12 小时后稳稳跑 2 小时冒险，低心情自动恢复仍走短冒险",
+    )
     val ADV_WEATHER_RECALL_ON = b("adv_weather_recall_on", true, "天色不对自动召回", "冒险刚出发就发现天色不对时，立刻召回重新出发")
     val WORK_CAREER = Def("work_career", Type.LONG, 0L, "打工方向", "打工的职业方向，1 到 8，0=自动；时长档位每轮按实时读数选", range = 0L..99L)
     val HIRE_ALERT_ON = b("hire_alert_on", false, "被雇佣提醒", "确认被好友雇走且进度到 71% 时提醒；开了「增强识别」后，亲手开的打工也会提醒。自动召回开着时不提醒")
@@ -153,7 +157,7 @@ object SettingKeys {
     val LOG_KEEP_DAYS = i("log_keep_days", 3, "日志保留天数", "按天的日志文件保留几天，含今天，1 到 14", 1L..14L)
 
     val ALL: List<Def> = listOf(
-        AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
+        AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
         GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, MOOD_ADV_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
         SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QUICK_SPARK_TARGETS, DAILY_SPARK_ON, DAILY_SPARK_AT_MIN, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
         WORK_ITEM_ON, STUDY_ITEM_ON,

@@ -924,10 +924,18 @@ class AutoRunner(
     private fun solverInput(snap: Snapshot): OptimalPlanner.Input {
         val lt = java.time.LocalTime.now()
         val capEst = daily.advCapObserved().takeIf { it > 0 } ?: 5375
-        val advs = snap.adventures.filter { it.canDo }.mapNotNull { a ->
+        val scopedAdvs = if (snap.adventureLeft <= 0) emptyList()
+            else adventureNameScope(snap.adventures.filter { it.canDo }, config.autoAdvName)
+        val advs = scopedAdvs.mapNotNull { a ->
             // 期望来源：今天活池样本的学习均值（为正才用，≤0 按未判——见 DailyStore.adventureEvGold）
-            // → 昨天活池实收（种子）→ 目录值；都没有就不进计划
-            val ev = daily.adventureEvGold(a.durationMin) ?: if (a.incomeKnown) a.income.toDouble() else null
+            // → 昨天活池实收（种子）→ 目录值；用户显式指定冒险且尚无历史样本时给正净收益兜底，避免首次就被剪枝
+            val explicit = config.autoAdvName.isNotBlank() && a.name == config.autoAdvName
+            val ev = daily.adventureEvGold(a.durationMin)
+                ?: if (a.incomeKnown) a.income.toDouble()
+                else if (explicit) {
+                    val supply = a.staminaCost / 10.0 * config.biscuitPrice + a.cleanCost / 10.0 * config.soapPrice
+                    maxOf(supply + 20.0, 20.0)
+                } else null
             ev?.let {
                 OptimalPlanner.AdventureIn(
                     a.name, a.subEventType, it,
@@ -941,9 +949,13 @@ class AutoRunner(
         // 真到顶只认「连续 30 趟无金币」的连段判定（见 noteAdventureGold）。未触发判定前
         // 永远留约一批（ADV_BATCH 趟）的期望金币作试探余量，让趟继续跑、连段继续攒；
         // 判定一触发，advGoldCapped 接管归零，并记下当日真实池深替换估算。
-        val probeFloor = (advs.maxOfOrNull { it.evGold } ?: 0.0) * OptimalPlanner.ADV_BATCH
-        val poolLeft = if (daily.advGoldCapped()) 0.0
+        val maxAdvEv = advs.maxOfOrNull { it.evGold } ?: 0.0
+        val probeFloor = maxAdvEv * OptimalPlanner.ADV_BATCH
+        val rawPoolLeft = if (daily.advGoldCapped() || snap.adventureLeft <= 0) 0.0
             else maxOf((capEst - daily.count("adv_gold")).toDouble(), probeFloor)
+        val poolLeft = if (snap.adventureLeft in 1 until Int.MAX_VALUE && maxAdvEv > 0.0) {
+            minOf(rawPoolLeft, snap.adventureLeft * maxAdvEv)
+        } else rawPoolLeft
         // 雇佣定价：自动雇佣开着、今日雇佣次数没到上限时，派单层会给打工带上雇佣（hirePlan
         // 判定的近似，好友当下可不可雇是运行时状态、不进模型）——此时岗位按雇佣价定价
         // （见下方 hireGold）；次数到上限后恢复自做价。雇人不花钱，不看金币留底。

@@ -38,6 +38,8 @@ data class RunnerConfig(
     val adventureOnly: Boolean = false,
     /** 只冒险模式固定刷的冒险名（空=自动）；见 SettingKeys.ADV_ONLY_NAME。 */
     val adventureOnlyName: String = "",
+    /** 最优调度需要冒险时固定派的冒险名（空=自动按时薪选）；低心情恢复仍走短冒险。见 SettingKeys.AUTO_ADV_NAME。 */
+    val autoAdvName: String = "",
     /** 天色不对自动召回（模块派出的冒险都查，含排班；手动/外部故事不经派出路径，不查）。 */
     val weatherRecallOn: Boolean = true,
     /** 最优调度（adv_mode=auto）：自动挡走数学求解器，目标见 [autoGoal]。 */
@@ -147,6 +149,7 @@ data class RunnerConfig(
                 autoBuySupplies = K.bool(sp, K.AUTO_BUY),
                 adventureOnly = mode == "only",
                 adventureOnlyName = K.string(sp, K.ADV_ONLY_NAME),
+                autoAdvName = K.string(sp, K.AUTO_ADV_NAME),
                 weatherRecallOn = K.bool(sp, K.ADV_WEATHER_RECALL_ON),
                 solverMode = mode == "auto",
                 autoGoal = when (K.string(sp, K.AUTO_GOAL)) { "gold" -> AutoGoal.GOLD; "points" -> AutoGoal.POINTS; else -> AutoGoal.ATTR },
@@ -213,7 +216,7 @@ data class RunnerConfig(
 
     /** 一行人读摘要（启动日志/诊断）。 */
     fun summary(): String =
-        "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode 打工方向=${if (workCareerType > 0) "type=$workCareerType" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
+        "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode${if (solverMode && autoAdvName.isNotBlank()) " 最优冒险=$autoAdvName" else ""} 打工方向=${if (workCareerType > 0) "type=$workCareerType" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
             "召回=${if (recallEnabled) recallMode else "关"}${if (recallExternalOn) "+外部" else ""} 雇佣=${if (!autoHireFriend) "关" else if (hireMaxPerDay < 0) "开·不限" else "开≤$hireMaxPerDay 次/天"} PK=${if (pkOn) "≤$pkMaxPerDay/天" else "关"} " +
             "结算明细=$settleViewOn 实收校准=$learnRewardsOn 信箱=${if (mailClaimOn) "领" else if (mailCheckOn) "提醒" else "关"} 签到=$checkinFoodOn 福袋=$coinBagOn SVIP礼包=$svipGiftOn 日记点赞=$diaryLikeOn 每日道具=$dailyItemOn 广告福利=$adGiftOn 结算广告=$adCoinOn 打工道具=$workItemOn 学习道具=$studyItemOn 代照顾=$friendCareOn 一键照顾=$friendOneClickOn " +
             "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$hiredPollOn 鼓励=${encourageTimes}次/趟"

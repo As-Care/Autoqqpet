@@ -507,4 +507,37 @@ class OptimalPlannerTest {
         val plan2355 = OptimalPlanner.solve(at2355)!!
         assertEquals("23:55 无短冒险时不应派跨零点任务：${plan2355.summary}", null, plan2355.first)
     }
+
+    @Test fun attrGoalWithExplicit2hAdventureRunsLongAdventureAfter12hAndNeverCrossesMidnight() {
+        // 用户指定最优调度冒险只走「诗和远方（2小时）」：
+        // 1) 满 12h 命中一折停课线（no10）后，17:30（1050）距 23:55（1435）剩 385 分钟，应排 3 趟 2h 冒险；
+        // 2) 白天未疲劳（fatigue=120）时，仍优先上智力课，不会被 2h 冒险抢先；
+        // 3) 22:15（1335）距 23:55 仅剩 100 分钟 < 120 分钟，绝不派跨零点 2h 冒险，干净等待跨天。
+        val longAdv = OptimalPlanner.AdventureIn("诗和远方", 99L, evGold = 80.0, cycleMin = 120.0, staminaCost = 10, cleanCost = 10)
+        val at1730 = OptimalPlanner.Input(
+            goal = AutoGoal.ATTR, nowMin = 1050, fatigueMin = 720, gold = 39000,
+            stamina = 80, clean = 80, dayStartGold = 37300, reserveGold = 300,
+            courses = snapshotCourses(), jobs = snapshotJobs(),
+            adventures = listOf(longAdv), advPoolLeft = 3000.0, biscuitPrice = 5, soapPrice = 2,
+            endMin = OptimalPlanner.effectiveEndMin(1050, 10),
+            studyMinFactor = 0.24,
+        )
+        val plan1730 = OptimalPlanner.solve(at1730)!!
+        assertEquals("满 12h 后应派指定的 2h 冒险：${plan1730.summary}", OptimalPlanner.ActKind.ADVENTURE, plan1730.first?.kind)
+        assertEquals("诗和远方", plan1730.first?.name)
+        assertEquals("385 分钟应刚好排 3 趟 2h 冒险：${plan1730.summary}", 3, plan1730.adventures)
+
+        val morning = at1730.copy(nowMin = 540, fatigueMin = 120, endMin = OptimalPlanner.effectiveEndMin(540, 10))
+        val planMorning = OptimalPlanner.solve(morning)!!
+        assertEquals("未满 12h 时仍应优先学习：${planMorning.summary}", OptimalPlanner.ActKind.STUDY, planMorning.first?.kind)
+
+        val at2215 = at1730.copy(nowMin = 1335, endMin = OptimalPlanner.effectiveEndMin(1335, 10))
+        val plan2215 = OptimalPlanner.solve(at2215)!!
+        assertEquals("距 23:55 不足 2h 时不得派跨零点 2h 冒险：${plan2215.summary}", 0, plan2215.adventures)
+        assertTrue("距 23:55 不足 2h 时第一步不应是冒险：${plan2215.summary}", plan2215.first?.kind != OptimalPlanner.ActKind.ADVENTURE)
+
+        val at2215NoJobs = at2215.copy(jobs = emptyList())
+        val plan2215Idle = OptimalPlanner.solve(at2215NoJobs)!!
+        assertEquals("无短工且距 23:55 不足 2h 时应干净空闲：${plan2215Idle.summary}", null, plan2215Idle.first)
+    }
 }

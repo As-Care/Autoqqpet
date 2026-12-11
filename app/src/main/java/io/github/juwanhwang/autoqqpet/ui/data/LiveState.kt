@@ -195,6 +195,7 @@ class LiveState(context: Context) {
             attr = backend.attr,
             mode = backend.mode,
             advOnlyName = backend.advOnlyName,
+            autoAdvName = backend.autoAdvName,
             autoGoal = backend.autoGoal,
             presetSchedule = backend.presetSchedule,
             status = status,
