@@ -297,4 +297,10 @@ object Glyphs {
         }
     }
     val Target by lazy { glyph("target") { circle(12f, 12f, 8.5f); circle(12f, 12f, 4.5f); dot(12f, 12f) } }
+    val ArrowUp by lazy {
+        glyph("arrow_up") {
+            moveTo(12f, 19f); verticalLineTo(5f)
+            moveTo(6.5f, 10.5f); lineTo(12f, 5f); lineTo(17.5f, 10.5f)
+        }
+    }
 }

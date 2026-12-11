@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 仅独立模块 App 界面用于检查 GitHub Releases 新版本；QQ 进程侧不使用本权限，不采集不上传任何数据。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- 以前这里有一个可选的 SYSTEM_ALERT_WINDOW：它唯一的用途是让看门狗在后台把 QQ 拉到前台。
          2026-10-13 定下“任何时候都不打扰用户”后这条路径已删除，权限也一并删（不再申请任何用不到的权限）；
          恢复只用静默唤进程/试绑服务，真需要用户动手时只发通知。 -->

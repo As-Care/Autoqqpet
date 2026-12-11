@@ -4,13 +4,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -20,6 +24,7 @@ import io.github.juwanhwang.autoqqpet.BuildConfig
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.EulaTerms
 import io.github.juwanhwang.autoqqpet.ui.Route
+import io.github.juwanhwang.autoqqpet.ui.UpdateChecker
 import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
 import io.github.juwanhwang.autoqqpet.ui.components.Glyphs
 import io.github.juwanhwang.autoqqpet.ui.components.Hairline
@@ -30,6 +35,8 @@ import io.github.juwanhwang.autoqqpet.ui.components.PetGlyph
 import io.github.juwanhwang.autoqqpet.ui.components.PetMood
 import io.github.juwanhwang.autoqqpet.ui.components.Pill
 import io.github.juwanhwang.autoqqpet.ui.components.SectionLabel
+import io.github.juwanhwang.autoqqpet.ui.components.ToastHost
+import io.github.juwanhwang.autoqqpet.ui.components.rememberToast
 import io.github.juwanhwang.autoqqpet.ui.data.Backend
 import io.github.juwanhwang.autoqqpet.ui.theme.Aevum
 import io.github.juwanhwang.autoqqpet.ui.theme.AevumType
@@ -40,6 +47,10 @@ import io.github.juwanhwang.autoqqpet.ui.theme.Space
 fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
     val c = Aevum.colors
     val context = LocalContext.current
+    val toast = rememberToast()
+    var availableUpdate by remember { mutableStateOf(UpdateChecker.cachedUpdate(context)) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize()) {
     Page(title = "关于", onBack = onBack) {
         item(key = "hero") {
             Column(Modifier.fillMaxWidth().padding(top = Space.xl), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -59,7 +70,7 @@ fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
             AevumCard(contentPadding = PaddingValues(0.dp)) {
                 ListRow("免费", summary = "没有内购、会员、广告。收费的都不是本项目。", glyph = Glyphs.Coin, glyphTint = c.success)
                 Hairline(inset = 62.dp)
-                ListRow("只在本机", summary = "不申请网络权限，不采集、不上传。宠物请求由 QQ 自己发往腾讯。", glyph = Glyphs.Lock, glyphTint = c.accent)
+                ListRow("只在本机", summary = "网络权限仅用于检查 GitHub 新版本，不采集、不上传任何数据。宠物请求由 QQ 自己发往腾讯。", glyph = Glyphs.Lock, glyphTint = c.accent)
                 Hairline(inset = 62.dp)
                 ListRow("不抢屏幕", summary = "不在后台把 QQ 拉到前台，没有悬浮窗。需要你动手时只发通知。", glyph = Glyphs.Shield, glyphTint = c.adventure)
             }
@@ -67,6 +78,37 @@ fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
         item(key = "links_label") { SectionLabel("链接") }
         item(key = "links") {
             AevumCard(contentPadding = PaddingValues(0.dp)) {
+                ListRow(
+                    title = if (availableUpdate != null) "发现新版本 ${availableUpdate!!.tag}" else "检查更新",
+                    summary = when {
+                        checkingUpdate -> "正在检查 GitHub 最新版本…"
+                        availableUpdate != null -> "点击前往 GitHub Release 下载更新"
+                        else -> "当前 v${BuildConfig.VERSION_NAME}，点击检查 GitHub 新版本"
+                    },
+                    glyph = Glyphs.ArrowUp,
+                    glyphTint = if (availableUpdate != null) c.accent else c.inkMuted,
+                    onClick = {
+                        val existing = availableUpdate
+                        if (existing != null) {
+                            open(context, existing.url)
+                        } else if (!checkingUpdate) {
+                            checkingUpdate = true
+                            UpdateChecker.checkAsync(context, force = true) { info, err ->
+                                checkingUpdate = false
+                                availableUpdate = info
+                                when {
+                                    info != null -> {
+                                        toast.show("发现新版本 ${info.tag}，正在打开发布页…")
+                                        open(context, info.url)
+                                    }
+                                    err -> toast.show("检查更新失败，请确认网络可访问 GitHub")
+                                    else -> toast.show("已是最新版本（v${BuildConfig.VERSION_NAME}）")
+                                }
+                            }
+                        }
+                    },
+                )
+                Hairline(inset = 62.dp)
                 ListRow("项目主页", summary = "下载、更新日志、使用说明", glyph = Glyphs.External, onClick = { open(context, Backend.PROJECT_URL) })
                 Hairline(inset = 62.dp)
                 if (Backend.GROUP_URL.isNotEmpty()) {
@@ -85,6 +127,8 @@ fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(top = Space.xxl, start = Space.md, end = Space.md),
             )
         }
+    }
+    ToastHost(toast)
     }
 }
 

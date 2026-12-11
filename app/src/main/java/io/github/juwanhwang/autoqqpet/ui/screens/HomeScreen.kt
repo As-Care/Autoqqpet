@@ -42,6 +42,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -70,6 +72,7 @@ import io.github.juwanhwang.autoqqpet.ui.AlertActions
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.SettingsAnchor
 import io.github.juwanhwang.autoqqpet.ui.Route
+import io.github.juwanhwang.autoqqpet.ui.UpdateChecker
 import io.github.juwanhwang.autoqqpet.ui.components.AevumButton
 import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
 import io.github.juwanhwang.autoqqpet.ui.components.AevumDialogHost
@@ -118,14 +121,23 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
     val snap = live.snapshot
     val now = live.now
     val c = Aevum.colors
+    val context = LocalContext.current
     val backend = live.backend
     val list = rememberLazyListState()
     var dialog by remember { mutableStateOf<DialogSpec?>(null) }
     var dismissBump by remember { mutableIntStateOf(0) }
+    var availableUpdate by remember { mutableStateOf(UpdateChecker.cachedUpdate(context)) }
     val toast = rememberToast()
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val reduced = reducedMotion
+
+    // 静默检查 GitHub 新版本（6 小时缓存，不自动弹窗，有新版本仅在状态卡左上角显示胶囊按钮）
+    LaunchedEffect(Unit) {
+        UpdateChecker.checkAsync(context) { info, _ ->
+            availableUpdate = info
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(c.canvas)) {
         LazyColumn(
@@ -160,6 +172,8 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                 live.refresh()
                                 toast.show("正在同步当前状态…")
                             },
+                            availableUpdate = availableUpdate,
+                            onOpenUpdate = { info -> open(context, info.url) },
                         )
                     }
                 }
@@ -530,7 +544,14 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
 }
 
 @Composable
-private fun Stage(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit, onSync: () -> Unit = {}) {
+private fun Stage(
+    snap: PetSnapshot,
+    now: Long,
+    onDiagnose: () -> Unit,
+    onSync: () -> Unit = {},
+    availableUpdate: UpdateChecker.ReleaseInfo? = null,
+    onOpenUpdate: (UpdateChecker.ReleaseInfo) -> Unit = {},
+) {
     val c = Aevum.colors
     val haptics = rememberHaptics()
     val l = look(snap, now, c)
@@ -563,6 +584,35 @@ private fun Stage(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit, onSync: 
                 leaf = c.adventure,
                 modifier = Modifier.size(132.dp),
             )
+            availableUpdate?.let { upd ->
+                Row(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .testTag("update_badge")
+                        .clip(RoundedCornerShape(50))
+                        .background(c.accent.copy(alpha = if (c.isDark) 0.22f else 0.12f))
+                        .clickable(role = Role.Button) {
+                            haptics.tick()
+                            onOpenUpdate(upd)
+                        }
+                        .semantics { contentDescription = "发现新版本 ${upd.tag}，点击前往下载" }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Glyphs.ArrowUp,
+                        contentDescription = null,
+                        tint = c.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "${upd.tag} 新版本",
+                        style = AevumType.caption,
+                        color = c.accent,
+                    )
+                }
+            }
             Row(
                 Modifier
                     .align(Alignment.TopEnd)
