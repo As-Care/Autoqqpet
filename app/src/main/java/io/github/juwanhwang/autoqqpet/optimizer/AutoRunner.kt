@@ -884,27 +884,14 @@ class AutoRunner(
         if (config.balancedStudy) StudyRotation.resolve(daily.studyRotationNext(), snap.courses.filter { it.canDo }.map { it.attr }.toSet())
         else config.targetAttr
 
-    /** 最优调度（adv_mode=auto）：把实时快照喂给求解器，只执行最优计划的第一步；求解异常时退回旧逻辑。 */
+    /** 最优调度（adv_mode=auto）：把实时快照喂给求解器，所有目标（含金币优先）均统一按扣除补给后的净收益比价求解；求解异常时退回旧逻辑。 */
     private fun solverDecision(snap: Snapshot): Decision {
         val input = solverInput(snap)
-        // 金币优先·冒险先行（2026-10-31 用户定）：冒险金币池是当天的、过期作废，打工随时能做——
-        // 池子没见底（只认连续 30 趟无金币的到顶判定，估算池深不算）之前先派冒险，见底后整天
-        // 回到求解器比价。挑哪趟冒险用求解器同一套数（期望金币/真实周期＝时薪最高者）。
-        if (config.autoGoal == AutoGoal.GOLD && !snap.advGoldCapped) {
-            val adv = input.adventures.maxByOrNull { it.evGold / it.cycleMin }
-            if (adv != null) {
-                if (snap.stamina < adv.staminaCost)
-                    return Decision(Kind.FEED, "biscuit", "最优调度[金币优先]：冒险先行，先补体力（${snap.stamina} < 需 ${adv.staminaCost}）", cause = "最优·先照顾")
-                if (snap.clean < adv.cleanCost)
-                    return Decision(Kind.BATH, "soap", "最优调度[金币优先]：冒险先行，先补清洁（${snap.clean} < 需 ${adv.cleanCost}）", cause = "最优·先照顾")
-                return Decision(Kind.ADVENTURE, adv.name, "最优调度[金币优先]：冒险先行（池子未见底，先派「${adv.name}」），见底后转打工", sub = adv.sub, cause = "最优·金币优先·冒险先行")
-            }
-        }
         val plan = runCatching { OptimalPlanner.solve(input) }
             .onFailure { log("🧮 最优调度求解失败，退回旧逻辑：${it.message}") }
             .getOrNull()
         val first = plan?.first ?: return if (plan == null) planner.decide(snap)
-            else Decision(Kind.IDLE, "", "最优调度：今天没有划算的可行安排", cause = "最优·无安排")
+            else Decision(Kind.IDLE, "", "最优调度：当前距 00:00 无划算的不跨天安排，等待跨天刷新", cause = "最优·无安排")
         val goalCn = when (config.autoGoal) { AutoGoal.GOLD -> "金币优先"; AutoGoal.POINTS -> "工分优先"; AutoGoal.ATTR -> "属性优先" }
         val kind = when (first.kind) {
             OptimalPlanner.ActKind.STUDY -> Kind.STUDY

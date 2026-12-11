@@ -136,16 +136,19 @@ object OptimalPlanner {
     }
 
     /**
-     * 计算规划截止时刻（分钟）：白天默认到 24:00（1440）；临近午夜（23:00–23:59）时保底留出
-     * 至少 [minWindowMin] 分钟（若最短可用任务更长则以其为准），避免 23:15 后高性价比长档被截断、
-     * 或 23:51–23:59 因剩余时间不足 10 分钟而直接空转停摆。
+     * 计算规划截止时刻（分钟）：严格贴近当日 24:00（默认预留 5 分钟结算缓冲 → 1435），
+     * 绝不在临近零点时把截止时间延后到次日而派发跨零点长任务（避免白白占用次日满档窗口）；
+     * 当距离零点已不足 5 分钟时退回 1440，仅放行可在零点前完成的短冒险或干净等待跨天刷新。
      */
     fun effectiveEndMin(
         nowMin: Int,
         minTaskMin: Int = 0,
         baseEndMin: Int = 1440,
-        minWindowMin: Int = 60,
-    ): Int = maxOf(baseEndMin, nowMin + maxOf(minWindowMin, minTaskMin))
+        bufferMin: Int = 5,
+    ): Int {
+        val cutoff = (baseEndMin - bufferMin.coerceAtLeast(0)).coerceAtLeast(0)
+        return if (nowMin < cutoff) cutoff else baseEndMin
+    }
 
     /**
      * 求解器给一个岗位定的工分：目录标称（服务器现读的满档值）优先。
@@ -163,10 +166,121 @@ object OptimalPlanner {
         val first: Act?, val studies: Int, val works: Int, val advs: Int, val feeds: Int, val baths: Int,
     )
 
+    /** 单动作补给折算成本（金币）：体力按饼干单价、清洁按香皂单价折算。 */
+    private fun supplyCost(staminaCost: Int, cleanCost: Int, biscuitPrice: Int, soapPrice: Int): Double =
+        staminaCost / 10.0 * biscuitPrice + cleanCost / 10.0 * soapPrice
+
+    /**
+     * 输入课程同档预剪枝（仅属性优先需要课程）：
+     *  - 剔除无效时长或 0 目标属性收益的课程（在属性优先下只烧钱/烧疲劳、零增益）；
+     *  - 同 durationMin 内被其他课程在「收益≥、学费≤、耗体≤、耗洁≤」上全面支配的课程直接剔除。
+     */
+    private fun pruneCourses(goal: AutoGoal, courses: List<CourseIn>): List<CourseIn> {
+        if (goal != AutoGoal.ATTR) return emptyList()
+        val valid = courses.filter { it.durationMin > 0 && it.targetGain > 0.0 }
+        val out = ArrayList<CourseIn>(valid.size)
+        for (i in valid.indices) {
+            val b = valid[i]
+            val dominated = valid.indices.any { j ->
+                if (i == j) return@any false
+                val a = valid[j]
+                a.durationMin == b.durationMin &&
+                    a.targetGain >= b.targetGain - 1e-9 &&
+                    a.fee <= b.fee &&
+                    a.staminaCost <= b.staminaCost &&
+                    a.cleanCost <= b.cleanCost &&
+                    (a.targetGain > b.targetGain + 1e-9 || a.fee < b.fee || a.staminaCost < b.staminaCost || a.cleanCost < b.cleanCost || j < i)
+            }
+            if (!dominated) out += b
+        }
+        return out
+    }
+
+    /**
+     * 输入岗位同档预剪枝：剔除同一时长下被其他岗位全面支配的候选，大幅压缩多职业并发分支数。
+     *  - ATTR：打工只负责赚学费，剔除无已知正收入或净收益≤0的岗位，按「收入≥、耗体≤、耗洁≤」去劣；
+     *  - GOLD：按「收入≥、耗体≤、耗洁≤、工分≥」去劣（保留未知收入项交由外部学习）；
+     *  - POINTS：按「工分≥、收入≥、耗体≤、耗洁≤、incomeKnown 覆盖」去劣。
+     */
+    private fun pruneJobs(goal: AutoGoal, jobs: List<JobIn>, biscuitPrice: Int, soapPrice: Int): List<JobIn> {
+        val valid = jobs.filter { j ->
+            if (j.durationMin <= 0) return@filter false
+            when (goal) {
+                AutoGoal.ATTR -> j.incomeKnown && j.income > supplyCost(j.staminaCost, j.cleanCost, biscuitPrice, soapPrice) + 1e-9
+                AutoGoal.GOLD -> !j.incomeKnown || j.income > supplyCost(j.staminaCost, j.cleanCost, biscuitPrice, soapPrice) + 1e-9
+                AutoGoal.POINTS -> j.points > 0.0 || (j.incomeKnown && j.income > 0.0)
+            }
+        }
+        val out = ArrayList<JobIn>(valid.size)
+        for (i in valid.indices) {
+            val b = valid[i]
+            val dominated = valid.indices.any { j ->
+                if (i == j) return@any false
+                val a = valid[j]
+                if (a.durationMin != b.durationMin) return@any false
+                val covers = when (goal) {
+                    AutoGoal.ATTR -> a.income >= b.income - 1e-9 && a.staminaCost <= b.staminaCost && a.cleanCost <= b.cleanCost
+                    AutoGoal.GOLD -> a.incomeKnown == b.incomeKnown && a.income >= b.income - 1e-9 &&
+                        a.points >= b.points - 1e-9 && a.staminaCost <= b.staminaCost && a.cleanCost <= b.cleanCost
+                    AutoGoal.POINTS -> a.points >= b.points - 1e-9 && a.income >= b.income - 1e-9 &&
+                        a.staminaCost <= b.staminaCost && a.cleanCost <= b.cleanCost && (a.incomeKnown || !b.incomeKnown)
+                }
+                if (!covers) return@any false
+                val strict = a.income > b.income + 1e-9 || a.points > b.points + 1e-9 ||
+                    a.staminaCost < b.staminaCost || a.cleanCost < b.cleanCost
+                strict || j < i
+            }
+            if (!dominated) out += b
+        }
+        return out
+    }
+
+    /** 输入冒险预剪枝：只保留扣除补给后净盈利（evGold > 补给成本）且不被其他冒险全面支配的候选。 */
+    private fun pruneAdventures(advs: List<AdventureIn>, biscuitPrice: Int, soapPrice: Int): List<AdventureIn> {
+        val valid = advs.filter { a ->
+            a.evGold > 0.0 && a.cycleMin > 0.0 &&
+                a.evGold > supplyCost(a.staminaCost, a.cleanCost, biscuitPrice, soapPrice) + 1e-9
+        }
+        val out = ArrayList<AdventureIn>(valid.size)
+        for (i in valid.indices) {
+            val b = valid[i]
+            val dominated = valid.indices.any { j ->
+                if (i == j) return@any false
+                val a = valid[j]
+                a.cycleMin <= b.cycleMin + 1e-9 &&
+                    a.evGold >= b.evGold - 1e-9 &&
+                    a.staminaCost <= b.staminaCost &&
+                    a.cleanCost <= b.cleanCost &&
+                    (a.cycleMin < b.cycleMin - 1e-9 || a.evGold > b.evGold + 1e-9 ||
+                        a.staminaCost < b.staminaCost || a.cleanCost < b.cleanCost || j < i)
+            }
+            if (!dominated) out += b
+        }
+        return out
+    }
+
     fun solve(inp: Input, maxOffers: Int = MAX_OFFERS, maxLayer: Int = MAX_LAYER, timeBudgetMs: Long = 3000): Plan? {
         if (inp.courses.isEmpty() && inp.jobs.isEmpty() && inp.adventures.isEmpty()) return null
         val horizon = (inp.endMin - inp.nowMin).toDouble()
         if (horizon <= 0) return null
+
+        val courses = pruneCourses(inp.goal, inp.courses)
+        val jobs = pruneJobs(inp.goal, inp.jobs, inp.biscuitPrice, inp.soapPrice)
+        val adventures = pruneAdventures(inp.adventures, inp.biscuitPrice, inp.soapPrice)
+        val bestTailAdv: AdventureIn? = adventures.maxByOrNull { a ->
+            (a.evGold - supplyCost(a.staminaCost, a.cleanCost, inp.biscuitPrice, inp.soapPrice)) / a.cycleMin
+        }
+        // 单趟正事（学习/打工）最多可能需要垫付的现金（学费 + 补给），高于此值时无需在 DP 中途提前穿插冒险凑钱
+        val maxActionCashNeed: Double = run {
+            val cMax = courses.maxOfOrNull { c ->
+                c.fee + ((c.staminaCost + 9) / 10) * inp.biscuitPrice + ((c.cleanCost + 9) / 10) * inp.soapPrice
+            } ?: 0
+            val jMax = jobs.maxOfOrNull { j ->
+                ((j.staminaCost + 9) / 10) * inp.biscuitPrice + ((j.cleanCost + 9) / 10) * inp.soapPrice
+            } ?: 0
+            maxOf(cMax, jMax).toDouble()
+        }
+
         // 期末金币底线：默认不低于 max(早上金币, 预留金)；属性优先填了可亏额度就放宽到
         // 早上金币减去额度——拿金币换属性，不再为了守底线先去赚钱；预留金是绝对底线，放宽不穿它。
         val floorGold = if (inp.goal == AutoGoal.ATTR)
@@ -177,31 +291,18 @@ object OptimalPlanner {
             inp.advPoolLeft, 0.0, 0.0, null, 0, 0, 0, 0, 0)
 
         // —— 目标感知的金币封顶（只钳比较用的值，State 里的真实记账、基线可行性判定一律不动）——
-        // POINTS/ATTR 下期末金币只需过基线，多出的金币只能花在后续学费与补给上；超出
-        // 「基线 + 当天最多还能花掉的钱」的部分，在支配比较与终局排名里不再产生差异，
-        // 只差在多余金币上的局面视为等值——冒险靠多刷金币撑出来的大批近似局面会因此互相支配、
-        // 前沿塌缩，预算留给学工组合。上界全部从输入现推：学费按单位时间学费率最高的课铺满
-        // 全天，补给按单位时间消耗率最高的学工动作铺满、冒险补给再受池深约束（刷干池子
-        // 所需趟数封顶），不写死数字。GOLD 不封顶：金币就是目标本身。
         val feeRate = if (inp.goal == AutoGoal.ATTR) {
-            inp.courses.filter { it.durationMin > 0 }
-                .maxOfOrNull { it.fee.toDouble() / it.durationMin } ?: 0.0
+            courses.maxOfOrNull { it.fee.toDouble() / it.durationMin } ?: 0.0
         } else 0.0
         val courseBurnRate = if (inp.goal == AutoGoal.ATTR) {
-            inp.courses.filter { it.durationMin > 0 }
-                .maxOfOrNull { (it.staminaCost + it.cleanCost).toDouble() / it.durationMin } ?: 0.0
+            courses.maxOfOrNull { (it.staminaCost + it.cleanCost).toDouble() / it.durationMin } ?: 0.0
         } else 0.0
-        val jobBurnRate = inp.jobs.filter { it.durationMin > 0 }
-            .maxOfOrNull { (it.staminaCost + it.cleanCost).toDouble() / it.durationMin } ?: 0.0
+        val jobBurnRate = jobs.maxOfOrNull { (it.staminaCost + it.cleanCost).toDouble() / it.durationMin } ?: 0.0
         val burnRateSW = maxOf(courseBurnRate, jobBurnRate)
-        val pricedAdventures = inp.adventures.filter { it.evGold > 0 && it.cycleMin > 0 }
-        val advMinEv = pricedAdventures.minOfOrNull { it.evGold }
-        val advMinCycle = pricedAdventures.minOfOrNull { it.cycleMin }
-        val advMaxBurn = inp.adventures.maxOfOrNull { it.staminaCost + it.cleanCost } ?: 0
+        val advMinEv = adventures.minOfOrNull { it.evGold }
+        val advMinCycle = adventures.minOfOrNull { it.cycleMin }
+        val advMaxBurn = adventures.maxOfOrNull { it.staminaCost + it.cleanCost } ?: 0
         val priceMax = maxOf(inp.biscuitPrice, inp.soapPrice)
-        // 封顶值在整场求解里取同一个数（基线 + 从求解起点算全天最多还能花掉的钱）：
-        // 若按每个局面各自的剩余时间算，剩时多的局面封顶更高、比较起来反而占便宜，会系统性
-        // 压过「已经把时间花在刷金币上」的局面——封顶必须只是金币本身的函数，处处一致。
         val goldCapGlobal: Double = run {
             var spend = horizon * feeRate + (horizon * burnRateSW / 10.0 + 2.0) * priceMax
             if (advMinEv != null && advMinCycle != null && advMaxBurn > 0) {
@@ -271,33 +372,6 @@ object OptimalPlanner {
         val layers = java.util.TreeMap<Int, ArrayList<State>>()
         val pending = java.util.TreeMap<Int, java.util.ArrayDeque<State>>()
 
-        fun insert(ns: State) {
-            offers++
-            if (better(ns, best)) best = ns
-            val set = layers.getOrPut(ns.fatigue) { ArrayList() }
-            for (e in set) if (dominates(e, ns)) {
-                // 与层内已有局面完全等价（互相支配）时，留先手更好的那个当代表：
-                // 打工的孩子在上一层处理时就生成、冒险的孩子在本层才生成，
-                // 不换代表的话「先冒险」血统会系统性地先占住每个坐标，
-                // 「先打工」的等价局面永远生不出来，同分 tie-break 也无从生效。
-                if (dominates(ns, e) && firstPref(ns) > firstPref(e)) {
-                    set.remove(e); set += ns
-                    pending.getOrPut(ns.fatigue) { java.util.ArrayDeque() } += ns
-                }
-                return
-            }
-            set.removeAll { dominates(ns, it) }
-            if (set.size >= maxLayer) {
-                truncated = true
-                // 层满：只在比当前层内最差还强时才挤进来
-                val worst = set.minWithOrNull { a, b -> if (better(a, b)) 1 else if (better(b, a)) -1 else 0 } ?: return
-                if (!better(ns, worst)) return
-                set.remove(worst)
-            }
-            set += ns
-            pending.getOrPut(ns.fatigue) { java.util.ArrayDeque() } += ns
-        }
-
         // 即时补给：把体力/清洁按需补到够做这个动作（封顶 100），学费与补给钱一并扣；
         // 金币不够（含补给）返回 null，这个动作在当前局面下做不了。
         fun withSupplies(s: State, costSt: Int, costCl: Int, fee: Int): State? {
@@ -325,23 +399,99 @@ object OptimalPlanner {
                 feeds = s.feeds + f, baths = s.baths + b)
         }
 
-        // —— 贪心保底种子：按单位时间收益先滚动一条完整可行计划，给 best 垫底 ——
-        // 转移口径与 DP 完全一致（同一套即时补给、疲劳分档、工分净亏刹车、冒险按批），
-        // 只是每步只取当前单位时间收益最高的动作，收益按目标算：
-        // POINTS 用纯工分/分钟（不掺金币——掺了会把高金币低工分的短工抬到前面，
-        // 那正是旧逻辑混合 rate 在工分优先下会犯的错）、ATTR 用目标属性增益/分钟、
-        // GOLD 用金币/分钟（冒险也参与比价）。冒险在 POINTS/ATTR 下不产出目标，
-        // 只在期末基线还差钱、或属性优先时正收益课只是暂时买不起时按批补金币。
-        // 贪心计划是状态空间里真实可达的局面：垫底之后 DP 再怎么触顶，
-        // 返回的计划也不会比它差——这是「优化版不输旧逻辑」的硬保证。
+        /**
+         * 冒险尾段快速结算（O(1) 替代每层展开几十步冒险链）：
+         * 冒险不占学工疲劳，在学工安排后用净时薪最高的冒险把剩余时间/冒险池填满，
+         * 与中间穿插冒险的最终金币/目标完全等价，且彻底消除冒险链造成的状态爆炸。
+         */
+        fun withAdventureTail(s: State): State {
+            val a = bestTailAdv ?: return s
+            if (s.pool <= 0.01) return s
+            val remMin = horizon - s.t
+            if (remMin < a.cycleMin) return s
+            val poolTrips = kotlin.math.ceil(s.pool / a.evGold).toInt()
+            val timeTrips = (remMin / a.cycleMin).toInt()
+            val n = minOf(poolTrips, timeTrips)
+            if (n <= 0) return s
+            val direct = withBatchSupplies(s, a.staminaCost * n, a.cleanCost * n)
+            if (direct != null) {
+                val gain = min(a.evGold * n, s.pool)
+                val after = direct.copy(
+                    t = s.t + a.cycleMin * n,
+                    gold = direct.gold + gain,
+                    pool = s.pool - gain,
+                    stamina = direct.stamina - a.staminaCost * n,
+                    clean = direct.clean - a.cleanCost * n,
+                    first = s.first ?: Act(ActKind.ADVENTURE, a.sub, a.name),
+                    advs = s.advs + n,
+                )
+                return if (after.gold > s.gold + 1e-9) after else s
+            }
+            // 极低起始金币无法一次性垫付全量补给时，按批滚雪球推进
+            var cur = s
+            var left = n
+            while (left > 0 && cur.pool > 0.01) {
+                val step = minOf(ADV_BATCH, left)
+                val b = withBatchSupplies(cur, a.staminaCost * step, a.cleanCost * step)
+                if (b != null) {
+                    val gain = min(a.evGold * step, cur.pool)
+                    val next = b.copy(
+                        t = cur.t + a.cycleMin * step, gold = b.gold + gain, pool = cur.pool - gain,
+                        stamina = b.stamina - a.staminaCost * step, clean = b.clean - a.cleanCost * step,
+                        first = cur.first ?: Act(ActKind.ADVENTURE, a.sub, a.name), advs = cur.advs + step,
+                    )
+                    if (next.gold <= cur.gold + 1e-9) break
+                    cur = next
+                    left -= step
+                } else {
+                    val b1 = withBatchSupplies(cur, a.staminaCost, a.cleanCost) ?: break
+                    val g1 = min(a.evGold, cur.pool)
+                    val next1 = b1.copy(
+                        t = cur.t + a.cycleMin, gold = b1.gold + g1, pool = cur.pool - g1,
+                        stamina = b1.stamina - a.staminaCost, clean = b1.clean - a.cleanCost,
+                        first = cur.first ?: Act(ActKind.ADVENTURE, a.sub, a.name), advs = cur.advs + 1,
+                    )
+                    if (next1.gold <= cur.gold + 1e-9) break
+                    cur = next1
+                    left--
+                }
+            }
+            return cur
+        }
+
+        fun insert(ns: State) {
+            offers++
+            if (better(ns, best)) best = ns
+            val tailed = withAdventureTail(ns)
+            if (tailed !== ns && better(tailed, best)) best = tailed
+            val set = layers.getOrPut(ns.fatigue) { ArrayList() }
+            for (e in set) if (dominates(e, ns)) {
+                if (dominates(ns, e) && firstPref(ns) > firstPref(e)) {
+                    set.remove(e); set += ns
+                    pending.getOrPut(ns.fatigue) { java.util.ArrayDeque() } += ns
+                }
+                return
+            }
+            set.removeAll { dominates(ns, it) }
+            if (set.size >= maxLayer) {
+                truncated = true
+                val worst = set.minWithOrNull { a, b -> if (better(a, b)) 1 else if (better(b, a)) -1 else 0 } ?: return
+                if (!better(ns, worst)) return
+                set.remove(worst)
+            }
+            set += ns
+            pending.getOrPut(ns.fatigue) { java.util.ArrayDeque() } += ns
+        }
+
+        // —— 贪心保底种子：按单位时间「净收益」先滚动一条完整可行计划，给 best 垫底 ——
         fun greedySeed(): State {
             var s = start
             var guard = 0
             while (guard++ < 20000) {
                 var next: State? = null
                 var bestRate = 0.0
-                if (inp.goal == AutoGoal.ATTR) for (c in inp.courses) {
-                    if (c.durationMin <= 0 || s.t + c.durationMin > horizon) continue
+                if (inp.goal == AutoGoal.ATTR) for (c in courses) {
+                    if (s.t + c.durationMin > horizon) continue
                     val tf = tierFactor(s.fatigue, c.durationMin)
                     if (tf < inp.studyMinFactor - 1e-9) continue
                     val rate = c.targetGain * tf / c.durationMin
@@ -355,17 +505,15 @@ object OptimalPlanner {
                         first = s.first ?: Act(ActKind.STUDY, c.sub, c.name), studies = s.studies + 1,
                     )
                 }
-                for (j in inp.jobs) {
-                    if (j.durationMin <= 0 || s.t + j.durationMin > horizon) continue
+                for (j in jobs) {
+                    if (s.t + j.durationMin > horizon) continue
                     val tf = tierFactor(s.fatigue, j.durationMin)
-                    // 工分净亏刹车与 DP 同口径（收入未知的工豁免）
-                    if (inp.goal == AutoGoal.POINTS && j.incomeKnown) {
-                        val supplyCost = j.staminaCost / 10.0 * inp.biscuitPrice + j.cleanCost / 10.0 * inp.soapPrice
-                        if (j.income * tf < supplyCost - 1e-9) continue
-                    }
+                    val sCost = supplyCost(j.staminaCost, j.cleanCost, inp.biscuitPrice, inp.soapPrice)
+                    if (inp.goal == AutoGoal.POINTS && j.incomeKnown && j.income * tf < sCost - 1e-9) continue
                     val rate = when (inp.goal) {
                         AutoGoal.POINTS -> j.points * tf / j.durationMin
-                        AutoGoal.GOLD -> (if (j.incomeKnown) j.income else 0.0) * tf / j.durationMin
+                        // 金币优先按扣除饼干/香皂后的「净收益/分钟」比价，防止疲劳后高耗体岗位虚高
+                        AutoGoal.GOLD -> if (j.incomeKnown) (j.income * tf - sCost) / j.durationMin else 0.0
                         AutoGoal.ATTR -> 0.0
                     }
                     if (rate <= bestRate) continue
@@ -379,9 +527,10 @@ object OptimalPlanner {
                         first = s.first ?: Act(ActKind.WORK, j.sub, j.name), works = s.works + 1,
                     )
                 }
-                if (inp.goal == AutoGoal.GOLD) for (a in inp.adventures) {
-                    if (a.evGold <= 0 || a.cycleMin <= 0 || s.t + a.cycleMin > horizon || s.pool <= 0.01) continue
-                    val rate = a.evGold / a.cycleMin
+                if (inp.goal == AutoGoal.GOLD) for (a in adventures) {
+                    if (s.t + a.cycleMin > horizon || s.pool <= 0.01) continue
+                    val netEv = a.evGold - supplyCost(a.staminaCost, a.cleanCost, inp.biscuitPrice, inp.soapPrice)
+                    val rate = netEv / a.cycleMin
                     if (rate <= bestRate) continue
                     val n = minOf(ADV_BATCH, kotlin.math.ceil(s.pool / a.evGold).toInt(), ((horizon - s.t) / a.cycleMin).toInt())
                     if (n <= 0) continue
@@ -395,39 +544,31 @@ object OptimalPlanner {
                     )
                 }
                 if (next != null) { s = next; continue }
-                // 没有正收益主动作了：需要补金币才用冒险（基线差钱 / 买不起正收益课），补完回去继续排正事
                 val earnForBaseline = inp.goal != AutoGoal.GOLD && s.gold < floorGold - 1e-9
-                val earnForCourse = inp.goal == AutoGoal.ATTR && inp.courses.any { c ->
-                    c.durationMin > 0 && s.t + c.durationMin <= horizon && c.targetGain > 0 &&
+                val earnForCourse = inp.goal == AutoGoal.ATTR && courses.any { c ->
+                    s.t + c.durationMin <= horizon &&
                         tierFactor(s.fatigue, c.durationMin) >= inp.studyMinFactor - 1e-9 &&
                         withSupplies(s, c.staminaCost, c.cleanCost, c.fee) == null
                 }
                 if ((!earnForBaseline && !earnForCourse) || s.pool <= 0.01) break
-                var advNext: State? = null
-                for (a in inp.adventures) {
-                    if (a.evGold <= 0 || a.cycleMin <= 0 || s.t + a.cycleMin > horizon) continue
-                    val n = minOf(ADV_BATCH, kotlin.math.ceil(s.pool / a.evGold).toInt(), ((horizon - s.t) / a.cycleMin).toInt())
-                    if (n <= 0) continue
-                    val base = withBatchSupplies(s, a.staminaCost * n, a.cleanCost * n) ?: continue
-                    val gain = min(a.evGold * n, s.pool)
-                    advNext = base.copy(
-                        t = s.t + a.cycleMin * n, gold = base.gold + gain, pool = s.pool - gain,
-                        stamina = base.stamina - a.staminaCost * n, clean = base.clean - a.cleanCost * n,
-                        first = s.first ?: Act(ActKind.ADVENTURE, a.sub, a.name), advs = s.advs + n,
-                    )
-                    break
-                }
-                if (advNext == null) break
-                s = advNext
+                val a = bestTailAdv ?: break
+                if (s.t + a.cycleMin > horizon) break
+                val n = minOf(ADV_BATCH, kotlin.math.ceil(s.pool / a.evGold).toInt(), ((horizon - s.t) / a.cycleMin).toInt())
+                if (n <= 0) break
+                val base = withBatchSupplies(s, a.staminaCost * n, a.cleanCost * n) ?: break
+                val gain = min(a.evGold * n, s.pool)
+                s = base.copy(
+                    t = s.t + a.cycleMin * n, gold = base.gold + gain, pool = s.pool - gain,
+                    stamina = base.stamina - a.staminaCost * n, clean = base.clean - a.cleanCost * n,
+                    first = s.first ?: Act(ActKind.ADVENTURE, a.sub, a.name), advs = s.advs + n,
+                )
             }
-            return s
+            return withAdventureTail(s)
         }
 
         val greedy = greedySeed()
         if (better(greedy, best)) best = greedy
 
-        // 时间预算：展开中每约 1024 次查一次表，超时就拿当前最优收工（贪心种子
-        // 已垫底，不会交白卷）。全量搜索在真机上要几十秒，宠物干等不起、也耗电。
         val deadlineNs = System.nanoTime() + timeBudgetMs * 1_000_000L
         var timeCheckedOffers = 0
         fun timeExpired(): Boolean {
@@ -444,14 +585,15 @@ object OptimalPlanner {
             while (q.isNotEmpty() && offers < maxOffers) {
                 if (timeExpired()) { timeUp = true; truncated = true; break }
                 val s = q.removeFirst()
-                // —— 学习（仅属性优先需要展开；金币/工分优先上课只花钱占疲劳且不产目标，与 greedySeed 一致）——
-                if (inp.goal == AutoGoal.ATTR) for (c in inp.courses) {
-                    if (c.durationMin <= 0 || s.t + c.durationMin > horizon) continue
+                val surplusGold = inp.goal != AutoGoal.GOLD && s.gold >= goldCapGlobal - 1e-9
+                var expandedCourse = false
+                // —— 学习（仅属性优先展开；已做 0 收益与同档预剪枝）——
+                if (inp.goal == AutoGoal.ATTR) for (c in courses) {
+                    if (s.t + c.durationMin > horizon) continue
                     val f = tierFactor(s.fatigue, c.durationMin)
-                    // 属性优先的停课线（用户设置）：学费不打折、收益打折——折得太狠的课不排，
-                    // 免得拿全额学费买一折属性。按这节课跨段加权后的平均系数判。
-                    if (inp.goal == AutoGoal.ATTR && f < inp.studyMinFactor - 1e-9) continue
+                    if (f < inp.studyMinFactor - 1e-9) continue
                     val base = withSupplies(s, c.staminaCost, c.cleanCost, c.fee) ?: continue
+                    expandedCourse = true
                     insert(base.copy(
                         t = s.t + c.durationMin, fatigue = s.fatigue + c.durationMin,
                         stamina = base.stamina - c.staminaCost, clean = base.clean - c.cleanCost,
@@ -459,17 +601,15 @@ object OptimalPlanner {
                         first = s.first ?: Act(ActKind.STUDY, c.sub, c.name), studies = s.studies + 1,
                     ))
                 }
-                // —— 打工 ——
-                for (j in inp.jobs) {
-                    if (j.durationMin <= 0 || s.t + j.durationMin > horizon) continue
+                // —— 打工（属性优先且金币已足够覆蓋全天开销且有课可上时，跳过无意义的打工分支）——
+                val expandJobs = !(inp.goal == AutoGoal.ATTR && surplusGold && expandedCourse)
+                if (expandJobs) for (j in jobs) {
+                    if (s.t + j.durationMin > horizon) continue
                     val f = tierFactor(s.fatigue, j.durationMin)
-                    // 工分优先的净亏刹车（用户 2026-10-17 定的）：按这趟所处时段的折扣算，
-                    // 收入盖不住它的补给耗费（体力/清洁按单价折钱）就别排——不拿前期的盈余
-                    // 去补贴深档的一折工分。跑之前用目录/学习值就能判，不用真跑一趟；
-                    // 收入还未知的岗位不拦，先跑出数据（否则永远学不到）。
-                    if (inp.goal == AutoGoal.POINTS && j.incomeKnown) {
-                        val supplyCost = j.staminaCost / 10.0 * inp.biscuitPrice + j.cleanCost / 10.0 * inp.soapPrice
-                        if (j.income * f < supplyCost - 1e-9) continue
+                    val sCost = supplyCost(j.staminaCost, j.cleanCost, inp.biscuitPrice, inp.soapPrice)
+                    // 净亏刹车：POINTS 保持原口径；GOLD 与 ATTR 同样拦截折后净亏岗位（绝不贴钱打工）
+                    if (j.incomeKnown && j.income * f < sCost - 1e-9) {
+                        if (inp.goal == AutoGoal.POINTS || inp.goal == AutoGoal.GOLD || inp.goal == AutoGoal.ATTR) continue
                     }
                     val base = withSupplies(s, j.staminaCost, j.cleanCost, 0) ?: continue
                     insert(base.copy(
@@ -480,21 +620,26 @@ object OptimalPlanner {
                         first = s.first ?: Act(ActKind.WORK, j.sub, j.name), works = s.works + 1,
                     ))
                 }
-                // —— 冒险（不占疲劳，金币池共享）：按批展开，一趟转移连刷至多 ADV_BATCH 趟 ——
-                if (s.pool > 0.01) for (a in inp.adventures) {
-                    if (a.evGold <= 0 || a.cycleMin <= 0 || s.t + a.cycleMin > horizon) continue
-                    val poolTrips = kotlin.math.ceil(s.pool / a.evGold).toInt()      // 刷干池子要几趟
-                    val timeTrips = ((horizon - s.t) / a.cycleMin).toInt()           // 剩余时间装得下几趟
-                    val n = minOf(ADV_BATCH, poolTrips, timeTrips)
-                    if (n <= 0) continue
-                    val totalSt = a.staminaCost * n; val totalCl = a.cleanCost * n
-                    val base = withBatchSupplies(s, totalSt, totalCl) ?: continue
-                    val gain = min(a.evGold * n, s.pool)
-                    insert(base.copy(
-                        t = s.t + a.cycleMin * n, gold = base.gold + gain, pool = s.pool - gain,
-                        stamina = base.stamina - totalSt, clean = base.clean - totalCl,
-                        first = s.first ?: Act(ActKind.ADVENTURE, a.sub, a.name), advs = s.advs + n,
-                    ))
+                // —— 冒险：日常由 insert() 的 withAdventureTail O(1) 结算，仅在手头现金不足以垫付正事时才在 DP 中途展开 ——
+                if (s.pool > 0.01 && s.gold < maxActionCashNeed - 1e-9) {
+                    val a = bestTailAdv
+                    if (a != null && s.t + a.cycleMin <= horizon) {
+                        val poolTrips = kotlin.math.ceil(s.pool / a.evGold).toInt()
+                        val timeTrips = ((horizon - s.t) / a.cycleMin).toInt()
+                        val n = minOf(ADV_BATCH, poolTrips, timeTrips)
+                        if (n > 0) {
+                            val totalSt = a.staminaCost * n; val totalCl = a.cleanCost * n
+                            val base = withBatchSupplies(s, totalSt, totalCl)
+                            if (base != null) {
+                                val gain = min(a.evGold * n, s.pool)
+                                insert(base.copy(
+                                    t = s.t + a.cycleMin * n, gold = base.gold + gain, pool = s.pool - gain,
+                                    stamina = base.stamina - totalSt, clean = base.clean - totalCl,
+                                    first = s.first ?: Act(ActKind.ADVENTURE, a.sub, a.name), advs = s.advs + n,
+                                ))
+                            }
+                        }
+                    }
                 }
             }
             if (q.isEmpty()) pending.remove(m)

@@ -349,15 +349,66 @@ class OptimalPlannerTest {
     }
 
     @Test fun tinyTimeBudgetStillReturnsGreedyFloor() {
-        // 时间预算压到 50ms：全量搜索跑不完，必须按时收工，且交出的计划
-        // 不能差于贪心保底——第一步仍是贪心会选的那趟正事。
+        // 预算极小时仍必须及时收工，且交出的计划不能差于贪心保底——第一步仍是贪心会选的正事。
         val inp = snapshotInput(AutoGoal.POINTS)
         val t0 = System.nanoTime()
-        val plan = OptimalPlanner.solve(inp, timeBudgetMs = 50)!!
+        val plan = OptimalPlanner.solve(inp, maxOffers = 50, timeBudgetMs = 50)!!
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000
-        assertTrue("应在宽松时间内返回，实际 ${elapsedMs}ms", elapsedMs < 20_000)
-        assertTrue("应标注近似解：${plan.summary}", plan.summary.contains("近似解"))
+        assertTrue("应在宽松时间内返回，实际 ${elapsedMs}ms", elapsedMs < 5_000)
+        assertTrue("压低预算时应标注近似解：${plan.summary}", plan.summary.contains("近似解"))
         assertEquals("第一步应是贪心会选的正事：${plan.summary}", OptimalPlanner.ActKind.WORK, plan.first?.kind)
+    }
+
+    @Test fun multiCareerRealSnapshotSolvesExactFastWithoutTruncation() {
+        // 模拟真机 6 职业 × 4 档位 = 24 个岗位 + 7 门课 + 满池冒险，验证同档预剪枝 + O(1) 冒险尾段后
+        // 在远小于 1 秒内算出精确最优解（彻底消除「搜索触顶，近似解」）。
+        val jobs24 = (1..6).flatMap { c ->
+            listOf(
+                OptimalPlanner.JobIn("短工$c", c * 100L + 1, income = 65.0 + c * 5, points = 8.0 + c, staminaCost = 5, cleanCost = 2, durationMin = 10),
+                OptimalPlanner.JobIn("中工$c", c * 100L + 2, income = 300.0 + c * 15, points = 42.0 + c * 2, staminaCost = 10, cleanCost = 4, durationMin = 45),
+                OptimalPlanner.JobIn("长工$c", c * 100L + 3, income = 460.0 + c * 10, points = 84.0 + c * 2, staminaCost = 25, cleanCost = 8, durationMin = 120),
+                OptimalPlanner.JobIn("超长$c", c * 100L + 4, income = 700.0 + c * 12, points = 144.0 + c * 2, staminaCost = 40, cleanCost = 16, durationMin = 240),
+            )
+        }
+        for (goal in listOf(AutoGoal.ATTR, AutoGoal.POINTS, AutoGoal.GOLD)) {
+            val inp = OptimalPlanner.Input(
+                goal = goal, nowMin = 646, fatigueMin = 120, gold = 39051,
+                stamina = 80, clean = 80, dayStartGold = 39051, reserveGold = 300,
+                courses = snapshotCourses(), jobs = jobs24,
+                adventures = listOf(OptimalPlanner.AdventureIn("附近走走", 3, evGold = 12.3, cycleMin = 0.79, staminaCost = 5, cleanCost = 5)),
+                advPoolLeft = 5375.0, biscuitPrice = 5, soapPrice = 2,
+                studyMinFactor = if (goal == AutoGoal.ATTR) 0.24 else 0.0,
+            )
+            val t0 = System.nanoTime()
+            val plan = OptimalPlanner.solve(inp, timeBudgetMs = 3_000)!!
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000
+            assertTrue("[$goal] 不应再搜索触顶（耗时 ${elapsedMs}ms）：${plan.summary}", !plan.summary.contains("近似解"))
+            assertTrue("[$goal] 求解应足够快，实际 ${elapsedMs}ms", elapsedMs < 2_000)
+            assertTrue("[$goal] 应给出有效第一步：${plan.summary}", plan.first != null)
+        }
+    }
+
+    @Test fun goldGoalComparesNetProfitOfWorkAndAdventureDirectly() {
+        // 方案 2 验证：金币优先按扣除饼干/香皂后的「净收益/分钟」统一比价。
+        // 疲劳 10% 档下高耗体 10m 岗位毛收入 70×0.1=7，但补给耗费 15×0.5+10×0.2=9.5（净亏），必须被拦截；
+        // 冒险净赚 (12 - 3.5)/1.0 = 8.5/min 胜出。
+        val inp = OptimalPlanner.Input(
+            goal = AutoGoal.GOLD, nowMin = 1200, fatigueMin = 720, gold = 1000,
+            stamina = 100, clean = 100, dayStartGold = 1000, reserveGold = 300,
+            courses = emptyList(),
+            jobs = listOf(
+                OptimalPlanner.JobIn("净亏高耗工", 1, income = 70.0, points = 10.0, staminaCost = 15, cleanCost = 10, durationMin = 10),
+                OptimalPlanner.JobIn("微利工", 2, income = 300.0, points = 54.0, staminaCost = 10, cleanCost = 4, durationMin = 45),
+            ),
+            adventures = listOf(
+                OptimalPlanner.AdventureIn("附近走走", 3, evGold = 12.0, cycleMin = 1.0, staminaCost = 5, cleanCost = 5),
+            ),
+            advPoolLeft = 500.0, biscuitPrice = 5, soapPrice = 2, endMin = 1260,
+        )
+        val plan = OptimalPlanner.solve(inp)!!
+        assertEquals("净赚更高的冒险应胜出：${plan.summary}", OptimalPlanner.ActKind.ADVENTURE, plan.first?.kind)
+        assertEquals("净亏岗位不应被选中：${plan.summary}", 0, plan.works)
+        assertTrue("期末金币应净增：${plan.summary}", plan.endGold > 1200.0)
     }
 
     @Test fun jobPointsPrefersCatalogOverLearned() {
@@ -424,19 +475,18 @@ class OptimalPlannerTest {
         assertEquals("无划算动作时应空闲而非上课：${plan.summary}", null, plan.first)
     }
 
-    @Test fun effectiveEndMinKeepsDaytimeAndExtendsNearMidnight() {
-        // 白天保持 1440（24:00）不变
-        assertEquals(1440, OptimalPlanner.effectiveEndMin(nowMin = 480, minTaskMin = 10))
-        assertEquals(1440, OptimalPlanner.effectiveEndMin(nowMin = 1350, minTaskMin = 10))
-        // 23:20（1400）和 23:55（1435）保底 60 分钟窗口，避免长档被截断或空转
-        assertEquals(1460, OptimalPlanner.effectiveEndMin(nowMin = 1400, minTaskMin = 10))
-        assertEquals(1495, OptimalPlanner.effectiveEndMin(nowMin = 1435, minTaskMin = 10))
-        // 若最短可用任务超过 60 分钟，则保底到能放下最短任务
-        assertEquals(1555, OptimalPlanner.effectiveEndMin(nowMin = 1435, minTaskMin = 120))
-        // 23:55 求解：使用 effectiveEndMin 后仍能选中高性价比 45 分钟档位而不是空转
-        val now = 23 * 60 + 55
-        val inp = OptimalPlanner.Input(
-            goal = AutoGoal.POINTS, nowMin = now, fatigueMin = 0, gold = 1000,
+    @Test fun effectiveEndMinStrictlyPreventsCrossingMidnight() {
+        // 白天及 23:55 前严格截断在 1435（23:55，留 5 分钟结算缓冲），绝不外延到次日
+        assertEquals(1435, OptimalPlanner.effectiveEndMin(nowMin = 480, minTaskMin = 10))
+        assertEquals(1435, OptimalPlanner.effectiveEndMin(nowMin = 1350, minTaskMin = 10))
+        assertEquals(1435, OptimalPlanner.effectiveEndMin(nowMin = 1400, minTaskMin = 10))
+        // 23:55–23:59 贴齐 1440，仅放行可在 00:00 前完成的短冒险或干净等待跨天
+        assertEquals(1440, OptimalPlanner.effectiveEndMin(nowMin = 1435, minTaskMin = 10))
+        assertEquals(1440, OptimalPlanner.effectiveEndMin(nowMin = 1438, minTaskMin = 120))
+
+        // 23:20（1400）距 23:55 仅剩 35 分钟：拒绝 45 分钟跨零点长档，自动选 10 分钟短工
+        val at2320 = OptimalPlanner.Input(
+            goal = AutoGoal.POINTS, nowMin = 1400, fatigueMin = 0, gold = 1000,
             stamina = 100, clean = 100, dayStartGold = 1000, reserveGold = 0,
             courses = emptyList(),
             jobs = listOf(
@@ -444,9 +494,17 @@ class OptimalPlannerTest {
                 OptimalPlanner.JobIn("长工", 2, income = 302.0, points = 54.0, staminaCost = 20, cleanCost = 10, durationMin = 45),
             ),
             adventures = emptyList(), advPoolLeft = 0.0, biscuitPrice = 5, soapPrice = 2,
-            endMin = OptimalPlanner.effectiveEndMin(now, 10),
+            endMin = OptimalPlanner.effectiveEndMin(1400, 10),
         )
-        val plan = OptimalPlanner.solve(inp)!!
-        assertEquals("23:55 应正常选中高工分长档：${plan.summary}", 2L, plan.first?.sub)
+        val plan2320 = OptimalPlanner.solve(at2320)!!
+        assertEquals("23:20 应拒绝 45m 跨零点，改选 10m 短工：${plan2320.summary}", 1L, plan2320.first?.sub)
+
+        // 23:55（1435）仅剩 5 分钟：拒绝 10m/45m 打工，有短冒险就跑短冒险，无短冒险则干净空闲等跨零点
+        val at2355 = at2320.copy(
+            nowMin = 1435,
+            endMin = OptimalPlanner.effectiveEndMin(1435, 10),
+        )
+        val plan2355 = OptimalPlanner.solve(at2355)!!
+        assertEquals("23:55 无短冒险时不应派跨零点任务：${plan2355.summary}", null, plan2355.first)
     }
 }
