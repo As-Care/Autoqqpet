@@ -48,8 +48,9 @@ class SchedulePlanner(private val auto: DayPlanner) {
         fromCursor: Int,
         progressOf: (Step) -> Pair<Int, Int>,
         s: Snapshot,
+        maxDurationMin: Int = Int.MAX_VALUE,
     ): Result {
-        val r = decideInner(sch, fromCursor, progressOf, s)
+        val r = decideInner(sch, fromCursor, progressOf, s, maxDurationMin)
         if (!r.wrapped) return r
         val incomplete = sch.steps.filter { st ->
             if (!st.enabled) false
@@ -63,6 +64,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
         fromCursor: Int,
         progressOf: (Step) -> Pair<Int, Int>,
         s: Snapshot,
+        maxDurationMin: Int,
     ): Result {
         val steps = sch.steps
         if (steps.isEmpty()) return Result(Decision(Kind.IDLE, "", "排班没有步骤"), 0, null)
@@ -116,7 +118,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
             val goldGuardRule = if (!tiredBlock && st.kind == StepKind.STUDY) {
                 sch.rules.firstOrNull { it.cond == RuleWhen.GOLD_BELOW && s.gold < it.value }
             } else null
-            val pick = if (tiredBlock || goldGuardRule != null) null else entryFor(st, s)
+            val pick = if (tiredBlock || goldGuardRule != null) null else entryFor(st, s, maxDurationMin)
             if (pick != null) {
                 val (c, m) = progressOf(st)
                 val tag = "排班 第${idx + 1}/${steps.size}步（${st.summary()}，已 ${st.progressText(c, m)}）"
@@ -142,7 +144,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
                         return Result(Decision(Kind.BATH, "soap", "规则·先照顾（清洁${s.clean}）"), idx, st, wrapped, blocked = blocked)
                 }
                 RuleThen.WORK, RuleThen.STUDY, RuleThen.ADVENTURE -> {
-                    val alt = entryFor(Step("alt", kindOf(then)), s)
+                    val alt = entryFor(Step("alt", kindOf(then)), s, maxDurationMin)
                     if (alt != null) {
                         blocked = why     // 改做了别的，但“那一步做不了”仍要报给上层（学费不够要提醒用户）
                         return Result(
@@ -191,14 +193,22 @@ class SchedulePlanner(private val auto: DayPlanner) {
     private fun <T> pinnedPool(
         st: Step, group: List<T>, pool: List<T>,
         subOf: (T) -> Long, durOf: (T) -> Int, nameOf: (T) -> String,
+        maxDurationMin: Int = Int.MAX_VALUE,
     ): List<T>? {
-        if (st.sub <= 0L && st.dur <= 0) return group
+        val bounded = if (maxDurationMin < Int.MAX_VALUE) group.filter { durOf(it) <= maxDurationMin } else group
+        if (bounded.isEmpty()) return null
+        if (st.sub <= 0L && st.dur <= 0) return bounded
         val target = when {
             st.dur > 0 -> st.dur
             else -> group.firstOrNull { subOf(it) == st.sub }?.let(durOf)
                 ?: pool.firstOrNull { st.itemName.isNotBlank() && nameOf(it) == st.itemName }?.let(durOf)
         } ?: return null
-        return group.filter { durOf(it) == target }.ifEmpty { null }
+        if (target <= maxDurationMin) {
+            return bounded.filter { durOf(it) == target }.ifEmpty { null }
+        }
+        // 临近零点等时间窗口上限保护：目标时长超过剩余时间时自动降档，选不超过上限的最大可行档位
+        val bestFitDur = bounded.maxOfOrNull(durOf) ?: return null
+        return bounded.filter { durOf(it) == bestFitDur }.ifEmpty { null }
     }
 
     /**
@@ -206,7 +216,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
      * 最后在本轮实时读数里选最划算的一条；自动步就是整组里选最划算的一条。
      * 返回 null 表示做不了，原因写在 [lastBlock]。
      */
-    private fun entryFor(st: Step, s: Snapshot): Pick? {
+    private fun entryFor(st: Step, s: Snapshot, maxDurationMin: Int = Int.MAX_VALUE): Pick? {
         // 不看 s.penalizedSubs：降效是自动模式的取舍依据；排班里用户点名要做的档，降效了也做。
         return when (st.kind) {
             StepKind.STUDY -> {
@@ -219,7 +229,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
                     else -> pool.filter { attrCn(it.attr) == st.attr }
                 }
                 if (group.isEmpty()) return block(BlockReason.NO_SUCH_SUB)
-                val tiered = pinnedPool(st, group, pool, { it.subEventType }, { it.durationMin }, { it.name })
+                val tiered = pinnedPool(st, group, pool, { it.subEventType }, { it.durationMin }, { it.name }, maxDurationMin)
                     ?: return block(BlockReason.NO_SUCH_SUB)
                 val canPay = tiered.filter { s.gold - it.fee >= auto.goldReserve }
                 if (canPay.isEmpty()) return block(BlockReason.NO_MONEY)
@@ -233,7 +243,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
                 if (pool.isEmpty()) return block(BlockReason.NOT_DOABLE)
                 val group = if (st.career <= 0L) pool else pool.filter { it.careerType == st.career }
                 if (group.isEmpty()) return block(BlockReason.NO_SUCH_SUB)
-                val tiered = pinnedPool(st, group, pool, { it.subEventType }, { it.durationMin }, { it.name })
+                val tiered = pinnedPool(st, group, pool, { it.subEventType }, { it.durationMin }, { it.name }, maxDurationMin)
                     ?: return block(BlockReason.NO_SUCH_SUB)
                 // 同学习：rate 只排序不拦步，用户排的工照打
                 val best = tiered.maxByOrNull { auto.jobRate(it) } ?: return block(BlockReason.NOT_DOABLE)

@@ -17,6 +17,8 @@ data class RunnerConfig(
     val attrLossBudget: Int = 0,
     val staminaFloor: Int = 30,
     val cleanFloor: Int = 30,
+    /** 低心情自动穿插短冒险恢复阈值（0=关闭，默认 30；30 分钟内最多触发一次）。 */
+    val moodAdvFloor: Int = 30,
     /** 饱食不足马上喂（#23，默认关）：开时照顾检查的喂食目标是喂满（100），不是地板。 */
     val feedFullOn: Boolean = false,
     val maxStartRetry: Int = 3,
@@ -134,6 +136,7 @@ data class RunnerConfig(
                 attrLossBudget = K.int(sp, K.ATTR_LOSS_BUDGET),
                 staminaFloor = K.int(sp, K.STAMINA_FLOOR),
                 cleanFloor = K.int(sp, K.CLEAN_FLOOR),
+                moodAdvFloor = K.int(sp, K.MOOD_ADV_FLOOR),
                 feedFullOn = K.bool(sp, K.FEED_FULL_ON),
                 adventureMaxPerDay = K.int(sp, K.ADV_MAX),
                 recallEnabled = K.bool(sp, K.RECALL_ON),

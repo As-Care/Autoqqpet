@@ -3,8 +3,8 @@ package io.github.juwanhwang.autoqqpet.optimizer
 import kotlin.random.Random
 
 /**
- * 拟人化正向随机时间抖动：把原本机械精准的固定定时（整秒结算、整点唤醒、固定分钟周期、
- * 固定毫秒等待）打散成自然的人类操作节奏，降低服务端按节拍器特征识别风控的概率。
+ * 轻量拟人化正向随机时间抖动（畅快均衡档）：
+ * 保留轻微的随机尾数避免机械整秒撞点，同时大幅缩短等待延迟，保证结算、抢福袋、复查与定时任务响应干脆利落。
  *
  * 所有返回值均严格 `>= 0`（正向延后），保证：
  *  - 结算绝不提前于任务到期时刻；
@@ -13,41 +13,40 @@ import kotlin.random.Random
  */
 object HumanJitter {
 
-    /** 按唤醒原因（tag）和基础延迟给出拟人化正向随机抖动（毫秒）。 */
+    /** 按唤醒原因（tag）和基础延迟给出轻量正向随机抖动（毫秒）。 */
     fun forWake(tag: String, delayMs: Long, rng: Random = Random.Default): Long = when (tag) {
-        "weather-check" -> rng.nextLong(0L, 3_000L)
-        "settle" -> rng.nextLong(3_000L, 25_000L)
-        "task-gap" -> rng.nextLong(5_000L, 35_000L)
-        "recheck" -> rng.nextLong(30_000L, 180_000L)
-        "coinbag" -> rng.nextLong(20_000L, 120_000L)
+        "weather-check" -> rng.nextLong(0L, 1_500L)
+        "settle" -> rng.nextLong(1_000L, 5_000L)
+        "task-gap" -> rng.nextLong(1_000L, 6_000L)
+        "recheck" -> rng.nextLong(5_000L, 20_000L)
+        "coinbag" -> rng.nextLong(5_000L, 20_000L)
         "paused" -> if (delayMs > 5 * 60_000L) {
-            // 夜间暂停结束（如 06:30）：打散到 06:31~06:38，避免每天整点秒级准时开工
-            rng.nextLong(60_000L, 480_000L)
+            rng.nextLong(15_000L, 90_000L)
         } else {
-            rng.nextLong(5_000L, 25_000L)
+            rng.nextLong(2_000L, 10_000L)
         }
-        "idle" -> rng.nextLong(30_000L, 150_000L)
-        "encourage" -> rng.nextLong(3_000L, 15_000L)
-        "after-feed", "after-bath", "after-recall", "after-weather-recall" -> rng.nextLong(2_000L, 10_000L)
-        "bypass", "care", "probe", "pending-guard", "adv-pace", "care-ban", "recallcheck" -> rng.nextLong(5_000L, 25_000L)
-        "login-recheck" -> rng.nextLong(5_000L, 15_000L)
-        "net-retry", "err", "notready", "fallback", "retry", "startretry", "unconfirmed", "backoff" -> rng.nextLong(10_000L, 45_000L)
-        else -> rng.nextLong(2_000L, 12_000L)
+        "idle" -> rng.nextLong(5_000L, 25_000L)
+        "encourage" -> rng.nextLong(1_000L, 5_000L)
+        "after-feed", "after-bath", "after-recall", "after-weather-recall" -> rng.nextLong(1_000L, 4_000L)
+        "bypass", "care", "probe", "pending-guard", "adv-pace", "care-ban", "recallcheck" -> rng.nextLong(2_000L, 8_000L)
+        "login-recheck" -> rng.nextLong(3_000L, 10_000L)
+        "net-retry", "err", "notready", "fallback", "retry", "startretry", "unconfirmed", "backoff" -> rng.nextLong(5_000L, 20_000L)
+        else -> rng.nextLong(1_000L, 5_000L)
     }
 
-    /** 杂事周期（5m / 10m / 20m / 30m / 1h / 6h 等）的正向随机漂移：+5%~20%，封顶 10 分钟。 */
+    /** 杂事周期的正向轻量随机漂移：+2%~8%，封顶 2 分钟。 */
     fun forInterval(everyMs: Long, rng: Random = Random.Default): Long {
         if (everyMs <= 0L) return 0L
-        val lo = (everyMs / 20L).coerceIn(3_000L, 2 * 60_000L)
-        val hi = (everyMs / 5L).coerceIn(lo + 1_000L, 10 * 60_000L)
+        val lo = (everyMs / 50L).coerceIn(1_500L, 30_000L)
+        val hi = (everyMs / 12L).coerceIn(lo + 1_000L, 2 * 60_000L)
         return rng.nextLong(lo, hi)
     }
 
-    /** 每日分享整点第 10 分钟检查的随机延后（+30s ~ +240s），避免固定 :10:00 触发。 */
-    fun forDailyShare(rng: Random = Random.Default): Long = rng.nextLong(30_000L, 240_000L)
+    /** 每日分享 / 定时名片赞 / 定时踩踩的轻量随机延后（+5s ~ +30s），准点触发又不踩死整秒。 */
+    fun forDailyShare(rng: Random = Random.Default): Long = rng.nextLong(5_000L, 30_000L)
 
-    /** 固定短等待（Thread.sleep）的随机化，避免每次都是完全相同的毫秒数。 */
-    fun forSleep(baseMs: Long, minRatio: Double = 0.85, maxRatio: Double = 1.65, rng: Random = Random.Default): Long {
+    /** 固定短等待（Thread.sleep）的轻微随机化。 */
+    fun forSleep(baseMs: Long, minRatio: Double = 0.85, maxRatio: Double = 1.25, rng: Random = Random.Default): Long {
         if (baseMs <= 0L) return 0L
         val lo = (baseMs * minRatio).toLong().coerceAtLeast(100L)
         val hi = (baseMs * maxRatio).toLong().coerceAtLeast(lo + 100L)

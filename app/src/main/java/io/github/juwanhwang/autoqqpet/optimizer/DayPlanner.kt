@@ -49,6 +49,8 @@ data class Snapshot(
     val adventureLeft: Int = Int.MAX_VALUE,
     /** 今日冒险金币已达上限（结算判定）：冒险不再进候选池（与次数用完分开记，日志要分清是哪种）。 */
     val advGoldCapped: Boolean = false,
+    /** 当前心情值（0..100，默认 100 兼容未传心情的单测快照）。 */
+    val feel: Int = 100,
     /**
      * 今日学工已整体疲惫（所有可做档位都被降效剔除，即 `penalized` 覆盖完了 `courses + jobs`）。
      *

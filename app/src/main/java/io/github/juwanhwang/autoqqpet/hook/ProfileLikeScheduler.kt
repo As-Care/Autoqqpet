@@ -36,6 +36,7 @@ internal object ProfileLikeScheduler {
     private val handler by lazy { Handler(Looper.getMainLooper()) }
     @Volatile private var generation = 0
     @Volatile private var lastRunGen = 0
+    @Volatile private var lastAttemptAt: Long = 0L
     @Volatile var nextCheckAt: Long = 0L
         private set
     private var fastTask: Runnable? = null
@@ -72,7 +73,7 @@ internal object ProfileLikeScheduler {
         val at = ProfileLikeSchedule.staggerAwayFrom(
             targetMillis = rawAt,
             avoidMillis = DailyShareScheduler.nextCheckAt,
-            extraMs = kotlin.random.Random.nextLong(0L, 4 * 60_000L),
+            extraMs = kotlin.random.Random.nextLong(0L, 30_000L),
         )
         val alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
         scheduleLocked(appCtx, am, at, alarmClock, doneToday)
@@ -136,6 +137,32 @@ internal object ProfileLikeScheduler {
         return "failed"
     }
 
+    /**
+     * 兜底补触发（由 AutoRunner 心跳/复查调用，零网络开销）：
+     * 若系统 Doze 吞掉或大幅延迟了 00:10 闹钟、导致当前已过排程时刻 60s 以上且今日尚未完成，立即重新触发本轮。
+     */
+    fun maybeCatchUpIfOverdue(ctx: Context? = HostRuntime.appContext()) {
+        val appCtx = ctx ?: return
+        val sp = HostRuntime.settings() ?: return
+        if (!SettingKeys.bool(sp, SettingKeys.PROFILE_LIKE_ON)) return
+        val selfUin = HostRuntime.profileLikeApi?.currentAccountUin().orEmpty()
+        if (selfUin.isEmpty()) return
+        if ((HostRuntime.daily?.count(ProfileLikeRunner.doneKey(selfUin)) ?: 0) > 0) return
+        val targetsJson = SettingKeys.string(sp, SettingKeys.PROFILE_LIKE_TARGETS)
+        if (io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.targetsFor(targetsJson, selfUin).isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - lastAttemptAt < 15 * 60_000L) return
+        val atMin = SettingKeys.int(sp, SettingKeys.PROFILE_LIKE_AT_MIN)
+        val zone = ZoneId.systemDefault()
+        val todaySlot = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+            .atTime(atMin / 60, atMin % 60).atZone(zone).toInstant().toEpochMilli()
+        if (now < todaySlot + 60_000L) return
+        val scheduled = nextCheckAt
+        if (scheduled in (now - 60_000L)..(now + 10 * 60_000L)) return
+        PLog.i(TAG, "⏰ 检测到今日自动名片赞已过设定时刻且未执行，立即补排触发")
+        sync(appCtx, forceTomorrow = false)
+    }
+
     fun onTickBroadcast(ctx: Context, intent: Intent) {
         val gen = intent.getIntExtra(AlarmScheduler.EXTRA_GEN, 0)
         synchronized(this) {
@@ -147,6 +174,7 @@ internal object ProfileLikeScheduler {
             fastTask?.let { handler.removeCallbacks(it) }
             fastTask = null
         }
+        lastAttemptAt = System.currentTimeMillis()
         Workers.tick.execute {
             val wl = acquireWake(ctx)
             try {
@@ -159,7 +187,7 @@ internal object ProfileLikeScheduler {
                 if (!res.skipped) {
                     HostRuntime.logLine("👍 自动名片赞 · ${res.summary}")
                 }
-                sync(ctx, forceTomorrow = !res.skipped && res.sentTargets > 0)
+                sync(ctx, forceTomorrow = true)
             } catch (t: Throwable) {
                 PLog.w(TAG, "自动名片赞执行异常：${t.message}")
                 runCatching { sync(ctx, forceTomorrow = true) }

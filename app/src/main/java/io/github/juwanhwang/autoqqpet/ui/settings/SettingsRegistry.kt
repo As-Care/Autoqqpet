@@ -236,7 +236,7 @@ object SettingsRegistry {
         Choice(
             K.ADV_MODE.key, Group.PLAN, "干活方式", Glyphs.Briefcase,
             options = listOf(
-                Option("preset", "最优排班", "内置 5 套低风控排班：前 8h 吃满收益，疲劳后转 4h 慢工"),
+                Option("preset", "最优排班", "前 8h 自动跑最高效档，疲劳后切 45 分钟，临近 0 点自动降档不跨天"),
                 Option("auto", "最优调度", "按自动目标算今天的最优安排"),
                 Option("only", "只冒险", "不学习、不打工，只刷冒险"),
                 Option("custom", "排班", "按排班页自己排好的顺序做"),
@@ -514,6 +514,12 @@ object SettingsRegistry {
             K.CLEAN_FLOOR.key, Group.CARE, "清洁低于多少就洗", Glyphs.Drop,
             unit = "", range = 0..100, default = id(K.CLEAN_FLOOR), presets = listOf(20, 30, 50, 70),
             summary = { n -> "清洁低于 $n 先洗干净再干活" },
+            action = Backend.SETOPT,
+        ),
+        NumberSetting(
+            K.MOOD_ADV_FLOOR.key, Group.CARE, "低心情自动冒险恢复", Glyphs.Compass,
+            unit = "", range = 0..90, default = id(K.MOOD_ADV_FLOOR), presets = listOf(0, 20, 30, 50),
+            summary = { n -> if (n <= 0) "已关闭（不因心情低穿插冒险）" else "心情低于 $n 时自动穿插一趟短冒险恢复（30分钟内最多一次）" },
             action = Backend.SETOPT,
         ),
         Toggle(

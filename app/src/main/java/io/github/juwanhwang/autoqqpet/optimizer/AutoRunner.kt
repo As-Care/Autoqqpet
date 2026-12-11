@@ -107,6 +107,8 @@ class AutoRunner(
     jobCache: CatalogReader.JobCache = CatalogReader.JobCache.NONE,
     /** 屏幕是否亮着（息屏暂停用；宿主从 QQ 进程侧 PowerManager.isInteractive 读，查不到按亮着算、不误停）。 */
     private val screenInteractive: () -> Boolean = { true },
+    /** 定时任务（自动名片赞 / 定时自动踩踩）过期补触发钩子（零网络开销）。 */
+    private val checkDailySchedulers: () -> Unit = {},
 ) {
 
     /** 同一拒绝码的连续被拒次数：跨 pending 周期保留（清了 pending 也接着数），开工成功或换码才清零。退避按它算。 */
@@ -120,12 +122,37 @@ class AutoRunner(
         private const val CARE_MAX_ACTIONS = 30
         /** 同一族任务加成道具当日连续被拒多少次后自动跳过（防止如 135105 每天反复发几十次被拒写包）。 */
         internal const val ITEM_REJECT_LIMIT = 3
-        /** 长任务中途复查间隔：用户提前召回后最多晚 5 分钟发现宠物空了（真机 2026-10-11）。 */
-        /** 忙时复查间隔：拉长到 30 分钟，显著降低 4 小时等长任务期间的后台唤醒与发包频率；到期结算/天色/鼓励仍精确唤醒。 */
-        private const val RECHECK_MS = 30 * 60_000L
-        /** 长任务中途重判降效的间隔（60 分钟，且已确认疲劳后当天不再重复刷目录；进程级时间戳，重建 runner 不清零）。 */
-        private const val PAY_RECHECK_MS = 60 * 60_000L
+        /** 长任务中途复查间隔：恢复 5 分钟，兼顾实时杂事/福袋/提前召回检测与低开销。 */
+        private const val RECHECK_MS = 5 * 60_000L
+        /** 长任务中途重判降效的间隔（15 分钟，且已确认疲劳后当天不再重复刷目录；进程级时间戳，重建 runner 不清零）。 */
+        private const val PAY_RECHECK_MS = 15 * 60_000L
         @Volatile private var lastPayRecheckGlobal = 0L
+        /** 低心情穿插短冒险恢复心情的最小冷却（30 分钟），避免整天被冒险霸占。 */
+        internal const val MOOD_ADV_COOLDOWN_MS = 30 * 60_000L
+        @Volatile internal var lastMoodAdvAt = 0L
+
+        /**
+         * 计算开工前需要把体力/清洁预补到的目标值：
+         * 防止开工前只补到地板（如 50），随后派一趟耗 40 体力 / 25 清洁的长任务导致中途跌到 10~20。
+         * 封顶 95（除非用户显式开了「饱食不足马上喂」要求喂满 100），避免浪费最后一点补给。
+         */
+        internal fun preTaskCareTargets(
+            staminaFloor: Int,
+            cleanFloor: Int,
+            feedFullOn: Boolean,
+            staminaCost: Int,
+            cleanCost: Int,
+        ): Pair<Int, Int> {
+            val needFeed = if (feedFullOn) 100 else maxOf(staminaFloor, (staminaFloor + staminaCost.coerceAtLeast(0)).coerceAtMost(95))
+            val needClean = maxOf(cleanFloor, (cleanFloor + cleanCost.coerceAtLeast(0)).coerceAtMost(95))
+            return needFeed to needClean
+        }
+
+        /**
+         * 距离今日 24:00 还剩多少可用分钟（扣除结算缓冲，防止长任务跨零点白白占用次日满档窗口）。
+         */
+        internal fun remainingMinutesToMidnight(nowMinOfDay: Int, bufferMin: Int = 5): Int =
+            (24 * 60 - nowMinOfDay.coerceIn(0, 24 * 60) - bufferMin).coerceAtLeast(0)
         /** 全局 tick 锁：改设置重建出的新 runner 也受它管（真机 2026-10-11 并发双计）。 */
         private val TICK_LOCK = java.util.concurrent.locks.ReentrantLock()
         /** 有请求在锁忙时被丢弃过（R2：只留一个标记，由驱动方排一次补跑）。 */
@@ -364,6 +391,8 @@ class AutoRunner(
             log("⚠️ 未就绪(读资料失败): ${ready.describe()}")
             view.noteActivity("not_ready", "等待 QQ 就绪"); arm(60_000, "notready"); return "not-ready"
         }
+        // 顺手检查独立定时任务（名片赞/定时踩踩）是否被系统 Doze 延迟漏触发（本地检查、零发包）
+        runCatching { checkDailySchedulers() }
 
         val story = currentStory()
         // 开工登记丢了的先领回（认领在窗口内、种类对得上就是自家刚开的那份），领回后 isMine 自然为真
@@ -497,19 +526,25 @@ class AutoRunner(
         val encWaitMs = if (encNextAt == Long.MAX_VALUE) Long.MAX_VALUE else (encNextAt - nowMs).coerceAtLeast(1_000L)
         val recheck = waitMs > RECHECK_MS
         val weatherWaitMs = weatherCheckWaitMs(story, nowMs)
-        // 福袋扫描并入 30 分钟复查与任务结算统一执行，不再把长任务切碎成 5~10 分钟一次的额外后台唤醒（大幅降噪降风控）
-        val armInMs = minOf(if (recheck) RECHECK_MS else waitMs, encWaitMs, weatherWaitMs)
+        // 复查或福袋到点时先跑杂事，再按最新下一次福袋时刻排唤醒，避免出现「0s 后扫福袋」的多余补跑 tick
+        if (recheck || chores.coinBagWaitMs(nowMs) <= 0L) {
+            chores.runDue().takeIf { it.isNotEmpty() }?.let { log("🧹 杂事：${it.joinToString("；")}") }
+        }
+        val afterChoresMs = System.currentTimeMillis()
+        val bagWaitMs = chores.coinBagWaitMs(afterChoresMs)
+        val armInMs = minOf(if (recheck) RECHECK_MS else waitMs, encWaitMs, weatherWaitMs, bagWaitMs)
         val wakeTag = when {
             weatherWaitMs != Long.MAX_VALUE && armInMs == weatherWaitMs -> "weather-check"
             encWaitMs != Long.MAX_VALUE && armInMs == encWaitMs -> "encourage"
+            bagWaitMs != Long.MAX_VALUE && armInMs == bagWaitMs -> "coinbag"
             recheck -> "recheck"
             else -> "settle"
         }
-        // 周期性复查在 armAt 中自动加拟人抖动，这里用 settle 时刻作上界避免抖动拖延到期结算
-        val ceilingMs = if (wakeTag == "recheck") nowMs + waitMs else Long.MAX_VALUE
-        armAt(nowMs + armInMs, wakeTag, maxWallMs = ceilingMs)
+        // 周期性复查与福袋扫描在 armAt 中自动加小幅抖动，用 settle 时刻作上界避免拖延到期结算
+        val ceilingMs = if (wakeTag == "recheck" || wakeTag == "coinbag") nowMs + waitMs else Long.MAX_VALUE
+        armAt(afterChoresMs + armInMs, wakeTag, maxWallMs = ceilingMs)
         if (recheck) {
-            // 复查顺手：重判降效（长任务期间降效也能实时发现）、读数值进收益曲线、做到点的杂事
+            // 复查顺手：重判降效（长任务期间降效也能实时发现）、读数值进收益曲线
             // 已确认今日全部降效（疲劳）后当天不再重复拉目录，避免 4 小时任务里反复刷 0x975a/0x9b60
             if (daily.pendingKind() != "adventure" && daily.count(KEY_PAY_TIRED_NOW) == 0 &&
                 System.currentTimeMillis() - lastPayRecheckGlobal >= PAY_RECHECK_MS) {
@@ -517,7 +552,6 @@ class AutoRunner(
                 runCatching { applyPay(catalogReader.read().let { assessPay(it.courses, it.jobs) }) }
             }
             PetResult.read { service.readValues() }.getOrNull()?.let { view.noteValues(it); noteGoldObserved(it.gold.toInt()) }
-            chores.runDue().takeIf { it.isNotEmpty() }?.let { log("🧹 杂事：${it.joinToString("；")}") }
             // 顺带 PK 必须在复查分支里也掷骰子：旧版只在“剩 ≤5 分钟”的收尾分支调，长任务全程
             // （每 5 分钟一次复查）都走不到 → 一整天只打出 1 场（2026-10-16 真机：pk=1，上限 10）。
             bypassPk()
@@ -526,6 +560,8 @@ class AutoRunner(
                     "busy:${story.storyId} 剩${story.remainingSeconds}s（${armInMs / 1000}s 后查天色）"
                 encWaitMs != Long.MAX_VALUE && armInMs == encWaitMs ->
                     "busy:${story.storyId} 剩${story.remainingSeconds}s（${armInMs / 1000}s 后补鼓励）"
+                bagWaitMs != Long.MAX_VALUE && armInMs == bagWaitMs ->
+                    "busy:${story.storyId} 剩${story.remainingSeconds}s（${armInMs / 1000}s 后扫福袋）"
                 else -> "busy:${story.storyId} 剩${story.remainingSeconds}s（${RECHECK_MS / 60_000}min 后复查）"
             }
         }
@@ -986,26 +1022,54 @@ class AutoRunner(
         )
     }
 
+    private fun pickMoodRecoveryAdventure(snap: Snapshot): Decision? {
+        if (config.adventureOnly || config.moodAdvFloor <= 0) return null
+        if (snap.feel >= config.moodAdvFloor || snap.adventureLeft <= 0) return null
+        val now = System.currentTimeMillis()
+        if (now - lastMoodAdvAt < MOOD_ADV_COOLDOWN_MS) return null
+        val usable = snap.adventures.filter { it.canDo }
+        val chosen = usable.filter { it.durationSec in 1..SHORT_ADV_SEC }.maxByOrNull { planner.adventureRate(it) }
+            ?: usable.filter { it.durationMin <= 15 }.minByOrNull { it.durationSec }
+            ?: return null
+        lastMoodAdvAt = now
+        return Decision(
+            Kind.ADVENTURE,
+            chosen.name,
+            "心情偏低（${snap.feel} < ${config.moodAdvFloor}），先穿插一趟短冒险「${chosen.name}」恢复心情（30 分钟内不再触发）",
+            sub = chosen.subEventType,
+            cause = "低心情·冒险恢复",
+        )
+    }
+
     private fun decide(snap: Snapshot): Decision {
         activeStep = null
         var why = ""
         var code = ""
+        val moodAdv = pickMoodRecoveryAdventure(snap)
         val d = when {
+            moodAdv != null -> { why = moodAdv.reason; code = moodAdv.cause; moodAdv }
             config.adventureOnly -> { why = "只冒险挡（今日已跑 ${daily.count("adventure")} 次）"; code = "只冒险挡"; decideAdventureOnly(snap) }
             config.solverMode -> solverDecision(snap)
             !scheduleActive -> planner.decide(snap)
             else -> {
                 val schNow = effectiveSchedule(snap)
                 val storedCursor = daily.scheduleCursor()
-                // 最优排班内置方案永远从第 1 步重算，且前置步联动当日总学工疲劳（满 8h 自动转末尾 4h 慢工）：
-                // 已达标的前置步会按当日台账进度自动跳过，临时缺钱/目录抖动时不会把游标永久锁死在末尾 4 小时慢工上。
+                // 最优排班内置方案永远从第 1 步重算，且前置步联动当日总学工疲劳（满 8h 自动转末尾 45m 步）：
+                // 已达标的前置步会按当日台账进度自动跳过，临时缺钱/目录抖动时不会把游标永久锁死在末尾步上。
                 val before = if (config.presetMode) 0 else storedCursor
                 val progressFn: (Step) -> Pair<Int, Int> = if (config.presetMode) {
                     { st -> Schedule.presetProgress(st, daily.stepProgress(st.id), snap.fatigueMin, FATIGUE_CAP_MIN) }
                 } else {
                     { st -> daily.stepProgress(st.id) }
                 }
-                val r = SchedulePlanner(planner).decide(schNow, before, progressFn, snap)
+                // 午夜截断保护：最优排班下距 00:00 不足目标时长时自动降档（绝不在 21:00/22:00 再开 4h 跨零点浪费次日满档窗口）
+                val maxDurMin = if (config.presetMode) {
+                    val lt = java.time.LocalTime.now()
+                    remainingMinutesToMidnight(lt.hour * 60 + lt.minute)
+                } else {
+                    Int.MAX_VALUE
+                }
+                val r = SchedulePlanner(planner).decide(schNow, before, progressFn, snap, maxDurationMin = maxDurMin)
                 if (r.wrapped) {
                     // 换轮：做完的步留在旧轮作废；没做完的步把台账归属改写到新一轮，别让它前面做的次数白费
                     val nextRound = daily.scheduleRound() + 1
@@ -1032,9 +1096,26 @@ class AutoRunner(
                 }
                 if (r.blocked == BlockReason.NO_MONEY) noteFeeShortfall(r.step, snap)
                 if (r.finishedRound) log("📋 ${r.decision.reason}")
-                why = "排班第 ${r.cursor + 1} 步 ${r.step?.summary() ?: "（无步骤）"}；本步做不了的原因=${r.blocked}"
-                code = "排班·${r.step?.kind?.cn ?: "?"}/${r.blocked}"
-                r.decision
+                if (config.presetMode && r.decision.kind == Kind.IDLE && r.blocked == BlockReason.NO_SUCH_SUB && maxDurMin < 45) {
+                    val shortFit = if (snap.adventureLeft > 0) {
+                        snap.adventures.filter { it.canDo && it.durationSec in 1..(maxDurMin * 60L).coerceAtLeast(60L) }
+                            .maxByOrNull { planner.adventureRate(it) }
+                    } else null
+                    if (shortFit != null) {
+                        why = "距 00:00 仅剩约 ${maxDurMin + 5} 分钟，不开跨零点任务，改跑短冒险「${shortFit.name}」"
+                        code = "排班·午夜截断·短冒险"
+                        Decision(Kind.ADVENTURE, shortFit.name, why, sub = shortFit.subEventType, cause = code)
+                    } else {
+                        why = "距 00:00 仅剩约 ${maxDurMin + 5} 分钟，不开跨零点长任务，等跨天刷新满档窗口"
+                        code = "排班·午夜截断"
+                        Decision(Kind.IDLE, "", why, cause = code)
+                    }
+                } else {
+                    why = "排班第 ${r.cursor + 1} 步 ${r.step?.summary() ?: "（无步骤）"}；本步做不了的原因=${r.blocked}" +
+                        if (maxDurMin < 240) "（距 00:00 限≤${maxDurMin}m）" else ""
+                    code = "排班·${r.step?.kind?.cn ?: "?"}/${r.blocked}"
+                    r.decision
+                }
             }
         }
         val trace = d.trace.ifBlank { why }
@@ -1079,6 +1160,57 @@ class AutoRunner(
         else 0L
     }
 
+    private data class Quad(val a: Long, val b: Int, val c: Int, val d: Int)
+
+    /**
+     * 开工前预补给：按即将派发任务的预估体力/清洁消耗，把体力/清洁预补到 `地板 + 消耗`（封顶 95），
+     * 防止开工前只补到 50、进 4 小时/45 分钟任务后中途被扣到 15~20 且外出期间无法补给。
+     * 已经达标时零发包；补给若受临时拒收/缺道具但当前仍高于底线，记日志后照常开工不死锁。
+     */
+    private fun ensurePreTaskCare(taskName: String, snap: Snapshot, estStaminaCost: Int, estCleanCost: Int): String? {
+        if (estStaminaCost <= 0 && estCleanCost <= 0) return null
+        val (needFeed, needClean) = preTaskCareTargets(
+            config.staminaFloor, config.cleanFloor, config.feedFullOn, estStaminaCost, estCleanCost,
+        )
+        if (snap.stamina >= needFeed && snap.clean >= needClean) return null
+        var v = service.readValues().also { view.noteValues(it) }
+        if (v.hunger < needFeed && !care.feedBlocked()) {
+            log("🍖 开工前预补体力（${v.hunger.toInt()} → ≥$needFeed，预防「$taskName」消耗约 $estStaminaCost 后跌破 ${config.staminaFloor}）")
+            var tries = 0
+            while (v.hunger < needFeed && !care.feedBlocked() && tries < CARE_MAX_ACTIONS) {
+                if (!care.feed(v.hunger)) {
+                    if (v.hunger < estStaminaCost) {
+                        view.noteActivity("care", "喂食未生效"); arm(30_000, "care"); return "喂食未生效，30秒后重试"
+                    }
+                    break
+                }
+                tries++
+                val after = service.readValues().also { view.noteValues(it) }
+                val rose = after.hunger > v.hunger
+                v = after
+                if (!rose) break
+            }
+        }
+        if (v.clean < needClean && !care.bathBlocked()) {
+            log("🛁 开工前预补清洁（${v.clean.toInt()} → ≥$needClean，预防「$taskName」消耗约 $estCleanCost 后跌破 ${config.cleanFloor}）")
+            var tries = 0
+            while (v.clean < needClean && !care.bathBlocked() && tries < CARE_MAX_ACTIONS) {
+                if (!care.bath(v.clean)) {
+                    if (v.clean < estCleanCost) {
+                        view.noteActivity("care", "洗澡未生效"); arm(30_000, "care"); return "洗澡未生效，30秒后重试"
+                    }
+                    break
+                }
+                tries++
+                val after = service.readValues().also { view.noteValues(it) }
+                val rose = after.clean > v.clean
+                v = after
+                if (!rose) break
+            }
+        }
+        return null
+    }
+
     /**
      * 开主任务并验证。写命令回包空/异常 → 不重发，复查服务器：有新任务就按【推断生效】接管，
      * 种类与时长按服务器（storyId 前缀 + 总时长）登记（真机：被雇佣 4h 打工曾被记成 45 秒冒险）。
@@ -1091,12 +1223,19 @@ class AutoRunner(
             else -> snap.rawAdventures.bySubOrName(d.sub, d.detail)
         } ?: run { log("⚠️ 找不到决策指定的动作(${kind}/${d.detail})"); arm(60_000, "retry"); return "plan-mismatch" }
 
-        // 预期（开工时目录给的数）：结算后与实收对比判疲劳
-        val (durSec, expected) = when (kind) {
-            Kind.STUDY -> snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }.let { (it?.durationSec ?: 600L) to (it?.attrGain ?: 0) }
-            Kind.WORK -> snap.jobs.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }.let { (it?.durationSec ?: 600L) to (it?.points ?: 0) }
-            else -> (SceneEconomics.parseAdventure(raw).durationSec) to 0
-        }
+        // 预期（开工时目录给的数）与本趟体力/清洁预估消耗
+        val (durSec, expected, rawStaminaCost, rawCleanCost) = when (kind) {
+            Kind.STUDY -> snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }
+                .let { listOf(it?.durationSec ?: 600L, it?.attrGain ?: 0, it?.staminaCost ?: 0, it?.cleanCost ?: 0) }
+            Kind.WORK -> snap.jobs.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }
+                .let { listOf(it?.durationSec ?: 600L, it?.points ?: 0, it?.staminaCost ?: 0, it?.cleanCost ?: 0) }
+            else -> SceneEconomics.parseAdventure(raw)
+                .let { listOf(it.durationSec, 0, it.staminaCost, it.cleanCost) }
+        }.let { Quad(it[0] as Long, it[1] as Int, it[2] as Int, it[3] as Int) }
+        // 若目录未标明耗量但任务≥10分钟，按时长保守估算，避免长任务中途把体力/清洁掏空到 15/20
+        val estStaminaCost = if (rawStaminaCost > 0) rawStaminaCost else if (durSec >= 600L) ((durSec / 1800L).toInt().coerceAtLeast(1) * 5) else 0
+        val estCleanCost = if (rawCleanCost > 0) rawCleanCost else if (durSec >= 600L) ((durSec / 1800L).toInt().coerceAtLeast(1) * 4) else 0
+        ensurePreTaskCare(d.detail, snap, estStaminaCost, estCleanCost)?.let { return it }
         // 短冒险节奏（D5/D6）：只剩连续未确认/失败的指数退避；最小间隔已推广为全局“任务间隔”（见上）。
         // 冒险奖励不固定（目录写“属性+0”不代表没收益，v2.1.1 起不再因此跳过）。
         val shortAdv = kind == Kind.ADVENTURE && durSec in 1..SHORT_ADV_SEC
@@ -1649,7 +1788,7 @@ class AutoRunner(
         view.decisionPackets = io.readOk + io.readFail
         log("📦 本轮决策读包 ${io.readOk + io.readFail} 个（目录 ${cat.packets}${if (cat.fullRefresh) "，结构全量刷新" else "，结构走缓存"}）")
         return Snapshot(
-            gold = v.gold.toInt(), stamina = v.hunger.toInt(), clean = v.clean.toInt(),
+            gold = v.gold.toInt(), stamina = v.hunger.toInt(), clean = v.clean.toInt(), feel = v.feel.toInt(),
             fatigueMin = daily.fatigueMinutes(), courses = cat.courses, jobs = cat.jobs,
             biscuits = PetResult.read { service.inventory.biscuits().toInt() }.getOrNull() ?: 0,
             soap = PetResult.read { service.inventory.soap().toInt() }.getOrNull() ?: 0,

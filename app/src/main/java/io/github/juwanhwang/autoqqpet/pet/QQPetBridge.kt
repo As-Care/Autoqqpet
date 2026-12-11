@@ -11,13 +11,13 @@ import java.lang.reflect.Proxy
 import kotlin.random.Random
 
 /**
- * 全局 OIDB 发包节流器（防毫秒级突发风暴）：
- * 任意两次 OIDB 发包之间保留随机间隔（默认 550~1150ms），避免单轮 tick 在 2~4 秒内连发数十个包
- * 触发 QQ 安全风控/踢下线。槽位预约在同步块内完成，休眠在锁外执行，避免长时间占锁。
+ * 全局 OIDB 发包节流器（轻量防毫秒级并发突发）：
+ * 任意两次 OIDB 发包之间保留极轻随机间隔（默认 150~350ms），既避免毫秒级并发撞包，
+ * 又保持目录读取、照顾、抢福袋与踩踩的流畅响应。槽位预约在同步块内完成，休眠在锁外执行。
  */
 internal class OidbPacer(
-    private val minGapMs: Long = 750L,
-    private val maxGapMs: Long = 1_650L,
+    private val minGapMs: Long = 150L,
+    private val maxGapMs: Long = 350L,
     private val clock: () -> Long = System::currentTimeMillis,
     private val nextGap: () -> Long = { Random.nextLong(minGapMs, maxGapMs + 1) },
     private val sleeper: (Long) -> Unit = { ms ->

@@ -204,6 +204,10 @@ object HostRuntime {
             pullSettings = { SideStore.refreshSettings() },
             jobCache = jobCache,
             screenInteractive = { screenOn() },
+            checkDailySchedulers = {
+                runCatching { ProfileLikeScheduler.maybeCatchUpIfOverdue() }
+                runCatching { DailySparkScheduler.maybeCatchUpIfOverdue() }
+            },
         )
         PLog.i(TAG, "🎯 当前配置：${cfg.summary()}")
     }

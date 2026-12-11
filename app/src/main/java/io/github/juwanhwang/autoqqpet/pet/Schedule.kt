@@ -244,11 +244,11 @@ data class Schedule(
         const val PRESET_WORK_4H = "work_4h"
 
         val PRESET_OPTIONS: List<PresetOption> = listOf(
-            PresetOption(PRESET_GOLD_SAFE, "金币优先·低风控", "45分×10 + 10分×3，疲劳后 4小时慢工"),
-            PresetOption(PRESET_POINTS_SAFE, "工分优先·低风控", "45分×11（72/h 最高），疲劳后 4小时慢工"),
-            PresetOption(PRESET_ATTR_FAST, "属性优先·速冲版", "前8小时自动选最优课，疲劳后 4小时打工"),
-            PresetOption(PRESET_ATTR_SELF, "属性优先·自给版", "45分工×4 + 学习5小时，疲劳后 4小时打工"),
-            PresetOption(PRESET_WORK_4H, "极简低频·4小时档", "全天 4小时慢工，发包最少"),
+            PresetOption(PRESET_GOLD_SAFE, "金币优先·最优排班", "前8小时自动跑最高效打工，疲劳后切45分钟（不跨0点）"),
+            PresetOption(PRESET_POINTS_SAFE, "工分优先·最优排班", "前8小时自动跑工分最高档，疲劳后切45分钟（不跨0点）"),
+            PresetOption(PRESET_ATTR_FAST, "属性优先·速冲版", "前8小时自动选最优课，疲劳后切45分钟打工（不跨0点）"),
+            PresetOption(PRESET_ATTR_SELF, "属性优先·自给版", "45分工×4 + 学习5小时，疲劳后切45分钟打工（不跨0点）"),
+            PresetOption(PRESET_WORK_4H, "极简低频·4小时档", "全天 4小时慢工，离0点不足4小时自动降档不跨天"),
         )
 
         fun isAttrPreset(key: String): Boolean = key == PRESET_ATTR_FAST || key == PRESET_ATTR_SELF
@@ -284,15 +284,15 @@ data class Schedule(
             PRESET_POINTS_SAFE -> Schedule(
                 wrap = Wrap.STOP,
                 steps = listOf(
-                    Step("p1", StepKind.WORK, career = workCareer, dur = 45, goal = GoalType.COUNT, n = 11),
-                    Step("p2", StepKind.WORK, career = workCareer, dur = 240, goal = GoalType.FOREVER, n = 0),
+                    Step("p1", StepKind.WORK, career = workCareer, dur = 0, goal = GoalType.MINUTES, n = 480),
+                    Step("p2", StepKind.WORK, career = workCareer, dur = 45, goal = GoalType.FOREVER, n = 0),
                 ),
             )
             PRESET_ATTR_FAST -> Schedule(
                 wrap = Wrap.STOP,
                 steps = listOf(
                     Step("a1", StepKind.STUDY, attr = studyAttr, dur = 0, goal = GoalType.MINUTES, n = 480),
-                    Step("a2", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                    Step("a2", StepKind.WORK, dur = 45, goal = GoalType.FOREVER, n = 0),
                 ),
                 rules = listOf(
                     Rule("r1", RuleWhen.STUDY_FEE_UNAFFORDABLE, then = RuleThen.WORK),
@@ -304,7 +304,7 @@ data class Schedule(
                 steps = listOf(
                     Step("s1", StepKind.WORK, dur = 45, goal = GoalType.COUNT, n = 4),
                     Step("s2", StepKind.STUDY, attr = studyAttr, dur = 0, goal = GoalType.MINUTES, n = 300),
-                    Step("s3", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                    Step("s3", StepKind.WORK, dur = 45, goal = GoalType.FOREVER, n = 0),
                 ),
                 rules = listOf(
                     Rule("r1", RuleWhen.STUDY_FEE_UNAFFORDABLE, then = RuleThen.WORK),
@@ -319,9 +319,8 @@ data class Schedule(
             else -> Schedule(
                 wrap = Wrap.STOP,
                 steps = listOf(
-                    Step("g1", StepKind.WORK, dur = 45, goal = GoalType.COUNT, n = 10),
-                    Step("g2", StepKind.WORK, dur = 10, goal = GoalType.COUNT, n = 3),
-                    Step("g3", StepKind.WORK, dur = 240, goal = GoalType.FOREVER, n = 0),
+                    Step("g1", StepKind.WORK, dur = 0, goal = GoalType.MINUTES, n = 480),
+                    Step("g2", StepKind.WORK, dur = 45, goal = GoalType.FOREVER, n = 0),
                 ),
             )
         }

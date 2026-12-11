@@ -80,6 +80,7 @@ object SettingKeys {
     val ATTR_LOSS_BUDGET = i("attr_loss_budget", 0, "今日可亏金币", "只对最优调度的属性优先有用：今天为了上课最多可以净花掉多少金币，期末金币底线改成早上金币减这个数，但不会低于金币预留；0=一分不亏，是默认", 0L..100_000L)
     val STAMINA_FLOOR = i("stamina_floor", 30, "体力地板", "低于此值先喂食", 0L..100L)
     val CLEAN_FLOOR = i("clean_floor", 30, "清洁地板", "低于此值先洗澡", 0L..100L)
+    val MOOD_ADV_FLOOR = i("mood_adv_floor", 30, "低心情自动冒险恢复", "宠物心情低于此值时，在下一趟学习/打工前自动穿插一趟短冒险恢复心情（0=关闭，30分钟内最多触发一次）", 0L..90L)
     val FEED_FULL_ON = b("feed_full_on", false, "饱食不足马上喂", "照顾检查时只要饱食没满就喂到满，不等低于体力地板；食物不够或喂食被临时禁止时照旧跳过")
     val AUTO_BUY = b("auto_buy_supplies", true, "自动补货", "饼干/香皂用完自动用金币买 10 个")
     val HIRE_MAX = i("hire_max", -1, "每日雇佣次数", "雇佣开工每天最多多少次", -1L..1_000_000L)
@@ -95,7 +96,7 @@ object SettingKeys {
     val MAIL_CLAIM_ON = b("mail_claim_on", true, "信箱一键领取", "信箱有附件时一键全部领取，没有可领的就跳过", exp = true)
     val COINBAG_ON = b("coinbag_on", true, "自动领福袋", "自己名下的、好友头像上的福袋都自动领")
     val COINBAG_MAX = i("coinbag_max", -1, "每日领福袋上限", "-1=不限，是默认；正数是每天最多领几个", -1L..1_000_000L)
-    val COINBAG_EVERY_MIN = i("coinbag_every_min", 20, "福袋扫描间隔", "每隔多少分钟扫一次有没有新福袋；到点准时扫，不等手头的任务结束；默认 20 分钟", 1L..60L)
+    val COINBAG_EVERY_MIN = i("coinbag_every_min", 5, "福袋扫描间隔", "每隔多少分钟扫一次有没有新福袋；到点准时扫，不等手头的任务结束；默认 5 分钟", 1L..60L)
     val SVIP_GIFT_ON = b("svip_gift_on", false, "每日领 SVIP 礼包", "每天自动领取 QQ SVIP 每日礼包（点券、饼干等）；不是 SVIP 或今天已领过会跳过")
     val DIARY_LIKE_ON = b("diary_like_on", false, "日记点赞", "每天给最近几篇日记点赞；已经点过的服务器不会理会，不会重复计")
     val DAILY_ITEM_ON = b("daily_item_on", false, "每日领学习道具", "每天领一次免费学习道具（高钙奶×1，出门学习可用）；已经领过会跳过")
@@ -146,14 +147,14 @@ object SettingKeys {
     val NIGHT_PAUSE_ON = b("night_pause_on", true, "夜间暂停", "在设定的夜间时段不发任何请求：不派新活、不照顾、不轮询，到期的任务也先不结算（默认开启 01:30–06:30，降低 24 小时连续发包风控）")
     val NIGHT_PAUSE_START = i("night_pause_start", 90, "夜间暂停开始", "夜间暂停从几点开始，按手机本地时间，默认 01:30；开始晚于结束就是跨过零点，比如 23:00 到 02:00", 0L..1439L)
     val NIGHT_PAUSE_END = i("night_pause_end", 390, "夜间暂停结束", "夜间暂停到几点结束，按手机本地时间，默认 06:30", 0L..1439L)
-    // 键名沿用 short_adv_gap_s（已存的值不丢）：2026-10-16 起语义推广为所有主任务的间隔，默认 45 秒（降低高频连续发包风控）
-    val SHORT_ADV_GAP_S = i("short_adv_gap_s", 45, "任务间隔", "一件任务做完后，隔多少秒再开始下一件；默认 45 秒，0 表示一件接一件不停", 0L..3600L)
+    // 键名沿用 short_adv_gap_s（已存的值不丢）：2026-10-16 起语义推广为所有主任务的间隔，默认 10 秒
+    val SHORT_ADV_GAP_S = i("short_adv_gap_s", 10, "任务间隔", "一件任务做完后，隔多少秒再开始下一件；默认 10 秒，0 表示一件接一件不停", 0L..3600L)
     val SETTLE_BUFFER_S = i("settle_buffer_s", 5, "结算等待", "任务时间到了之后，等多少秒再去结算；设得太小，服务器可能还没结清而拒绝", 0L..300L)
     val LOG_KEEP_DAYS = i("log_keep_days", 3, "日志保留天数", "按天的日志文件保留几天，含今天，1 到 14", 1L..14L)
 
     val ALL: List<Def> = listOf(
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
-        GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
+        GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, MOOD_ADV_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
         SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QUICK_SPARK_TARGETS, DAILY_SPARK_ON, DAILY_SPARK_AT_MIN, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
         WORK_ITEM_ON, STUDY_ITEM_ON,
         FRIEND_CARE_ON, FRIEND_CARE_MAX, FRIEND_CARE_FLOOR, FRIEND_ONECLICK_ON, FRIEND_ONECLICK_MAX, DAILY_REPORT_ON,

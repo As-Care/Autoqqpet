@@ -63,7 +63,11 @@ class ProfileLikeTest {
         assertEquals(expectedTomorrow, ProfileLikeSchedule.nextTriggerAtMillis(before, 8 * 60 + 30, doneToday = true, zone = zone))
 
         val after = LocalDateTime.of(2026, 12, 3, 9, 0).atZone(zone).toInstant().toEpochMilli()
-        assertEquals(expectedTomorrow, ProfileLikeSchedule.nextTriggerAtMillis(after, 8 * 60 + 30, doneToday = false, zone = zone))
+        // 今日已过点且未执行：默认 15s 后立刻补跑，绝不跳过一整天
+        assertEquals(after + ProfileLikeSchedule.CATCHUP_DELAY_MS, ProfileLikeSchedule.nextTriggerAtMillis(after, 8 * 60 + 30, doneToday = false, zone = zone))
+        // 显式关闭补跑或今日已完成时，排到明天
+        assertEquals(expectedTomorrow, ProfileLikeSchedule.nextTriggerAtMillis(after, 8 * 60 + 30, doneToday = false, zone = zone, catchUpToday = false))
+        assertEquals(expectedTomorrow, ProfileLikeSchedule.nextTriggerAtMillis(after, 8 * 60 + 30, doneToday = true, zone = zone))
     }
 
     @Test

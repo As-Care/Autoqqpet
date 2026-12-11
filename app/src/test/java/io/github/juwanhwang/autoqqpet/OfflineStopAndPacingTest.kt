@@ -163,9 +163,10 @@ class OfflineStopAndPacingTest {
         assertEquals(true, SettingKeys.NIGHT_PAUSE_ON.default)
         assertEquals(90, SettingKeys.NIGHT_PAUSE_START.default)
         assertEquals(390, SettingKeys.NIGHT_PAUSE_END.default)
-        assertEquals(20, SettingKeys.COINBAG_EVERY_MIN.default)
+        assertEquals(5, SettingKeys.COINBAG_EVERY_MIN.default)
         assertEquals(10, SettingKeys.PK_MAX.default)
-        assertEquals(45, SettingKeys.SHORT_ADV_GAP_S.default)
+        assertEquals(10, SettingKeys.SHORT_ADV_GAP_S.default)
+        assertEquals(30, SettingKeys.MOOD_ADV_FLOOR.default)
         assertEquals(3, AutoRunner.ITEM_REJECT_LIMIT)
     }
 
@@ -174,35 +175,53 @@ class OfflineStopAndPacingTest {
         val rng = kotlin.random.Random(42)
         repeat(50) {
             val settle = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("settle", 600_000L, rng)
-            assertTrue("settle=$settle", settle in 3_000L until 25_000L)
+            assertTrue("settle=$settle", settle in 1_000L until 5_000L)
 
-            val gap = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("task-gap", 45_000L, rng)
-            assertTrue("gap=$gap", gap in 5_000L until 35_000L)
+            val gap = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("task-gap", 10_000L, rng)
+            assertTrue("gap=$gap", gap in 1_000L until 6_000L)
 
-            val recheck = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("recheck", 15 * 60_000L, rng)
-            assertTrue("recheck=$recheck", recheck in 30_000L until 180_000L)
+            val recheck = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("recheck", 5 * 60_000L, rng)
+            assertTrue("recheck=$recheck", recheck in 5_000L until 20_000L)
 
             val nightWake = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("paused", 4 * 3600_000L, rng)
-            assertTrue("nightWake=$nightWake", nightWake in 60_000L until 480_000L)
+            assertTrue("nightWake=$nightWake", nightWake in 15_000L until 90_000L)
 
             val screenWake = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("paused", 60_000L, rng)
-            assertTrue("screenWake=$screenWake", screenWake in 5_000L until 25_000L)
+            assertTrue("screenWake=$screenWake", screenWake in 2_000L until 10_000L)
 
             val weather = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("weather-check", 20_000L, rng)
-            assertTrue("weather=$weather", weather in 0L until 3_000L)
+            assertTrue("weather=$weather", weather in 0L until 1_500L)
 
             val interval = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forInterval(20 * 60_000L, rng)
-            assertTrue("interval=$interval", interval in 60_000L until 240_000L)
+            assertTrue("interval=$interval", interval in 24_000L until 100_000L)
 
             val share = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forDailyShare(rng)
-            assertTrue("share=$share", share in 30_000L until 240_000L)
+            assertTrue("share=$share", share in 5_000L until 30_000L)
 
-            val sleep = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(800L, 0.9, 1.9, rng)
-            assertTrue("sleep=$sleep", sleep in 720L until 1_520L)
+            val sleep = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(800L, 0.85, 1.25, rng)
+            assertTrue("sleep=$sleep", sleep in 680L until 1_000L)
 
             val loginRecheck = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("login-recheck", 60_000L, rng)
-            assertTrue("loginRecheck=$loginRecheck", loginRecheck in 5_000L until 15_000L)
+            assertTrue("loginRecheck=$loginRecheck", loginRecheck in 3_000L until 10_000L)
         }
+    }
+
+    @Test
+    fun preTaskCareTargetsPreventStaminaAndCleanDroppingBelowFloorMidTask() {
+        // 地板 50 + 4h 任务耗 40 体力 / 20 清洁 → 开工前预补到 90 / 70
+        assertEquals(90 to 70, AutoRunner.preTaskCareTargets(50, 50, feedFullOn = false, staminaCost = 40, cleanCost = 20))
+        // 超出上限封顶 95（不强求 100 浪费最后一块饼干/香皂）
+        assertEquals(95 to 95, AutoRunner.preTaskCareTargets(70, 70, feedFullOn = false, staminaCost = 40, cleanCost = 35))
+        // 开了饱食不足马上喂 → 体力目标仍为 100
+        assertEquals(100 to 65, AutoRunner.preTaskCareTargets(50, 50, feedFullOn = true, staminaCost = 15, cleanCost = 15))
+    }
+
+    @Test
+    fun remainingMinutesToMidnightSubtractsBufferAndClampsAtZero() {
+        // 22:00 (1320m) 距 24:00 (1440m) 剩 120m，扣 5m 缓冲 = 115m（绝不派 240m 跨零点）
+        assertEquals(115, AutoRunner.remainingMinutesToMidnight(22 * 60))
+        // 23:57 扣 5m 缓冲归零
+        assertEquals(0, AutoRunner.remainingMinutesToMidnight(23 * 60 + 57))
     }
 
     @Test

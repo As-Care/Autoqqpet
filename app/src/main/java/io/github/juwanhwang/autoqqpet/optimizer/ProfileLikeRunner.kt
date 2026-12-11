@@ -107,28 +107,33 @@ data class ProfileFriendSnapshot(
     }
 }
 
-/** 每日自动名片赞的纯时间计算（按用户设定的「几点几分」，今日已点完或已过点则跳到明天）。 */
+/** 每日定时任务的纯时间计算（今日未执行且已过设定点时立即 15s 后补跑，避免重启或微调设置漏跑一整天）。 */
 object ProfileLikeSchedule {
-    const val MIN_STAGGER_GAP_MS = 4 * 60_000L
+    const val MIN_STAGGER_GAP_MS = 60_000L
+    const val CATCHUP_DELAY_MS = 15_000L
 
     fun nextTriggerAtMillis(
         nowMillis: Long,
         atMinutesOfDay: Int,
         doneToday: Boolean,
         zone: ZoneId = ZoneId.systemDefault(),
+        catchUpToday: Boolean = true,
     ): Long {
         val m = atMinutesOfDay.coerceIn(0, 1439)
         val hour = m / 60
         val minute = m % 60
         val now = Instant.ofEpochMilli(nowMillis).atZone(zone)
         val todaySlot = now.toLocalDate().atTime(hour, minute).atZone(zone).toInstant().toEpochMilli()
-        if (!doneToday && todaySlot > nowMillis) return todaySlot
+        if (!doneToday) {
+            if (todaySlot > nowMillis) return todaySlot
+            if (catchUpToday) return nowMillis + CATCHUP_DELAY_MS
+        }
         return now.toLocalDate().plusDays(1).atTime(hour, minute).atZone(zone).toInstant().toEpochMilli()
     }
 
     /**
-     * 错峰保护：若目标触发时刻与另一独立后台任务（如每日分享 `00:10`）相距不足 [minGapMs]（默认 4 分钟），
-     * 则自动顺延到 `max(targetMillis, avoidMillis) + minGapMs + extraMs`，防止多条后台协议同秒撞车发包。
+     * 错峰保护：若目标触发时刻与另一独立后台任务相距不足 [minGapMs]（默认 1 分钟），
+     * 则顺延到 `max(targetMillis, avoidMillis) + minGapMs + extraMs`，既防撞车又不过度延迟。
      */
     fun staggerAwayFrom(
         targetMillis: Long,
@@ -228,7 +233,7 @@ class ProfileLikeRunner(
                 onProgress("正在给 $label 点赞（${idx + 1}/${targets.size}，$vipTag）…")
                 var ok = true
                 for ((bIdx, cnt) in batches.withIndex()) {
-                    if (bIdx > 0) sleeper(rng.nextLong(1_100L, 2_000L))
+                    if (bIdx > 0) sleeper(rng.nextLong(600L, 1_100L))
                     when (client.sendFavoriteBatch(friendUin, cnt)) {
                         is ProfileLikeSendResult.Sent -> Unit
                         is ProfileLikeSendResult.Failed -> { ok = false; break }
@@ -236,7 +241,7 @@ class ProfileLikeRunner(
                 }
                 if (ok) sent++ else failed++
                 if (idx < targets.lastIndex) {
-                    sleeper(rng.nextLong(1_800L, 3_800L))
+                    sleeper(rng.nextLong(900L, 1_800L))
                 }
             }
             if (sent > 0) daily?.increment(dKey)
