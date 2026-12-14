@@ -1,6 +1,12 @@
 package io.github.juwanhwang.autoqqpet.hook
 
 import io.github.juwanhwang.autoqqpet.optimizer.AutoRunner
+import io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner
+import io.github.juwanhwang.autoqqpet.optimizer.JobAutoUnlocker
+import io.github.juwanhwang.autoqqpet.optimizer.RunnerConfig
+import io.github.juwanhwang.autoqqpet.optimizer.RunnerView
+import io.github.juwanhwang.autoqqpet.pet.CareerNode
+import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.Day
 import org.json.JSONArray
 import org.json.JSONObject
@@ -138,7 +144,72 @@ object StatusSnapshot {
             .put("hire_alert_on", cfg.hireReminder)
             .put("summary", cfg.summary())
             .put("settings_at", rt.settings()?.getLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, 0L) ?: 0L))
+        buildCareerJson(cfg, v, d, now)?.let { o.put("career", it) }
         return o.toString()
+    }
+
+    /** 汇总当前职业自动解锁统计（零网络请求，只读 DailyStore 与配置）。 */
+    internal fun buildUnlockSummary(
+        cfg: RunnerConfig?,
+        d: DailyStore?,
+        fallback: CareerPlanner.UnlockSummary? = null,
+    ): CareerPlanner.UnlockSummary {
+        val enabled = cfg?.jobAutoUnlockOn ?: fallback?.enabled ?: false
+        val scope = cfg?.jobAutoUnlockScope ?: fallback?.scope ?: JobAutoUnlocker.SCOPE_TARGET
+        return if (d != null) {
+            CareerPlanner.UnlockSummary(
+                enabled = enabled,
+                scope = scope,
+                todaySpent = d.jobUnlockSpentToday(),
+                todayCount = d.jobUnlockCountToday(),
+                pendingCount = d.jobUnlockPending().size,
+                lastText = d.lastJobUnlockText(),
+                lastAt = d.lastJobUnlockAt(),
+            )
+        } else {
+            (fallback ?: CareerPlanner.UnlockSummary()).copy(enabled = enabled, scope = scope)
+        }
+    }
+
+    /**
+     * 拼装可选顶层 `"career"` JSON（向后兼容，旧 UI 忽略未知顶层字段）：
+     * 仅在 `mode == "career"`、开启了职业自动解锁、或已有近期解锁活动时输出。
+     */
+    internal fun buildCareerJson(
+        cfg: RunnerConfig?,
+        v: RunnerView,
+        d: DailyStore?,
+        now: Long = System.currentTimeMillis(),
+    ): JSONObject? {
+        val unlock = buildUnlockSummary(cfg, d, v.unlockSummary)
+        val hasUnlockActivity = unlock.todayCount > 0 || unlock.pendingCount > 0 || unlock.lastAt > 0L
+        val inCareerMode = cfg?.careerMode == true
+        val unlockOn = cfg?.jobAutoUnlockOn == true
+        if (!inCareerMode && !unlockOn && !hasUnlockActivity) return null
+
+        val snap = v.careerSnapshot ?: CareerPlanner.CareerProgressSnapshot(
+            at = v.attrsAt.takeIf { it > 0L } ?: now,
+            target = (cfg?.careerTarget ?: CareerPlanner.CareerTarget.ALL_IN_ONE).key,
+            phase = if (inCareerMode) "hidden" else "",
+            activeAttr = "",
+            activeName = "",
+            reason = if (inCareerMode) "等待读取职业树" else "",
+            hidden = emptyList(),
+            master = v.attrs?.let { a ->
+                CareerPlanner.MasterProgress(
+                    name = CareerNode.defaultCareerName(CareerNode.MASTER_TYPE),
+                    unlocked = false,
+                    canUnlock = false,
+                    price = 0L,
+                    strength = a.strength,
+                    intel = a.intel,
+                    charm = a.charm,
+                    goal = CareerPlanner.MASTER_ATTR_GOAL,
+                )
+            },
+            unlock = unlock,
+        )
+        return snap.toJson(unlockOverride = unlock)
     }
 
     /**

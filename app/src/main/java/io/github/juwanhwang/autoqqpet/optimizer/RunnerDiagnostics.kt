@@ -14,6 +14,8 @@ object RunnerDiagnostics {
         config: RunnerConfig, daily: DailyStore, planner: DayPlanner,
         scheduleActive: Boolean, schedule: Schedule, scheduleStatus: String,
         snapshot: Snapshot?, stage: Long?,
+        careerSnapshot: CareerPlanner.CareerProgressSnapshot? = null,
+        unlockSummary: CareerPlanner.UnlockSummary? = null,
     ): String = buildString {
         appendLine("【设置】${config.summary()}")
         if (snapshot == null) appendLine("【读数】快照读失败（下面只有当日计数）")
@@ -43,6 +45,31 @@ object RunnerDiagnostics {
             s.adventures.forEach { appendLine("  冒险 ${it.name} ${if (it.durationSec in 1..299) "${it.durationSec}s" else "${it.durationMin}min"} can=${it.canDo} rate=${"%.1f".format(planner.adventureRate(it))}") }
         }
         appendLine("【学园阶段】${stage ?: "?"}")
+        val hasUnlockActivity = unlockSummary != null && (unlockSummary.todayCount > 0 || unlockSummary.pendingCount > 0 || unlockSummary.lastAt > 0L)
+        if (config.careerMode || config.jobAutoUnlockOn || careerSnapshot != null || hasUnlockActivity) {
+            appendLine("【开职业与自动解锁】模式=${if (config.careerMode) "开职业(${config.careerTarget.cn}, 完成后=${config.careerAfterDone}, 原模式=${config.careerPrevMode}, 三隐藏疲惫强推=${config.careerHiddenPushTired})" else config.mode}")
+            val u = unlockSummary ?: CareerPlanner.UnlockSummary(
+                enabled = config.jobAutoUnlockOn,
+                scope = config.jobAutoUnlockScope,
+                todaySpent = daily.jobUnlockSpentToday(),
+                todayCount = daily.jobUnlockCountToday(),
+                pendingCount = daily.jobUnlockPending().size,
+                lastText = daily.lastJobUnlockText(),
+                lastAt = daily.lastJobUnlockAt(),
+            )
+            appendLine("        自动解锁=${if (u.enabled) "开(${u.scope}, 单次≤${config.jobUnlockMaxSingle}, 每日≤${config.jobUnlockMaxDaily})" else "关"} 今日已解锁=${u.todayCount}次/花${u.todaySpent}金币 待确认=${u.pendingCount}${if (u.lastText.isNotBlank()) " 最近=${u.lastText}" else ""}")
+            careerSnapshot?.let { cs ->
+                appendLine("        开职业进度：阶段=${cs.phase} 目标=${cs.target} 当前=${cs.activeName.ifBlank { "-" }}(${cs.activeAttr.ifBlank { "-" }}) 原因=${cs.reason}")
+                if (cs.hidden.isNotEmpty()) {
+                    appendLine("        三隐藏：" + cs.hidden.joinToString(" | ") { h ->
+                        "${h.name}(${h.attr}${h.cur})=${if (h.unlocked) "已解锁" else if (h.canUnlock) "可解锁(${h.price}金)" else "未解锁"}${if (h.active) "*" else ""}"
+                    })
+                }
+                cs.master?.let { m ->
+                    appendLine("        万象宗师：${if (m.unlocked) "已解锁" else if (m.canUnlock) "可解锁(${m.price}金)" else "未解锁"} 力量${m.strength}/智力${m.intel}/魅力${m.charm} (目标${m.goal})")
+                }
+            }
+        }
         appendLine("【当日计数】${daily.snapshot()}")
         appendLine("【今日实收】${daily.rewards().entries.joinToString(" ") { "${it.key}+${it.value}" }.ifBlank { "暂无" }} ｜ 起始金币 ${daily.goldStart()}")
         appendLine("【历史实收均值】${daily.learnedSummary()}")

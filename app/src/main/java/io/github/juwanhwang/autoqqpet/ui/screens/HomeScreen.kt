@@ -404,6 +404,23 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                             }
                         }
                         AnimatedVisibility(
+                            visible = snap.mode == "career",
+                            enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                            exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+                        ) {
+                            CareerModePanel(
+                                snap = snap,
+                                now = now,
+                                backend = backend,
+                                onRefresh = { live.refresh() },
+                                onOpenSettings = { group ->
+                                    SettingsAnchor.pending = group
+                                    onOpen(Route.SETTINGS)
+                                },
+                                onShowDialog = { spec -> dialog = spec },
+                            )
+                        }
+                        AnimatedVisibility(
                             visible = snap.mode == "only",
                             enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                             exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
@@ -431,12 +448,14 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
             }
             snap.full?.pet?.takeIf { it.attrs != null || it.exp != null }?.let { p ->
                 item(key = "attrs") {
-                    Staggered(6) { AttrsCard(p.attrs, p.exp, snap.attr) }
+                    val focusAttr = if (snap.mode == "career") snap.career?.activeAttr?.ifBlank { "均衡" } ?: "均衡" else snap.attr
+                    Staggered(6) { AttrsCard(p.attrs, p.exp, focusAttr) }
                 }
             }
             snap.full?.today?.let { e ->
                 item(key = "earnings") {
-                    Staggered(6) { Column { Spacer(Modifier.height(Space.sm)); EarningsCard(e, earningsHero(snap.mode, snap.autoGoal, snap.presetSchedule), snap.attr) } }
+                    val focusAttr = if (snap.mode == "career") snap.career?.activeAttr?.ifBlank { "均衡" } ?: "均衡" else snap.attr
+                    Staggered(6) { Column { Spacer(Modifier.height(Space.sm)); EarningsCard(e, earningsHero(snap.mode, snap.autoGoal, snap.presetSchedule), focusAttr) } }
                 }
             }
             item(key = "today") {
@@ -812,7 +831,16 @@ private data class AlertLook(
     val incident: String = "",
 )
 
-private fun alertTitle(id: String): String = when (id) {
+internal fun careerAlertTitle(text: String): String = when {
+    text.contains("自动切换") -> "开职业完成 · 已自动切换"
+    text.contains("手动解锁") || text.contains("等待解锁") -> "开职业等待手动解锁"
+    text.contains("上限") -> "职业自动解锁受上限暂停"
+    text.contains("被拒") || text.contains("拒绝") -> "职业自动解锁受阻"
+    text.contains("达成") || text.contains("已全部解锁") || text.contains("万象宗师已解锁") || text.contains("仅提醒") -> "开职业目标已达成"
+    else -> "开职业进度提醒"
+}
+
+private fun alertTitle(id: String, text: String = ""): String = when (id) {
     "recall" -> "该召回了"
     "care_blocked" -> "照顾被服务器拒了"
     "fee" -> "学费不够"
@@ -821,6 +849,7 @@ private fun alertTitle(id: String): String = when (id) {
     "mail" -> "信箱有东西要手动领"
     "spark" -> "火花快清零了"
     "spark_tonight" -> "今晚火花会熄"
+    "career_done" -> careerAlertTitle(text)
     else -> "需要你看一眼"
 }
 
@@ -828,6 +857,7 @@ private fun alertGlyph(id: String): ImageVector = when (id) {
     "care_blocked", "fee", "idle" -> Glyphs.Warning
     "pay_tired" -> Glyphs.Moon
     "spark", "spark_tonight" -> Glyphs.Flame
+    "career_done" -> Glyphs.Sparkle
     "recall" -> Glyphs.Users
     else -> Glyphs.Bell
 }
@@ -842,7 +872,7 @@ private fun pickAlert(snap: PetSnapshot, dismissed: Set<String>, c: AevumColors)
     if (top != null) return AlertLook(
         alertGlyph(top.id),
         if (top.level == io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot.Level.ACTION) c.care else c.accent,
-        alertTitle(top.id), top.text, AlertActions.forId(top.id), top.id, top.incident,
+        alertTitle(top.id, top.text), top.text, AlertActions.forId(top.id), top.id, top.incident,
     )
     // 旧后端（没有完整快照）才看那一行 alert 文本；新后端的同一条已经在上面的列表里
     if (full == null && snap.alert.isNotBlank() && AlertActions.legacyKey(snap.alert) !in dismissed) return AlertLook(

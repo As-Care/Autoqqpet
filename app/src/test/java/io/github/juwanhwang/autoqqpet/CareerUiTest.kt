@@ -1,0 +1,292 @@
+package io.github.juwanhwang.autoqqpet
+
+import android.app.Application
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner
+import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import io.github.juwanhwang.autoqqpet.store.Store
+import io.github.juwanhwang.autoqqpet.ui.AlertActions
+import io.github.juwanhwang.autoqqpet.ui.Copy
+import io.github.juwanhwang.autoqqpet.ui.data.Backend
+import io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot
+import io.github.juwanhwang.autoqqpet.ui.screens.EarningsHero
+import io.github.juwanhwang.autoqqpet.ui.screens.careerAlertTitle
+import io.github.juwanhwang.autoqqpet.ui.screens.earningsHero
+import io.github.juwanhwang.autoqqpet.ui.settings.Choice
+import io.github.juwanhwang.autoqqpet.ui.settings.Group
+import io.github.juwanhwang.autoqqpet.ui.settings.NumberSetting
+import io.github.juwanhwang.autoqqpet.ui.settings.SettingsRegistry
+import io.github.juwanhwang.autoqqpet.ui.settings.Toggle
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class CareerUiTest {
+
+    private val app: Application get() = ApplicationProvider.getApplicationContext()
+
+    @Before
+    fun setUp() {
+        app.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        app.getSharedPreferences(Store.FILE, Context.MODE_PRIVATE).edit().clear().commit()
+        shadowOf(app).clearBroadcastIntents()
+    }
+
+    @Test
+    fun fullSnapshotParsesCompleteCareerPayloadRoundTrip() {
+        val plannerSnap = CareerPlanner.CareerProgressSnapshot(
+            at = 1_700_000_000_123L,
+            target = "all_in_one",
+            phase = "hidden",
+            activeAttr = "力量",
+            activeName = "武术家",
+            reason = "冲刺武术家（力量 1280）→ 力量觉醒课",
+            hidden = listOf(
+                CareerPlanner.HiddenProgress(
+                    type = 5, name = "武术家", attr = "力量", cur = 1280L,
+                    unlocked = false, active = true, canUnlock = false, price = 1000L,
+                ),
+                CareerPlanner.HiddenProgress(
+                    type = 6, name = "梦境旅人", attr = "智力", cur = 900L,
+                    unlocked = true, active = false, canUnlock = false, price = 1000L,
+                ),
+                CareerPlanner.HiddenProgress(
+                    type = 7, name = "大明星", attr = "魅力", cur = 650L,
+                    unlocked = false, active = false, canUnlock = true, price = 2000L,
+                ),
+            ),
+            master = CareerPlanner.MasterProgress(
+                name = "万象宗师",
+                unlocked = false,
+                canUnlock = false,
+                price = 80_000L,
+                strength = 1280L,
+                intel = 900L,
+                charm = 650L,
+                goal = 2500L,
+            ),
+            unlock = CareerPlanner.UnlockSummary(
+                enabled = true,
+                scope = "all",
+                todaySpent = 3000L,
+                todayCount = 2,
+                pendingCount = 1,
+                lastText = "已解锁 梦境旅人（1000 金币）",
+                lastAt = 1_700_000_000_000L,
+            ),
+        )
+        val raw = JSONObject()
+            .put("v", 2)
+            .put("at", 1_700_000_000_999L)
+            .put("career", plannerSnap.toJson())
+            .toString()
+
+        val full = FullSnapshot.parse(raw)
+        assertNotNull(full)
+        val c = full!!.career
+        assertNotNull(c)
+        assertEquals(1_700_000_000_123L, c!!.at)
+        assertEquals("all_in_one", c.target)
+        assertEquals("hidden", c.phase)
+        assertEquals("力量", c.activeAttr)
+        assertEquals("武术家", c.activeName)
+        assertEquals("冲刺武术家（力量 1280）→ 力量觉醒课", c.reason)
+
+        assertEquals(3, c.hidden.size)
+        assertEquals(5, c.hidden[0].type)
+        assertEquals("武术家", c.hidden[0].name)
+        assertEquals("力量", c.hidden[0].attr)
+        assertEquals(1280L, c.hidden[0].cur)
+        assertFalse(c.hidden[0].unlocked)
+        assertTrue(c.hidden[0].active)
+        assertFalse(c.hidden[0].canUnlock)
+        assertEquals(1000L, c.hidden[0].price)
+
+        assertTrue(c.hidden[1].unlocked)
+        assertTrue(c.hidden[2].canUnlock)
+        assertEquals(2000L, c.hidden[2].price)
+
+        val m = c.master
+        assertNotNull(m)
+        assertEquals("万象宗师", m!!.name)
+        assertFalse(m.unlocked)
+        assertFalse(m.canUnlock)
+        assertEquals(80_000L, m.price)
+        assertEquals(1280L, m.strength)
+        assertEquals(900L, m.intel)
+        assertEquals(650L, m.charm)
+        assertEquals(2500L, m.goal)
+
+        assertTrue(c.unlock.enabled)
+        assertEquals("all", c.unlock.scope)
+        assertEquals(3000L, c.unlock.todaySpent)
+        assertEquals(2, c.unlock.todayCount)
+        assertEquals(1, c.unlock.pendingCount)
+        assertEquals("已解锁 梦境旅人（1000 金币）", c.unlock.lastText)
+        assertEquals(1_700_000_000_000L, c.unlock.lastAt)
+    }
+
+    @Test
+    fun fullSnapshotHandlesMissingNullAndMalformedCareerGracefully() {
+        val missing = FullSnapshot.parse("""{"v":2,"at":100}""")
+        assertNotNull(missing)
+        assertNull(missing!!.career)
+
+        val nullCareer = FullSnapshot.parse("""{"v":2,"at":100,"career":null}""")
+        assertNotNull(nullCareer)
+        assertNull(nullCareer!!.career)
+
+        val stringCareer = FullSnapshot.parse("""{"v":2,"at":100,"career":"broken"}""")
+        assertNotNull(stringCareer)
+        assertNull(stringCareer!!.career)
+
+        val arrayCareer = FullSnapshot.parse("""{"v":2,"at":100,"career":[1,2,3]}""")
+        assertNotNull(arrayCareer)
+        assertNull(arrayCareer!!.career)
+
+        val emptyObjCareer = FullSnapshot.parse("""{"v":2,"at":100,"career":{}}""")
+        assertNotNull(emptyObjCareer)
+        assertNull(emptyObjCareer!!.career)
+
+        val partialMalformedInner = FullSnapshot.parse(
+            """{"v":2,"at":100,"career":{"at":99,"target":"hidden","phase":"hidden","hidden":["bad",{"type":5,"name":"武术家","attr":"力量","cur":10}],"master":"bad","unlock":123}}""",
+        )
+        assertNotNull(partialMalformedInner)
+        val c = partialMalformedInner!!.career
+        assertNotNull(c)
+        assertEquals(1, c!!.hidden.size)
+        assertEquals("武术家", c.hidden.single().name)
+        assertNull(c.master)
+        assertFalse(c.unlock.enabled)
+        assertEquals("target", c.unlock.scope)
+    }
+
+    @Test
+    fun copyExposesCareerModeAndLabels() {
+        assertEquals(
+            listOf("preset", "auto", "career", "only", "custom"),
+            Copy.homeModes.map { it.key },
+        )
+        val careerMode = Copy.homeModes.first { it.key == "career" }
+        assertEquals("开职业", careerMode.label)
+        assertTrue(careerMode.detail.isNotBlank())
+        assertEquals("开职业", Copy.modeLabel("career"))
+
+        assertEquals(listOf("hidden", "master", "all_in_one"), Copy.careerTargets.map { it.key })
+        assertEquals(listOf("三隐藏", "万象宗师", "一条龙"), Copy.careerTargets.map { it.label })
+        assertEquals(listOf("prev", "preset", "auto", "only", "custom", "notify"), Copy.careerAfterDoneOptions.map { it.key })
+        assertEquals("切回原模式（最优排班）", Copy.careerAfterDoneLabel("prev", "preset"))
+        assertEquals("切回原模式", Copy.careerAfterDoneLabel("prev", "career"))
+        assertEquals(listOf("target", "all"), Copy.careerUnlockScopes.map { it.key })
+        assertEquals(listOf("仅冲刺目标", "全部1~4层"), Copy.careerUnlockScopes.map { it.label })
+        assertEquals(EarningsHero.ATTR, earningsHero("career", "gold"))
+    }
+
+    @Test
+    fun settingsRegistryExposesAutoUnlockUnderPlanAndHidesPrevMode() {
+        val planSettings = SettingsRegistry.all.filter { it.group == Group.PLAN }
+
+        val unlockToggle = planSettings.filterIsInstance<Toggle>()
+            .firstOrNull { it.key == SettingKeys.JOB_AUTO_UNLOCK_ON.key }
+        assertNotNull("JOB_AUTO_UNLOCK_ON 必须在 Group.PLAN 下", unlockToggle)
+        assertNotNull("JOB_AUTO_UNLOCK_ON 必须带开启确认弹窗 confirmOn", unlockToggle!!.confirmOn)
+        assertFalse(unlockToggle.default)
+
+        val scopeChoice = planSettings.filterIsInstance<Choice>()
+            .firstOrNull { it.key == SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key }
+        assertNotNull("JOB_AUTO_UNLOCK_SCOPE 必须在 Group.PLAN 下", scopeChoice)
+        assertEquals(listOf("target", "all"), scopeChoice!!.options.map { it.value })
+
+        val maxSingle = planSettings.filterIsInstance<NumberSetting>()
+            .firstOrNull { it.key == SettingKeys.JOB_UNLOCK_MAX_SINGLE.key }
+        assertNotNull("JOB_UNLOCK_MAX_SINGLE 必须在 Group.PLAN 下", maxSingle)
+        assertEquals(0, maxSingle!!.unlimitedValue)
+        assertEquals("不限", maxSingle.summaryOf(0))
+
+        val maxDaily = planSettings.filterIsInstance<NumberSetting>()
+            .firstOrNull { it.key == SettingKeys.JOB_UNLOCK_MAX_DAILY.key }
+        assertNotNull("JOB_UNLOCK_MAX_DAILY 必须在 Group.PLAN 下", maxDaily)
+        assertEquals(0, maxDaily!!.unlimitedValue)
+        assertEquals("不限", maxDaily.summaryOf(0))
+
+        val modeChoice = planSettings.filterIsInstance<Choice>()
+            .firstOrNull { it.key == SettingKeys.ADV_MODE.key }
+        assertNotNull(modeChoice)
+        assertTrue(modeChoice!!.options.any { it.value == "career" && it.label == "开职业" })
+
+        assertTrue(
+            "CAREER_PREV_MODE 为内部键，不应暴露在 SettingsRegistry.all",
+            SettingsRegistry.all.none { it.id == SettingKeys.CAREER_PREV_MODE.key },
+        )
+    }
+
+    @Test
+    fun alertActionsHandlesCareerDoneSafely() {
+        val btns = AlertActions.forId("career_done")
+        assertEquals(listOf(AlertActions.Act.OPEN_QQ, AlertActions.Act.DISMISS), btns.map { it.act })
+        assertTrue(btns.all { it.label.isNotBlank() })
+        assertTrue(AlertActions.hasDismiss(btns))
+
+        assertEquals("开职业完成 · 已自动切换", careerAlertTitle("三隐藏职业已达成，已自动切换为最优排班"))
+        assertEquals("开职业等待手动解锁", careerAlertTitle("武术家解锁条件已满足，等待手动解锁"))
+        assertEquals("职业自动解锁受上限暂停", careerAlertTitle("万象宗师费用超出单次上限，已暂停自动解锁"))
+        assertEquals("职业自动解锁受阻", careerAlertTitle("大明星解锁被服务端拒绝（ret=-1）"))
+        assertEquals("开职业目标已达成", careerAlertTitle("三隐藏职业已全部解锁，仅提醒"))
+        assertEquals("开职业进度提醒", careerAlertTitle("职业树状态更新"))
+    }
+
+    @Test
+    fun backendRecordsPrevModeWhenSwitchingToCareerAndSyncsOptions() {
+        val backend = Backend(app)
+        backend.setMode("preset")
+        assertEquals("preset", backend.mode)
+
+        backend.setMode("career")
+        assertEquals("career", backend.mode)
+        assertEquals("preset", backend.careerPrevMode)
+
+        // 已在 career 模式下再次 setMode("career") 不得覆盖 prevMode
+        backend.setMode("career")
+        assertEquals("preset", backend.careerPrevMode)
+
+        backend.setCareerTarget("master")
+        backend.setCareerAfterDone("notify")
+        backend.setCareerHiddenPushTired(true)
+        backend.setJobAutoUnlockOn(true)
+        backend.setJobAutoUnlockScope("all")
+        backend.setJobUnlockMaxSingle(20_000)
+        backend.setJobUnlockMaxDaily(50_000)
+
+        assertEquals("master", backend.careerTarget)
+        assertEquals("notify", backend.careerAfterDone)
+        assertTrue(backend.careerHiddenPushTired)
+        assertTrue(backend.jobAutoUnlockOn)
+        assertEquals("all", backend.jobAutoUnlockScope)
+        assertEquals(20_000, backend.jobUnlockMaxSingle)
+        assertEquals(50_000, backend.jobUnlockMaxDaily)
+
+        val setopts = shadowOf(app).broadcastIntents
+            .filter { it.getStringExtra("action") == Backend.SETOPT }
+            .associate { it.getStringExtra("key") to it.getStringExtra("value") }
+        assertEquals("preset", setopts[SettingKeys.CAREER_PREV_MODE.key])
+        assertEquals("master", setopts[SettingKeys.CAREER_TARGET.key])
+        assertEquals("notify", setopts[SettingKeys.CAREER_AFTER_DONE.key])
+        assertEquals("true", setopts[SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key])
+        assertEquals("true", setopts[SettingKeys.JOB_AUTO_UNLOCK_ON.key])
+        assertEquals("all", setopts[SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key])
+        assertEquals("20000", setopts[SettingKeys.JOB_UNLOCK_MAX_SINGLE.key])
+        assertEquals("50000", setopts[SettingKeys.JOB_UNLOCK_MAX_DAILY.key])
+    }
+}

@@ -41,6 +41,8 @@ class SchedulePlanner(private val auto: DayPlanner) {
         val blocked: BlockReason = BlockReason.NONE,
         /** wrapped 时还没做完的步：换轮后它们的进度要带进新一轮（见类注释的轮次语义）。 */
         val incompleteOnWrap: Set<String> = emptySet(),
+        /** 本次是由例外规则改派的替代任务（而非正常执行 [step]）：上层不得将其计入 [step] 的步进度。 */
+        val redirected: Boolean = false,
     )
 
     fun decide(
@@ -149,7 +151,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
                         blocked = why     // 改做了别的，但“那一步做不了”仍要报给上层（学费不够要提醒用户）
                         return Result(
                             alt.decision.copy(reason = alt.decision.reason + " ｜ 排班·规则改做${then.cn}（第${idx + 1}步 $why）"),
-                            idx, st, wrapped, blocked = why,
+                            idx, st, wrapped, blocked = why, redirected = true,
                         )
                     }
                 }
@@ -302,7 +304,3 @@ class SchedulePlanner(private val auto: DayPlanner) {
             }
         }
 }
-
-/** 冒险步按实际用时折算的进度分钟：四舍五入到整分（45 秒的召回趟记 1 分，150 秒的整趟记 3 分）。 */
-internal fun stepMinutesForElapsed(elapsedSec: Long): Int =
-    ((elapsedSec + 30) / 60).toInt().coerceAtLeast(0)

@@ -41,8 +41,8 @@ object SettingKeys {
     val ATTR = Def("attr", Type.STRING, "力量", "目标属性", "属性优先时要练的属性，最优调度和旧学习优先都用它；选「均衡」时学习在力量、智力、魅力之间轮着来", choices = listOf("力量", "智力", "魅力", "均衡"))
     val ADV_MODE = Def(
         "adv_mode", Type.STRING, "auto", "怎么干活",
-        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
-        choices = listOf("preset", "auto", "mix", "work", "only", "custom"),
+        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；career=开职业，自动冲刺三隐藏与万象宗师；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
+        choices = listOf("preset", "auto", "career", "mix", "work", "only", "custom"),
     )
     val PRESET_SCHEDULE = Def(
         "preset_schedule", Type.STRING, "gold_safe", "最优排班方案",
@@ -156,6 +156,38 @@ object SettingKeys {
     val SETTLE_BUFFER_S = i("settle_buffer_s", 5, "结算等待", "任务时间到了之后，等多少秒再去结算；设得太小，服务器可能还没结清而拒绝", 0L..300L)
     val LOG_KEEP_DAYS = i("log_keep_days", 3, "日志保留天数", "按天的日志文件保留几天，含今天，1 到 14", 1L..14L)
 
+    // —— 开职业与职业树自动解锁 ——
+    val CAREER_TARGET = Def(
+        "career_target", Type.STRING, "all_in_one", "开职业目标",
+        "开职业模式的冲刺目标：hidden=三隐藏（武术家/梦境旅人/大明星）；master=万象宗师（三属性各满 2500）；all_in_one=一条龙（先开齐三隐藏，再自动续冲万象宗师）",
+        choices = listOf("hidden", "master", "all_in_one"),
+    )
+    val CAREER_AFTER_DONE = Def(
+        "career_after_done", Type.STRING, "prev", "开完职业后",
+        "开职业目标达成后的动作：prev=切回进入前的模式；preset=切到最优排班；auto=切到最优调度；only=切到只冒险；custom=切到自定义排班；notify=仅通知并保持待机",
+        choices = listOf("prev", "preset", "auto", "only", "custom", "notify"),
+    )
+    val CAREER_PREV_MODE = Def(
+        "career_prev_mode", Type.STRING, "auto", "进入开职业前的模式",
+        "内部记录：切入「开职业」前所使用的干活模式，供开完职业后「切回原模式」使用",
+        choices = listOf("preset", "auto", "only", "custom", "mix", "work"),
+    )
+    val CAREER_HIDDEN_PUSH_TIRED = b(
+        "career_hidden_push_tired", false, "三隐藏疲惫仍继续学",
+        "仅对三隐藏一层开职业生效：开启后即使过了学习停课线，只要金币高于预留，仍选最短目标属性课继续刷点亮；默认关（遵守停课线并转去赚钱）",
+    )
+    val JOB_AUTO_UNLOCK_ON = b(
+        "job_auto_unlock_on", false, "职业树自动解锁",
+        "满足职业树晋升条件且金币安全时自动消耗金币解锁职业（单次可能消耗 1,000～80,000+ 金币，默认关；首次开启需确认）",
+    )
+    val JOB_AUTO_UNLOCK_SCOPE = Def(
+        "job_auto_unlock_scope", Type.STRING, "target", "自动解锁范围",
+        "target=仅解锁当前「开职业」冲刺目标（最小权限，默认）；all=全模式自动解锁职业树 1~4 层与万象宗师",
+        choices = listOf("target", "all"),
+    )
+    val JOB_UNLOCK_MAX_SINGLE = i("job_unlock_max_single", 0, "单次解锁金币上限", "单次自动解锁允许消耗的最高金币数（0=不限，仍受金币预留保护）", 0L..1_000_000L)
+    val JOB_UNLOCK_MAX_DAILY = i("job_unlock_max_daily", 0, "每日解锁金币上限", "每天自动解锁累计允许消耗的最高金币数（0=不限，跨天清零）", 0L..5_000_000L)
+
     val ALL: List<Def> = listOf(
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
         GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, MOOD_ADV_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
@@ -165,6 +197,8 @@ object SettingKeys {
         MAIL_CLAIM_ON, SETTLE_CLAIM_ON, ATTR_READ_ON, EXP_READ_ON, PK_MARGIN, SPARK_ON, SPARK_MAX, SPARK_PER_ROUND, SPARK_REMIND_ON,
         SPARK_TONIGHT_ON, SPARK_TONIGHT_AT, SPARK_RETURN_ON, PAT_ON, PAT_SPARK_ONLY, HIRED_POLL_ON, FEED_PUSH_ON,
         ALARM_CLOCK_ON, SCREEN_PAUSE_ON, NOTIFY_OPEN, NIGHT_PAUSE_ON, NIGHT_PAUSE_START, NIGHT_PAUSE_END, SHORT_ADV_GAP_S, SETTLE_BUFFER_S, LOG_KEEP_DAYS,
+        CAREER_TARGET, CAREER_AFTER_DONE, CAREER_PREV_MODE, CAREER_HIDDEN_PUSH_TIRED,
+        JOB_AUTO_UNLOCK_ON, JOB_AUTO_UNLOCK_SCOPE, JOB_UNLOCK_MAX_SINGLE, JOB_UNLOCK_MAX_DAILY,
     )
 
     private val BY_KEY = ALL.associateBy { it.key }

@@ -8,11 +8,41 @@ import io.github.juwanhwang.autoqqpet.pet.AdSweepState
 object AdSweepHost {
     @Volatile private var state = AdSweepState.Progress()
     @Volatile private var cancelRequested = false
+    @Volatile private var workerThread: Thread? = null
     private val lock = Any()
 
     fun current(): AdSweepState.Progress = synchronized(lock) { state }
 
-    fun requestCancel() { cancelRequested = true }
+    fun attachWorker(t: Thread) {
+        synchronized(lock) { workerThread = t }
+    }
+
+    fun detachWorker(t: Thread) {
+        synchronized(lock) {
+            if (workerThread === t) workerThread = null
+        }
+    }
+
+    fun requestCancel() {
+        val (cur, worker) = synchronized(lock) {
+            cancelRequested = true
+            state to workerThread
+        }
+        worker?.interrupt()
+        if (cur.running) {
+            publish(cur.copy(current = "正在取消…"))
+        } else {
+            // 若 QQ 侧并未在跑（如 QQ 重启后 App 侧缓存仍显示 running=true），立刻推一帧停止态清理界面
+            publish(
+                cur.copy(
+                    running = false,
+                    current = "",
+                    stop = if (cur.stop.isNotEmpty()) cur.stop else "已取消",
+                    endedAt = if (cur.endedAt > 0L) cur.endedAt else System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
 
     fun clearCancel() { cancelRequested = false }
 

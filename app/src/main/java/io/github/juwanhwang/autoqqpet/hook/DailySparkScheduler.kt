@@ -32,13 +32,16 @@ internal object DailySparkScheduler {
     private const val REQUEST_CODE = 1004
     private const val FAST_MAX_MS = 5 * 60_000L
     private const val FAST_GRACE_MS = 30_000L
-    private const val WAKE_TIMEOUT_MS = 180_000L
+    private const val WAKE_TIMEOUT_MS = 10 * 60_000L
+    private const val MAX_RETRY_PER_DAY = 12
     private val FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
 
     private val handler by lazy { Handler(Looper.getMainLooper()) }
     @Volatile private var generation = 0
     @Volatile private var lastRunGen = 0
     @Volatile private var lastAttemptAt: Long = 0L
+    @Volatile private var retryDay: Int = 0
+    @Volatile private var retryCountToday: Int = 0
     @Volatile var nextCheckAt: Long = 0L
         private set
     private var fastTask: Runnable? = null
@@ -197,22 +200,64 @@ internal object DailySparkScheduler {
                     return@execute
                 }
                 if (HostRuntime.service?.isLoggedIn() == false) {
-                    HostRuntime.logLine("⏳ 定时自动踩踩跳过：QQ 当前未登录（零发包）")
-                    sync(ctx, forceTomorrow = true)
+                    HostRuntime.logLine("⏳ 定时自动踩踩延后：QQ 当前未登录（零发包），10 分钟后重试")
+                    scheduleRetryToday(ctx, 10 * 60_000L, "QQ 离线等待重连")
                     releaseWake(wl)
                     return@execute
                 }
-                ManualCommands.runScheduledSpark { summary, _, _ ->
+                ManualCommands.runScheduledSpark(
+                    onBatchHeartbeat = { renewWake(wl) },
+                ) { summary, completedAll, _ ->
                     HostRuntime.logLine("🔥 定时自动踩踩 · $summary")
-                    sync(ctx, forceTomorrow = true)
+                    if (completedAll) {
+                        sync(ctx, forceTomorrow = true)
+                    } else {
+                        // 中途遇退避/离线/异常未踩完：绝不直接跳过今天排到明天，按冷却时间自动补排当天续踩
+                        val backoffWait = HostRuntime.friends?.sparkBackoffWaitMs() ?: 0L
+                        val delayMs = maxOf(backoffWait + 15_000L, 5 * 60_000L)
+                        scheduleRetryToday(ctx, delayMs, "未踩完自动续踩")
+                    }
                     releaseWake(wl)
                 }
             } catch (t: Throwable) {
                 PLog.w(TAG, "定时自动踩踩执行异常：${t.message}")
-                runCatching { sync(ctx, forceTomorrow = true) }
+                runCatching { scheduleRetryToday(ctx, 5 * 60_000L, "异常补跑") }
                 releaseWake(wl)
             }
         }
+    }
+
+    @Synchronized
+    private fun scheduleRetryToday(ctx: Context, delayMs: Long, reason: String) {
+        val sp = HostRuntime.settings() ?: return
+        if (!SettingKeys.bool(sp, SettingKeys.DAILY_SPARK_ON)) {
+            sync(ctx)
+            return
+        }
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val today = io.github.juwanhwang.autoqqpet.pet.Day.today()
+        if (retryDay != today) {
+            retryDay = today
+            retryCountToday = 0
+        }
+        if (retryCountToday >= MAX_RETRY_PER_DAY) {
+            PLog.w(TAG, "今日定时踩踩已补跑 $retryCountToday 次仍未全部完成，暂停至明日")
+            sync(ctx, forceTomorrow = true)
+            return
+        }
+        val at = System.currentTimeMillis() + delayMs.coerceAtLeast(30_000L)
+        if (io.github.juwanhwang.autoqqpet.pet.Day.of(at) != today) {
+            sync(ctx, forceTomorrow = true)
+            return
+        }
+        retryCountToday++
+        val alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
+        scheduleLocked(ctx, am, at, alarmClock, doneToday = false)
+        PLog.i(TAG, "🔁 定时自动踩踩排入当天续跑（第 $retryCountToday/$MAX_RETRY_PER_DAY 次，$reason）")
+    }
+
+    private fun renewWake(wl: PowerManager.WakeLock?) {
+        runCatching { wl?.acquire(WAKE_TIMEOUT_MS) }
     }
 
     private fun acquireWake(ctx: Context): PowerManager.WakeLock? = runCatching {

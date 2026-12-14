@@ -48,6 +48,10 @@ class RunnerView {
     @Volatile var hiredNoticesAt: Long = 0
     /** 当前任务已确认是被好友雇走的。 */
     @Volatile var hiredNow: Boolean = false
+    /** 开职业实时进度快照（career 模式决策或自动解锁后刷新）。 */
+    @Volatile var careerSnapshot: CareerPlanner.CareerProgressSnapshot? = null
+    /** 最近一次职业树自动解锁汇总（供全模式快照上报）。 */
+    @Volatile var unlockSummary: CareerPlanner.UnlockSummary? = null
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
 
     fun noteStory(st: StoryStatus?, mine: Boolean?) {

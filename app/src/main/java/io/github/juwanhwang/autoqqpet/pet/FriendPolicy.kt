@@ -427,7 +427,15 @@ class FriendPolicy(context: Context) {
         syncUp()
     }
 
-    fun sparks(): List<SparkEntry> = decodeSparks(prefs.getString(KEY_SPARKS, "") ?: "")
+    fun sparks(): List<SparkEntry> {
+        val raw = decodeSparks(prefs.getString(KEY_SPARKS, "") ?: "")
+        if (raw.isEmpty()) return raw
+        val at = prefs.getString(KEY_SPARKS_AT, "")?.toLongOrNull() ?: 0L
+        // 跨天后昨天的快照里 pokedToday=true 已过期：保留火花阶段/天数用于优先级排序，但必须把 pokedToday 归零，
+        // 否则在 3 小时刷新火花列表之前（或刷新失败时）会把昨天已互踩的好友误跳过！
+        val isToday = at > 0L && Day.of(at) == today()
+        return if (isToday) raw else raw.map { if (it.pokedToday) it.copy(pokedToday = false) else it }
+    }
 
     // ---- 已建立的雇佣（当天内复用同一雇佣，不重复挑人）----
     fun activeHire(): Pair<String, String>? {

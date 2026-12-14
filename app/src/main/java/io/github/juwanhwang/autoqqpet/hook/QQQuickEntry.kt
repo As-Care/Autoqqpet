@@ -533,15 +533,10 @@ internal object QQQuickEntry {
             setTextColor(cAccent)
             setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
             setOnClickListener {
-                runCatching {
-                    val launch = activity.packageManager.getLaunchIntentForPackage(BuildConfig.APPLICATION_ID)
-                        ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    if (launch != null) {
-                        activity.startActivity(launch)
-                        dialog.dismiss()
-                    } else {
-                        Toast.makeText(activity, "未找到 Autoqqpet 主程序", Toast.LENGTH_SHORT).show()
-                    }
+                if (launchAutoqqpetApp(activity)) {
+                    runCatching { dialog.dismiss() }
+                } else {
+                    Toast.makeText(activity, "未找到 Autoqqpet 主程序", Toast.LENGTH_SHORT).show()
                 }
             }
         })
@@ -563,6 +558,72 @@ internal object QQQuickEntry {
         }
         activeDialog = WeakReference(dialog)
         dialog.show()
+    }
+
+    /**
+     * 打开 Autoqqpet 独立 App。
+     *
+     * QQ 进程在 Android 11+ 受包可见性及 HMA-OSS 隐藏应用列表限制：
+     * 直接 `startActivity(cmp=io.github.ascare.autoqqpet/...)` 会被 system_server 拦成 `-92 (START_CLASS_NOT_FOUND)`；
+     * 而后台 BroadcastReceiver 直接 `startActivity` 又会被 Android 14+ BAL 拦截。
+     *
+     * 正确做法：使用模块 App 自身 UID 创建的 [android.app.PendingIntent]，由处于前台的 QQ 调用 `send()`：
+     * 1. 优先复用已缓存的 [HostRuntime.openAppPendingIntent]（0ms 秒开）；
+     * 2. 次选显式 `ComponentName` / `getLaunchIntentForPackage`（未开 HMA 时 0ms 秒开）；
+     * 3. 若均失败（如 QQ 刚重启尚未缓存 PendingIntent 且开了 HMA），发广播向模块 `StatusReceiver` 现取
+     *    PendingIntent，约 15ms 后回传到 `open_app_now` 并由前台 QQ 立刻拉起。
+     */
+    private fun launchAutoqqpetApp(activity: Activity): Boolean {
+        HostRuntime.openAppPendingIntent?.let { pi ->
+            if (fireOpenAppPendingIntent(pi, activity)) return true
+        }
+
+        val explicit = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            setClassName(BuildConfig.APPLICATION_ID, "io.github.juwanhwang.autoqqpet.ui.MainActivity")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        if (runCatching { activity.startActivity(explicit) }.isSuccess) return true
+
+        val queried = runCatching {
+            activity.packageManager.getLaunchIntentForPackage(BuildConfig.APPLICATION_ID)
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }.getOrNull()
+        if (queried != null && runCatching { activity.startActivity(queried) }.isSuccess) return true
+
+        return runCatching {
+            activity.sendBroadcast(
+                Intent("io.github.juwanhwang.autoqqpet.STATUS")
+                    .setPackage(BuildConfig.APPLICATION_ID)
+                    .putExtra("open_app", true),
+            )
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 通过前台 QQ 触发模块 App 创建的 PendingIntent 打开主界面。
+     * Android 14+ 显式声明 `MODE_BACKGROUND_ACTIVITY_START_ALLOWED (1)` 委托前台拉起权限。
+     */
+    fun fireOpenAppPendingIntent(
+        pi: android.app.PendingIntent,
+        activity: Activity? = ActivityTracker.current(),
+    ): Boolean {
+        val ctx: Context = activity ?: HostRuntime.appContext() ?: return false
+        return runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                val opts = android.app.ActivityOptions.makeBasic()
+                @Suppress("DEPRECATION")
+                opts.setPendingIntentBackgroundActivityStartMode(1)
+                pi.send(ctx, 0, null, null, null, null, opts.toBundle())
+            } else {
+                pi.send()
+            }
+            main.post { runCatching { activeDialog?.get()?.dismiss() } }
+            true
+        }.onFailure {
+            PLog.w(TAG, "PendingIntent 打开 Autoqqpet 失败：${it.javaClass.simpleName}: ${it.message}")
+        }.getOrDefault(false)
     }
 
     private fun resolveCurrentUin(): String {

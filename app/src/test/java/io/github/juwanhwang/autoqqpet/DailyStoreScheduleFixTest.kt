@@ -2,7 +2,6 @@ package io.github.juwanhwang.autoqqpet
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import io.github.juwanhwang.autoqqpet.optimizer.stepMinutesForElapsed
 import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -54,7 +53,7 @@ class DailyStoreScheduleFixTest {
         assertEquals(1 to 0, s.stepProgress("a"))            // 开工只记次数，分钟不按名义时长记
         assertEquals("a", s.journalStepOf("6700_1"))
         s.noteDone("6700_1", "adventure", 150)               // 完成落账：实际 150 秒
-        assertEquals(1 to 3, s.stepProgress("a"))            // 分钟按实际用时向上取整到 3
+        assertEquals(1 to 2, s.stepProgress("a"))            // 分钟按精确秒累加整除 60（150/60=2，与 TodayTally 同口径）
         s.setSchedule(0, s.scheduleRound() + 1)              // 换轮后旧轮归属不再认
         assertNull(s.journalStepOf("6700_1"))
         assertEquals(0 to 0, s.stepProgress("a"))
@@ -76,13 +75,5 @@ class DailyStoreScheduleFixTest {
         val prefs = ctx.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE)
         prefs.edit().putString("unc_intent", "0|a|study|45|123000").commit()
         assertNull(s.unconfirmedIntent())
-    }
-
-    @Test fun elapsedToStepMinutesRounds() {
-        assertEquals(1, stepMinutesForElapsed(45))
-        assertEquals(3, stepMinutesForElapsed(150))
-        assertEquals(0, stepMinutesForElapsed(20))
-        assertEquals(2, stepMinutesForElapsed(90))
-        assertEquals(0, stepMinutesForElapsed(-5))
     }
 }

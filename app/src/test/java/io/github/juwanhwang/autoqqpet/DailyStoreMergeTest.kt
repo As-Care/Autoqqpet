@@ -52,9 +52,11 @@ class DailyStoreMergeTest {
         // 再补一次：已在台账 → 不重复记、不重复加疲劳
         assertFalse(st.noteSettledUncounted("6100_unreg", "study", startMs, 2700))
         assertEquals(45, st.fatigueMinutes())
-        // 冒险走冒险分钟，不进疲劳
+        // 冒险走冒险分钟，不进疲劳（精确秒累加整除 60，与 TodayTally 同口径）
         assertTrue(st.noteSettledUncounted("6700_unreg", "adventure", startMs, 45))
         assertEquals(45, st.fatigueMinutes())
+        assertEquals(0, st.adventureMinutes())
+        assertTrue(st.noteSettledUncounted("6700_unreg2", "adventure", startMs + 120_000L, 45))
         assertEquals(1, st.adventureMinutes())
     }
 

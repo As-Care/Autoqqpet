@@ -42,6 +42,9 @@ object HostRuntime {
     /** 当前注入模式（zygisk / xposed），随心跳快照上报给界面与诊断页。 */
     @Volatile var loaderMode: String = LOADER_XPOSED
 
+    /** 模块 App 预置的打开主界面 PendingIntent（QQ 快捷入口用它绕过 HMA 与 Android 14+ BAL）。 */
+    @Volatile var openAppPendingIntent: android.app.PendingIntent? = null
+
     @Volatile var service: QQPetService? = null
     @Volatile var profileLikeApi: io.github.juwanhwang.autoqqpet.pet.service.ProfileLikeApi? = null
     @Volatile var selfUin: String? = null
@@ -61,6 +64,14 @@ object HostRuntime {
     val dailyShareLock = java.util.concurrent.atomic.AtomicBoolean(false)
     /** 好友名片赞全局防并发锁（手动与定时共用）。 */
     val profileLikeLock = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 模式切换代号（每次手动/外部变更 adv_mode 递增，用于防开职业完成自动切挡误覆盖用户新模式）。 */
+    val modeEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val modeSwitchLock = Any()
+    /** QQ 侧设置读写与广播串行锁（[persist] 与 [SideStore.applySettings] 共用；严格作为 [modeSwitchLock] 内层锁防死锁）。 */
+    val settingsLock = Any()
+    @Volatile private var lastObservedMode: String? = null
+    /** 仅单测注入 Context 使用；生产环境恒为 null。 */
+    @Volatile internal var testContextOverride: Context? = null
 
     /** 读取当前登录 QQ 号、SVIP 状态与好友列表快照（给 UI 勾选好友用）。 */
     fun fetchProfileLikeFriendSnapshot(): io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot? {
@@ -138,8 +149,9 @@ object HostRuntime {
     @Volatile private var lastCfgCheckAt = 0L
     private const val CFG_CHECK_EVERY_MS = 5 * 60_000L
 
-    /** 心跳线程每帧调：5 分钟一次。 */
+    /** 心跳线程每帧调：顺手按 2 分钟节流补拉一次主存设置（暂停/长任务期间也能同步未送达 UI 编辑），并每 5 分钟做一次配置自检。 */
     fun maybeCfgCheck() {
+        runCatching { SideStore.refreshSettingsIfDue() }
         if (System.currentTimeMillis() - lastCfgCheckAt < CFG_CHECK_EVERY_MS) return
         runCfgCheck(heal = true)
     }
@@ -170,7 +182,7 @@ object HostRuntime {
     /** 最后一次对外播报的业务状态，心跳帧复用它。 */
     @Volatile var lastState: String = "待命"
 
-    fun appContext(): Context? = try {
+    fun appContext(): Context? = testContextOverride ?: try {
         Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as? Context
     } catch (_: Throwable) { null }
 
@@ -197,6 +209,14 @@ object HostRuntime {
         val sp = settings() ?: return
         (sched as? AlarmScheduler)?.alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
         val cfg = RunnerConfig.fromPrefs(sp)
+        val epoch = synchronized(modeSwitchLock) {
+            val prev = lastObservedMode
+            if (prev != null && prev != cfg.mode) {
+                modeEpoch.incrementAndGet()
+            }
+            lastObservedMode = cfg.mode
+            modeEpoch.get()
+        }
         runner = AutoRunner(
             s, d, friends, policy, sched, cfg, ::logLine, alerts, view,
             pushCatalog = { tiers, courses, adv -> sendCatalog(tiers, courses, adv) },
@@ -208,6 +228,11 @@ object HostRuntime {
                 runCatching { ProfileLikeScheduler.maybeCatchUpIfOverdue() }
                 runCatching { DailySparkScheduler.maybeCatchUpIfOverdue() }
             },
+            modeEpoch = epoch,
+            onCareerDone = { targetMode, expectedEpoch, reason ->
+                autoSwitchFromCareer(targetMode, expectedEpoch, reason)
+            },
+            onStatusChanged = { st -> sendStatus(st) },
         )
         PLog.i(TAG, "🎯 当前配置：${cfg.summary()}")
     }
@@ -236,20 +261,97 @@ object HostRuntime {
         return missing.size
     }
 
-    /** 写设置（QQ 侧生效的那份）并上交主存。 */
-    fun persist(block: (SharedPreferences.Editor) -> Unit) {
+    /** 写设置（QQ 侧生效的那份）并上交主存；[changedKeys] 用于标明本次实际变更键，避免顺带拿陈旧键覆盖主存。 */
+    fun persist(changedKeys: Set<String> = emptySet(), block: (SharedPreferences.Editor) -> Unit) {
         val sp = settings() ?: return
-        lastPersistAt = System.currentTimeMillis()
-        val ed = sp.edit(); block(ed); ed.putLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, System.currentTimeMillis()); ed.apply()
-        runCatching { SideStore.backupSettings(sp) }
+        synchronized(settingsLock) {
+            val now = System.currentTimeMillis()
+            lastPersistAt = now
+            val ed = sp.edit()
+            block(ed)
+            ed.putLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, now)
+            ed.apply()
+            runCatching { SideStore.backupSettings(sp, changedKeys) }
+        }
     }
 
-    /** 按登记表写一个键；不认识的键或值不合法返回 false 且不写。 */
+    /**
+     * 手动切换干活模式（`adv` 命令 / `setopt adv_mode` 共用）：
+     * - 从非开职业模式切入 `career` 时，自动持久化 `career_prev_mode` 供完成后切回；
+     * - 递增 [modeEpoch] 防止旧的开职业完成回调误覆盖用户刚切的新模式；
+     * - 切到 `preset` 时重置排班游标。
+     */
+    fun setManualAdvMode(newMode: String): Boolean = synchronized(modeSwitchLock) {
+        val def = SettingKeys.ADV_MODE
+        val coerced = SettingKeys.coerce(def, newMode) as? String ?: return false
+        val sp = settings() ?: return false
+        val oldMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
+        val savePrev = coerced == "career" && oldMode != "career" &&
+            SettingKeys.coerce(SettingKeys.CAREER_PREV_MODE, oldMode) != null
+        val changed = buildSet {
+            if (!sp.contains(def.key) || oldMode != coerced) add(def.key)
+            if (savePrev && (!sp.contains(SettingKeys.CAREER_PREV_MODE.key) || SettingKeys.string(sp, SettingKeys.CAREER_PREV_MODE) != oldMode)) {
+                add(SettingKeys.CAREER_PREV_MODE.key)
+            }
+        }
+        if (changed.isNotEmpty()) {
+            persist(changed) { ed ->
+                SettingKeys.put(ed, def, coerced)
+                if (savePrev) SettingKeys.put(ed, SettingKeys.CAREER_PREV_MODE, oldMode)
+            }
+        }
+        modeEpoch.incrementAndGet()
+        lastObservedMode = coerced
+        if (coerced == "preset") daily?.setSchedule(0, 0)
+        if (coerced == "career") alerts.clear(Alerts.CAREER_DONE)
+        true
+    }
+
+    /**
+     * 开职业目标达成后的自动切挡（严格防误覆盖）：
+     * 必须在锁内验证 `modeEpoch == expectedEpoch` 且当前持久化 `adv_mode == "career"`；
+     * 若用户在 tick 期间手动切换了模式，直接跳过并返回 false。
+     */
+    fun autoSwitchFromCareer(targetMode: String, expectedEpoch: Long, reason: String): Boolean {
+        val sanitized = AutoRunner.resolveAfterDoneMode(targetMode, "auto")
+        val switched = synchronized(modeSwitchLock) {
+            val sp = settings() ?: return false
+            val curMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
+            if (modeEpoch.get() != expectedEpoch || curMode != "career") {
+                logLine("🛡 用户已手动切换模式，跳过开职业完成自动切挡（当前=${advModeCn(curMode)}，期望代号=$expectedEpoch/当前=${modeEpoch.get()}）")
+                return false
+            }
+            persist(setOf(SettingKeys.ADV_MODE.key)) { ed -> SettingKeys.put(ed, SettingKeys.ADV_MODE, sanitized) }
+            modeEpoch.incrementAndGet()
+            lastObservedMode = sanitized
+            if (sanitized == "preset") daily?.setSchedule(0, 0)
+            true
+        }
+        if (!switched) return false
+        val alertMsg = "$reason，已自动切换为【${advModeCn(sanitized)}】"
+        alerts.set(Alerts.CAREER_DONE, alertMsg, Alerts.Level.INFO, incident = "switched_${sanitized}_${expectedEpoch}")
+        logLine("🎉 $alertMsg")
+        rebuildRunner()
+        sendStatus("开职业完成，已切换为${advModeCn(sanitized)}")
+        rearmSoon("开职业完成自动切挡")
+        return true
+    }
+
+    /** 按登记表写一个键；不认识的键或值不合法返回 false 且不写；值未变化时不触发 persist/不盖新戳。 */
     fun setOption(key: String, raw: String): Boolean {
+        if (key == SettingKeys.ADV_MODE.key) return setManualAdvMode(raw)
         val def = SettingKeys.def(key) ?: return false
-        var ok = false
-        persist { ok = SettingKeys.put(it, def, raw) }
-        return ok
+        val coerced = SettingKeys.coerce(def, raw) ?: return false
+        val sp = settings() ?: return false
+        synchronized(settingsLock) {
+            val cur = sp.all[key]
+            if (cur != null && io.github.juwanhwang.autoqqpet.store.Store.sameValue(cur, coerced)) {
+                return true
+            }
+            var ok = false
+            persist(setOf(key)) { ok = SettingKeys.put(it, def, coerced) }
+            return ok
+        }
     }
 
     /**
@@ -263,7 +365,7 @@ object HostRuntime {
         offlineStopped = true
         autoEnabled = false
         runCatching { scheduler?.cancel() }
-        persist { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
+        persist(setOf(SettingKeys.AUTO_ON.key)) { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
         logLine("🛑 ${io.github.juwanhwang.autoqqpet.optimizer.TickStatus.OFFLINE_STOP_TEXT}")
         sendStatus(io.github.juwanhwang.autoqqpet.optimizer.TickStatus.OFFLINE_STOPPED)
     }
@@ -326,6 +428,7 @@ object HostRuntime {
     fun advModeCn(m: String): String = when (m) {
         "preset" -> "最优排班"
         "auto" -> "最优调度"
+        "career" -> "开职业"
         "only" -> "只重复冒险"
         "work" -> "工作优先"
         "custom" -> "自定义排班"

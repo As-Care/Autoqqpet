@@ -26,6 +26,8 @@ class SideTasks(
     private val view: RunnerView,
     private val alerts: Alerts,
     private val log: (String) -> Unit,
+    private val jobUnlocker: JobAutoUnlocker? = null,
+    private val onJobUnlocked: (JobAutoUnlocker.RunReport) -> Unit = {},
 ) {
     companion object {
         private const val MAIL_EVERY_MS = 6 * 3600_000L
@@ -38,6 +40,8 @@ class SideTasks(
         /** 火花每轮间隔：每轮只踩 [RunnerConfig.sparkPerRound] 人，5 分钟一轮 ≈ 每小时 72 人（默认 6/轮），上千好友一天内踩完。 */
         private const val SPARK_EVERY_MS = 5 * 60_000L
         private const val SPARK_TONIGHT_EVERY_MS = 30 * 60_000L
+        /** 跨模式职业树自动解锁周期兜底检查间隔（8 分钟）。 */
+        internal const val JOB_UNLOCK_EVERY_MS = 8 * 60_000L
         const val KEY_TONIGHT_SENT = "spark-tonight-sent"
         const val KEY_TONIGHT_CHECKED = "spark-tonight-checked"
         const val KEY_TONIGHT_NODATA = "spark-tonight-nodata"
@@ -61,6 +65,17 @@ class SideTasks(
         /** 离下一次到点还有多久：没扫过（lastMs<=0）算马上到点；已过点算 0。纯函数，单测覆盖。 */
         internal fun waitUntil(lastMs: Long, everyMs: Long, now: Long): Long =
             if (lastMs <= 0L) 0L else (lastMs + everyMs - now).coerceAtLeast(0L)
+
+        @Synchronized
+        internal fun resetDueForTest(key: String? = null) {
+            if (key == null) {
+                last.clear()
+                nextDue.clear()
+            } else {
+                last.remove(key)
+                nextDue.remove(key)
+            }
+        }
     }
 
     /**
@@ -77,7 +92,40 @@ class SideTasks(
         return waitUntil(last["coinbag"] ?: 0L, every, now)
     }
 
+    /**
+     * 离下一次火花自动踩还有多久（主循环拿它把唤醒对齐到火花节拍，避免福袋关/领满或长任务时
+     * 200~500 好友踩到一半失去唤醒源、最后 100 多个当天踩不完）。
+     * 没开火花 / 好友通道不在 / 已达每日上限 / 今日已全部踩完 → 返回 [Long.MAX_VALUE]（零多余唤醒）。
+     */
+    fun sparkWaitMs(now: Long = System.currentTimeMillis()): Long {
+        val f = friends ?: return Long.MAX_VALUE
+        if (!config.sparkOn) return Long.MAX_VALUE
+        if (!f.hasRemainingDailySparkTargets(config.sparkOn, config.sparkMaxPerDay, now)) return Long.MAX_VALUE
+        val intervalWait = run {
+            val next = nextDue["spark"] ?: 0L
+            if (next > 0L) (next - now).coerceAtLeast(0L)
+            else waitUntil(last["spark"] ?: 0L, SPARK_EVERY_MS, now)
+        }
+        val backoffWait = f.sparkBackoffWaitMs(now)
+        return maxOf(intervalWait, backoffWait)
+    }
+
     private val freebies = DailyFreebies(daily)
+    private val defaultJobUnlocker: JobAutoUnlocker by lazy {
+        JobAutoUnlocker(
+            gateway = service.jobTree,
+            store = daily,
+            readCoins = {
+                PetResult.read { service.readValues() }.getOrNull()?.let { v ->
+                    view.noteValues(v)
+                    daily.noteGold(v.gold.toInt())
+                    v.gold.toLong()
+                }
+            },
+            onCatalogChanged = { reason -> CatalogReader.invalidate(reason) },
+            log = log,
+        )
+    }
 
     /** 跑一轮到点的杂事；返回做了什么（日志/状态用）。 */
     fun runDue(): List<String> {
@@ -92,6 +140,7 @@ class SideTasks(
         step(config.attrReadOn && due("attrs", READ_EVERY_MS)) { readAttrs() }
         step(config.expReadOn && due("exp", READ_EVERY_MS)) { readExp() }
         step(config.hiredPollOn && due("notice", NOTICE_EVERY_MS)) { pollHired() }
+        step(config.shouldRunPeriodicJobUnlock() && due("job_unlock", JOB_UNLOCK_EVERY_MS)) { runJobUnlock() }
         val f = friends
         if (f != null) {
             step((config.sparkOn || config.sparkRemindOn || (config.patOn && config.patSparkOnly)) && due("sparklist", SPARK_LIST_EVERY_MS)) { sparkList(f) }
@@ -240,6 +289,31 @@ class SideTasks(
         val r = PetResult.read { service.profile.attributes() }
         val a = r.getOrNull() ?: run { log("💪 读三属性失败：${r.describe()}"); return null }
         view.attrs = a; view.attrsAt = System.currentTimeMillis()
+        return null
+    }
+
+    /** 跨模式周期性职业树自动解锁检查（8 分钟节流；全模式 `scope=all` 或 `career` 模式生效）。 */
+    internal fun runJobUnlock(): String? {
+        if (!config.shouldRunPeriodicJobUnlock()) return null
+        val unlocker = jobUnlocker ?: defaultJobUnlocker
+        val report = unlocker.run(AutoRunner.buildJobUnlockPolicy(config))
+        report.latestTree?.attrs?.let { a ->
+            view.attrs = a
+            view.attrsAt = System.currentTimeMillis()
+        }
+        view.unlockSummary = CareerPlanner.UnlockSummary(
+            enabled = config.jobAutoUnlockOn,
+            scope = config.jobAutoUnlockScope,
+            todaySpent = daily.jobUnlockSpentToday(),
+            todayCount = daily.jobUnlockCountToday(),
+            pendingCount = daily.jobUnlockPending().size,
+            lastText = daily.lastJobUnlockText(),
+            lastAt = daily.lastJobUnlockAt(),
+        )
+        if (report.anyUnlocked) {
+            onJobUnlocked(report)
+            return "职业自动解锁 ${report.unlocked.joinToString("、") { it.name }}"
+        }
         return null
     }
 

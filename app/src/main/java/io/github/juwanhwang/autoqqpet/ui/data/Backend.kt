@@ -77,7 +77,14 @@ class Backend(context: Context) {
     /** 发一条 CMD 广播给 QQ 进程（QQ 不在时会丢——设置另有主存兜底，循环每 5 分钟补拉）。 */
     fun send(action: String, extras: Intent.() -> Unit = {}) {
         runCatching {
-            ctx.sendBroadcast(Intent(ACTION_CMD).setPackage(QQ).putExtra("action", action).apply(extras))
+            val i = Intent(ACTION_CMD).setPackage(QQ).putExtra("action", action)
+            runCatching {
+                i.putExtra(
+                    io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver.EXTRA_OPEN_APP_PI,
+                    io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver.createOpenAppPendingIntent(ctx),
+                )
+            }
+            ctx.sendBroadcast(i.apply(extras))
         }
     }
 
@@ -322,9 +329,99 @@ class Backend(context: Context) {
     }
 
     fun setMode(key: String) = guard {
+        recordPrevModeIfEnteringCareer(key)
         prefs.edit().putString(KEY_MODE, key).apply()
         touched()
         send("adv") { putExtra("op", key) }
+    }
+
+    /** 切入「开职业」前记录原干活模式，供开完职业后「切回原模式」使用。 */
+    private fun recordPrevModeIfEnteringCareer(nextMode: String) {
+        if (nextMode != "career") return
+        val prev = mode
+        if (prev == "career" || prev !in SettingKeys.CAREER_PREV_MODE.choices) return
+        prefs.edit().putString(SettingKeys.CAREER_PREV_MODE.key, prev).apply()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CAREER_PREV_MODE.key to prev))
+        setOpt(SettingKeys.CAREER_PREV_MODE.key, prev)
+    }
+
+    /** 「开职业」与职业树自动解锁设置读写（同步本地 prefs + 主存 + QQ setopt）。 */
+    val careerTarget: String
+        get() = SettingKeys.string(prefs, SettingKeys.CAREER_TARGET)
+
+    val careerAfterDone: String
+        get() = SettingKeys.string(prefs, SettingKeys.CAREER_AFTER_DONE)
+
+    val careerPrevMode: String
+        get() = SettingKeys.string(prefs, SettingKeys.CAREER_PREV_MODE)
+
+    val careerHiddenPushTired: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.CAREER_HIDDEN_PUSH_TIRED)
+
+    val jobAutoUnlockOn: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.JOB_AUTO_UNLOCK_ON)
+
+    val jobAutoUnlockScope: String
+        get() = SettingKeys.string(prefs, SettingKeys.JOB_AUTO_UNLOCK_SCOPE)
+
+    val jobUnlockMaxSingle: Int
+        get() = SettingKeys.int(prefs, SettingKeys.JOB_UNLOCK_MAX_SINGLE)
+
+    val jobUnlockMaxDaily: Int
+        get() = SettingKeys.int(prefs, SettingKeys.JOB_UNLOCK_MAX_DAILY)
+
+    fun setCareerTarget(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.CAREER_TARGET, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.CAREER_TARGET.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CAREER_TARGET.key to v))
+        setOpt(SettingKeys.CAREER_TARGET.key, v)
+    }
+
+    fun setCareerAfterDone(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.CAREER_AFTER_DONE, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.CAREER_AFTER_DONE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CAREER_AFTER_DONE.key to v))
+        setOpt(SettingKeys.CAREER_AFTER_DONE.key, v)
+    }
+
+    fun setCareerHiddenPushTired(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key to value))
+        setOpt(SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key, value)
+    }
+
+    fun setJobAutoUnlockOn(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.JOB_AUTO_UNLOCK_ON.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_AUTO_UNLOCK_ON.key to value))
+        setOpt(SettingKeys.JOB_AUTO_UNLOCK_ON.key, value)
+    }
+
+    fun setJobAutoUnlockScope(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.JOB_AUTO_UNLOCK_SCOPE, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key to v))
+        setOpt(SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key, v)
+    }
+
+    fun setJobUnlockMaxSingle(value: Int) = guard {
+        val v = SettingKeys.coerce(SettingKeys.JOB_UNLOCK_MAX_SINGLE, value) as? Int ?: return@guard
+        prefs.edit().putInt(SettingKeys.JOB_UNLOCK_MAX_SINGLE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_UNLOCK_MAX_SINGLE.key to v))
+        setOpt(SettingKeys.JOB_UNLOCK_MAX_SINGLE.key, v)
+    }
+
+    fun setJobUnlockMaxDaily(value: Int) = guard {
+        val v = SettingKeys.coerce(SettingKeys.JOB_UNLOCK_MAX_DAILY, value) as? Int ?: return@guard
+        prefs.edit().putInt(SettingKeys.JOB_UNLOCK_MAX_DAILY.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_UNLOCK_MAX_DAILY.key to v))
+        setOpt(SettingKeys.JOB_UNLOCK_MAX_DAILY.key, v)
     }
 
     /** 只冒险模式固定刷的冒险名（空=自动）：写 UI 存 + 走通用 setopt 通道让 QQ 侧立即生效。 */
@@ -411,6 +508,7 @@ class Backend(context: Context) {
 
     /** 通用单选：写 prefs + 发 `action op=<值>`；action 为 [SETOPT] 时走通用通道。 */
     fun setChoice(key: String, value: String, action: String?) = guard {
+        if (key == KEY_MODE) recordPrevModeIfEnteringCareer(value)
         prefs.edit().putString(key, value).apply()
         touched()
         when (action) {
@@ -511,13 +609,23 @@ class Backend(context: Context) {
     /** 让 QQ 现读一次火花列表（结果经主存 friends_json 回来）。 */
     fun requestSparks() = send("sparks")
 
-    /** 排班：本地 + 主存 + QQ 三处一起写（广播丢了也能靠主存自愈）。 */
+    private val lastScheduleStamp = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun nextScheduleStamp(): Long = lastScheduleStamp.updateAndGet { prev ->
+        maxOf(System.currentTimeMillis(), prev + 1L)
+    }
+
+    /** 排班：本地 + 主存 + QQ 三处一起写（同步 commit 防进程快杀分裂，广播附带单调戳防乱序，丢了也能靠主存自愈）。 */
     fun saveSchedule(model: Schedule) = guard {
         val text = Schedule.encode(model)
-        prefs.edit().putString(Schedule.PREF_KEY, text).apply()
+        val stamp = nextScheduleStamp()
+        prefs.edit().putString(Schedule.PREF_KEY, text).commit()
         touched()
-        Store.mergeSettingsLocal(ctx, mapOf(Schedule.PREF_KEY to text))
-        send("schedule") { putExtra("json", text) }
+        Store.mergeSettingsLocal(ctx, mapOf(Schedule.PREF_KEY to text), forceTouch = true, now = stamp)
+        send("schedule") {
+            putExtra("json", text)
+            putExtra("stamp", stamp)
+        }
     }
 
     /** 排班 JSON：本地副本优先，没存过再从主存的设置快照里找（QQ 重装后也能接回来）。 */
@@ -560,8 +668,8 @@ class Backend(context: Context) {
         const val KEY_PRESET_SCHEDULE = "preset_schedule"
         const val SETOPT = "setopt"
         const val KEY_ALERT_DISMISSED = "alert_dismissed"
-        const val PROJECT_URL = "https://github.com/Juwan-Hwang/Autoqqpet"
-        const val ISSUE_URL = "https://github.com/Juwan-Hwang/Autoqqpet/issues/new"
+        const val PROJECT_URL = "https://github.com/As-Care/Autoqqpet"
+        const val ISSUE_URL = "https://github.com/As-Care/Autoqqpet/issues/new"
         const val GROUP_URL = "https://t.me/Juwan_H"
     }
 }

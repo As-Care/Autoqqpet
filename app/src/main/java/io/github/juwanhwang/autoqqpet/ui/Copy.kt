@@ -14,6 +14,7 @@ object Copy {
     val modes = listOf(
         Mode("preset", "最优排班", "内置 5 套低风控排班：前 8 小时吃满收益，疲劳后转 4 小时慢工。"),
         Mode("auto", "最优调度", "按下面选的目标算出今天的最优安排，每做完一趟重新算。"),
+        Mode("career", "开职业", "自动冲刺三隐藏与万象宗师，达成后按设定切回日常模式。"),
         Mode("mix", "学习优先", "旧逻辑，疲惫后转冒险。"),
         Mode("work", "打工优先", "旧逻辑，疲惫后转冒险。"),
         Mode("only", "只冒险", "不学习、不打工，只刷冒险；刷哪个在下面选。"),
@@ -29,8 +30,43 @@ object Copy {
 
     fun autoGoalLabel(key: String): String = autoGoals.firstOrNull { it.key == key }?.label ?: "属性优先"
 
-    /** 主页「怎么干活」摆四挡：最优排班、最优调度、只冒险、排班；学习优先/打工优先收在设置里。 */
-    val homeModes = listOf("preset", "auto", "only", "custom").mapNotNull { k -> modes.firstOrNull { it.key == k } }
+    /** 开职业冲刺目标：key 写进 career_target。 */
+    val careerTargets = listOf(
+        Mode("hidden", "三隐藏", "依次冲刺武术家（力量）、梦境旅人（智力）、大明星（魅力）一层。"),
+        Mode("master", "万象宗师", "力量、智力、魅力逐一练满 2500，接近目标自动控课防溢出。"),
+        Mode("all_in_one", "一条龙", "先开齐三隐藏职业，再自动无缝续冲万象宗师。"),
+    )
+
+    fun careerTargetLabel(key: String): String = careerTargets.firstOrNull { it.key == key }?.label ?: "一条龙"
+
+    /** 开职业完成后动作：key 写进 career_after_done。 */
+    val careerAfterDoneOptions = listOf(
+        Mode("prev", "切回原模式", "回到切入「开职业」前正在使用的干活模式。"),
+        Mode("preset", "最优排班", "目标达成后切到最优排班继续日常托管。"),
+        Mode("auto", "最优调度", "目标达成后切到最优调度继续日常托管。"),
+        Mode("only", "只冒险", "目标达成后切到只冒险。"),
+        Mode("custom", "排班", "目标达成后切到自定义排班。"),
+        Mode("notify", "仅提醒", "发通知提醒并保持待机，不自动切换模式。"),
+    )
+
+    fun careerAfterDoneLabel(key: String, prevMode: String? = null): String = when (key) {
+        "prev" -> {
+            val prev = prevMode?.takeIf { it.isNotBlank() && it != "career" }
+            if (prev != null) "切回原模式（${modeLabel(prev)}）" else "切回原模式"
+        }
+        else -> careerAfterDoneOptions.firstOrNull { it.key == key }?.label ?: "切回原模式"
+    }
+
+    /** 职业树自动解锁范围：key 写进 job_auto_unlock_scope。 */
+    val careerUnlockScopes = listOf(
+        Mode("target", "仅冲刺目标", "仅在「开职业」模式中自动解锁三隐藏与万象宗师（默认）。"),
+        Mode("all", "全部1~4层", "所有模式下均自动解锁满足条件的 1~4 层职业与万象宗师。"),
+    )
+
+    fun careerUnlockScopeLabel(key: String): String = careerUnlockScopes.firstOrNull { it.key == key }?.label ?: "仅冲刺目标"
+
+    /** 主页「怎么干活」摆五挡：最优排班、最优调度、开职业、只冒险、排班；学习优先/打工优先收在设置里。 */
+    val homeModes = listOf("preset", "auto", "career", "only", "custom").mapNotNull { k -> modes.firstOrNull { it.key == k } }
 
     fun modeLabel(key: String): String = modes.firstOrNull { it.key == key }?.label ?: modes.first().label
 

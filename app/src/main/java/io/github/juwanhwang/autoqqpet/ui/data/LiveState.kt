@@ -43,6 +43,7 @@ class LiveState(context: Context) {
 
     var snapshot by mutableStateOf(PetSnapshot.EMPTY)
         private set
+    val career: CareerSnap? get() = snapshot.career
     var now by mutableLongStateOf(System.currentTimeMillis())
         private set
 
@@ -198,6 +199,15 @@ class LiveState(context: Context) {
             autoAdvName = backend.autoAdvName,
             autoGoal = backend.autoGoal,
             presetSchedule = backend.presetSchedule,
+            career = full?.career,
+            careerTarget = backend.careerTarget,
+            careerAfterDone = backend.careerAfterDone,
+            careerPrevMode = backend.careerPrevMode,
+            careerHiddenPushTired = backend.careerHiddenPushTired,
+            jobAutoUnlockOn = backend.jobAutoUnlockOn,
+            jobAutoUnlockScope = backend.jobAutoUnlockScope,
+            jobUnlockMaxSingle = backend.jobUnlockMaxSingle,
+            jobUnlockMaxDaily = backend.jobUnlockMaxDaily,
             status = status,
             lastHeartbeatAt = hbAt,
             nextWakeAt = StatusStore.nextWakeAt,

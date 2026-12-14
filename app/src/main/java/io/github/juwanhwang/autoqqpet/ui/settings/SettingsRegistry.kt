@@ -238,6 +238,7 @@ object SettingsRegistry {
             options = listOf(
                 Option("preset", "最优排班", "前 8h 自动跑最高效档，疲劳后切 45 分钟，临近 0 点自动降档不跨天"),
                 Option("auto", "最优调度", "按自动目标算今天的最优安排"),
+                Option("career", "开职业", "自动冲刺三隐藏与万象宗师，达成后按设定切换模式"),
                 Option("only", "只冒险", "不学习、不打工，只刷冒险"),
                 Option("custom", "排班", "按排班页自己排好的顺序做"),
                 Option("mix", "学习优先", "旧逻辑，疲惫后转冒险"),
@@ -313,6 +314,56 @@ object SettingsRegistry {
             on = "自动或排班派出的冒险刚出发就发现天色不对时，立刻召回重新出发。手动开的冒险不查。",
             off = "天色不对的冒险也照常跑完。",
             action = Backend.SETOPT, default = bd(K.ADV_WEATHER_RECALL_ON),
+        ),
+        Toggle(
+            K.JOB_AUTO_UNLOCK_ON.key, Group.PLAN, "职业树自动解锁", Glyphs.Sparkle,
+            on = "满足职业树晋升条件且金币安全时自动消耗金币解锁职业（遵守金币底线与上限）。",
+            off = "不自动花金币解锁，满足条件后由你在 QQ 里手动解锁。",
+            action = Backend.SETOPT, default = bd(K.JOB_AUTO_UNLOCK_ON),
+            confirmOn = { env ->
+                val reserve = env.int(K.GOLD_RESERVE.key, id(K.GOLD_RESERVE))
+                val maxSingle = env.int(K.JOB_UNLOCK_MAX_SINGLE.key, id(K.JOB_UNLOCK_MAX_SINGLE))
+                val maxDaily = env.int(K.JOB_UNLOCK_MAX_DAILY.key, id(K.JOB_UNLOCK_MAX_DAILY))
+                val capHint = buildString {
+                    append("单次上限：").append(if (maxSingle > 0) "$maxSingle 金币" else "不限")
+                    append(" · 每日上限：").append(if (maxDaily > 0) "$maxDaily 金币" else "不限")
+                }
+                DialogSpec(
+                    title = "开启职业树自动解锁？",
+                    message = "开启后，满足晋升条件的职业将自动消耗金币解锁，单次可能消耗 1,000～80,000+ 金币（高阶职业花费更高）。\n\n" +
+                        "安全保护：严格遵守金币底线（当前预留 $reserve 金币），并受下方上限限制（$capHint）。\n\n" +
+                        "默认仅在「开职业」模式下解锁冲刺目标，也可调整为全模式自动解锁 1~4 层。",
+                    confirm = "确认开启",
+                    dismiss = "先不用",
+                )
+            },
+        ),
+        Choice(
+            K.JOB_AUTO_UNLOCK_SCOPE.key, Group.PLAN, "自动解锁范围", Glyphs.Target,
+            options = listOf(
+                Option("target", "仅冲刺目标", "仅在「开职业」模式中自动解锁三隐藏与万象宗师（默认，最小权限）"),
+                Option("all", "全部职业树（1~4 层）", "全模式自动解锁满足条件的 1~4 层职业与万象宗师"),
+            ),
+            default = sd(K.JOB_AUTO_UNLOCK_SCOPE), action = Backend.SETOPT,
+            visible = { env -> env.bool(K.JOB_AUTO_UNLOCK_ON.key, bd(K.JOB_AUTO_UNLOCK_ON)) },
+        ),
+        NumberSetting(
+            K.JOB_UNLOCK_MAX_SINGLE.key, Group.PLAN, "单次解锁金币上限", Glyphs.Coin,
+            unit = "金币", range = 1..1_000_000, default = id(K.JOB_UNLOCK_MAX_SINGLE),
+            presets = listOf(5_000, 20_000, 50_000, 100_000),
+            summary = { n -> "单次自动解锁最多花费 $n 金币（仍受金币底线保护）" },
+            action = Backend.SETOPT, unlimitedValue = 0, step = 1_000,
+            sheetNote = "单次费用超过此上限的职业将跳过自动解锁，保留给你手动决定。",
+            visible = { env -> env.bool(K.JOB_AUTO_UNLOCK_ON.key, bd(K.JOB_AUTO_UNLOCK_ON)) },
+        ),
+        NumberSetting(
+            K.JOB_UNLOCK_MAX_DAILY.key, Group.PLAN, "每日解锁金币上限", Glyphs.Coin,
+            unit = "金币", range = 1..5_000_000, default = id(K.JOB_UNLOCK_MAX_DAILY),
+            presets = listOf(10_000, 50_000, 100_000, 200_000),
+            summary = { n -> "每天自动解锁累计最多花费 $n 金币（跨天清零）" },
+            action = Backend.SETOPT, unlimitedValue = 0, step = 5_000,
+            sheetNote = "达到每日上限后当日不再自动解锁，次日零点清零恢复。",
+            visible = { env -> env.bool(K.JOB_AUTO_UNLOCK_ON.key, bd(K.JOB_AUTO_UNLOCK_ON)) },
         ),
 
         Toggle(

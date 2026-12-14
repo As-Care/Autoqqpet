@@ -245,6 +245,7 @@ fun SegmentedPicker(
                 }
                 .selectableGroup(),
         ) {
+            val compact = options.size >= 5
             options.forEachIndexed { i, o ->
                 val selected = i == idx
                 val color by animateColorAsState(if (selected) c.ink else c.inkMuted, snappySpring(), label = "seg_c")
@@ -263,12 +264,16 @@ fun SegmentedPicker(
                                 }
                             },
                         )
-                        .padding(horizontal = 6.dp, vertical = 8.dp),
+                        .padding(horizontal = if (compact) 3.dp else 6.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         o.label,
-                        style = if (selected) AevumType.bodyStrong else AevumType.body,
+                        style = when {
+                            compact -> AevumType.label
+                            selected -> AevumType.bodyStrong
+                            else -> AevumType.body
+                        },
                         color = color,
                         textAlign = TextAlign.Center,
                         maxLines = 2,

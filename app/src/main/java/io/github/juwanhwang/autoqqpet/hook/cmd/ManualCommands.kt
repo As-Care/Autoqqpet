@@ -14,6 +14,8 @@ import io.github.juwanhwang.autoqqpet.store.SettingKeys
 internal object ManualCommands {
     // 此标记及所有分批工作都在同一条 tick 线程读写。
     private var sparkRunning = false
+    private const val MAX_MANUAL_COOLDOWN_RESUMES = 6
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     val spec = CommandSpec(ManualAction.COMMAND, Lane.TICK, "执行设置页手动操作") { c ->
         @Suppress("DEPRECATION")
@@ -91,11 +93,15 @@ internal object ManualCommands {
     }
 
     /** 供 [DailySparkScheduler] 定时自动踩一踩调用：必须在 tick 线程上运行，完成后回调结果。 */
-    fun runScheduledSpark(onComplete: (summary: String, completedAll: Boolean, acctUin: String) -> Unit) {
+    fun runScheduledSpark(
+        onBatchHeartbeat: () -> Unit = {},
+        onComplete: (summary: String, completedAll: Boolean, acctUin: String) -> Unit,
+    ) {
         runCatching {
             startSpark(
                 report = { _, _ -> },
                 overrideQuickTargets = null,
+                onBatchHeartbeat = onBatchHeartbeat,
                 onFinished = onComplete,
             )
         }.onFailure {
@@ -106,6 +112,7 @@ internal object ManualCommands {
     private fun startSpark(
         report: (String, Boolean) -> Unit,
         overrideQuickTargets: String? = null,
+        onBatchHeartbeat: () -> Unit = {},
         onFinished: ((summary: String, completedAll: Boolean, acctUin: String) -> Unit)? = null,
     ) {
         if (sparkRunning) {
@@ -134,21 +141,41 @@ internal object ManualCommands {
         }
         var offset = 0
         var done = 0
+        var cooldownResumes = 0
         sparkRunning = true
 
         // 每批结束把执行权还给同一队列中等待的托管任务。
         fun batch() {
             try {
+                onBatchHeartbeat()
                 val settings = HostRuntime.settings() ?: error("无法读取火花设置")
                 val cap = SettingKeys.int(settings, SettingKeys.SPARK_MAX)
+                val now = System.currentTimeMillis()
+                val backoffLeft = (policy.sparkBackoffUntil() - now).coerceAtLeast(0L)
+                if (backoffLeft > 0L && offset < targets.size) {
+                    // 定时任务交给 DailySparkScheduler 用抗 Doze 闹钟在冷却后补跑；手动触发则在退避后自动续踩
+                    if (onFinished != null || cooldownResumes >= MAX_MANUAL_COOLDOWN_RESUMES) {
+                        sparkRunning = false
+                        val rem = targets.size - offset
+                        val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人 · 触发冷却（剩余 $rem 人，冷却后自动续踩）"
+                        report(msg, true)
+                        onFinished?.invoke(msg, false, plan.selfUin)
+                        return
+                    }
+                    cooldownResumes++
+                    val waitMs = backoffLeft.coerceAtMost(15 * 60_000L) + 2_000L
+                    val mins = ((waitMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+                    report("正在踩踩（$acctTag）· 已踩 $done / ${targets.size} 人 · 冷却约 ${mins} 分钟后自动续踩", false)
+                    mainHandler.postDelayed({ Workers.tick.execute(::batch) }, waitMs)
+                    return
+                }
                 val stop = when {
                     Day.today() != day || HostRuntime.friends !== friends -> "日期或会话已切换"
-                    policy.sparkBackoffUntil() > System.currentTimeMillis() -> "火花请求正在冷却"
-                    offset == targets.size -> null
+                    offset >= targets.size -> null
                     !plan.customMode && cap > 0 && policy.dayCount("spark") >= cap -> "已达每日上限"
                     else -> null
                 }
-                if (stop != null || offset == targets.size) {
+                if (stop != null || offset >= targets.size) {
                     sparkRunning = false
                     val completedAll = stop == null || stop == "已达每日上限"
                     val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人" + (stop?.let { " · $it" } ?: "")
@@ -160,11 +187,40 @@ internal object ManualCommands {
                     else io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.sync()
                     return
                 }
-                val size = SettingKeys.int(settings, SettingKeys.SPARK_PER_ROUND).coerceIn(1, 6)
+                val size = SettingKeys.int(settings, SettingKeys.SPARK_PER_ROUND).coerceIn(1, 30)
                 val end = minOf(offset + size, targets.size)
-                done += friends.manualSparkBatch(targets.subList(offset, end), cap, day, accountUin = plan.selfUin, customMode = plan.customMode)
-                offset = end
-                report("正在踩踩（$acctTag）· 已踩 $done / ${targets.size} 人", false)
+                val res = friends.manualSparkBatchDetailed(
+                    targets.subList(offset, end),
+                    cap,
+                    day,
+                    accountUin = plan.selfUin,
+                    customMode = plan.customMode,
+                )
+                done += res.done
+                // 只按实际处理完的人数推进 offset，遇瞬态失败/离线时绝不跳过本批剩下的未踩好友
+                offset += res.processed
+                if (res.offline) {
+                    sparkRunning = false
+                    val rem = (targets.size - offset).coerceAtLeast(0)
+                    val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人 · QQ 已离线（剩余 $rem 人）"
+                    report(msg, true)
+                    onFinished?.invoke(msg, false, plan.selfUin)
+                    return
+                }
+                if (res.hitCap) {
+                    sparkRunning = false
+                    val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人 · 已达每日上限"
+                    report(msg, true)
+                    if (plan.selfUin.isNotBlank()) {
+                        HostRuntime.daily?.setCount(io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.doneKey(plan.selfUin), 1)
+                    }
+                    if (onFinished != null) onFinished(msg, true, plan.selfUin)
+                    else io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.sync()
+                    return
+                }
+                if (offset < targets.size) {
+                    report("正在踩踩（$acctTag）· 已踩 $done / ${targets.size} 人", false)
+                }
                 Workers.tick.execute(::batch)
             } catch (e: Exception) {
                 sparkRunning = false

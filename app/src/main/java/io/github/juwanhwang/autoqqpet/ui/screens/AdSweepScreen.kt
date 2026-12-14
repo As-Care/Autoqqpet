@@ -11,6 +11,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
@@ -30,7 +34,9 @@ import io.github.juwanhwang.autoqqpet.ui.theme.Space
 fun AdSweepScreen(live: LiveState, onBack: () -> Unit) {
     val p = live.adSweep
     val c = Aevum.colors
+    var cancelling by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { live.backend.queryAdSweep() }
+    LaunchedEffect(p.running) { if (!p.running) cancelling = false }
 
     Page("历史广告", onBack = onBack, subtitle = "结算广告奖励补领") {
         item(key = "limit") {
@@ -76,8 +82,12 @@ fun AdSweepScreen(live: LiveState, onBack: () -> Unit) {
                 if (p.running) {
                     Spacer(Modifier.height(Space.sm))
                     AevumButton(
-                        text = "取消补领",
-                        onClick = { live.backend.cancelAdSweep() },
+                        text = if (cancelling) "正在取消…" else "取消补领",
+                        onClick = {
+                            cancelling = true
+                            live.backend.cancelAdSweep()
+                        },
+                        enabled = !cancelling,
                         tone = ButtonTone.SECONDARY,
                     )
                 }

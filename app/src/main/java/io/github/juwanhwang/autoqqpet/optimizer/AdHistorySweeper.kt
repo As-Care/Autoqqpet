@@ -176,7 +176,12 @@ class AdHistorySweeper(
         for (r in candidates) {
             if (cancelled()) { stop = "已取消"; break }
             tried++
-            val res = service.rewardAd.watchStoryCoin(petId, r.storyId, background)
+            val res = service.rewardAd.watchStoryCoin(petId, r.storyId, background, cancelled = cancelled)
+            if (res.code == io.github.juwanhwang.autoqqpet.pet.service.RewardAdApi.CODE_CANCELLED || cancelled()) {
+                tried--
+                stop = "已取消"
+                break
+            }
             when {
                 res.ok -> {
                     ok++; streak = 0; done += r.storyId; pending -= r.storyId
@@ -200,7 +205,18 @@ class AdHistorySweeper(
                 refused = refused, failed = failed, skippedDone = skippedDone, pending = pending.size,
                 scanAt = lastScannedAt, current = r.title, stop = "",
             )
-            Thread.sleep(1_000L + Random.nextLong(600L))
+            val gapEnd = System.currentTimeMillis() + 1_000L + Random.nextLong(600L)
+            while (!cancelled()) {
+                val rem = gapEnd - System.currentTimeMillis()
+                if (rem <= 0L) break
+                try {
+                    Thread.sleep(rem.coerceAtMost(200L))
+                } catch (_: InterruptedException) {
+                    stop = "已取消"
+                    break
+                }
+            }
+            if (cancelled() || stop == "已取消") { stop = "已取消"; break }
         }
         saveDone(done)
         savePending(pending)

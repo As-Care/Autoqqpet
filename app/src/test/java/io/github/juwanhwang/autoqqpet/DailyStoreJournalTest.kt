@@ -69,9 +69,10 @@ class DailyStoreJournalTest {
     @Test fun rejectedSessionExcludedFromProgressButCountsFatigue() {
         val s = freshStore()
         s.countTaskOnce("6100_r", "study", 30, seconds = 1800, stepId = "a")
-        assertEquals(1 to 30, s.stepProgress("a"))
+        assertEquals(1 to 0, s.stepProgress("a"))                       // 进行中未结算：分钟不提前领先「今天」
+        assertEquals(1 to 30, s.stepProgress("a", nowMs = Long.MAX_VALUE))
         s.markLedgerRejected("6100_r")
-        assertEquals(0 to 0, s.stepProgress("a"))
+        assertEquals(0 to 0, s.stepProgress("a", nowMs = Long.MAX_VALUE))
         assertEquals(0, s.counts()["study"])
         assertEquals(0, s.doneTally(Long.MAX_VALUE).study)
         assertEquals(30, s.fatigueMinutes())
@@ -101,9 +102,9 @@ class DailyStoreJournalTest {
         s.noteSettledUncounted("6700_1", "adventure", todayAt(240), 45, stepId = "c")
         assertEquals(2 to 60, s.stepProgress("a"))
         assertEquals(1 to 45, s.stepProgress("b"))
-        assertEquals(1 to 1, s.stepProgress("c"))   // 冒险 45 秒按实际用时向上取整 1 分钟
+        assertEquals(1 to 0, s.stepProgress("c"))   // 冒险 45 秒：精确秒累除 60 为 0 分钟（与 TodayTally 同口径）
         assertEquals(105, s.fatigueMinutes())       // 30+30+45，冒险不进疲劳
-        assertEquals(1, s.adventureMinutes())       // 45 秒按开工分钟口径向上取整 1 分钟（秒数在 tally 里另有精确值）
+        assertEquals(0, s.adventureMinutes())       // 45 秒精确累加整除 60 为 0 分钟（与 tally.adventureMin 同口径）
         val t = s.doneTally(Long.MAX_VALUE)
         assertEquals(2, t.study); assertEquals(1, t.work); assertEquals(1, t.adventure)
         assertEquals((1800 + 1800 + 2700), t.studyWorkSec)
@@ -117,12 +118,14 @@ class DailyStoreJournalTest {
         val s = freshStore()
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val prefs = ctx.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE)
-        // 冒险步结算两趟：45 秒整趟 + 8 秒被召回，都按实际秒数向上取整为 1 分钟
+        // 冒险步结算：45s + 8s = 53s → 0 分钟；再加 45s = 98s → 1 分钟（精确秒累加整除 60，不再逐条向上取整）
         s.noteSettledUncounted("6700_a", "adventure", todayAt(60), 45, stepId = "s1")
         s.noteSettledUncounted("6700_b", "adventure", todayAt(120), 8, stepId = "s1")
-        assertEquals("0:s1:2:2", prefs.getString("sch_steps", null))
-        // 与执行侧现算口径一致
-        assertEquals(2 to 2, s.stepProgress("s1"))
+        assertEquals("0:s1:2:0", prefs.getString("sch_steps", null))
+        assertEquals(2 to 0, s.stepProgress("s1"))
+        s.noteSettledUncounted("6700_c", "adventure", todayAt(180), 45, stepId = "s1")
+        assertEquals("0:s1:3:1", prefs.getString("sch_steps", null))
+        assertEquals(3 to 1, s.stepProgress("s1"))
     }
 
     /**

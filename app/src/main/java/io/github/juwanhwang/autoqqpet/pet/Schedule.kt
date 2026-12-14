@@ -4,7 +4,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 排班步骤做什么。PK/访问/踩踩不在序列里：它们一直是 AutoRunner.maybeBypass() 的旁路，与排班无关。 */
-enum class StepKind(val cn: String) { WORK("打工"), STUDY("学习"), ADVENTURE("冒险") }
+enum class StepKind(val cn: String, val ledgerTag: String) {
+    WORK("打工", "work"),
+    STUDY("学习", "study"),
+    ADVENTURE("冒险", "adventure"),
+}
 
 /** 做到什么程度算这一步完成。FOREVER 只允许出现在最后一步（中间的能循环就永远轮不到后面的）。 */
 enum class GoalType(val cn: String) { COUNT("次数"), MINUTES("时长"), FOREVER("无限循环") }
@@ -153,7 +157,43 @@ data class Schedule(
         return copy(steps = fixed, rules = rules.take(MAX_RULES))
     }
 
+    /**
+     * 克隆排班并为所有步骤/规则分配全新唯一 ID：
+     * 套用或切换预设模板时避免与静态 `t1/t2/t3` 或当前排班撞号，防止新模板步骤继承当天旧进度。
+     */
+    fun cloneWithFreshIds(taken: Set<String> = emptySet()): Schedule {
+        val usedSteps = HashSet<String>(taken.size + steps.size * 2)
+        usedSteps.addAll(taken)
+        steps.forEach { usedSteps.add(it.id) }
+        val freshSteps = steps.map { st ->
+            val id = freshStepId(usedSteps)
+            usedSteps.add(id)
+            st.copy(id = id)
+        }
+        val usedRules = HashSet<String>(rules.size * 2)
+        rules.forEach { usedRules.add(it.id) }
+        val freshRules = rules.map { r ->
+            val id = "r" + freshStepId(usedRules).removePrefix("s")
+            usedRules.add(id)
+            r.copy(id = id)
+        }
+        return copy(steps = freshSteps, rules = freshRules)
+    }
+
     companion object {
+        private val idSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+        /** 生成不与 [taken] 冲突的新步骤 ID（不含台账/进度分隔符 `|@;:`，同毫秒连续调用也互不撞号）。 */
+        fun freshStepId(taken: Set<String> = emptySet()): String {
+            var candidate: String
+            do {
+                val seq = idSeq.incrementAndGet()
+                val base = (System.currentTimeMillis() % 1_000_000L) * 100L + (seq % 100L)
+                candidate = "s" + base.toString(36)
+            } while (candidate in taken)
+            return candidate
+        }
+
         const val PREF_KEY = "schedule_json"
         const val SCHEMA_V = 1
         /** 规则上限：规则是“从上往下第一条命中生效”，6 种条件 × 少量阈值已足够；8 条之后几乎不可能被匹配到，留着上限防误操作。 */

@@ -157,6 +157,8 @@ object Commands {
     val DAILY_SHARE_REPORT = op("OidbSvcTrpcTcp.0x9ef5_1")
     /** 每日分享：领取今日分享奖励（空 body）；回包 `f1=更新后的 DailySharePanel, f2=AwardPanel`。 */
     val DAILY_SHARE_AWARD = op("OidbSvcTrpcTcp.0x9ef6_1")
+    /** 职业树晋升/解锁（普通 1..4、隐藏 5..7、万象宗师 8/400 统一入口）：请求 `{1:petId, 2:careerType, 3:careerLevel(100..400)}`；回包 `f1=retCode(0成功，proto3缺省为空包), f2=retMsg`。**sub=0**（QQ 9.3.95 `pet_job_tree.apk` 逆向坐实）。 */
+    val JOB_UNLOCK = op("OidbSvcTrpcTcp.0x9c1d_0")
 
     /** sub 未知的命令按这个顺序试。信箱/签到两次踩坑后定的规矩：**从 0 开始试**（2026-10-15 交接 §9.7）。 */
     val FLEX_SUBS = listOf(0, 1)

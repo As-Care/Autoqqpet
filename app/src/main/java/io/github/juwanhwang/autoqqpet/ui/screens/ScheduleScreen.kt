@@ -52,6 +52,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -76,8 +77,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.GoalType
 import io.github.juwanhwang.autoqqpet.pet.JobCatalog
 import io.github.juwanhwang.autoqqpet.pet.Rule
@@ -86,6 +89,7 @@ import io.github.juwanhwang.autoqqpet.pet.RuleWhen
 import io.github.juwanhwang.autoqqpet.pet.Schedule
 import io.github.juwanhwang.autoqqpet.pet.Step
 import io.github.juwanhwang.autoqqpet.pet.StepKind
+import io.github.juwanhwang.autoqqpet.pet.TodayTally
 import io.github.juwanhwang.autoqqpet.pet.Wrap
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.components.AevumButton
@@ -121,6 +125,7 @@ import io.github.juwanhwang.autoqqpet.ui.theme.snappySpring
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.time.LocalDate
 
 // 次数与分钟的可输范围：与 Schedule.sanitized() 的钳位一致（两边不一致会“输了却被改掉”）
 private val COUNT_RANGE = 1..99
@@ -156,11 +161,37 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
     var dragId by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
     var awaitIndex by remember { mutableIntStateOf(-1) }
+    var dragDirty by remember { mutableStateOf(false) }
 
     val custom = live.snapshot.mode == "custom"
-    val (cursor, progress) = remember(live.dataVersion, live.now / 5000) { readProgress(live) }
+    val (cursor, progress) = remember(live.dataVersion, live.now / 5000, model.steps) {
+        readProgress(live, model.steps, live.now)
+    }
+    val finishedToday = remember(model, cursor, progress) {
+        isScheduleFinishedForDay(model, cursor, progress)
+    }
+
+    // 外部（主存/QQ 同步）变更时刷新内存态：拖拽中或弹窗编辑中不覆盖，避免打断用户操作
+    val editing = dragId != null || dragDirty || wizard != null || stepMenu != null || ruleWizard || templateSheet || dialog != null
+    LaunchedEffect(live.dataVersion, editing) {
+        if (editing) return@LaunchedEffect
+        val disk = backend.loadSchedule()
+        if (disk != model) model = disk
+    }
+
+    // 拖拽重排尚未落盘时若页面离开/销毁，强制落盘避免静默丢改动
+    val latestModel by rememberUpdatedState(model)
+    val latestDragDirty by rememberUpdatedState(dragDirty)
+    DisposableEffect(Unit) {
+        onDispose {
+            if (latestDragDirty) {
+                backend.saveSchedule(backend.withUniqueIds(latestModel.sanitized()))
+            }
+        }
+    }
 
     fun commit(next: Schedule, toastText: String? = null) {
+        dragDirty = false
         val lost = next.steps.filterIndexed { i, s -> s.goal == GoalType.FOREVER && i != next.steps.size - 1 }
         note = if (lost.isEmpty()) "" else "无限循环只能留在最后一步，已把离开末尾的那一步改成 1 次。想让它循环，拖回最后。"
         model = backend.withUniqueIds(next.sanitized())
@@ -173,6 +204,7 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
         val l = model.steps.toMutableList()
         l.add(to, l.removeAt(from))
         model = model.copy(steps = l)
+        dragDirty = true
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -233,7 +265,11 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                     if (model.steps.isEmpty()) "步骤" else "步骤 · ${model.steps.size}",
                     trailing = {
                         if (custom && model.steps.isNotEmpty()) {
-                            Text("第 ${(cursor + 1).coerceAtMost(model.steps.size)} 步进行中", style = AevumType.label, color = c.accent)
+                            if (finishedToday) {
+                                Text("今日已完成", style = AevumType.label, color = c.success)
+                            } else {
+                                Text("第 ${(cursor + 1).coerceAtMost(model.steps.size)} 步进行中", style = AevumType.label, color = c.accent)
+                            }
                         }
                     },
                 )
@@ -258,7 +294,7 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                 item(key = "empty") {
                     EmptySchedule(onTemplate = { tpl, name ->
                         haptics.confirm()
-                        commit(tpl, "已套用「$name」")
+                        commit(tpl.cloneWithFreshIds(model.steps.map { it.id }.toSet()), "已套用「$name」")
                     })
                 }
             }
@@ -286,7 +322,7 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                         index = index,
                         step = step,
                         isLast = index == model.steps.lastIndex,
-                        current = custom && index == cursor,
+                        current = custom && !finishedToday && step.enabled && index == cursor,
                         count = cnt, minutes = mins,
                         lift = lift,
                         onClick = { wizard = index },
@@ -328,7 +364,7 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                             onEnd = {
                                 haptics.dragEnd()
                                 // 松手才落盘；位置差用弹簧收回
-                                commit(model)
+                                if (dragDirty) commit(model)
                                 val from = dragOffset
                                 scope.launch {
                                     animate(from, 0f, animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f)) { v, _ -> dragOffset = v }
@@ -408,16 +444,24 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
 
     // ── 面板 ──
     wizard?.let { idx ->
+        val existingIds = model.steps.map { it.id }.toSet()
+        val initialStep = if (idx >= 0) model.steps.getOrNull(idx) ?: Schedule.newStep()
+        else Schedule.newStep().copy(id = Schedule.freshStepId(existingIds))
         StepWizard(
             live = live,
-            initial = if (idx >= 0) model.steps.getOrNull(idx) ?: Schedule.newStep()
-            else Schedule.newStep().copy(id = backend.newStepId(model.steps.map { it.id }.toSet())),
+            initial = initialStep,
+            takenIds = existingIds,
             isNew = idx < 0,
             isLast = idx < 0 || idx == model.steps.lastIndex,
             onDismiss = { wizard = null },
-            onSave = { step ->
+            onSave = { savedStep ->
                 wizard = null
                 val l = model.steps.toMutableList()
+                val step = if (idx in l.indices && savedStep.kind != l[idx].kind && savedStep.id == l[idx].id) {
+                    savedStep.copy(id = Schedule.freshStepId(l.map { it.id }.toSet()))
+                } else {
+                    savedStep
+                }
                 if (idx in l.indices) l[idx] = step else l += step
                 commit(model.copy(steps = l), if (idx < 0) "已添加" else "已保存")
             },
@@ -460,25 +504,100 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
             onSelect = { tpl, name ->
                 templateSheet = false
                 haptics.confirm()
-                commit(tpl, "已套用「$name」")
+                commit(tpl.cloneWithFreshIds(model.steps.map { it.id }.toSet()), "已套用「$name」")
             },
         )
     }
 }
 
 /** 当日排班进度（主存里的当日快照）：游标 + 每步 次数/分钟。 */
-private fun readProgress(live: LiveState): Pair<Int, Map<String, Pair<Int, Int>>> {
-    val raw = live.dailyRaw() ?: return 0 to emptyMap()
+private fun readProgress(
+    live: LiveState,
+    steps: List<Step>,
+    nowMs: Long,
+): Pair<Int, Map<String, Pair<Int, Int>>> =
+    parseScheduleProgress(live.dailyRaw(), steps, LocalDate.now(), nowMs)
+
+/**
+ * 解析主存当日 JSON 的排班进度：
+ *  1. 严格校验 `day == today.toEpochDay()`，跨零点绝不残留昨天进度；
+ *  2. 优先直接从 `ledger` 按 `(step.id, step.kind.ledgerTag, round)` 累加精确秒数后整除 60
+ *     （排除进行中/被拒/提前召回，与统计页「今天」完全对齐）；
+ *  3. 仅当旧快照缺失 `ledger` 且带 `sch_steps` 时回退读取 `sch_steps`。
+ */
+internal fun parseScheduleProgress(
+    raw: String?,
+    steps: List<Step>,
+    today: LocalDate = LocalDate.now(),
+    nowMs: Long = System.currentTimeMillis(),
+): Pair<Int, Map<String, Pair<Int, Int>>> {
+    if (raw.isNullOrBlank()) return 0 to emptyMap()
     val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return 0 to emptyMap()
+    if (obj.optLong("day", -1L) != today.toEpochDay()) return 0 to emptyMap()
     val st = obj.optString("sch_state").split(';')
     val round = st.getOrNull(1)?.toIntOrNull() ?: 0
     val cursor = st.getOrNull(2)?.toIntOrNull() ?: 0
+
+    val ledgerRaw = obj.optString("ledger", "")
+    val legacyRaw = obj.optString("sch_steps_legacy", "")
+    if (ledgerRaw.isNotBlank() || !obj.has("sch_steps")) {
+        val entries = TodayTally.dedupe(
+            ledgerRaw.split('\n').filter { it.isNotBlank() }.mapNotNull { TodayTally.parse(it, today) },
+        )
+        val legacyMap = HashMap<String, Pair<Int, Int>>()
+        legacyRaw.split(';').forEach { rec ->
+            val f = rec.split(':')
+            if (f.size >= 4 && f[0].toIntOrNull() == round) {
+                legacyMap[f[1]] = (f[2].toIntOrNull() ?: 0) to (f[3].toIntOrNull() ?: 0)
+            }
+        }
+        val map = HashMap<String, Pair<Int, Int>>()
+        for (step in steps) {
+            val (c, m) = DailyStore.stepProgressFromEntries(
+                entries = entries,
+                stepId = step.id,
+                round = round,
+                expectedTag = step.kind.ledgerTag,
+                nowMs = nowMs,
+                countInProgress = false,
+            )
+            val leg = legacyMap[step.id] ?: (0 to 0)
+            if (c + leg.first > 0 || m + leg.second > 0) {
+                map[step.id] = (c + leg.first) to (m + leg.second)
+            }
+        }
+        return cursor to map
+    }
+
     val map = HashMap<String, Pair<Int, Int>>()
     obj.optString("sch_steps").split(';').forEach {
         val f = it.split(':')
         if (f.size >= 4 && f[0].toIntOrNull() == round) map[f[1]] = (f[2].toIntOrNull() ?: 0) to (f[3].toIntOrNull() ?: 0)
     }
     return cursor to map
+}
+
+/** `Wrap.STOP` 下所有剩余启用步是否均已达标：避免全部跑完后仍错误显示「第 N 步进行中 / 进行中」胶囊。 */
+internal fun isScheduleFinishedForDay(
+    schedule: Schedule,
+    cursor: Int,
+    progress: Map<String, Pair<Int, Int>>,
+): Boolean {
+    if (schedule.wrap != Wrap.STOP || schedule.steps.isEmpty()) return false
+    if (schedule.steps.none { it.enabled }) return false
+    if (cursor >= schedule.steps.size) return true
+    for (i in cursor.coerceAtLeast(0) until schedule.steps.size) {
+        val st = schedule.steps[i]
+        if (!st.enabled) continue
+        val (c, m) = progress[st.id] ?: (0 to 0)
+        val met = when (st.goal) {
+            GoalType.FOREVER -> false
+            GoalType.COUNT -> c >= st.n
+            GoalType.MINUTES -> m >= st.n
+        }
+        if (!met) return false
+    }
+    return true
 }
 
 // ── 步骤卡 ───────────────────────────────────────
@@ -499,6 +618,12 @@ private fun stepGroup(s: Step): String = when (s.kind) {
     StepKind.WORK -> s.groupName.ifBlank { if (s.career > 0) "type=${s.career}" else "任意职业" }
     StepKind.STUDY -> s.attr.ifBlank { "任意属性" }
     StepKind.ADVENTURE -> "冒险"
+}
+
+internal fun stepTitle(s: Step): String {
+    val kind = Copy.kindLabel(toKind(s.kind))
+    val group = stepGroup(s)
+    return if (s.kind == StepKind.ADVENTURE && group == kind) kind else "$kind · $group"
 }
 
 private fun stepItem(s: Step): String = when {
@@ -564,7 +689,7 @@ private fun StepCard(
                 onClick = onClick,
             )
             .semantics {
-                contentDescription = "第 ${index + 1} 步，${Copy.kindLabel(toKind(step.kind))}，${stepGroup(step)}，${stepItem(step)}，${stepGoal(step)}"
+                contentDescription = "第 ${index + 1} 步，${stepTitle(step)}，${stepItem(step)}，${stepGoal(step)}"
                 if (!step.enabled) stateDescription = "已禁用" else if (current) stateDescription = "进行中"
                 customActions = listOf(
                     CustomAccessibilityAction("上移") { onMoveBy(-1); true },
@@ -599,8 +724,9 @@ private fun StepCard(
         Column(Modifier.weight(1f).padding(vertical = Space.md).graphicsLayer { alpha = if (step.enabled) 1f else 0.45f }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "${index + 1}  ${Copy.kindLabel(toKind(step.kind))} · ${stepGroup(step)}",
+                    "${index + 1}  ${stepTitle(step)}",
                     style = AevumType.bodyStrong, color = c.ink, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (!step.enabled) {
@@ -611,7 +737,7 @@ private fun StepCard(
                     Pill("进行中", tint, dot = true)
                 }
             }
-            Text("${stepItem(step)} · ${stepGoal(step)}", style = AevumType.caption, color = c.inkMuted, maxLines = 2)
+            Text("${stepItem(step)} · ${stepGoal(step)}", style = AevumType.caption, color = c.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
             // 进度
             val target = when (step.goal) {
                 GoalType.COUNT -> step.n.toFloat()
@@ -745,7 +871,7 @@ private fun TemplateSheet(onDismiss: () -> Unit, onSelect: (Schedule, String) ->
 @Composable
 private fun StepMenu(step: Step, onDismiss: () -> Unit, onToggle: () -> Unit, onEdit: () -> Unit, onDuplicate: () -> Unit, onDelete: () -> Unit) {
     val c = Aevum.colors
-    AevumSheet(onDismiss = onDismiss, title = "${Copy.kindLabel(toKind(step.kind))} · ${stepGroup(step)}", subtitle = "${stepItem(step)} · ${stepGoal(step)}") {
+    AevumSheet(onDismiss = onDismiss, title = stepTitle(step), subtitle = "${stepItem(step)} · ${stepGoal(step)}") {
         MenuRow(Glyphs.Edit, "编辑", c.ink, onEdit)
         MenuRow(Glyphs.Power, if (step.enabled) "禁用这一步" else "启用这一步", c.ink, onToggle)
         MenuRow(Glyphs.Duplicate, "复制一份", c.ink, onDuplicate)
@@ -869,6 +995,7 @@ private enum class WizPage { KIND, GROUP, ITEM, GOAL, NUMBER }
 private fun StepWizard(
     live: LiveState,
     initial: Step,
+    takenIds: Set<String>,
     isNew: Boolean,
     isLast: Boolean,
     onDismiss: () -> Unit,
@@ -931,8 +1058,11 @@ private fun StepWizard(
                     selected = draft.kind.name,
                 ) { k ->
                     val kind = StepKind.valueOf(k)
-                    // 换种类时丢掉旧种类里的组与条目（避免“打工步骤带着属性”这种脏组合）；禁用状态留着
-                    if (kind != draft.kind) draft = Step(id = draft.id, kind = kind, goal = draft.goal, n = draft.n, enabled = draft.enabled)
+                    // 换种类时丢掉旧种类里的组与条目，并重新生成唯一 stepId（防旧种类台账时长串入）；切回原种类时恢复原 id；禁用状态留着
+                    if (kind != draft.kind) {
+                        val nextId = if (kind == initial.kind) initial.id else Schedule.freshStepId(takenIds + initial.id + draft.id)
+                        draft = Step(id = nextId, kind = kind, goal = draft.goal, n = draft.n, enabled = draft.enabled)
+                    }
                     go(if (kind == StepKind.ADVENTURE) WizPage.ITEM else WizPage.GROUP)
                 }
                 WizPage.GROUP -> if (draft.kind == StepKind.STUDY) {

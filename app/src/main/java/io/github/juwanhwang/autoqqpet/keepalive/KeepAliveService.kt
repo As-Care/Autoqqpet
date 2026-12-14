@@ -17,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.R
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.optimizer.Alerts
 import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
 
@@ -45,6 +46,9 @@ class KeepAliveService : Service() {
         /** 火花“快清零”（待重燃 ≥5 天）——独立渠道与通知 id，与上一条分开开关。 */
         const val SPARK_CLEAR_CHANNEL_ID = "autoqqpet_spark_clear"
         const val SPARK_CLEAR_NOTIF_ID = 1006
+        /** 开职业完成 / 自动切挡 / 等待手动解锁提醒——独立渠道与通知 id。 */
+        const val CAREER_CHANNEL_ID = "autoqqpet_career"
+        const val CAREER_NOTIF_ID = 1007
         const val ACTION_REFRESH = "io.github.juwanhwang.autoqqpet.REFRESH"
         private const val TAG = "KeepAlive"
         private const val QQ = "com.tencent.mobileqq"
@@ -96,6 +100,29 @@ class KeepAliveService : Service() {
             )
         }
 
+        /** 从快照 JSON 中提取开职业提醒（`career_done`）的 `(at, text)`；没有返回 null。纯函数，单测覆盖。 */
+        internal fun extractCareerAlert(snapshotJson: String): Pair<Long, String>? {
+            if (snapshotJson.isBlank()) return null
+            val alerts = runCatching { org.json.JSONObject(snapshotJson).optJSONArray("alerts") }.getOrNull() ?: return null
+            for (i in 0 until alerts.length()) {
+                val o = alerts.optJSONObject(i) ?: continue
+                if (o.optString("id") == Alerts.CAREER_DONE) {
+                    val text = o.optString("text")
+                    if (text.isNotBlank()) return o.optLong("at", 0L) to text
+                }
+            }
+            return null
+        }
+
+        /** 根据开职业提醒文案选择合适的系统通知标题。 */
+        internal fun careerNotificationTitle(text: String): String = when {
+            text.contains("自动切换") -> "开职业完成 · 已自动切换模式"
+            text.contains("仅提醒") || text.contains("已全部解锁") || text.contains("万象宗师已解锁") -> "开职业目标已达成"
+            text.contains("手动解锁") || text.contains("等待解锁") -> "开职业等待手动解锁"
+            text.contains("上限") -> "职业自动解锁受上限暂停"
+            else -> "开职业进度提醒"
+        }
+
         fun start(ctx: Context) {
             val i = Intent(ctx, KeepAliveService::class.java)
             try {
@@ -136,6 +163,8 @@ class KeepAliveService : Service() {
         return (SILENT_RETRY_MS shl shift).coerceAtMost(MAX_SILENT_RETRY_MS)
     }
     private var lastReminder = ""
+    /** 上一次已发出的开职业通知去重键（`at|text`），避免每 15s/60s 心跳重复弹出。 */
+    private var lastCareerNotifKey = ""
     private val ticker = object : Runnable {
         override fun run() {
             updateNotification()
@@ -207,6 +236,7 @@ class KeepAliveService : Service() {
         if (ok || StatusStore.offlineStopped) nm.cancel(ALERT_NOTIF_ID)   // 已接回循环或已明确掉线停机时，不叠加重复红色提醒
         syncReminder(nm)
         syncSparkAlerts(nm)
+        syncCareerAlert(nm)
     }
 
     /** 每条火花提醒上次发出的文本与日号（一天只响一次；同文本不重发；划掉后当天不再推）。 */
@@ -225,6 +255,38 @@ class KeepAliveService : Service() {
         }
         postSpark(nm, SPARK_TONIGHT_NOTIF_ID, SPARK_TONIGHT_CHANNEL_ID, "火花今晚会熄灭", texts["spark_tonight"])
         postSpark(nm, SPARK_CLEAR_NOTIF_ID, SPARK_CLEAR_CHANNEL_ID, "火花快要清零了", texts["spark"])
+    }
+
+    /** 同步开职业提醒（`career_done`）：按 `(at, text)` 去重，不随心跳反复打扰；提醒撤掉后同步撤通知。 */
+    private fun syncCareerAlert(nm: NotificationManager) {
+        val alert = extractCareerAlert(StatusStore.snapshotJson)
+        if (alert == null) {
+            nm.cancel(CAREER_NOTIF_ID)
+            lastCareerNotifKey = ""
+            return
+        }
+        val (at, text) = alert
+        val key = "$at|$text"
+        if (key == lastCareerNotifKey) return
+        lastCareerNotifKey = key
+        val title = careerNotificationTitle(text)
+        val launch = tapLaunchIntent()
+        val pi = launch?.let {
+            PendingIntent.getActivity(this, CAREER_NOTIF_ID, it, PendingIntent.FLAG_UPDATE_CURRENT or pendingFlagImmutable())
+        }
+        nm.notify(
+            CAREER_NOTIF_ID,
+            NotificationCompat.Builder(this, CAREER_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(true)
+                .apply { if (pi != null) setContentIntent(pi) }
+                .build(),
+        )
     }
 
     private fun postSpark(nm: NotificationManager, id: Int, channel: String, title: String, text: String?) {
@@ -532,6 +594,9 @@ class KeepAliveService : Service() {
             }
             if (nm.getNotificationChannel(SPARK_CLEAR_CHANNEL_ID) == null) {
                 nm.createNotificationChannel(NotificationChannel(SPARK_CLEAR_CHANNEL_ID, "火花快清零提醒", NotificationManager.IMPORTANCE_DEFAULT))
+            }
+            if (nm.getNotificationChannel(CAREER_CHANNEL_ID) == null) {
+                nm.createNotificationChannel(NotificationChannel(CAREER_CHANNEL_ID, "开职业进度提醒", NotificationManager.IMPORTANCE_DEFAULT))
             }
             // 红色提醒通道：只在“拉不起 QQ”这类需要用户动手的情况下用
             if (nm.getNotificationChannel(ALERT_CHANNEL_ID) == null) {

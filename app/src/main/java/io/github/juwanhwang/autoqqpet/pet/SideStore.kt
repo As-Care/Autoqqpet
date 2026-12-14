@@ -32,6 +32,8 @@ object SideStore {
     private const val ASK_WAIT_MS = 2_500L
     /** 当日进度上交的最小间隔：决策周期本就 ≥45s，这里只是防抖。 */
     private const val PUSH_MIN_MS = 50_000L
+    /** 主动补拉设置的默认节流间隔：心跳/看门狗每 60s 调用一次，节流为 2 分钟，暂停/长任务期间也能同步未送达 UI 编辑。 */
+    const val REFRESH_MIN_MS = 2 * 60_000L
 
     @Volatile
     private var appCtx: Context? = null
@@ -39,6 +41,8 @@ object SideStore {
     private var installed = false
     @Volatile
     private var lastPush = 0L
+    @Volatile
+    private var lastRefreshAt = 0L
 
     /** 收到过的备份内容（等 DailyStore/FriendPolicy 建好后再应用当日进度与名单）。 */
     @Volatile
@@ -108,6 +112,7 @@ object SideStore {
         install(ctx)
         if (!installed) return false
         latch = CountDownLatch(1)
+        lastRefreshAt = System.currentTimeMillis()
         runCatching { ctx.sendBroadcast(Store.hostIntent(ask = "both")) }
         val got = runCatching { latch.await(ASK_WAIT_MS, TimeUnit.MILLISECONDS) }.getOrDefault(false)
         if (got && restored) PLog.i(TAG, "🗂 已向模块 App 取回主存备份（设置与当日进度）")
@@ -135,13 +140,24 @@ object SideStore {
         runCatching { ctx.sendBroadcast(Store.hostIntent(friendsJson = obj.toString())) }
     }
 
-    /** 设置整份上交（键少、只在改动时发，不防抖）。带 `__at` 戳（R10），主存与界面据此判新旧（R8：界面收到即重读）。 */
-    fun backupSettings(sp: SharedPreferences) {
-        val ctx = appCtx ?: return
+    /** 拼装设置上交 JSON（纯函数，便于单测）；可选附带 `__changed_keys` 标明本次实际变更键。 */
+    internal fun buildSettingsBackupJson(sp: SharedPreferences, changedKeys: Set<String> = emptySet()): String {
         val obj = JSONObject()
         sp.all.forEach { (k, v) -> if (v != null && k in Store.SETTINGS_KEYS) obj.put(k, v) }
         obj.put(SettingsStamp.KEY, sp.getLong(SettingsStamp.KEY, 0L))
-        runCatching { ctx.sendBroadcast(Store.hostIntent(settingsJson = obj.toString())) }
+        if (changedKeys.isNotEmpty()) {
+            val arr = org.json.JSONArray()
+            changedKeys.filter { it in Store.SETTINGS_KEYS }.forEach { arr.put(it) }
+            if (arr.length() > 0) obj.put(Store.KEY_CHANGED_KEYS, arr)
+        }
+        return obj.toString()
+    }
+
+    /** 设置整份上交（键少、只在改动时发，不防抖）。带 `__at` 戳（R10）与可选 `__changed_keys`，主存与界面据此判新旧与归属。 */
+    fun backupSettings(sp: SharedPreferences, changedKeys: Set<String> = emptySet()) {
+        val ctx = appCtx ?: return
+        val payload = buildSettingsBackupJson(sp, changedKeys)
+        runCatching { ctx.sendBroadcast(Store.hostIntent(settingsJson = payload)) }
     }
 
     /** 拒收旧回信的次数（诊断用）。 */
@@ -175,16 +191,29 @@ object SideStore {
     /**
      * 主动问模块 App 要一份最新设置（**非阻塞**：回信到达时由上面的 receiver 落盘）。
      * 为什么需要：界面改完只会发一次广播，QQ 当时不在/被冻结就丢了，然后“改了不生效”会一直挂到下次重启。
-     * 循环里每 5 分钟补拉一次，最多晚 5 分钟自愈。
+     * 循环/心跳/看门狗定时补拉，确保暂停或长任务期间也能自愈同步。
      */
     fun refreshSettings() {
         val ctx = appCtx ?: return
         if (!installed) return
+        lastRefreshAt = System.currentTimeMillis()
         runCatching { ctx.sendBroadcast(Store.hostIntent(ask = "settings")) }
     }
 
-    /** 把主存里那份设置灌回本地 prefs（键名与类型与本地完全一致，所以决策代码不用改）。 */
-    private fun applySettings(ctx: Context, json: String): Int {
+    /** 节流补拉设置（非阻塞）：供心跳线程、看门狗等周期入口调用，默认每 2 分钟最多触发一次。 */
+    fun refreshSettingsIfDue(minIntervalMs: Long = REFRESH_MIN_MS, now: Long = System.currentTimeMillis()): Boolean {
+        val ctx = appCtx ?: return false
+        if (!installed) return false
+        if (lastRefreshAt > 0L && now - lastRefreshAt in 0L until minIntervalMs) return false
+        lastRefreshAt = now
+        return runCatching {
+            ctx.sendBroadcast(Store.hostIntent(ask = "settings"))
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 把主存里那份设置灌回本地 prefs（键名与类型与本地完全一致，所以决策代码不用改）。与 [HostRuntime.persist] 共用 `settingsLock` 防并发乱序。 */
+    internal fun applySettings(ctx: Context, json: String): Int = synchronized(io.github.juwanhwang.autoqqpet.hook.HostRuntime.settingsLock) {
         val sp = ctx.getSharedPreferences("autoqqpet_settings", Context.MODE_PRIVATE)
         val obj = runCatching { JSONObject(json) }.getOrDefault(JSONObject())
         // R10：时间戳守卫——主存那份比本地旧就整份拒收，并把本地这份上交让主存自愈
@@ -194,13 +223,13 @@ object SideStore {
             staleRejected++
             PLog.i(TAG, "🗂 主存回信比本地旧（${inAt} < ${localAt}），不回灌；改为上交本地这份")
             backupSettings(sp)
-            return 0
+            return@synchronized 0
         }
         val ed = sp.edit()
         val before = sp.all
         var changed = 0
         obj.keys().forEach { k ->
-            if (k == SettingsStamp.KEY) return@forEach
+            if (k == SettingsStamp.KEY || k == Store.KEY_CHANGED_KEYS) return@forEach
             val v = obj.get(k)
             // 只统计真变化的键：主存回包里每次都是全量，拿“键数”当变化量会让循环每 5 分钟重建一次
             val differs = when (v) {
@@ -226,6 +255,6 @@ object SideStore {
         }
         if (inAt > localAt) ed.putLong(SettingsStamp.KEY, inAt)
         if (changed > 0 || inAt > localAt) ed.apply()
-        return changed
+        changed
     }
 }

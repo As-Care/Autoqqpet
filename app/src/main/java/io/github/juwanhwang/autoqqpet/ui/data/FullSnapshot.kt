@@ -24,6 +24,8 @@ data class FullSnapshot(
     val decision: String?,
     /** 召回相关设置（显式字段，界面不许去解析摘要字符串猜）；旧快照没有就 null。 */
     val config: SnapConfig? = null,
+    /** 「开职业」实时进度与自动解锁统计（可选，兼容旧快照）。 */
+    val career: CareerSnap? = null,
 ) {
     @Immutable
     data class PetValues(
@@ -175,8 +177,73 @@ data class FullSnapshot(
                 activityText = act?.str("text"),
                 decision = act?.str("decision"),
                 config = o.optJSONObject("config")?.let(::config),
+                career = o.optJSONObject("career")?.let(::career),
             )
         }
+
+        private fun career(o: JSONObject): CareerSnap? = runCatching {
+            val at = o.optLong("at", 0L)
+            val target = o.strOrEmpty("target")
+            val phase = o.strOrEmpty("phase")
+            val activeAttr = o.strOrEmpty("active_attr")
+            val activeName = o.strOrEmpty("active_name")
+            val reason = o.strOrEmpty("reason")
+            val hiddenArr = o.optJSONArray("hidden")
+            val hidden = if (hiddenArr == null) emptyList() else (0 until hiddenArr.length()).mapNotNull { i ->
+                val h = hiddenArr.optJSONObject(i) ?: return@mapNotNull null
+                val type = h.optInt("type", 0)
+                val name = h.strOrEmpty("name")
+                if (type <= 0 && name.isEmpty()) return@mapNotNull null
+                CareerHiddenItem(
+                    type = type,
+                    name = name,
+                    attr = h.strOrEmpty("attr"),
+                    cur = h.optLong("cur", 0L),
+                    unlocked = h.optBoolean("unlocked", false),
+                    active = h.optBoolean("active", false),
+                    canUnlock = h.optBoolean("can_unlock", false),
+                    price = h.optLong("price", 0L),
+                )
+            }
+            val master = o.optJSONObject("master")?.let { m ->
+                val name = m.strOrEmpty("name").ifEmpty { "万象宗师" }
+                CareerMasterSnap(
+                    name = name,
+                    unlocked = m.optBoolean("unlocked", false),
+                    canUnlock = m.optBoolean("can_unlock", false),
+                    price = m.optLong("price", 0L),
+                    strength = m.optLong("strength", 0L),
+                    intel = m.optLong("intel", 0L),
+                    charm = m.optLong("charm", 0L),
+                    goal = m.optLong("goal", 2500L).takeIf { it > 0L } ?: 2500L,
+                )
+            }
+            val unlock = o.optJSONObject("unlock")?.let { u ->
+                CareerUnlockSnap(
+                    enabled = u.optBoolean("enabled", false),
+                    scope = u.strOrEmpty("scope").ifEmpty { "target" },
+                    todaySpent = u.optLong("today_spent", 0L),
+                    todayCount = u.optInt("today_count", 0),
+                    pendingCount = u.optInt("pending_count", 0),
+                    lastText = u.strOrEmpty("last_text"),
+                    lastAt = u.optLong("last_at", 0L),
+                )
+            } ?: CareerUnlockSnap()
+            if (at <= 0L && target.isEmpty() && phase.isEmpty() && hidden.isEmpty() && master == null) {
+                return@runCatching null
+            }
+            CareerSnap(
+                at = at,
+                target = target,
+                phase = phase,
+                activeAttr = activeAttr,
+                activeName = activeName,
+                reason = reason,
+                hidden = hidden,
+                master = master,
+                unlock = unlock,
+            )
+        }.getOrNull()
 
         private fun config(o: JSONObject) = SnapConfig(
             recallOn = if (o.has("recall_on")) o.optBoolean("recall_on") else null,
@@ -318,6 +385,8 @@ data class FullSnapshot(
 
         private fun JSONObject.str(k: String): String? =
             if (isNull(k)) null else optString(k).trim().takeIf { it.isNotEmpty() && it != "null" }
+
+        private fun JSONObject.strOrEmpty(k: String): String = str(k).orEmpty()
 
         private fun JSONObject.num(k: String): Double? =
             if (!has(k) || isNull(k)) null else optDouble(k).takeIf { !it.isNaN() && !it.isInfinite() }

@@ -143,7 +143,7 @@ object Diagnostics {
      * 逐轮缩小日志预算，而不是最后硬截（硬截会把代码块切坏）。
      */
     fun prefillBody(text: String): String {
-        val u = "https://github.com/Juwan-Hwang/Autoqqpet/issues/new"
+        val u = io.github.juwanhwang.autoqqpet.ui.data.Backend.ISSUE_URL
         for (budget in listOf(5400, 4000, 2600, 1400)) {
             val body = issueBody(text, budget)
             val enc = runCatching { java.net.URLEncoder.encode(body, "UTF-8").length }.getOrDefault(0)
@@ -156,7 +156,7 @@ object Diagnostics {
 
     /** 由已算好的正文拼 issue 链接（正文不重算，剪贴板才能按同一份长度做预算）。 */
     fun issueUrl(title: String, body: String): String {
-        val u = "https://github.com/Juwan-Hwang/Autoqqpet/issues/new"
+        val u = io.github.juwanhwang.autoqqpet.ui.data.Backend.ISSUE_URL
         val t = runCatching { java.net.URLEncoder.encode(title, "UTF-8") }.getOrDefault("")
         val e = runCatching { java.net.URLEncoder.encode(body, "UTF-8") }.getOrDefault("")
         return "$u?title=$t&body=$e"

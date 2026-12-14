@@ -366,9 +366,9 @@ class SchedulePlannerTest {
             assertEquals("模板 ${spec.name} 编解码应无损", spec.schedule, Schedule.parse(Schedule.encode(spec.schedule)))
         }
 
-        // 主页干活方式顺序：最优排班、最优调度、只冒险、排班
+        // 主页干活方式顺序：最优排班、最优调度、开职业、只冒险、排班
         assertEquals(
-            listOf("preset", "auto", "only", "custom"),
+            listOf("preset", "auto", "career", "only", "custom"),
             io.github.juwanhwang.autoqqpet.ui.Copy.homeModes.map { it.key },
         )
 

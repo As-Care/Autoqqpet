@@ -114,6 +114,58 @@ data class TodayStats(
     val planningStudyWorkMinutes: Int = -1,
 )
 
+/** 三隐藏职业单项进度（对齐 `CareerPlanner.HiddenProgress.toJson()`）。 */
+@Immutable
+data class CareerHiddenItem(
+    val type: Int,
+    val name: String,
+    val attr: String,
+    val cur: Long,
+    val unlocked: Boolean,
+    val active: Boolean,
+    val canUnlock: Boolean = false,
+    val price: Long = 0L,
+)
+
+/** 万象宗师进度（对齐 `CareerPlanner.MasterProgress.toJson()`）。 */
+@Immutable
+data class CareerMasterSnap(
+    val name: String,
+    val unlocked: Boolean,
+    val canUnlock: Boolean,
+    val price: Long,
+    val strength: Long,
+    val intel: Long,
+    val charm: Long,
+    val goal: Long = 2500L,
+)
+
+/** 职业树自动解锁汇总（对齐 `CareerPlanner.UnlockSummary.toJson()`）。 */
+@Immutable
+data class CareerUnlockSnap(
+    val enabled: Boolean = false,
+    val scope: String = "target",
+    val todaySpent: Long = 0L,
+    val todayCount: Int = 0,
+    val pendingCount: Int = 0,
+    val lastText: String = "",
+    val lastAt: Long = 0L,
+)
+
+/** 「开职业」实时进度快照（对齐 `CareerPlanner.CareerProgressSnapshot.toJson()`）。 */
+@Immutable
+data class CareerSnap(
+    val at: Long,
+    val target: String,
+    val phase: String,
+    val activeAttr: String,
+    val activeName: String,
+    val reason: String,
+    val hidden: List<CareerHiddenItem> = emptyList(),
+    val master: CareerMasterSnap? = null,
+    val unlock: CareerUnlockSnap = CareerUnlockSnap(),
+)
+
 /**
  * 界面看到的一切（只读快照）。每个字段都可能缺：后端没发、还没到、或旧版本根本没有。
  * 缺的一律是 null / 空，由界面降级成骨架或“—”，绝不抛异常。
@@ -147,6 +199,24 @@ data class PetSnapshot(
     val autoGoal: String = "attr",
     /** 最优排班所选方案（gold_safe/points_safe/attr_fast/attr_self/work_4h），主页「优先什么」用。 */
     val presetSchedule: String = "gold_safe",
+    /** 「开职业」实时进度快照（来自 `full?.career`）；旧快照或未读到时为 null。 */
+    val career: CareerSnap? = null,
+    /** 「开职业」冲刺目标（hidden/master/all_in_one）。 */
+    val careerTarget: String = "all_in_one",
+    /** 「开职业」完成后动作（prev/preset/auto/only/custom/notify）。 */
+    val careerAfterDone: String = "prev",
+    /** 进入「开职业」前的原模式（供“切回原模式”展示）。 */
+    val careerPrevMode: String = "auto",
+    /** 隐藏职业疲劳期冲点亮开关。 */
+    val careerHiddenPushTired: Boolean = false,
+    /** 职业树自动解锁总开关。 */
+    val jobAutoUnlockOn: Boolean = false,
+    /** 职业树自动解锁范围（target/all）。 */
+    val jobAutoUnlockScope: String = "target",
+    /** 职业树自动解锁单次金币上限（0=不限）。 */
+    val jobUnlockMaxSingle: Int = 0,
+    /** 职业树自动解锁每日金币上限（0=不限）。 */
+    val jobUnlockMaxDaily: Int = 0,
 ) {
     companion object {
         val EMPTY = PetSnapshot(
@@ -220,7 +290,7 @@ internal object LedgerParser {
                 clock = "%02d:%02d".format(time.hour, time.minute),
                 kind = kind,
                 minutes = minutes,
-                duplicate = !keep || f.drop(4).any { it.contains("重复") || it.trim() == "提前召回" },
+                duplicate = !keep || f.drop(4).any { it.contains("重复") || it.trim() == "提前召回" || it.trim() == "被拒" },
                 seconds = seconds,
             )
         }.sortedBy { it.at }

@@ -3,7 +3,7 @@
 > ⚠ **免责声明**：以下命令含义均由作者**逆向整理**，**不保证准确**；QQ 更新后随时可能失效、改号或改变含义。
 > 标“写”的命令会改变账号状态或花游戏金币——**切勿盲发**，先用只读命令和抓包确认，再小心试。使用风险自负。
 
-本表以 `app/src/main/java/io/github/juwanhwang/autoqqpet/net/Commands.kt` 为准（2026-11-11 版，共 **46** 条 OIDB 命令：读 27 条、写 19 条），
+本表以 `app/src/main/java/io/github/juwanhwang/autoqqpet/net/Commands.kt` 为准（2026-12-14 版，共 **47** 条 OIDB 命令：读 27 条、写 20 条），
 另附两条非 OIDB 通道。全部命令名形如 `OidbSvcTrpcTcp.0x9xxx_n`，经 QQ 宿主的 `sendPbRequest` 通道发出；
 字段写法 `{1:petId, 100:2}` 表示 protobuf 字段号 → 值。字段细节以 `pet/service/*Api.kt` 与 `pet/parse/Parsers.kt` 为准。
 
@@ -45,7 +45,7 @@
 | `ITEM_INVENTORY` | `0x9bd5_1` | 读 | 按道具族查背包（356=学习道具、357=打工道具） | `{1:族id, 2:petId}`；回包 `.1` 重复 `{1:族id, 2:数量, 6:名称, 7:描述}` | ★★★ | 抓包实测 2026-11-11 |
 | `NOTICE_LIST` | `0x994a_1` | 读 | 消息/通知中心列表（“雇佣了 <昵名>”就在这里，要拉不是推送） | 请求体几乎为空 | ★★★ | 抓包实测 2026-10-15 |
 
-## 写命令（19 条，一次性发送；空响应不得重发）
+## 写命令（20 条，一次性发送；空响应不得重发）
 
 | 常量（Commands.kt） | 命令 | 读/写 | 用途 | 请求关键字段 / 要点 | 确信 | 来源 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -68,13 +68,14 @@
 | `CHECKIN_FOOD` | `0x9c6d_0` | 写 | 每日签到领食物 | `{1:petId, 100:2}`，**sub=0**（_1 回 150）；同日再发回空包=已领 | ★★★ | 抓包实测 2026-10-15 |
 | `MAIL_BATCH_CLAIM` | `0x9c19_0` | 写 | 信箱一键全部领取 | `{1:petId, 100:2}`，sub=0；无可领回 136610 | ★★★ | 抓包实测 2026-10-15 |
 | `FEED_PUSH` | `0x99ef_1` | 写 | 代喂后的“我喂了你宠物”推送 | `{1:"好友uin", 2:零宽昵称, 4:1, 5:0, 6:"1"}`；回包全空 | ★★★ | 静态A + 真机样本 2026-10-14/15 |
+| `UNLOCK_CAREER` | `0x9c1d_0` | 写 | 解锁/晋升职业树节点（含 1~4 层与万象宗师 `8_400`，花金币） | `{1:petId, 2:careerType, 3:level(100\|200\|300\|400), 100:2}`；**sub=0**，须同时校验外层与内层 `retCode=0` 并复读 `0x9b62_1` 核验 | ★★★ | 反编译核实 2026-12-14（QQ 9.3.95 `pet_job_tree`） |
 
 ## 非 OIDB 通道（2 条）
 
 | 名称 | 通道 | 读/写 | 用途 | 请求关键字段 / 要点 | 确信 | 来源 |
 | --- | --- | --- | --- | --- | --- | --- |
 | SVIP/VIP 礼包领取 | WebSSO `MQUpdateSvc_com_qq_vip.web.OidbSvcTrpcJsapiTcp.0x9377_0`（`VipApi`，经 `QQKuiklyPlatformApi` 直调） | 写 | 领取 `0x9bd4` 列出的每日礼包 | `data.SubActId` 取自 `0x9bd4` 回包 `.4.3`，`ActReqData:"{}"`；超额回 `Code -4020「中了用户日限制」` | ★★★ | 抓包实测 2026-11-10 |
-| 激励视频奖励 | 宿主 `VasRewardAdHelper`（load/show/report，`RewardAdApi`，反射宿主混淆类名，随 QQ 版本变） | 写 | rewardType **60**=结算页“看视频 +金币”（rewardItem=`{petId, storyId}`）；**61**=每日广告免费福利（`{scene:"gift_bundle", gift_bundle:{gift_id:"10002", pet_id}}`） | load 回 adSequence → show → report(adSequence, isFinished, rewardType, rewardItem) | ★★★ | 抓包实测 2026-11-11（QQ 9.3.80） |
+| 激励视频奖励 | 宿主未混淆入口 `QQKuiklyRewardVideoModule.call(load/show/report)`（`RewardAdApi`，跨 QQ 版本零混淆类名依赖） | 写 | rewardType **60**=结算页“看视频 +金币”（rewardItem=`{petId, storyId}`）；**61**=每日广告免费福利（`{scene:"gift_bundle", gift_bundle:{gift_id:"10002", pet_id}}`） | load 回 adSequence → show → report(adSequence, isFinished, rewardType, rewardItem, actionValue) | ★★★ | 抓包实测 2026-11-11 + 适配重构 2026-12-14（QQ 9.3.95） |
 
 ## 常用协议常量（摘自 `Commands.kt` 的 `Proto`）
 

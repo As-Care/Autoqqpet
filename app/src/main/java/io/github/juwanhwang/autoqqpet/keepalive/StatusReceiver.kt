@@ -1,11 +1,15 @@
 package io.github.juwanhwang.autoqqpet.keepalive
 
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.log.PLog
 import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
+import io.github.juwanhwang.autoqqpet.store.Store
+import io.github.juwanhwang.autoqqpet.ui.MainActivity
+import io.github.juwanhwang.autoqqpet.ui.data.Backend
 
 /**
  * 接收 QQ 进程发来的心跳/状态广播，更新 StatusStore 并确保前台服务在跑。
@@ -16,8 +20,46 @@ import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
  * [ModulePrefs.NAME]，进程重启后（看门狗、BootReceiver）也还能知道"上次是开着的"。
  */
 class StatusReceiver : BroadcastReceiver() {
+    companion object {
+        private const val REQ_OPEN_APP = 0xA077
+        const val EXTRA_OPEN_APP_PI = "open_app_pi"
+        const val CMD_OPEN_APP_NOW = "open_app_now"
+
+        /**
+         * 由模块 App 自身 UID 创建的 MainActivity PendingIntent。
+         * 交给前台的 QQ 进程调用 `PendingIntent.send()`，既绕过 HMA 对 QQ 隐藏包名导致的 `-92`，
+         * 又符合 Android 14+ 前台应用委托拉起（BAL）规则。
+         */
+        fun createOpenAppPendingIntent(context: Context): PendingIntent {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, MainActivity::class.java).apply {
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            return PendingIntent.getActivity(
+                appCtx,
+                REQ_OPEN_APP,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != "io.github.juwanhwang.autoqqpet.STATUS") return
+        if (intent.getBooleanExtra("open_app", false)) {
+            val pi = createOpenAppPendingIntent(context)
+            runCatching {
+                context.sendBroadcast(
+                    Intent(Backend.ACTION_CMD)
+                        .setPackage(Backend.QQ)
+                        .putExtra("action", CMD_OPEN_APP_NOW)
+                        .putExtra(EXTRA_OPEN_APP_PI, pi),
+                )
+            }
+            return
+        }
         val state = intent.getStringExtra("state") ?: "运行中"
         val auto = intent.getBooleanExtra("auto_on", StatusStore.autoOn)
         val offlineStopped = intent.getBooleanExtra("offline_stopped", TickStatus.isOfflineStopped(state))
@@ -29,15 +71,17 @@ class StatusReceiver : BroadcastReceiver() {
         StatusStore.netBadAt = intent.getLongExtra("net_bad_at", 0L)
         StatusStore.update(state)
         val snap = intent.getStringExtra("snapshot")
-        val ed = context.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
-            .putBoolean(ModulePrefs.KEY_AUTO_ON, auto)
-            .putBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, offlineStopped)
-        // 新版快照落盘：界面进程重启后也能立刻画出上一帧（旧版 QQ 侧不带这个 extra 时保持原样）
-        if (!snap.isNullOrEmpty()) {
-            StatusStore.snapshotJson = snap
-            ed.putString(ModulePrefs.KEY_STATUS_SNAPSHOT, snap).putLong(ModulePrefs.KEY_STATUS_SNAPSHOT_AT, System.currentTimeMillis())
+        Store.runApplyingFromHost {
+            val ed = context.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(ModulePrefs.KEY_AUTO_ON, auto)
+                .putBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, offlineStopped)
+            // 新版快照落盘：界面进程重启后也能立刻画出上一帧（旧版 QQ 侧不带这个 extra 时保持原样）
+            if (!snap.isNullOrEmpty()) {
+                StatusStore.snapshotJson = snap
+                ed.putString(ModulePrefs.KEY_STATUS_SNAPSHOT, snap).putLong(ModulePrefs.KEY_STATUS_SNAPSHOT_AT, System.currentTimeMillis())
+            }
+            ed.apply()
         }
-        ed.apply()
         if (!intent.getBooleanExtra("heartbeat", false))
             PLog.d("StatusReceiver", "心跳到达 state=${state.take(40)} auto=$auto 距下次唤醒=${StatusStore.untilWakeSec()}s")
         // “需用户动手”的提醒没文本了就直接撤掉，**不能只靠服务里的 syncReminder**：

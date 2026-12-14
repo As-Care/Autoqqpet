@@ -14,24 +14,136 @@ import io.github.juwanhwang.autoqqpet.store.SettingKeys
 /** 托管控制与设置类命令（UI 主要用这一组；字段契约见 docs/CONTRACT.md §3）。 */
 object CoreCommands {
 
-    fun register(r: CommandRouter) = r.register(
-        CommandSpec("auto", Lane.CMD, "开启自动托管（--es attr 力量|智力|魅力 可选）并请求跑一轮（经闸门：已在跑/刚跑过就不重复跑）") { c ->
-            val attr = c.str("attr").ifBlank { null }
-            val wasOn = HostRuntime.autoEnabled
+    @Volatile private var lastScheduleStamp: Long = 0L
+
+    internal fun resetScheduleStampForTest() {
+        synchronized(HostRuntime.settingsLock) { lastScheduleStamp = 0L }
+    }
+
+    /**
+     * 校验并解析 `CMD("schedule")` 携带的排班 JSON：
+     * 区分「合法空排班」（`{"v":1,"steps":[],...}`）与「损坏/非法 JSON」，
+     * 允许合法空排班落盘，仅拒绝解析失败、版本超限、缺 `steps` 数组或所有步骤均损坏的输入。
+     */
+    internal fun parseValidScheduleJson(json: String): Schedule? {
+        val obj = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return null
+        if (obj.optInt("v", -1) > Schedule.SCHEMA_V) return null
+        val stepsArr = obj.optJSONArray("steps") ?: return null
+        val parsed = Schedule.parse(json)
+        if (stepsArr.length() > 0 && parsed.steps.isEmpty()) return null
+        return parsed
+    }
+
+    internal fun handleAuto(c: CmdContext) {
+        val attr = c.str("attr").ifBlank { null }
+        val wasOn = HostRuntime.autoEnabled
+        var attrChanged = false
+        synchronized(HostRuntime.settingsLock) {
             val sp = HostRuntime.settings()
-            val attrChanged = attr != null && sp?.getString(SettingKeys.ATTR.key, null) != attr
-            HostRuntime.persist { ed -> ed.putBoolean(SettingKeys.AUTO_ON.key, true); if (attr != null) ed.putString(SettingKeys.ATTR.key, attr) }
-            HostRuntime.offlineStopped = false
-            HostRuntime.autoEnabled = true
-            // 已经开着且设置没变（看门狗补发的 auto 多半是这种）就不重建 runner：重建会丢掉进程内节流状态
-            if (!wasOn || attrChanged || HostRuntime.runner == null) HostRuntime.rebuildRunner()
-            else if (c.str("src") != "watchdog") HostRuntime.runner?.resetNetworkHealth()
-            c.log("▶️ 自动模式开启${if (wasOn) "（本来就开着）" else ""}")
-            // 本来就开着且没改设置（看门狗/界面重复补发）→ 当“补一轮”处理：状态机已排好唤醒就不另起（D2）
-            TickDriver.request(if (wasOn && !attrChanged) "auto-resend" else "auto")
+            val storedAutoOn = sp?.let { it.contains(SettingKeys.AUTO_ON.key) && it.getBoolean(SettingKeys.AUTO_ON.key, false) } ?: false
+            val autoChanged = !storedAutoOn
+            val validAttr = attr?.takeIf { SettingKeys.coerce(SettingKeys.ATTR, it) != null }
+            attrChanged = validAttr != null && sp?.getString(SettingKeys.ATTR.key, null) != validAttr
+            val changedKeys = buildSet {
+                if (autoChanged) add(SettingKeys.AUTO_ON.key)
+                if (attrChanged) add(SettingKeys.ATTR.key)
+            }
+            if (changedKeys.isNotEmpty()) {
+                HostRuntime.persist(changedKeys) { ed ->
+                    if (autoChanged) ed.putBoolean(SettingKeys.AUTO_ON.key, true)
+                    if (attrChanged && validAttr != null) ed.putString(SettingKeys.ATTR.key, validAttr)
+                }
+            }
+        }
+        HostRuntime.offlineStopped = false
+        HostRuntime.autoEnabled = true
+        if (c.str("src") == "watchdog") {
+            runCatching { SideStore.refreshSettingsIfDue() }
+        }
+        // 已经开着且设置没变（看门狗补发的 auto 多半是这种）就不重建 runner：重建会丢掉进程内节流状态
+        if (!wasOn || attrChanged || HostRuntime.runner == null) HostRuntime.rebuildRunner()
+        else if (c.str("src") != "watchdog") HostRuntime.runner?.resetNetworkHealth()
+        c.log("▶️ 自动模式开启${if (wasOn) "（本来就开着）" else ""}")
+        // 本来就开着且没改设置（看门狗/界面重复补发）→ 当“补一轮”处理：状态机已排好唤醒就不另起（D2）
+        TickDriver.request(if (wasOn && !attrChanged) "auto-resend" else "auto")
+    }
+
+    internal fun handleSchedule(c: CmdContext) {
+        val sp = HostRuntime.settings() ?: return
+        val json = c.str("json")
+        val stamp = c.long("stamp", 0L)
+        if (json.isNotBlank()) {
+            val parsed = parseValidScheduleJson(json)
+            if (parsed == null) { c.log("📋 排班 JSON 格式不合法（${json.length} 字节），不写入"); return }
+            val encoded = Schedule.encode(parsed)
+            val written = synchronized(HostRuntime.settingsLock) {
+                if (stamp > 0L && stamp < lastScheduleStamp) {
+                    false
+                } else {
+                    if (stamp > 0L) lastScheduleStamp = stamp
+                    HostRuntime.persist(setOf(Schedule.PREF_KEY)) { it.putString(Schedule.PREF_KEY, encoded) }
+                    true
+                }
+            }
+            if (!written) {
+                c.log("📋 忽略乱序旧排班（stamp=$stamp < $lastScheduleStamp）")
+                return
+            }
+            // 步 id 与指纹一并留档：步进度按 id 记在台账上，哪天进度归零要能对出是哪一步的 id 变了（2026-11-10 Hey 实报后加）
+            c.log("📋 排班已写入：${parsed.summary()}｜步id=${parsed.steps.joinToString(",") { it.id }}｜指纹=${Integer.toHexString(encoded.hashCode())}")
+            HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("排班")
+            return
+        }
+        when (c.op) {
+            "reset" -> { HostRuntime.daily?.setSchedule(0, 0); c.log("📋 排班游标回到第 1 步，轮次归零") }
+            "clear" -> {
+                val encoded = Schedule.encode(Schedule.OFF)
+                val written = synchronized(HostRuntime.settingsLock) {
+                    if (stamp > 0L && stamp < lastScheduleStamp) {
+                        false
+                    } else {
+                        if (stamp > 0L) lastScheduleStamp = stamp
+                        HostRuntime.persist(setOf(Schedule.PREF_KEY)) { it.putString(Schedule.PREF_KEY, encoded) }
+                        true
+                    }
+                }
+                if (!written) {
+                    c.log("📋 忽略乱序清空排班（stamp=$stamp < $lastScheduleStamp）")
+                    return
+                }
+                HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("排班")
+                c.log("📋 已清空排班")
+            }
+            else -> {
+                val cur = Schedule.parse(sp.getString(Schedule.PREF_KEY, ""))
+                c.log("📋 ${cur.summary()}（模式=${HostRuntime.advModeCn(SettingKeys.string(sp, SettingKeys.ADV_MODE))}）")
+                c.log("   ${HostRuntime.runner?.scheduleStatus().orEmpty().ifBlank { "未接管决策" }}")
+            }
+        }
+    }
+
+    fun register(r: CommandRouter) = r.register(
+        CommandSpec(io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver.CMD_OPEN_APP_NOW, Lane.IMMEDIATE, "接收模块端回传的 PendingIntent 并在 QQ 前台立即打开 Autoqqpet") { c ->
+            @Suppress("DEPRECATION")
+            val pi = c.intent.getParcelableExtra<android.app.PendingIntent>(
+                io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver.EXTRA_OPEN_APP_PI,
+            ) ?: HostRuntime.openAppPendingIntent
+            if (pi != null) {
+                HostRuntime.openAppPendingIntent = pi
+                io.github.juwanhwang.autoqqpet.hook.QQQuickEntry.fireOpenAppPendingIntent(pi)
+            }
+        },
+        CommandSpec("auto", Lane.CMD, "开启自动托管（--es attr 力量|智力|魅力 可选）并请求跑一轮（经闸门：已在跑/刚跑过就不重复跑）") { c ->
+            handleAuto(c)
         },
         CommandSpec("autooff", Lane.CMD, "关闭自动托管") { c ->
-            HostRuntime.persist { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
+            synchronized(HostRuntime.settingsLock) {
+                val sp = HostRuntime.settings()
+                val storedAutoOn = sp?.getBoolean(SettingKeys.AUTO_ON.key, false) ?: false
+                if (storedAutoOn || sp?.contains(SettingKeys.AUTO_ON.key) == false) {
+                    HostRuntime.persist(setOf(SettingKeys.AUTO_ON.key)) { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
+                }
+            }
             HostRuntime.offlineStopped = false
             HostRuntime.autoEnabled = false
             runCatching { HostRuntime.scheduler?.cancel() }
@@ -91,7 +203,10 @@ object CoreCommands {
                 TickDriver.request("refresh", force = true)
             }
         },
-        CommandSpec("snapshot", Lane.CMD, "立刻推一帧状态快照（不发网络请求）") { _ -> HostRuntime.sendStatus(HostRuntime.lastState) },
+        CommandSpec("snapshot", Lane.CMD, "立刻推一帧状态快照（不发网络请求）") { _ ->
+            runCatching { SideStore.refreshSettingsIfDue() }
+            HostRuntime.sendStatus(HostRuntime.lastState)
+        },
         CommandSpec("align_fatigue", Lane.TICK, "对齐当日学工疲劳值：--ei minutes <目标分钟，-1=按今日实际台账自动对齐>") { c ->
             @Suppress("DEPRECATION")
             val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
@@ -127,18 +242,18 @@ object CoreCommands {
             if (!HostRuntime.setOption(SettingKeys.ATTR.key, v)) { c.log("⚠️ 属性值不合法：$v"); return@CommandSpec }
             HostRuntime.rebuildRunner(); c.log("🎯 目标属性已改为 $v"); HostRuntime.rearmSoon("目标属性")
         },
-        CommandSpec("adv", Lane.CMD, "任务模式 op=preset|auto|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
+        CommandSpec("adv", Lane.CMD, "任务模式 op=preset|auto|career|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
             when (c.op) {
-                // 六挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
+                // 七挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
                 // 界面显示最优调度、实际跑学习优先，还连带后面切只冒险/排班滑回）
-                "preset", "auto", "mix", "only", "work", "custom" -> {
-                    HostRuntime.setOption(SettingKeys.ADV_MODE.key, c.op)
-                    if (c.op == "preset") HostRuntime.daily?.setSchedule(0, 0)
+                "preset", "auto", "career", "mix", "only", "work", "custom" -> {
+                    HostRuntime.setManualAdvMode(c.op)
                 }
                 "limit" -> HostRuntime.setOption(SettingKeys.ADV_MAX.key, c.n.coerceAtLeast(0).toString())
                 else -> { c.log("⚠️ 未知任务模式：${c.op}"); return@CommandSpec }
             }
             HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("任务模式")
+            HostRuntime.sendStatus(HostRuntime.lastState)
         },
         CommandSpec("setwork", Lane.CMD, "打工方向 --el career <type>（0=自动）") { c ->
             val career = c.long("career").coerceAtLeast(0L)
@@ -150,6 +265,7 @@ object CoreCommands {
             if (key == SettingKeys.AUTO_ON.key) { c.log("⚠️ auto_on 请用 auto/autooff 命令"); return@CommandSpec }
             if (!HostRuntime.setOption(key, value)) { c.log("⚠️ setopt 拒绝：键 '$key' 未登记或值 '$value' 不合法"); return@CommandSpec }
             if (key == SettingKeys.HIRE_ALERT_ON.key && value.lowercase() in setOf("false", "0", "off")) HostRuntime.alerts.clear(Alerts.RECALL)
+            if (key == SettingKeys.CAREER_TARGET.key) HostRuntime.alerts.clear(Alerts.CAREER_DONE)
             if (key == SettingKeys.PRESET_SCHEDULE.key) HostRuntime.daily?.setSchedule(0, 0)
             HostRuntime.rebuildRunner(); c.log("⚙️ $key=$value 已生效"); HostRuntime.rearmSoon(key)
             if (key == SettingKeys.DAILY_SHARE_ON.key || key == SettingKeys.DAILY_SHARE_TARGET_UIN.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
@@ -186,26 +302,7 @@ object CoreCommands {
             HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("自动雇佣")
         },
         CommandSpec("schedule", Lane.CMD, "自定义排班：--es json <整份> 写入；op=show|reset|clear") { c ->
-            val sp = HostRuntime.settings() ?: return@CommandSpec
-            val json = c.str("json")
-            if (json.isNotBlank()) {
-                val parsed = Schedule.parse(json)
-                if (parsed.steps.isEmpty()) { c.log("📋 排班 JSON 解不出步骤（${json.length} 字节），不写入"); return@CommandSpec }
-                HostRuntime.persist { it.putString(Schedule.PREF_KEY, Schedule.encode(parsed)) }
-                // 步 id 与指纹一并留档：步进度按 id 记在台账上，哪天进度归零要能对出是哪一步的 id 变了（2026-11-10 Hey 实报后加）
-                c.log("📋 排班已写入：${parsed.summary()}｜步id=${parsed.steps.joinToString(",") { it.id }}｜指纹=${Integer.toHexString(Schedule.encode(parsed).hashCode())}")
-                HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("排班")
-                return@CommandSpec
-            }
-            when (c.op) {
-                "reset" -> { HostRuntime.daily?.setSchedule(0, 0); c.log("📋 排班游标回到第 1 步，轮次归零") }
-                "clear" -> { HostRuntime.persist { it.remove(Schedule.PREF_KEY) }; HostRuntime.rebuildRunner(); c.log("📋 已清空排班") }
-                else -> {
-                    val cur = Schedule.parse(sp.getString(Schedule.PREF_KEY, ""))
-                    c.log("📋 ${cur.summary()}（模式=${HostRuntime.advModeCn(SettingKeys.string(sp, SettingKeys.ADV_MODE))}）")
-                    c.log("   ${HostRuntime.runner?.scheduleStatus().orEmpty().ifBlank { "未接管决策" }}")
-                }
-            }
+            handleSchedule(c)
         },
         CommandSpec("settings", Lane.CMD, "打印当前生效设置与今日累计") { c ->
             c.log("⚙️ 自动=${if (HostRuntime.autoEnabled) "运行中" else "已暂停"} ${HostRuntime.runner?.config?.summary() ?: "（runner 未建）"}")

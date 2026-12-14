@@ -84,6 +84,8 @@ class Alerts {
         /** 火花今晚熄灭（在燃但今天没双向互踩）——与 [SPARK] 独立的 id 与通知渠道。 */
         const val SPARK_TONIGHT = "spark_tonight"
         const val HIRED = "hired"
+        /** 开职业完成 / 自动切挡 / 等待手动解锁 / 上限阻断提醒。 */
+        const val CAREER_DONE = "career_done"
         const val SRC_MAIL_CLAIM = "mailclaim" // 信箱一键领取的来源标记（不是命令号）
 
         fun key(id: String, incident: String) = "$id|$incident"

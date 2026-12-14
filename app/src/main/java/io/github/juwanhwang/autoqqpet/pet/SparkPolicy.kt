@@ -38,12 +38,13 @@ object SparkPolicy {
         )
     }
 
-    /** 手动操作以火花页的名册与火花记录并集为准，沿用火花名单和当天的去重记录。 */
+    /** 手动操作以火花页的名册与火花记录并集为准，沿用火花名单和当天的去重记录；白名单模式额外并入白名单内 UIN 防漏踩。 */
     fun manualTargets(
         roster: List<String>, sparks: List<SparkEntry>, mode: String, list: Set<String>,
         self: String, poked: Set<String>, skipped: Set<String>, lastDays: Map<String, Int>,
     ): List<String> {
-        val all = roster + sparks.map { it.uin }
+        val extra = if (mode == FriendPolicy.MODE_WL && list.isNotEmpty()) list.toList() else emptyList()
+        val all = roster + sparks.map { it.uin } + extra
         val excluded = all.filterNot { FriendPolicy.listAllows(mode, list, it) }.toSet()
         return dailyTargets(all, excluded, poked, self, sparks, skipped, lastDays)
     }

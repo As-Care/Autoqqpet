@@ -4,6 +4,7 @@ import io.github.juwanhwang.autoqqpet.pet.service.DailyShareApi
 import io.github.juwanhwang.autoqqpet.pet.service.DebugApi
 import io.github.juwanhwang.autoqqpet.pet.service.FriendApi
 import io.github.juwanhwang.autoqqpet.pet.service.InventoryApi
+import io.github.juwanhwang.autoqqpet.pet.service.JobTreeApi
 import io.github.juwanhwang.autoqqpet.pet.service.MailApi
 import io.github.juwanhwang.autoqqpet.pet.service.PetSession
 import io.github.juwanhwang.autoqqpet.pet.service.ProfileApi
@@ -28,6 +29,7 @@ class QQPetService(bridge: QQPetBridge) {
 
     val session = PetSession(bridge)
     val profile = ProfileApi(session)
+    val jobTree = JobTreeApi(session)
     val inventory = InventoryApi(session)
     val story = StoryApi(session)
     val friend = FriendApi(session)

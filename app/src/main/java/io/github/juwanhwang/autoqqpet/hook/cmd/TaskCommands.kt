@@ -33,15 +33,23 @@ object TaskCommands {
             val workOnly = c.str("kind", "work") != "all"
             val background = c.str("background") == "1"
             AdSweepHost.clearCancel()
-            val out = AdHistorySweeper(s, ctx, { c.log(it) }, { AdSweepHost.publish(it) })
-                .sweep(maxScan, workOnly, background, cancelled = { AdSweepHost.isCancelRequested() })
-            c.log("📺 adall " + out.describe())
+            val curThread = Thread.currentThread()
+            AdSweepHost.attachWorker(curThread)
+            try {
+                val out = AdHistorySweeper(s, ctx, { c.log(it) }, { AdSweepHost.publish(it) })
+                    .sweep(maxScan, workOnly, background, cancelled = { AdSweepHost.isCancelRequested() || curThread.isInterrupted })
+                c.log("📺 adall " + out.describe())
+            } finally {
+                AdSweepHost.detachWorker(curThread)
+                // 清理线程中断位，避免影响线程池复用后的下一条命令
+                Thread.interrupted()
+            }
         },
-        CommandSpec("adsweepstop", Lane.CMD, "取消正在跑的历史广告补领") { c ->
+        CommandSpec("adsweepstop", Lane.IMMEDIATE, "取消正在跑的历史广告补领") { c ->
             AdSweepHost.requestCancel()
-            c.log("📺 已请求取消，当前这条广告处理完就停")
+            c.log("📺 已请求取消历史广告补领")
         },
-        CommandSpec("adsweepstatus", Lane.CMD, "查历史广告补领进度") { _ ->
+        CommandSpec("adsweepstatus", Lane.IMMEDIATE, "查历史广告补领进度") { _ ->
             AdSweepHost.publish(AdSweepHost.current())
         },
         CommandSpec("read", Lane.CMD, "只读自检：资料/数值/库存/商城") { c ->
