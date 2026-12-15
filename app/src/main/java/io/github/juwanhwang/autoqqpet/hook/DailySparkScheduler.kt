@@ -41,10 +41,13 @@ internal object DailySparkScheduler {
     @Volatile private var generation = 0
     @Volatile private var lastRunGen = 0
     @Volatile private var lastAttemptAt: Long = 0L
+    @Volatile private var lastAttemptUin: String = ""
     @Volatile private var retryDay: Int = 0
+    @Volatile private var retryUin: String = ""
     @Volatile private var retryCountToday: Int = 0
     @Volatile private var emptySkipDay: Int = 0
     @Volatile private var emptySkipUin: String = ""
+    @Volatile private var scheduledUin: String = ""
     @Volatile var nextCheckAt: Long = 0L
         private set
     private var fastTask: Runnable? = null
@@ -56,10 +59,13 @@ internal object DailySparkScheduler {
         generation = 0
         lastRunGen = 0
         lastAttemptAt = 0L
+        lastAttemptUin = ""
         retryDay = 0
+        retryUin = ""
         retryCountToday = 0
         emptySkipDay = 0
         emptySkipUin = ""
+        scheduledUin = ""
         nextCheckAt = 0L
         fastTask?.let { runCatching { handler.removeCallbacks(it) } }
         fastTask = null
@@ -97,8 +103,11 @@ internal object DailySparkScheduler {
         }
         emptySkipDay = 0
         emptySkipUin = ""
+        retryDay = 0
+        retryUin = ""
         retryCountToday = 0
         lastAttemptAt = 0L
+        lastAttemptUin = ""
     }
 
     /** 设置变更入口（由 `setopt` 调用）：按需清理今日完成标记并重新排程。 */
@@ -176,8 +185,11 @@ internal object DailySparkScheduler {
         }
         val atMin = SettingKeys.int(sp, SettingKeys.DAILY_SPARK_AT_MIN)
         val selfUin = currentSelfUin()
-        val doneToday = forceTomorrow || (selfUin.isNotEmpty() && (HostRuntime.daily?.count(doneKey(selfUin)) ?: 0) > 0)
         val now = clockMillis()
+        val today = io.github.juwanhwang.autoqqpet.pet.Day.of(now)
+        val skippedEmptyToday = selfUin.isNotEmpty() && emptySkipDay == today && emptySkipUin == selfUin
+        val doneToday = forceTomorrow || skippedEmptyToday ||
+            (selfUin.isNotEmpty() && (HostRuntime.daily?.count(doneKey(selfUin)) ?: 0) > 0)
         val baseAt = ProfileLikeSchedule.nextTriggerAtMillis(now, atMin, doneToday)
         val rawAt = baseAt + HumanJitter.forDailyShare()
         // 依次避开每日分享与好友名片赞的触发窗口（1 分钟错峰），既防并发又准时触发
@@ -192,7 +204,7 @@ internal object DailySparkScheduler {
             extraMs = kotlin.random.Random.nextLong(0L, 30_000L),
         )
         val alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
-        scheduleLocked(appCtx, am, at, alarmClock, doneToday)
+        scheduleLocked(appCtx, am, at, alarmClock, doneToday, selfUin)
     }
 
     @Synchronized
@@ -201,15 +213,24 @@ internal object DailySparkScheduler {
         fastTask?.let { handler.removeCallbacks(it) }
         fastTask = null
         nextCheckAt = 0L
+        scheduledUin = ""
         runCatching { am.cancel(pendingIntent(ctx, my)) }
     }
 
     @Synchronized
-    private fun scheduleLocked(ctx: Context, am: AlarmManager, at: Long, alarmClock: Boolean, doneToday: Boolean) {
+    private fun scheduleLocked(
+        ctx: Context,
+        am: AlarmManager,
+        at: Long,
+        alarmClock: Boolean,
+        doneToday: Boolean,
+        selfUin: String = currentSelfUin(),
+    ) {
         val my = ++generation
         fastTask?.let { handler.removeCallbacks(it) }
         fastTask = null
         nextCheckAt = at
+        scheduledUin = selfUin
         val delay = (at - clockMillis()).coerceAtLeast(1_000L)
         if (delay <= FAST_MAX_MS) {
             val task = Runnable { if (my == generation) fireFast(ctx, my) }
@@ -271,15 +292,19 @@ internal object DailySparkScheduler {
         val now = clockMillis()
         val today = io.github.juwanhwang.autoqqpet.pet.Day.of(now)
         if (emptySkipDay == today && emptySkipUin == selfUin) return false
-        if (retryDay == today && retryCountToday >= MAX_RETRY_PER_DAY) return false
-        if (lastAttemptAt > 0L && now - lastAttemptAt < 15 * 60_000L) return false
+        if (retryDay == today && retryUin == selfUin && retryCountToday >= MAX_RETRY_PER_DAY) return false
+        if (lastAttemptAt > 0L && lastAttemptUin == selfUin && now - lastAttemptAt < 15 * 60_000L) return false
         val atMin = SettingKeys.int(sp, SettingKeys.DAILY_SPARK_AT_MIN)
         val zone = ZoneId.systemDefault()
         val todaySlot = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
             .atTime(atMin / 60, atMin % 60).atZone(zone).toInstant().toEpochMilli()
         if (now < todaySlot + 60_000L) return false
         val scheduled = nextCheckAt
-        if (scheduled in (now - 60_000L)..(now + 15 * 60_000L)) return false
+        // 豁免同账号今天所有未过期排程（含 20/40/60 分钟退避续跑）及近 15 分钟跨零点排程，避免心跳提前覆盖退避闹钟
+        if (scheduled >= now - 60_000L &&
+            (scheduledUin.isEmpty() || scheduledUin == selfUin) &&
+            (scheduled <= now + 15 * 60_000L || io.github.juwanhwang.autoqqpet.pet.Day.of(scheduled) == today)
+        ) return false
         PLog.i(TAG, "⏰ 检测到今日定时自动踩踩已过设定时刻且未执行，立即补排触发")
         sync(appCtx, forceTomorrow = false)
         return true
@@ -295,8 +320,9 @@ internal object DailySparkScheduler {
             if (gen != 0) lastRunGen = gen
             fastTask?.let { handler.removeCallbacks(it) }
             fastTask = null
+            lastAttemptAt = clockMillis()
+            lastAttemptUin = currentSelfUin()
         }
-        lastAttemptAt = clockMillis()
         Workers.tick.execute {
             val wl = acquireWake(ctx)
             try {
@@ -349,17 +375,19 @@ internal object DailySparkScheduler {
     }
 
     @Synchronized
-    private fun scheduleRetryToday(ctx: Context, delayMs: Long, reason: String) {
+    internal fun scheduleRetryToday(ctx: Context, delayMs: Long, reason: String) {
         val sp = HostRuntime.settings() ?: return
         if (!SettingKeys.bool(sp, SettingKeys.DAILY_SPARK_ON)) {
             sync(ctx)
             return
         }
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val selfUin = currentSelfUin()
         val now = clockMillis()
         val today = io.github.juwanhwang.autoqqpet.pet.Day.of(now)
-        if (retryDay != today) {
+        if (retryDay != today || retryUin != selfUin) {
             retryDay = today
+            retryUin = selfUin
             retryCountToday = 0
         }
         if (retryCountToday >= MAX_RETRY_PER_DAY) {
@@ -374,8 +402,20 @@ internal object DailySparkScheduler {
         }
         retryCountToday++
         val alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
-        scheduleLocked(ctx, am, at, alarmClock, doneToday = false)
+        scheduleLocked(ctx, am, at, alarmClock, doneToday = false, selfUin = selfUin)
         PLog.i(TAG, "🔁 定时自动踩踩排入当天续跑（第 $retryCountToday/$MAX_RETRY_PER_DAY 次，$reason）")
+    }
+
+    @Synchronized
+    internal fun markEmptySkipForTest(uin: String, day: Int = io.github.juwanhwang.autoqqpet.pet.Day.of(clockMillis())) {
+        emptySkipDay = day
+        emptySkipUin = uin
+    }
+
+    @Synchronized
+    internal fun markLastAttemptForTest(uin: String, atMillis: Long) {
+        lastAttemptUin = uin
+        lastAttemptAt = atMillis
     }
 
     private fun renewWake(wl: PowerManager.WakeLock?) {

@@ -729,19 +729,19 @@ class FriendManager(
 
     /**
      * 计算当前账号的今日踩踩进度 `(已踩, 应踩)`：
-     *  - 优先按宠物好友名册 + 火花名单规则计算（与火花页及 SideTasks 口径完全一致）；
-     *  - 若副号尚未拉取宠物名册但配置了专属踩踩名单，则按专属名单进度回退，避免快照一直停在 0/0。
+     *  - 若命中快捷踩踩专属名单（[customTargets] 非空，如副号精准踩固定好友），优先按专属名单计算，避免被主号缓存名册遮挡；
+     *  - 否则按宠物好友名册 + 火花名单规则计算（与火花页及 SideTasks 口径完全一致）。
      */
     fun sparkProgress(accountUin: String = liveSelfUin(), customTargets: List<String> = emptyList()): Pair<Int, Int> {
         val acc = accountUin.trim()
         val poked = policy.pokedToday(acc)
+        if (customTargets.isNotEmpty()) {
+            return SparkPolicy.progress(customTargets, emptySet(), poked, acc)
+        }
         val roster = sparkRosterCached()
         if (roster.isNotEmpty()) {
             val excluded = roster.filter { !policy.sparkAllows(it) }.toSet()
             return SparkPolicy.progress(roster, excluded, poked, acc)
-        }
-        if (customTargets.isNotEmpty()) {
-            return SparkPolicy.progress(customTargets, emptySet(), poked, acc)
         }
         return 0 to 0
     }

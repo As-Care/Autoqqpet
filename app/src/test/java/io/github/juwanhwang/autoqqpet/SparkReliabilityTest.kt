@@ -525,4 +525,219 @@ class SparkReliabilityTest {
         assertNotNull("开启强力唤醒后应通过 setAlarmClock 排程", clockInfo)
         assertNull("AlarmClockInfo.showIntent 必须为 null，不能误传广播 PendingIntent", clockInfo!!.showIntent)
     }
+
+    // ---------- 复验边界回归：退避保护 / 空名单同步 / 多号隔离 / 专属进度 / 弱回退 / 拉名册防重入 ----------
+
+    @Test fun catchUpDoesNotInterruptLongBackoffRetryScheduledLaterToday() {
+        val acct = "235703780"
+        val policy = FriendPolicy(ctx)
+        val daily = DailyStore(ctx)
+        val svc = testService()
+        HostRuntime.testContextOverride = ctx
+        HostRuntime.service = svc
+        HostRuntime.selfUin = acct
+        HostRuntime.policy = policy
+        HostRuntime.daily = daily
+        HostRuntime.friends = FriendManager(svc, policy, acct, daily)
+
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        var nowMs = today.atTime(8, 35).atZone(zone).toInstant().toEpochMilli()
+        DailySparkScheduler.clockMillis = { nowMs }
+
+        val sp = ctx.getSharedPreferences(HostRuntime.SETTINGS, Context.MODE_PRIVATE)
+        sp.edit()
+            .putBoolean(SettingKeys.DAILY_SPARK_ON.key, true)
+            .putInt(SettingKeys.DAILY_SPARK_AT_MIN.key, 8 * 60 + 20)
+            .commit()
+
+        // 排入 40 分钟后的当天退避续跑（09:15）
+        DailySparkScheduler.scheduleRetryToday(ctx, 40 * 60_000L, "退避续踩")
+        val retryAt = DailySparkScheduler.nextCheckAt
+        assertEquals(nowMs + 40 * 60_000L, retryAt)
+
+        // 16 分钟后（08:51）心跳检查：距退避续跑还有 24 分钟（>15min），必须豁免，不能覆盖退避闹钟
+        nowMs += 16 * 60_000L
+        assertFalse(DailySparkScheduler.maybeCatchUpIfOverdue(ctx))
+        assertEquals(retryAt, DailySparkScheduler.nextCheckAt)
+    }
+
+    @Test fun emptySkipIsPreservedAcrossUnrelatedSyncAndClearedOnSparkConfigChange() {
+        val acct = "235703780"
+        val policy = FriendPolicy(ctx)
+        val daily = DailyStore(ctx)
+        val svc = testService()
+        HostRuntime.testContextOverride = ctx
+        HostRuntime.service = svc
+        HostRuntime.selfUin = acct
+        HostRuntime.policy = policy
+        HostRuntime.daily = daily
+        HostRuntime.friends = FriendManager(svc, policy, acct, daily)
+
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val nowMs = today.atTime(8, 35).atZone(zone).toInstant().toEpochMilli()
+        DailySparkScheduler.clockMillis = { nowMs }
+
+        val sp = ctx.getSharedPreferences(HostRuntime.SETTINGS, Context.MODE_PRIVATE)
+        sp.edit()
+            .putBoolean(SettingKeys.DAILY_SPARK_ON.key, true)
+            .putInt(SettingKeys.DAILY_SPARK_AT_MIN.key, 8 * 60 + 20)
+            .commit()
+
+        DailySparkScheduler.markEmptySkipForTest(acct, Day.of(nowMs))
+
+        // 无关设置同步（如切换 ALARM_CLOCK_ON 或其它主存键恢复）不得重触发空名单，继续排到明天
+        DailySparkScheduler.onSettingChanged(SettingKeys.ALARM_CLOCK_ON.key, valueChanged = true, ctx = ctx)
+        assertEquals(today.plusDays(1), Instant.ofEpochMilli(DailySparkScheduler.nextCheckAt).atZone(zone).toLocalDate())
+        DailySparkScheduler.onSettingsRestored(setOf(SettingKeys.DAILY_SHARE_ON.key), ctx = ctx)
+        assertEquals(today.plusDays(1), Instant.ofEpochMilli(DailySparkScheduler.nextCheckAt).atZone(zone).toLocalDate())
+
+        // 真正修改踩踩名单后清理空名单保护并当天重排
+        DailySparkScheduler.onSettingChanged(SettingKeys.QUICK_SPARK_TARGETS.key, valueChanged = true, ctx = ctx)
+        assertEquals(today, Instant.ofEpochMilli(DailySparkScheduler.nextCheckAt).atZone(zone).toLocalDate())
+    }
+
+    @Test fun multiAccountSwitchIsNotBlockedByPreviousAccountCooldownOrRetryCap() {
+        val acctA = "235703780"
+        val acctB = "1603088717"
+        val policy = FriendPolicy(ctx)
+        val daily = DailyStore(ctx)
+        val svc = testService()
+        HostRuntime.testContextOverride = ctx
+        HostRuntime.service = svc
+        HostRuntime.selfUin = acctA
+        HostRuntime.policy = policy
+        HostRuntime.daily = daily
+        HostRuntime.friends = FriendManager(svc, policy, acctA, daily)
+
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val nowMs = today.atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+        DailySparkScheduler.clockMillis = { nowMs }
+
+        val sp = ctx.getSharedPreferences(HostRuntime.SETTINGS, Context.MODE_PRIVATE)
+        sp.edit()
+            .putBoolean(SettingKeys.DAILY_SPARK_ON.key, true)
+            .putInt(SettingKeys.DAILY_SPARK_AT_MIN.key, 8 * 60 + 20)
+            .commit()
+
+        // 账号 A 刚尝试过且耗尽当日 12 次重试上限
+        DailySparkScheduler.markLastAttemptForTest(acctA, nowMs - 2 * 60_000L)
+        repeat(13) { DailySparkScheduler.scheduleRetryToday(ctx, 5 * 60_000L, "离线重试") }
+        assertFalse(DailySparkScheduler.maybeCatchUpIfOverdue(ctx))
+
+        // 2 分钟内切换到账号 B：不得被账号 A 的冷却或重试计数挡住
+        HostRuntime.selfUin = acctB
+        HostRuntime.friends = FriendManager(svc, policy, acctB, daily)
+        assertTrue(DailySparkScheduler.maybeCatchUpIfOverdue(ctx))
+        assertEquals(today, Instant.ofEpochMilli(DailySparkScheduler.nextCheckAt).atZone(zone).toLocalDate())
+    }
+
+    @Test fun customQuickSparkPrioritizesCustomTargetsOverCachedMainAccountRoster() {
+        val acctB = "1603088717"
+        val policy = FriendPolicy(ctx)
+        val daily = DailyStore(ctx)
+        // 主号 A 已经缓存了 3 位宠物好友名册
+        policy.rememberRoster(listOf("10001" to "主号友1", "10002" to "主号友2", "10003" to "主号友3"), full = true)
+        // 副号 B 踩完了自己专属名单里的 2 人（不在主号名册中）
+        policy.markPoked("30001", acctB)
+        policy.markPoked("30002", acctB)
+
+        val svc = testService()
+        HostRuntime.testContextOverride = ctx
+        HostRuntime.service = svc
+        HostRuntime.selfUin = acctB
+        HostRuntime.policy = policy
+        HostRuntime.daily = daily
+        HostRuntime.friends = FriendManager(svc, policy, acctB, daily)
+        HostRuntime.view.sparkProgress = 0 to 0
+
+        val quickJson = """{"$acctB":["30001","30002"]}"""
+        ManualCommands.startSpark(report = { _, _ -> }, overrideQuickTargets = quickJson)
+        // 必须优先按副号专属名单计算 2/2，不能被主号缓存名册遮挡成 0/3
+        assertEquals(2 to 2, HostRuntime.view.sparkProgress)
+    }
+
+    @Test fun sparkModelWeakFallbackDoesNotHijackScanAndScopedKeyBlocksLegacyLeak() {
+        val today = Day.today()
+        val roster = "10001⋄甲~10002⋄乙~10003⋄丙"
+
+        // 5a：旧副本无 spark_self_uin、仅有 spark_poked_A，UI 传入名片赞残留的弱回退账号 B -> 忽略未命中弱回退，扫描命中 A（2/3）
+        val noSelfJson = JSONObject()
+            .put("roster", roster)
+            .put("${FriendPolicy.KEY_SPARK_POKED}_235703780", "$today;10001;10002")
+            .toString()
+        val model5a = SparkModel.parse(noSelfJson, today = today, fallbackSelfUin = "1603088717")
+        assertEquals(2, model5a.pokedToday)
+        assertEquals(3, model5a.target)
+
+        // 5b：已升级按号隔离（存在 spark_poked_A）且同日残留旧裸键 spark_poked，切到未踩过的 B -> 不得把旧裸键算到 B
+        val mixedJson = JSONObject()
+            .put("roster", roster)
+            .put(FriendPolicy.KEY_SPARK_SELF_UIN, "1603088717")
+            .put("${FriendPolicy.KEY_SPARK_POKED}_235703780", "$today;10001;10002")
+            .put(FriendPolicy.KEY_SPARK_POKED, "$today;10001;10002")
+            .toString()
+        val model5b = SparkModel.parse(mixedJson, today = today)
+        assertEquals(0, model5b.pokedToday)
+        assertEquals(3, model5b.target)
+    }
+
+    class ProbingDelegate {
+        companion object {
+            @Volatile var sawSparkRunningDuringPlan = false
+            @Volatile var catchUpBlockedDuringPlan = false
+            @Volatile var ctxForProbe: Context? = null
+        }
+
+        @Suppress("unused")
+        fun c(body: ByteArray, oidbName: String, cmd: Int, sub: Int, cb: DummyCb) {
+            sawSparkRunningDuringPlan = ManualCommands.isSparkRunning()
+            catchUpBlockedDuringPlan = !DailySparkScheduler.maybeCatchUpIfOverdue(ctxForProbe)
+            cb.onResult(-1, null, null)
+        }
+    }
+
+    @Test fun manualSparkMarksRunningDuringRosterFetchAndResetsOnFailure() {
+        val acct = "235703780"
+        val policy = FriendPolicy(ctx)
+        val daily = DailyStore(ctx)
+        val cl = object : ClassLoader(SparkReliabilityTest::class.java.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean): Class<*> =
+                if (name == "com.tencent.mobileqq.qqpet.delegate.m") ProbingDelegate::class.java
+                else super.loadClass(name, resolve)
+        }
+        val svc = QQPetService(QQPetBridge(cl))
+        HostRuntime.testContextOverride = ctx
+        HostRuntime.service = svc
+        HostRuntime.selfUin = acct
+        HostRuntime.policy = policy
+        HostRuntime.daily = daily
+        HostRuntime.friends = FriendManager(svc, policy, acct, daily)
+
+        val zone = ZoneId.systemDefault()
+        val nowMs = LocalDate.now(zone).atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+        DailySparkScheduler.clockMillis = { nowMs }
+        ctx.getSharedPreferences(HostRuntime.SETTINGS, Context.MODE_PRIVATE).edit()
+            .putBoolean(SettingKeys.DAILY_SPARK_ON.key, true)
+            .putInt(SettingKeys.DAILY_SPARK_AT_MIN.key, 8 * 60 + 20)
+            .commit()
+
+        ProbingDelegate.sawSparkRunningDuringPlan = false
+        ProbingDelegate.catchUpBlockedDuringPlan = false
+        ProbingDelegate.ctxForProbe = ctx
+
+        // 无名册缓存且拉名册失败：拉名册期间 sparkRunning 必须已置位且挡住心跳补触发；抛错后必须可靠复位为 false
+        var threw = false
+        try {
+            ManualCommands.startSpark(report = { _, _ -> })
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertTrue("拉名册期间 sparkRunning 应已置位", ProbingDelegate.sawSparkRunningDuringPlan)
+        assertTrue("拉名册期间心跳补触发必须被防重入拦截", ProbingDelegate.catchUpBlockedDuringPlan)
+        assertFalse("异常退出后 sparkRunning 必须复位为 false", ManualCommands.isSparkRunning())
+    }
 }

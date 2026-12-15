@@ -150,10 +150,18 @@ internal object ManualCommands {
         val sp = HostRuntime.settings()
         val quickJson = overrideQuickTargets ?: sp?.let { SettingKeys.string(it, SettingKeys.QUICK_SPARK_TARGETS) }
         val day = Day.today()
-        val plan = friends.manualSparkPlan(quickJson)
+        // 拉名册/火花列表可能耗时数十秒，提前置位防 60s 心跳在准备期误判空闲而并发补排
+        sparkRunning = true
+        val plan = try {
+            friends.manualSparkPlan(quickJson)
+        } catch (t: Throwable) {
+            sparkRunning = false
+            throw t
+        }
         val targets = plan.targets
         val acctTag = "账号 ${plan.selfUin}"
         if (targets.isEmpty()) {
+            sparkRunning = false
             refreshSparkProgress(friends, plan, pushStatus = true)
             val msg = when {
                 plan.eligibleCount <= 0 -> "$acctTag 当前没有可踩的好友"
@@ -177,7 +185,6 @@ internal object ManualCommands {
         var offset = 0
         var done = 0
         var cooldownResumes = 0
-        sparkRunning = true
 
         // 每批结束把执行权还给同一队列中等待的托管任务。
         fun batch() {

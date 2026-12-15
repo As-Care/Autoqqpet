@@ -63,35 +63,49 @@ data class SparkModel(
                 val parts = raw.split(";")
                 return if (parts.firstOrNull() == today.toString()) parts.drop(1).filter { it.isNotEmpty() }.toSet() else emptySet()
             }
+            val prefix = "${FriendPolicy.KEY_SPARK_POKED}_"
+            val scopedKeys = buildList {
+                val keys = f.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.startsWith(prefix) && k.length > prefix.length) add(k)
+                }
+            }
+            val hasAnyScopedKey = scopedKeys.isNotEmpty()
             val legacyPoked = parseDaySet(f.optString(FriendPolicy.KEY_SPARK_POKED))
-            val resolvedSelfUin = selfUin.trim()
+            val strongSelfUin = selfUin.trim()
                 .ifEmpty { f.optString(FriendPolicy.KEY_SPARK_SELF_UIN).trim() }
                 .ifEmpty { f.optString("self_uin").trim() }
-                .ifEmpty { fallbackSelfUin.trim() }
-            val poked: Set<String> = if (resolvedSelfUin.isNotEmpty()) {
-                val scopedKey = "${FriendPolicy.KEY_SPARK_POKED}_$resolvedSelfUin"
-                val scoped = parseDaySet(f.optString(scopedKey))
-                if (scoped.isNotEmpty() || f.has(scopedKey)) scoped else legacyPoked
-            } else {
-                // 兼容尚未携带 spark_self_uin 的旧版副本：扫描按账号隔离的今日 spark_poked_<uin>，最后回退旧裸键 spark_poked
-                val prefix = "${FriendPolicy.KEY_SPARK_POKED}_"
-                val scopedToday = buildList {
-                    val keys = f.keys()
-                    while (keys.hasNext()) {
-                        val k = keys.next()
-                        if (k.startsWith(prefix) && k.length > prefix.length) {
-                            val set = parseDaySet(f.optString(k))
-                            if (set.isNotEmpty()) add(k.removePrefix(prefix) to set)
-                        }
+            val weakFallbackUin = fallbackSelfUin.trim()
+            val (resolvedSelfUin, poked) = when {
+                strongSelfUin.isNotEmpty() -> {
+                    val scopedKey = "$prefix$strongSelfUin"
+                    val set = when {
+                        f.has(scopedKey) -> parseDaySet(f.optString(scopedKey))
+                        // 仅当副本尚未进入按号隔离（不存在任何 spark_poked_* 键）时才回退旧裸键，避免切号后把旧号裸键算到新号
+                        !hasAnyScopedKey -> legacyPoked
+                        else -> emptySet()
                     }
+                    strongSelfUin to set
                 }
-                when {
-                    scopedToday.size == 1 -> scopedToday[0].second
-                    scopedToday.size > 1 -> {
-                        val rosterSet = roster.mapTo(HashSet()) { it.first }
-                        scopedToday.maxByOrNull { (_, s) -> s.count { it in rosterSet } }?.second ?: legacyPoked
+                weakFallbackUin.isNotEmpty() && f.has("$prefix$weakFallbackUin") -> {
+                    weakFallbackUin to parseDaySet(f.optString("$prefix$weakFallbackUin"))
+                }
+                else -> {
+                    // 兼容尚未携带 spark_self_uin 的旧版副本：扫描按账号隔离的今日 spark_poked_<uin>，无分号键时回退旧裸键
+                    val scopedToday = scopedKeys.mapNotNull { k ->
+                        val set = parseDaySet(f.optString(k))
+                        if (set.isNotEmpty()) k.removePrefix(prefix) to set else null
                     }
-                    else -> legacyPoked
+                    when {
+                        scopedToday.size == 1 -> scopedToday[0]
+                        scopedToday.size > 1 -> {
+                            val rosterSet = roster.mapTo(HashSet()) { it.first }
+                            scopedToday.maxByOrNull { (_, s) -> s.count { it in rosterSet } }
+                                ?: ("" to if (!hasAnyScopedKey) legacyPoked else emptySet())
+                        }
+                        else -> "" to if (!hasAnyScopedKey) legacyPoked else emptySet()
+                    }
                 }
             }
             val bySpark = sparks.associateBy { it.uin }
