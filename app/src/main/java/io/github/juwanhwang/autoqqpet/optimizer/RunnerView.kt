@@ -3,6 +3,7 @@ package io.github.juwanhwang.autoqqpet.optimizer
 import io.github.juwanhwang.autoqqpet.pet.Attributes
 import io.github.juwanhwang.autoqqpet.pet.DailyExp
 import io.github.juwanhwang.autoqqpet.pet.HiredNotice
+import io.github.juwanhwang.autoqqpet.pet.JobTree
 import io.github.juwanhwang.autoqqpet.pet.PetValues
 import io.github.juwanhwang.autoqqpet.pet.StoryStatus
 
@@ -40,6 +41,9 @@ class RunnerView {
     /** 0x9b62 三属性总量（每小时读一次）。 */
     @Volatile var attrs: Attributes? = null
     @Volatile var attrsAt: Long = 0
+    /** 0x9b62_1 最近一次完整职业树快照（供开职业预览与切目标即时重算，零课程目录依赖）。 */
+    @Volatile var jobTree: JobTree? = null
+    @Volatile var jobTreeAt: Long = 0L
     /** 0x9abe 今日经验。 */
     @Volatile var exp: DailyExp? = null
     @Volatile var expAt: Long = 0
@@ -53,6 +57,16 @@ class RunnerView {
     /** 最近一次职业树自动解锁汇总（供全模式快照上报）。 */
     @Volatile var unlockSummary: CareerPlanner.UnlockSummary? = null
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
+
+    /** 统一记录最新职业树并同步刷新三属性与时间戳。 */
+    fun noteJobTree(tree: JobTree, atMs: Long = System.currentTimeMillis()) {
+        jobTree = tree
+        jobTreeAt = atMs
+        tree.attrs?.let { a ->
+            attrs = a
+            attrsAt = atMs
+        }
+    }
 
     fun noteStory(st: StoryStatus?, mine: Boolean?) {
         story = st; storyMine = mine; storyAt = System.currentTimeMillis()

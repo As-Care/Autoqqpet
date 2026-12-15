@@ -3,18 +3,95 @@ package io.github.juwanhwang.autoqqpet.hook.cmd
 import io.github.juwanhwang.autoqqpet.BuildConfig
 import io.github.juwanhwang.autoqqpet.hook.AlarmScheduler
 import io.github.juwanhwang.autoqqpet.hook.HostRuntime
+import io.github.juwanhwang.autoqqpet.hook.StatusSnapshot
 import io.github.juwanhwang.autoqqpet.hook.TickDriver
 import io.github.juwanhwang.autoqqpet.optimizer.Alerts
 import io.github.juwanhwang.autoqqpet.pet.DailyReport
 import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.Schedule
 import io.github.juwanhwang.autoqqpet.pet.SideStore
+import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
 
 /** 托管控制与设置类命令（UI 主要用这一组；字段契约见 docs/CONTRACT.md §3）。 */
 object CoreCommands {
 
     @Volatile private var lastScheduleStamp: Long = 0L
+
+    private val CAREER_PREVIEW_KEYS = setOf(
+        SettingKeys.ADV_MODE.key,
+        SettingKeys.CAREER_TARGET.key,
+        SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key,
+        SettingKeys.JOB_AUTO_UNLOCK_ON.key,
+        SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key,
+        SettingKeys.JOB_UNLOCK_MAX_SINGLE.key,
+        SettingKeys.JOB_UNLOCK_MAX_DAILY.key,
+    )
+
+    internal fun handleRefresh(c: CmdContext, gatewayOverride: JobTreeGateway? = null) {
+        val s = c.service()
+        val d = HostRuntime.daily
+        if (s != null) {
+            PetResult.read { s.readValues() }.getOrNull()?.let { HostRuntime.view.noteValues(it); d?.noteGold(it.gold.toInt()) }
+            val st = PetResult.read { s.story.status() }.getOrNull()
+            val live = st?.takeIf { it.storyId.isNotEmpty() || it.remainingSeconds > 0 }
+                ?.let { io.github.juwanhwang.autoqqpet.pet.StoryStatus.fillStoryId(it, d?.pendingId().orEmpty(), d?.pendingKind().orEmpty()) }
+            if (live != null && live.remainingSeconds > 0) {
+                HostRuntime.view.noteStory(live, d?.isMine(live.storyId))
+            } else {
+                // 服务器已无进行中任务：立刻撤掉可能残留的旧“正在打工”展示
+                HostRuntime.view.noteStory(null, null)
+            }
+        }
+        // 开职业模式下同步只读拉一次 0x9b62_1（即使托管关闭或宠物 BUSY 也能立即展示真实三隐藏/宗师进度）
+        HostRuntime.refreshCareerPreview(forceFetch = true, sync = true, pushStatus = false, gatewayOverride = gatewayOverride)
+        HostRuntime.sendStatus(HostRuntime.lastState)
+        if (HostRuntime.autoEnabled) {
+            TickDriver.request("refresh", force = true)
+        }
+    }
+
+    internal fun handleAdv(c: CmdContext, syncPreview: Boolean = false, gatewayOverride: JobTreeGateway? = null) {
+        when (c.op) {
+            // 七挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
+            // 界面显示最优调度、实际跑学习优先，还连带后面切只冒险/排班滑回）
+            "preset", "auto", "career", "mix", "only", "work", "custom" -> {
+                HostRuntime.setManualAdvMode(c.op)
+            }
+            "limit" -> HostRuntime.setOption(SettingKeys.ADV_MAX.key, c.n.coerceAtLeast(0).toString())
+            else -> { c.log("⚠️ 未知任务模式：${c.op}"); return }
+        }
+        HostRuntime.rebuildRunner()
+        if (c.op == "career") {
+            HostRuntime.rebuildCareerPreviewFromCache()
+        }
+        HostRuntime.rearmSoon("任务模式")
+        HostRuntime.sendStatus(HostRuntime.lastState)
+        if (c.op == "career") {
+            HostRuntime.refreshCareerPreview(forceFetch = false, sync = syncPreview, pushStatus = true, gatewayOverride = gatewayOverride)
+        }
+    }
+
+    internal fun refreshCareerPreviewAfterSetOpt(key: String): Boolean {
+        if (key !in CAREER_PREVIEW_KEYS) return false
+        HostRuntime.view.unlockSummary = StatusSnapshot.buildUnlockSummary(
+            HostRuntime.runner?.config,
+            HostRuntime.daily,
+            HostRuntime.view.unlockSummary,
+        )
+        return HostRuntime.rebuildCareerPreviewFromCache()
+    }
+
+    internal fun maybeFetchCareerPreviewAfterSetOpt(
+        key: String,
+        rebuiltFromCache: Boolean,
+        syncPreview: Boolean = false,
+        gatewayOverride: JobTreeGateway? = null,
+    ) {
+        if (key in CAREER_PREVIEW_KEYS && !rebuiltFromCache && HostRuntime.runner?.config?.careerMode == true) {
+            HostRuntime.refreshCareerPreview(forceFetch = false, sync = syncPreview, pushStatus = true, gatewayOverride = gatewayOverride)
+        }
+    }
 
     internal fun resetScheduleStampForTest() {
         synchronized(HostRuntime.settingsLock) { lastScheduleStamp = 0L }
@@ -184,24 +261,7 @@ object CoreCommands {
             }
         },
         CommandSpec("refresh", Lane.TICK, "立即同步状态：先从 QQ 现读数值/任务并立刻推快照，托管开着时跳过冷却补跑一轮") { c ->
-            val s = c.service()
-            val d = HostRuntime.daily
-            if (s != null) {
-                PetResult.read { s.readValues() }.getOrNull()?.let { HostRuntime.view.noteValues(it); d?.noteGold(it.gold.toInt()) }
-                val st = PetResult.read { s.story.status() }.getOrNull()
-                val live = st?.takeIf { it.storyId.isNotEmpty() || it.remainingSeconds > 0 }
-                    ?.let { io.github.juwanhwang.autoqqpet.pet.StoryStatus.fillStoryId(it, d?.pendingId().orEmpty(), d?.pendingKind().orEmpty()) }
-                if (live != null && live.remainingSeconds > 0) {
-                    HostRuntime.view.noteStory(live, d?.isMine(live.storyId))
-                } else {
-                    // 服务器已无进行中任务：立刻撤掉可能残留的旧“正在打工”展示
-                    HostRuntime.view.noteStory(null, null)
-                }
-            }
-            HostRuntime.sendStatus(HostRuntime.lastState)
-            if (HostRuntime.autoEnabled) {
-                TickDriver.request("refresh", force = true)
-            }
+            handleRefresh(c)
         },
         CommandSpec("snapshot", Lane.CMD, "立刻推一帧状态快照（不发网络请求）") { _ ->
             runCatching { SideStore.refreshSettingsIfDue() }
@@ -243,17 +303,7 @@ object CoreCommands {
             HostRuntime.rebuildRunner(); c.log("🎯 目标属性已改为 $v"); HostRuntime.rearmSoon("目标属性")
         },
         CommandSpec("adv", Lane.CMD, "任务模式 op=preset|auto|career|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
-            when (c.op) {
-                // 七挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
-                // 界面显示最优调度、实际跑学习优先，还连带后面切只冒险/排班滑回）
-                "preset", "auto", "career", "mix", "only", "work", "custom" -> {
-                    HostRuntime.setManualAdvMode(c.op)
-                }
-                "limit" -> HostRuntime.setOption(SettingKeys.ADV_MAX.key, c.n.coerceAtLeast(0).toString())
-                else -> { c.log("⚠️ 未知任务模式：${c.op}"); return@CommandSpec }
-            }
-            HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("任务模式")
-            HostRuntime.sendStatus(HostRuntime.lastState)
+            handleAdv(c)
         },
         CommandSpec("setwork", Lane.CMD, "打工方向 --el career <type>（0=自动）") { c ->
             val career = c.long("career").coerceAtLeast(0L)
@@ -267,7 +317,9 @@ object CoreCommands {
             if (key == SettingKeys.HIRE_ALERT_ON.key && value.lowercase() in setOf("false", "0", "off")) HostRuntime.alerts.clear(Alerts.RECALL)
             if (key == SettingKeys.CAREER_TARGET.key) HostRuntime.alerts.clear(Alerts.CAREER_DONE)
             if (key == SettingKeys.PRESET_SCHEDULE.key) HostRuntime.daily?.setSchedule(0, 0)
-            HostRuntime.rebuildRunner(); c.log("⚙️ $key=$value 已生效"); HostRuntime.rearmSoon(key)
+            HostRuntime.rebuildRunner()
+            val previewRebuilt = refreshCareerPreviewAfterSetOpt(key)
+            c.log("⚙️ $key=$value 已生效"); HostRuntime.rearmSoon(key)
             if (key == SettingKeys.DAILY_SHARE_ON.key || key == SettingKeys.DAILY_SHARE_TARGET_UIN.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.DailyShareScheduler.sync()
             }
@@ -281,6 +333,7 @@ object CoreCommands {
                 io.github.juwanhwang.autoqqpet.hook.QQQuickEntry.refreshAll()
             }
             HostRuntime.sendStatus(HostRuntime.lastState)
+            maybeFetchCareerPreviewAfterSetOpt(key, previewRebuilt)
         },
         CommandSpec("getopts", Lane.CMD, "打印全部登记设置的当前值") { c ->
             val sp = HostRuntime.settings() ?: return@CommandSpec

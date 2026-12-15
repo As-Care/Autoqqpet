@@ -187,28 +187,40 @@ object StatusSnapshot {
         val unlockOn = cfg?.jobAutoUnlockOn == true
         if (!inCareerMode && !unlockOn && !hasUnlockActivity) return null
 
-        val snap = v.careerSnapshot ?: CareerPlanner.CareerProgressSnapshot(
-            at = v.attrsAt.takeIf { it > 0L } ?: now,
-            target = (cfg?.careerTarget ?: CareerPlanner.CareerTarget.ALL_IN_ONE).key,
-            phase = if (inCareerMode) "hidden" else "",
-            activeAttr = "",
-            activeName = "",
-            reason = if (inCareerMode) "等待读取职业树" else "",
-            hidden = emptyList(),
-            master = v.attrs?.let { a ->
-                CareerPlanner.MasterProgress(
-                    name = CareerNode.defaultCareerName(CareerNode.MASTER_TYPE),
-                    unlocked = false,
-                    canUnlock = false,
-                    price = 0L,
-                    strength = a.strength,
-                    intel = a.intel,
-                    charm = a.charm,
-                    goal = CareerPlanner.MASTER_ATTR_GOAL,
-                )
-            },
-            unlock = unlock,
-        )
+        val target = cfg?.careerTarget ?: CareerPlanner.CareerTarget.ALL_IN_ONE
+        val cachedSnap = v.careerSnapshot
+        val cachedTree = v.jobTree
+        val snap = when {
+            cachedSnap != null && (!inCareerMode || cachedSnap.target == target.key || cachedTree == null) -> cachedSnap
+            inCareerMode && cachedTree != null -> CareerPlanner.buildProgressSnapshot(
+                tree = cachedTree,
+                target = target,
+                unlock = unlock,
+                nowMs = v.jobTreeAt.takeIf { it > 0L } ?: now,
+            )
+            else -> CareerPlanner.CareerProgressSnapshot(
+                at = 0L,
+                target = target.key,
+                phase = if (inCareerMode) CareerPlanner.defaultPhaseForTarget(target) else "",
+                activeAttr = "",
+                activeName = "",
+                reason = if (inCareerMode) "等待读取职业树" else "",
+                hidden = emptyList(),
+                master = v.attrs?.let { a ->
+                    CareerPlanner.MasterProgress(
+                        name = CareerNode.defaultCareerName(CareerNode.MASTER_TYPE),
+                        unlocked = false,
+                        canUnlock = false,
+                        price = 0L,
+                        strength = a.strength,
+                        intel = a.intel,
+                        charm = a.charm,
+                        goal = CareerPlanner.MASTER_ATTR_GOAL,
+                    )
+                },
+                unlock = unlock,
+            )
+        }
         return snap.toJson(unlockOverride = unlock)
     }
 

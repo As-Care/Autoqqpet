@@ -50,14 +50,16 @@ class CareerPlannerTest {
         dur: Int,
         fee: Int = 50,
         canDo: Boolean = true,
+        staminaCost: Int = 10,
+        cleanCost: Int = 10,
     ): CourseInfo = CourseInfo(
         name = name,
         subEventType = sub,
         attr = attr,
         attrGain = gain,
         fee = fee,
-        staminaCost = 10,
-        cleanCost = 10,
+        staminaCost = staminaCost,
+        cleanCost = cleanCost,
         durationMin = dur,
         durationSec = dur * 60L,
         canDo = canDo,
@@ -301,11 +303,23 @@ class CareerPlannerTest {
         )
         assertEquals(3L, (r1.decision as CareerDecision.Study).course.subEventType)
 
-        // 疲劳 500min (tf = 0.25) 下，10min 课有效增量仅 2.5~3.75 < gap=9，只有 30min 课有效增量 25 >= 9 → 选 sub=4
+        // 目录 attrGain 已由服务端按疲劳折算，不得二次乘 tierFactor：疲劳 500min 下 attrGain=10 仍能覆盖 gap=9，继续选最短 sub=3
         val r2 = CareerPlanner.decide(
             Input(CareerTarget.MASTER, sampleTree(s = 2491, i = 2500, c = 2500), courses, gold = 5000, goldReserve = 300, fatigueMin = 500, studyBrake = "no10")
         )
-        assertEquals(4L, (r2.decision as CareerDecision.Study).course.subEventType)
+        assertEquals(3L, (r2.decision as CareerDecision.Study).course.subEventType)
+
+        // 当服务端已将 10min 课折算为 3 (< gap=9)、仅 30min 课折后 25 >= 9 时，才切到 30min 课 sub=4
+        val discountedCourses = listOf(
+            course("折后短课A", 1, Attr.STRENGTH, gain = 4, dur = 10, fee = 100),
+            course("折后短课B", 2, Attr.STRENGTH, gain = 4, dur = 10, fee = 50),
+            course("折后短课C", 3, Attr.STRENGTH, gain = 3, dur = 10, fee = 50),
+            course("折后长课", 4, Attr.STRENGTH, gain = 25, dur = 30, fee = 10),
+        )
+        val r3 = CareerPlanner.decide(
+            Input(CareerTarget.MASTER, sampleTree(s = 2491, i = 2500, c = 2500), discountedCourses, gold = 5000, goldReserve = 300, fatigueMin = 500, studyBrake = "no10")
+        )
+        assertEquals(4L, (r3.decision as CareerDecision.Study).course.subEventType)
     }
 
     @Test
@@ -366,5 +380,141 @@ class CareerPlannerTest {
         assertEquals(3000L, unlockObj.getLong("today_spent"))
         assertEquals(1, unlockObj.getInt("today_count"))
         assertFalse(masterObj.getBoolean("unlocked"))
+    }
+
+    @Test
+    fun buildProgressSnapshotWorksWithoutCoursesAcrossTargets() {
+        val tree = sampleTree(s = 1280, i = 2100, c = 900, h5Owned = true)
+        val hiddenSnap = CareerPlanner.buildProgressSnapshot(tree, CareerTarget.HIDDEN, nowMs = 12345L)
+        assertEquals(12345L, hiddenSnap.at)
+        assertEquals("hidden", hiddenSnap.target)
+        assertEquals("hidden", hiddenSnap.phase)
+        assertEquals("智力", hiddenSnap.activeAttr)
+        assertEquals("梦境旅人", hiddenSnap.activeName)
+        assertEquals(3, hiddenSnap.hidden.size)
+        assertTrue(hiddenSnap.hidden.first { it.type == 6 }.active)
+
+        val masterSnap = CareerPlanner.buildProgressSnapshot(tree, CareerTarget.MASTER, nowMs = 12346L)
+        assertEquals("master", masterSnap.target)
+        assertEquals("master", masterSnap.phase)
+        assertEquals("智力", masterSnap.activeAttr)
+        assertEquals("万象宗师", masterSnap.activeName)
+        assertEquals(2100L, masterSnap.master?.intel)
+
+        val overridden = CareerPlanner.buildProgressSnapshot(tree, CareerTarget.MASTER, reasonOverride = "自定义预览原因", nowMs = 12347L)
+        assertEquals("自定义预览原因", overridden.reason)
+    }
+
+    @Test
+    fun masterAt2500NotUnlockableWithLowGoldFallsBackToEarnGold() {
+        val tree = sampleTree(s = 2500, i = 2600, c = 2550, masterOwned = false, masterUnlockable = false, masterCost = 80_000L)
+        val res = CareerPlanner.decide(
+            Input(CareerTarget.MASTER, tree, sampleCourses(), gold = 12_000, goldReserve = 300, fatigueMin = 0)
+        )
+        val earn = res.decision as CareerDecision.FallbackEarnGold
+        assertEquals(Stage.MASTER, earn.stage)
+        assertTrue(earn.reason.contains("还差 68300"))
+        assertEquals("master", res.snapshot.phase)
+    }
+
+    @Test
+    fun masterAt2500NotUnlockableWithEnoughGoldIdentifiesMissingHiddenAndUnlockablePrereq() {
+        // 1) 三隐藏未拥有且均未可解锁 → 精确提示缺失隐藏职业并建议切「一条龙」
+        val treeMissing = sampleTree(
+            s = 2500, i = 2500, c = 2500,
+            h5Owned = false, h6Owned = false, h7Owned = true,
+            masterOwned = false, masterUnlockable = false, masterCost = 80_000L,
+        )
+        val rMissing = CareerPlanner.decide(
+            Input(CareerTarget.MASTER, treeMissing, sampleCourses(), gold = 100_000, goldReserve = 300, fatigueMin = 0)
+        )
+        val wMissing = rMissing.decision as CareerDecision.WaitingManualUnlock
+        assertEquals(null, wMissing.prerequisiteNode)
+        assertTrue(wMissing.reason.contains("武术家"))
+        assertTrue(wMissing.reason.contains("梦境旅人"))
+        assertTrue(wMissing.reason.contains("一条龙"))
+
+        // 2) 武术家可解锁 → 标出 prerequisiteNode=5_100
+        val treePrereq = sampleTree(
+            s = 2500, i = 2500, c = 2500,
+            h5Owned = false, h5Unlockable = true, h6Owned = true, h7Owned = true,
+            masterOwned = false, masterUnlockable = false, masterCost = 80_000L,
+        )
+        val rPrereq = CareerPlanner.decide(
+            Input(CareerTarget.MASTER, treePrereq, sampleCourses(), gold = 100_000, goldReserve = 300, fatigueMin = 0)
+        )
+        val wPrereq = rPrereq.decision as CareerDecision.WaitingManualUnlock
+        assertEquals("5_100", wPrereq.prerequisiteNode?.nodeKey)
+        assertTrue(wPrereq.reason.contains("武术家"))
+    }
+
+    @Test
+    fun allCoursesCanDoFalseDueToLowGoldReturnsFallbackEarnGoldInsteadOfRetryRead() {
+        val blockedByGold = listOf(
+            course("高阶力量课", 101, Attr.STRENGTH, gain = 40, dur = 30, fee = 500, canDo = false),
+            course("高阶智力课", 201, Attr.INTEL, gain = 40, dur = 30, fee = 500, canDo = false),
+        )
+        val resMaster = CareerPlanner.decide(
+            Input(CareerTarget.MASTER, sampleTree(s = 2400, i = 2100, c = 2500), blockedByGold, gold = 400, goldReserve = 300, fatigueMin = 0)
+        )
+        assertTrue("学费不足致 canDo=false 时必须去赚钱而非 RetryRead", resMaster.decision is CareerDecision.FallbackEarnGold)
+
+        val resHidden = CareerPlanner.decide(
+            Input(CareerTarget.HIDDEN, sampleTree(s = 1200, i = 900, c = 800), blockedByGold, gold = 400, goldReserve = 300, fatigueMin = 0)
+        )
+        assertTrue(resHidden.decision is CareerDecision.FallbackEarnGold)
+    }
+
+    @Test
+    fun allCoursesCanDoFalseDueToHighCareCostReturnsNeedPreCareInsteadOfRetryRead() {
+        val highCostCourses = listOf(
+            course("高耗力量课", 101, Attr.STRENGTH, gain = 45, dur = 30, fee = 100, canDo = false, staminaCost = 36, cleanCost = 20),
+        )
+        val res = CareerPlanner.decide(
+            Input(
+                target = CareerTarget.MASTER,
+                tree = sampleTree(s = 2400, i = 2500, c = 2500),
+                courses = highCostCourses,
+                gold = 5000,
+                goldReserve = 300,
+                fatigueMin = 0,
+                stamina = 32,
+                clean = 32,
+            )
+        )
+        val pre = res.decision as CareerDecision.NeedPreCare
+        assertEquals(36, pre.needStamina)
+        assertEquals(101L, pre.course.subEventType)
+
+        // 若喂食被封禁则不再死循环返回 NeedPreCare
+        val resBlocked = CareerPlanner.decide(
+            Input(
+                target = CareerTarget.MASTER,
+                tree = sampleTree(s = 2400, i = 2500, c = 2500),
+                courses = highCostCourses,
+                gold = 5000,
+                goldReserve = 300,
+                fatigueMin = 0,
+                stamina = 32,
+                clean = 32,
+                feedBlocked = true,
+            )
+        )
+        assertTrue(resBlocked.decision is CareerDecision.RetryRead)
+    }
+
+    @Test
+    fun masterFallsBackToOtherUnreachedAttributesWhenTopAttrHasNoAvailableCourses() {
+        // 力量 2400 最高但目录无可用力量课，智力 2100 有课 → 自动回退学智力课而非 RetryRead
+        val onlyIntel = listOf(
+            course("智力课", 201, Attr.INTEL, gain = 30, dur = 20, fee = 80, canDo = true),
+        )
+        val res = CareerPlanner.decide(
+            Input(CareerTarget.MASTER, sampleTree(s = 2400, i = 2100, c = 1800), onlyIntel, gold = 5000, goldReserve = 300, fatigueMin = 0)
+        )
+        val study = res.decision as CareerDecision.Study
+        assertEquals(Attr.INTEL, study.targetAttr)
+        assertEquals(201L, study.course.subEventType)
+        assertEquals("智力", res.snapshot.activeAttr)
     }
 }

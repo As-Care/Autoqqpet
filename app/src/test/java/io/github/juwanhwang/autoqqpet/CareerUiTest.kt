@@ -9,10 +9,14 @@ import io.github.juwanhwang.autoqqpet.store.Store
 import io.github.juwanhwang.autoqqpet.ui.AlertActions
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.data.Backend
+import io.github.juwanhwang.autoqqpet.ui.data.CareerSnap
 import io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot
+import io.github.juwanhwang.autoqqpet.ui.data.PetSnapshot
+import io.github.juwanhwang.autoqqpet.ui.data.Phase
 import io.github.juwanhwang.autoqqpet.ui.screens.EarningsHero
 import io.github.juwanhwang.autoqqpet.ui.screens.careerAlertTitle
 import io.github.juwanhwang.autoqqpet.ui.screens.earningsHero
+import io.github.juwanhwang.autoqqpet.ui.screens.idleStageLookSpec
 import io.github.juwanhwang.autoqqpet.ui.settings.Choice
 import io.github.juwanhwang.autoqqpet.ui.settings.Group
 import io.github.juwanhwang.autoqqpet.ui.settings.NumberSetting
@@ -288,5 +292,71 @@ class CareerUiTest {
         assertEquals("all", setopts[SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key])
         assertEquals("20000", setopts[SettingKeys.JOB_UNLOCK_MAX_SINGLE.key])
         assertEquals("50000", setopts[SettingKeys.JOB_UNLOCK_MAX_DAILY.key])
+    }
+
+    @Test
+    fun homeIdleStageDisplaysRealCareerReasonForWaitingErrorDoneAndMidnightIdle() {
+        val now = 1_700_000_000_000L
+        val nextWake = now + 5 * 60_000L
+
+        val waitingSnap = PetSnapshot.EMPTY.copy(
+            mode = "career",
+            phase = Phase.IDLE,
+            nextWakeAt = nextWake,
+            career = CareerSnap(
+                at = now,
+                target = "master",
+                phase = "waiting_unlock",
+                activeAttr = "",
+                activeName = "万象宗师",
+                reason = "条件已满足，等待手动解锁：万象宗师",
+            ),
+        )
+        val (waitTitle, waitSub, waitTone) = idleStageLookSpec(waitingSnap, now)
+        assertEquals("等待解锁职业", waitTitle)
+        assertEquals("条件已满足，等待手动解锁：万象宗师", waitSub)
+        assertEquals("warning", waitTone)
+
+        val errSnap = waitingSnap.copy(
+            career = CareerSnap(
+                at = now, target = "master", phase = "error",
+                activeAttr = "", activeName = "万象宗师",
+                reason = "职业树读取失败或缺少三属性，60秒后重读",
+            ),
+        )
+        val (errTitle, errSub, errTone) = idleStageLookSpec(errSnap, now)
+        assertEquals("等待重读职业树", errTitle)
+        assertEquals("职业树读取失败或缺少三属性，60秒后重读", errSub)
+        assertEquals("warning", errTone)
+
+        val doneSnap = waitingSnap.copy(
+            career = CareerSnap(
+                at = now, target = "master", phase = "done",
+                activeAttr = "", activeName = "万象宗师",
+                reason = "万象宗师已解锁（仅提醒未切模式）",
+            ),
+        )
+        val (doneTitle, doneSub, doneTone) = idleStageLookSpec(doneSnap, now)
+        assertEquals("开职业已达成", doneTitle)
+        assertEquals("万象宗师已解锁（仅提醒未切模式）", doneSub)
+        assertEquals("success", doneTone)
+
+        val midnightSnap = waitingSnap.copy(
+            career = CareerSnap(
+                at = now, target = "master", phase = "master",
+                activeAttr = "力量", activeName = "万象宗师",
+                reason = "临近零点（距跨天不足 5 分钟），暂停赚钱并等待跨天刷新",
+            ),
+        )
+        val (midTitle, midSub, _) = idleStageLookSpec(midnightSnap, now)
+        assertEquals("稍作休息", midTitle)
+        assertEquals("临近零点（距跨天不足 5 分钟），暂停赚钱并等待跨天刷新", midSub)
+
+        // 非开职业模式保持原「稍作休息 · 下一次 HH:mm 醒来」文案
+        val presetSnap = waitingSnap.copy(mode = "preset")
+        val (pTitle, pSub, pTone) = idleStageLookSpec(presetSnap, now)
+        assertEquals("稍作休息", pTitle)
+        assertTrue(pSub.startsWith("下一次 "))
+        assertEquals("accent", pTone)
     }
 }

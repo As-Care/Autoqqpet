@@ -3,10 +3,12 @@ package io.github.juwanhwang.autoqqpet.optimizer
 import io.github.juwanhwang.autoqqpet.net.Proto
 import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.FriendManager
+import io.github.juwanhwang.autoqqpet.pet.JobTree
 import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.QQPetService
 import io.github.juwanhwang.autoqqpet.pet.SparkPolicy
 import io.github.juwanhwang.autoqqpet.pet.SparkTonight
+import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import org.json.JSONObject
 
 /**
@@ -27,6 +29,7 @@ class SideTasks(
     private val alerts: Alerts,
     private val log: (String) -> Unit,
     private val jobUnlocker: JobAutoUnlocker? = null,
+    private val jobTreeGateway: JobTreeGateway = service.jobTree,
     private val onJobUnlocked: (JobAutoUnlocker.RunReport) -> Unit = {},
 ) {
     companion object {
@@ -285,7 +288,52 @@ class SideTasks(
         return "SVIP 礼包"
     }
 
+    private fun currentUnlockSummary(): CareerPlanner.UnlockSummary = CareerPlanner.UnlockSummary(
+        enabled = config.jobAutoUnlockOn,
+        scope = config.jobAutoUnlockScope,
+        todaySpent = daily.jobUnlockSpentToday(),
+        todayCount = daily.jobUnlockCountToday(),
+        pendingCount = daily.jobUnlockPending().size,
+        lastText = daily.lastJobUnlockText(),
+        lastAt = daily.lastJobUnlockAt(),
+    )
+
+    private fun noteJobTreeAndPreview(tree: JobTree, forceRefreshSnapshot: Boolean = false) {
+        val now = System.currentTimeMillis()
+        view.noteJobTree(tree, now)
+        val summary = currentUnlockSummary()
+        view.unlockSummary = summary
+        if (config.careerMode && tree.attrs != null) {
+            val cur = view.careerSnapshot
+            if (forceRefreshSnapshot || cur == null || cur.phase == "error" || cur.target != config.careerTarget.key) {
+                view.careerSnapshot = CareerPlanner.buildProgressSnapshot(
+                    tree = tree,
+                    target = config.careerTarget,
+                    unlock = summary,
+                    nowMs = now,
+                )
+            } else {
+                view.careerSnapshot = cur.copy(unlock = summary)
+            }
+        } else {
+            view.careerSnapshot?.let { cur -> view.careerSnapshot = cur.copy(unlock = summary) }
+        }
+    }
+
     fun readAttrs(): String? {
+        // 优先走 0x9b62_1 完整职业树解析，零额外发包同时同步三属性与开职业进度预览
+        val treeRes = jobTreeGateway.fetchTree()
+        if (treeRes is PetResult.Ok) {
+            val tree = treeRes.value
+            noteJobTreeAndPreview(tree, forceRefreshSnapshot = true)
+            if (tree.attrs == null) {
+                PetResult.read { service.profile.attributes() }.getOrNull()?.let { a ->
+                    view.attrs = a
+                    view.attrsAt = System.currentTimeMillis()
+                }
+            }
+            return null
+        }
         val r = PetResult.read { service.profile.attributes() }
         val a = r.getOrNull() ?: run { log("💪 读三属性失败：${r.describe()}"); return null }
         view.attrs = a; view.attrsAt = System.currentTimeMillis()
@@ -297,19 +345,14 @@ class SideTasks(
         if (!config.shouldRunPeriodicJobUnlock()) return null
         val unlocker = jobUnlocker ?: defaultJobUnlocker
         val report = unlocker.run(AutoRunner.buildJobUnlockPolicy(config))
-        report.latestTree?.attrs?.let { a ->
-            view.attrs = a
-            view.attrsAt = System.currentTimeMillis()
+        val latestTree = report.latestTree
+        if (latestTree != null) {
+            noteJobTreeAndPreview(latestTree, forceRefreshSnapshot = report.anyUnlocked || view.careerSnapshot == null)
+        } else {
+            val summary = currentUnlockSummary()
+            view.unlockSummary = summary
+            view.careerSnapshot?.let { cur -> view.careerSnapshot = cur.copy(unlock = summary) }
         }
-        view.unlockSummary = CareerPlanner.UnlockSummary(
-            enabled = config.jobAutoUnlockOn,
-            scope = config.jobAutoUnlockScope,
-            todaySpent = daily.jobUnlockSpentToday(),
-            todayCount = daily.jobUnlockCountToday(),
-            pendingCount = daily.jobUnlockPending().size,
-            lastText = daily.lastJobUnlockText(),
-            lastAt = daily.lastJobUnlockAt(),
-        )
         if (report.anyUnlocked) {
             onJobUnlocked(report)
             return "职业自动解锁 ${report.unlocked.joinToString("、") { it.name }}"

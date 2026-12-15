@@ -579,10 +579,43 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
         }
         Phase.IDLE -> {
             val wake = s.nextWakeAt
-            val sub = if (wake > now) "下一次 ${Copy.clock(wake)} 醒来" else "正在安排下一件事"
-            StageLook(c.accent, PetMood.AWAKE, "稍作休息", sub, null, wake <= now, if (wake > now) Copy.countdown(wake - now) else null, null)
+            val (title, sub, tone) = idleStageLookSpec(s, now)
+            val tint = when (tone) {
+                "warning" -> c.warning
+                "success" -> c.success
+                else -> c.accent
+            }
+            val mood = if (tone == "warning") PetMood.WORRIED else PetMood.AWAKE
+            StageLook(tint, mood, title, sub, null, wake <= now, if (wake > now) Copy.countdown(wake - now) else null, null)
         }
     }
+}
+
+/**
+ * 主页 `Phase.IDLE` 舞台文案解析：在「开职业」模式下若有明确的等待解锁、重读错误、已达成或休眠原因，
+ * 直接展示真实 `career.reason`，避免笼统显示「稍作休息 · 下一次 HH:mm 醒来」。
+ * @return `(主标题, 副标题, 语气色键 accent|warning|success)`
+ */
+internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String, String> {
+    val wake = s.nextWakeAt
+    val defaultSub = if (wake > now) "下一次 ${Copy.clock(wake)} 醒来" else "正在安排下一件事"
+    if (s.mode == "career") {
+        val career = s.career
+        val reason = career?.reason?.trim().orEmpty()
+        when (career?.phase) {
+            "waiting_unlock" -> return Triple("等待解锁职业", reason.ifEmpty { "已达标，等待解锁职业节点" }, "warning")
+            "error" -> return Triple("等待重读职业树", reason.ifEmpty { "职业树读取异常，稍后自动重读" }, "warning")
+            "done" -> return Triple("开职业已达成", reason.ifEmpty { "开职业目标已全部达成" }, "success")
+            else -> if (reason.isNotEmpty() && (
+                    reason.contains("等待") || reason.contains("无事可做") || reason.contains("无划算") ||
+                        reason.contains("无可执行") || reason.contains("临近零点") || reason.contains("跨天") || reason.contains("暂停")
+                )
+            ) {
+                return Triple("稍作休息", reason, "accent")
+            }
+        }
+    }
+    return Triple("稍作休息", defaultSub, "accent")
 }
 
 @Composable
