@@ -144,7 +144,7 @@ object StatusSnapshot {
             .put("hire_alert_on", cfg.hireReminder)
             .put("summary", cfg.summary())
             .put("settings_at", rt.settings()?.getLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, 0L) ?: 0L))
-        buildCareerJson(cfg, v, d, now)?.let { o.put("career", it) }
+        buildCareerJson(cfg, v, d, now, currentOwner = rt.currentCareerOwner())?.let { o.put("career", it) }
         return o.toString()
     }
 
@@ -180,6 +180,7 @@ object StatusSnapshot {
         v: RunnerView,
         d: DailyStore?,
         now: Long = System.currentTimeMillis(),
+        currentOwner: String = "",
     ): JSONObject? {
         val unlock = buildUnlockSummary(cfg, d, v.unlockSummary)
         val hasUnlockActivity = unlock.todayCount > 0 || unlock.pendingCount > 0 || unlock.lastAt > 0L
@@ -188,8 +189,10 @@ object StatusSnapshot {
         if (!inCareerMode && !unlockOn && !hasUnlockActivity) return null
 
         val target = cfg?.careerTarget ?: CareerPlanner.CareerTarget.ALL_IN_ONE
-        val cachedSnap = v.careerSnapshot
-        val cachedTree = v.jobTree
+        val ownerMismatch = currentOwner.isNotBlank() && v.jobTreeOwner.isNotBlank() && v.jobTreeOwner != currentOwner
+        val cachedSnap = if (ownerMismatch) null else v.careerSnapshot
+        val cachedTree = if (ownerMismatch) null else v.jobTree
+        val cachedAttrs = if (ownerMismatch) null else v.attrs
         val snap = when {
             cachedSnap != null && (!inCareerMode || cachedSnap.target == target.key || cachedTree == null) -> cachedSnap
             inCareerMode && cachedTree != null -> CareerPlanner.buildProgressSnapshot(
@@ -206,7 +209,7 @@ object StatusSnapshot {
                 activeName = "",
                 reason = if (inCareerMode) "等待读取职业树" else "",
                 hidden = emptyList(),
-                master = v.attrs?.let { a ->
+                master = cachedAttrs?.let { a ->
                     CareerPlanner.MasterProgress(
                         name = CareerNode.defaultCareerName(CareerNode.MASTER_TYPE),
                         unlocked = false,

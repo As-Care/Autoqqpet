@@ -74,17 +74,28 @@ object HostRuntime {
     /** QQ 侧设置读写与广播串行锁（[persist] 与 [SideStore.applySettings] 共用；严格作为 [modeSwitchLock] 内层锁防死锁）。 */
     val settingsLock = Any()
     @Volatile private var lastObservedMode: String? = null
-    /** 职业树预览只读拉取节流（防连续点击狂发 0x9b62_1）。 */
+    /** 职业树预览只读拉取节流（防连续点击狂发 0x9b62_1；按账号隔离防切号被旧号节流拦住）。 */
     private const val CAREER_PREVIEW_THROTTLE_MS = 15_000L
     private const val CAREER_PREVIEW_STALE_MS = 60_000L
     private val careerPreviewLock = Any()
     @Volatile private var lastCareerPreviewFetchAt = 0L
+    @Volatile private var lastCareerPreviewFetchOwner = ""
     /** 仅单测注入 Context 使用；生产环境恒为 null。 */
     @Volatile internal var testContextOverride: Context? = null
 
     internal fun resetCareerPreviewThrottleForTest() {
-        synchronized(careerPreviewLock) { lastCareerPreviewFetchAt = 0L }
+        synchronized(careerPreviewLock) {
+            lastCareerPreviewFetchAt = 0L
+            lastCareerPreviewFetchOwner = ""
+        }
     }
+
+    /** 当前活跃宠物/账号标识（零网络读内存，用于隔离多号职业树缓存）。 */
+    internal fun currentCareerOwner(): String =
+        runCatching { service?.petId?.takeIf { it.isNotBlank() } ?: service?.selfUin()?.takeIf { it.isNotBlank() } }
+            .getOrNull()
+            ?: selfUin?.takeIf { it.isNotBlank() }
+            ?: ""
 
     private fun currentCareerTargetIfActive(): CareerPlanner.CareerTarget? {
         val cfg = runner?.config
@@ -94,8 +105,10 @@ object HostRuntime {
         return CareerPlanner.CareerTarget.of(SettingKeys.string(sp, SettingKeys.CAREER_TARGET))
     }
 
-    /** 使用已缓存的 `view.jobTree` 零发包即时重算 `view.careerSnapshot`（切目标/切入开职业立即可见）。 */
+    /** 使用已缓存的 `view.jobTree` 零发包即时重算 `view.careerSnapshot`（切目标/切入开职业立即可见；切号自动失效旧缓存）。 */
     fun rebuildCareerPreviewFromCache(reasonOverride: String? = null): Boolean {
+        val owner = currentCareerOwner()
+        view.ensureJobTreeOwner(owner)
         val target = currentCareerTargetIfActive() ?: return false
         val tree = view.jobTree ?: return false
         val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
@@ -113,8 +126,9 @@ object HostRuntime {
 
     /**
      * 轻量只读刷新开职业进度预览（仅走只读 `0x9b62_1`，绝不触发任何写包）：
-     * - 已有缓存先立刻按当前 `careerTarget` 重算快照；
-     * - 无缓存、`forceFetch=true` 或缓存超过 60s 时拉取一次职业树（非强刷受 15s 节流保护）。
+     * - 切号自动清理旧号缓存；已有同号缓存先立刻按当前 `careerTarget` 重算快照；
+     * - 无缓存、`forceFetch=true` 或缓存超过 60s 时拉取一次职业树（非强刷受同号 15s 节流保护）；
+     * - 异步拉树返回时若用户已切出开职业模式，仅缓存职业树，不覆写快照也不误推状态。
      */
     fun refreshCareerPreview(
         forceFetch: Boolean = false,
@@ -122,21 +136,28 @@ object HostRuntime {
         pushStatus: Boolean = !sync,
         gatewayOverride: JobTreeGateway? = null,
     ): Boolean {
-        val target = currentCareerTargetIfActive() ?: return false
+        val owner = currentCareerOwner()
+        view.ensureJobTreeOwner(owner)
+        if (currentCareerTargetIfActive() == null) return false
         val cachedRebuilt = rebuildCareerPreviewFromCache()
         val now = System.currentTimeMillis()
         val stale = view.jobTree == null || (now - view.jobTreeAt >= CAREER_PREVIEW_STALE_MS)
         if (!forceFetch && !stale) return cachedRebuilt
-        if (!forceFetch && now - lastCareerPreviewFetchAt < CAREER_PREVIEW_THROTTLE_MS) return cachedRebuilt
+        val throttledSameOwner = (owner.isEmpty() || owner == lastCareerPreviewFetchOwner) &&
+            (now - lastCareerPreviewFetchAt < CAREER_PREVIEW_THROTTLE_MS)
+        if (!forceFetch && throttledSameOwner) return cachedRebuilt
 
         val doFetch: () -> Boolean = {
             val gw = gatewayOverride ?: service?.jobTree
+            val fetchOwner = currentCareerOwner()
             val shouldFetch = gw != null && synchronized(careerPreviewLock) {
                 val fetchStart = System.currentTimeMillis()
-                if (!forceFetch && fetchStart - lastCareerPreviewFetchAt < CAREER_PREVIEW_THROTTLE_MS) {
+                val sameOwner = fetchOwner.isEmpty() || fetchOwner == lastCareerPreviewFetchOwner
+                if (!forceFetch && sameOwner && fetchStart - lastCareerPreviewFetchAt < CAREER_PREVIEW_THROTTLE_MS) {
                     false
                 } else {
                     lastCareerPreviewFetchAt = fetchStart
+                    lastCareerPreviewFetchOwner = fetchOwner
                     true
                 }
             }
@@ -146,18 +167,23 @@ object HostRuntime {
                 val res = runCatching { gw.fetchTree() }.getOrNull()
                 if (res is PetResult.Ok) {
                     val fetchedAt = System.currentTimeMillis()
-                    view.noteJobTree(res.value, fetchedAt)
-                    val curTarget = currentCareerTargetIfActive() ?: target
-                    val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
-                    view.unlockSummary = unlock
-                    view.careerSnapshot = CareerPlanner.buildProgressSnapshot(
-                        tree = res.value,
-                        target = curTarget,
-                        unlock = unlock,
-                        nowMs = fetchedAt,
-                    )
-                    if (pushStatus) sendStatus(lastState)
-                    true
+                    val latestOwner = currentCareerOwner().ifBlank { fetchOwner }
+                    view.noteJobTree(res.value, fetchedAt, owner = latestOwner)
+                    val curTarget = currentCareerTargetIfActive()
+                    if (curTarget == null) {
+                        false
+                    } else {
+                        val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
+                        view.unlockSummary = unlock
+                        view.careerSnapshot = CareerPlanner.buildProgressSnapshot(
+                            tree = res.value,
+                            target = curTarget,
+                            unlock = unlock,
+                            nowMs = fetchedAt,
+                        )
+                        if (pushStatus) sendStatus(lastState)
+                        true
+                    }
                 } else {
                     cachedRebuilt
                 }

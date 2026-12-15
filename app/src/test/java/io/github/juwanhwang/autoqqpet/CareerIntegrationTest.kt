@@ -121,6 +121,8 @@ class CareerIntegrationTest {
         HostRuntime.view.attrsAt = 0L
         HostRuntime.view.jobTree = null
         HostRuntime.view.jobTreeAt = 0L
+        HostRuntime.view.jobTreeOwner = ""
+        HostRuntime.selfUin = null
         HostRuntime.resetCareerPreviewThrottleForTest()
         HostRuntime.autoEnabled = false
         daily = DailyStore(app)
@@ -141,6 +143,8 @@ class CareerIntegrationTest {
         HostRuntime.view.unlockSummary = null
         HostRuntime.view.jobTree = null
         HostRuntime.view.jobTreeAt = 0L
+        HostRuntime.view.jobTreeOwner = ""
+        HostRuntime.selfUin = null
         HostRuntime.resetCareerPreviewThrottleForTest()
         SideTasks.resetDueForTest()
     }
@@ -1133,5 +1137,225 @@ class CareerIntegrationTest {
         assertEquals("career-done:skipped", rSkip)
         assertEquals(beforeCount + 1, scheduler.scheduled.size)
         assertEquals("career-done-skip", scheduler.scheduled.last().second)
+    }
+
+    @Test
+    fun noSoapNeedPreCareAndBathNoRiseNeverLoopAt5Seconds() {
+        val tree = buildTree(str = 2400, intel = 2500, charm = 2500, h5Owned = true, h6Owned = true, h7Owned = true)
+        val gateway = FakeJobTreeGateway(treeProvider = { PetResult.Ok(tree) })
+
+        // 1) 无香皂且关闭自动补货：clean=32 < 课耗 36 → 不返回 Kind.BATH，走 60s RetryRead 避免 5s 死循环
+        val cfgNoBuy = RunnerConfig(
+            careerMode = true,
+            careerTarget = CareerPlanner.CareerTarget.MASTER,
+            autoBuySupplies = false,
+            goldReserve = 300,
+        )
+        val view1 = RunnerView()
+        val runner1 = AutoRunner(
+            service = service, daily = daily, friends = null, policy = null,
+            scheduler = scheduler, config = cfgNoBuy, log = {}, view = view1,
+            jobTreeGateway = gateway,
+        )
+        val cleanBlockedSnap = Snapshot(
+            gold = 5_000,
+            stamina = 80,
+            clean = 32,
+            feel = 90,
+            fatigueMin = 0,
+            courses = listOf(
+                CourseInfo("高清洁耗课", 6101L, Attr.STRENGTH, attrGain = 40, fee = 100, staminaCost = 10, cleanCost = 36, durationMin = 60, durationSec = 3600, canDo = false),
+            ),
+            jobs = testSnapshot().jobs,
+            biscuits = 10,
+            soap = 0,
+        )
+        assertFalse(runner1.canBathNow(cleanBlockedSnap))
+        val rNoSoap = runner1.runCareerTickAt(cleanBlockedSnap, minuteOfDayOverride = 12 * 60) { _, _ ->
+            error("无香皂且不开自动补货时绝不能派 Kind.BATH")
+        }
+        assertTrue(rNoSoap.startsWith("career-retry:"))
+        assertEquals("career-retry", scheduler.scheduled.last().second)
+
+        // 2) 开启自动补货但无香皂且购买未成功（CareManager.bath 返回 true 且清洁度仍 32）→ 不得 arm 5s，改 60s career-precare-wait
+        val cfgBuy = cfgNoBuy.copy(autoBuySupplies = true)
+        val view2 = RunnerView()
+        val runner2 = AutoRunner(
+            service = service, daily = daily, friends = null, policy = null,
+            scheduler = scheduler, config = cfgBuy, log = {}, view = view2,
+            jobTreeGateway = gateway,
+        )
+        view2.careerSnapshot = CareerPlanner.buildProgressSnapshot(tree, CareerPlanner.CareerTarget.MASTER)
+        val rNoRise = runner2.executeBathAction(
+            snap = cleanBlockedSnap,
+            bathFn = { true },
+            readCleanAfter = { 32.0 },
+        )
+        assertEquals("care-bath-no-rise", rNoRise)
+        assertEquals("career-precare-wait", scheduler.scheduled.last().second)
+        assertTrue(view2.careerSnapshot!!.reason.contains("无香皂或清洁未上涨"))
+
+        // 3) 清洁度确实上涨（32→42）时正常 5s 后继续选课
+        val rRose = runner2.executeBathAction(
+            snap = cleanBlockedSnap,
+            bathFn = { true },
+            readCleanAfter = { 42.0 },
+        )
+        assertEquals("care-bath", rRose)
+        assertEquals("after-bath", scheduler.scheduled.last().second)
+    }
+
+    @Test
+    fun multiAccountSwitchIsolatesJobTreeAndCareerSnapshotByOwner() {
+        HostRuntime.daily = daily
+        HostRuntime.selfUin = "10001"
+        assertTrue(HostRuntime.setManualAdvMode("career"))
+        assertTrue(HostRuntime.setOption(SettingKeys.CAREER_TARGET.key, "hidden"))
+
+        val treeA = buildTree(str = 1800, intel = 900, charm = 800, h5Owned = true)
+        val treeB = buildTree(str = 300, intel = 400, charm = 950, h5Owned = false)
+        val gwA = FakeJobTreeGateway(treeProvider = { PetResult.Ok(treeA) })
+        val gwB = FakeJobTreeGateway(treeProvider = { PetResult.Ok(treeB) })
+
+        // 账号 A 拉取并缓存职业树
+        assertTrue(HostRuntime.refreshCareerPreview(forceFetch = false, sync = true, pushStatus = false, gatewayOverride = gwA))
+        assertEquals("10001", HostRuntime.view.jobTreeOwner)
+        assertEquals("梦境旅人", HostRuntime.view.careerSnapshot?.activeName)
+
+        // 切换到账号 B：StatusSnapshot 绝不泄漏账号 A 的旧进度
+        val cfgHidden = RunnerConfig(careerMode = true, careerTarget = CareerPlanner.CareerTarget.HIDDEN)
+        val snapForB = StatusSnapshot.buildCareerJson(cfgHidden, HostRuntime.view, daily, now = 2_000_000L, currentOwner = "20002")!!
+        assertEquals(0L, snapForB.getLong("at"))
+        assertEquals("等待读取职业树", snapForB.getString("reason"))
+        assertEquals(0, snapForB.getJSONArray("hidden").length())
+
+        // 账号 B 调 rebuildCareerPreviewFromCache 清空 A 残留并回 false；随即 refreshCareerPreview 不受 A 的 15s 节流拦截，立即拉取 B 树
+        HostRuntime.selfUin = "20002"
+        assertFalse(HostRuntime.rebuildCareerPreviewFromCache())
+        assertNull(HostRuntime.view.jobTree)
+        assertNull(HostRuntime.view.careerSnapshot)
+
+        assertTrue(HostRuntime.refreshCareerPreview(forceFetch = false, sync = true, pushStatus = false, gatewayOverride = gwB))
+        assertEquals(1, gwB.fetchCalls)
+        assertEquals("20002", HostRuntime.view.jobTreeOwner)
+        assertEquals("大明星", HostRuntime.view.careerSnapshot?.activeName)
+    }
+
+    @Test
+    fun coldStartAdventureFiltersOutUnfeedableHighCostAdventureAndPicksFeasibleOne() {
+        val tree = buildTree(str = 2300, intel = 2500, charm = 2500, h5Owned = true, h6Owned = true, h7Owned = true)
+        val gateway = FakeJobTreeGateway(treeProvider = { PetResult.Ok(tree) })
+        val cfg = RunnerConfig(
+            careerMode = true,
+            careerTarget = CareerPlanner.CareerTarget.MASTER,
+            studyBrake = "no10",
+            autoBuySupplies = false,
+            goldReserve = 300,
+        )
+        val runner = AutoRunner(
+            service = service, daily = daily, friends = null, policy = null,
+            scheduler = scheduler, config = cfg, log = {}, view = RunnerView(),
+            jobTreeGateway = gateway,
+        )
+
+        // stamina=5 且 feedBlocked=true（且无饼干不开自动购买）：高耗冒险(20体力, 45s)必须被过滤，改选低耗冒险(2体力, 60s)
+        val snap = Snapshot(
+            gold = 2_000,
+            stamina = 5,
+            clean = 80,
+            feel = 90,
+            fatigueMin = 720,
+            courses = testSnapshot().courses,
+            jobs = listOf(
+                JobInfo("低薪岗位", careerType = 1L, subEventType = 6401L, income = 8, incomeKnown = true, points = 10, staminaCost = 20, cleanCost = 20, durationMin = 60, durationSec = 3600, credit = 10, canDo = true),
+            ),
+            adventures = listOf(
+                AdventureInfo("高耗短冒险", subEventType = 6701L, income = 0, incomeKnown = false, attr = Attr.NONE, attrGain = 0, points = 0, staminaCost = 20, cleanCost = 2, durationMin = 1, durationSec = 45, canDo = true),
+                AdventureInfo("轻量走走", subEventType = 6702L, income = 0, incomeKnown = false, attr = Attr.NONE, attrGain = 0, points = 0, staminaCost = 2, cleanCost = 2, durationMin = 1, durationSec = 60, canDo = true),
+            ),
+            biscuits = 0,
+            soap = 10,
+            adventureLeft = 50,
+            advGoldCapped = false,
+            feedBlocked = true,
+        )
+        val dec = runner.resolveCareerEarnGoldDecision(snap, "停课赚钱", minuteOfDayOverride = 12 * 60)
+        assertEquals(Kind.ADVENTURE, dec.kind)
+        assertEquals("轻量走走", dec.detail)
+
+        // 若所有冒险都超当前体力且不可喂食 → 不得强派不可执行冒险
+        val snapOnlyHigh = snap.copy(adventures = listOf(snap.adventures.first()))
+        val decOnlyHigh = runner.resolveCareerEarnGoldDecision(snapOnlyHigh, "停课赚钱", minuteOfDayOverride = 12 * 60)
+        assertEquals(Kind.IDLE, decOnlyHigh.kind)
+    }
+
+    @Test
+    fun asyncPreviewSkipsSnapshotWriteAfterLeavingCareerAndPrereqCapLoopArms60sContinue() {
+        // 1) refreshCareerPreview 拉树途中切出 career 模式 → 只缓存 jobTree，不覆写 careerSnapshot
+        HostRuntime.daily = daily
+        HostRuntime.selfUin = "30003"
+        assertTrue(HostRuntime.setManualAdvMode("career"))
+        HostRuntime.view.careerSnapshot = null
+        val tree = buildTree(str = 1200, intel = 900, charm = 800)
+        val midFlightSwitchGw = FakeJobTreeGateway(
+            treeProvider = {
+                HostRuntime.setManualAdvMode("preset")
+                PetResult.Ok(tree)
+            },
+        )
+        assertFalse(HostRuntime.refreshCareerPreview(forceFetch = true, sync = true, pushStatus = false, gatewayOverride = midFlightSwitchGw))
+        assertNotNull(HostRuntime.view.jobTree)
+        assertNull("切出 career 模式后不得覆写 careerSnapshot", HostRuntime.view.careerSnapshot)
+
+        // 2) 万象宗师前置连解锁满 MAX_UNLOCKS_PER_RUN (3) 后仍有第 4 个可解锁前置 → 60s 续跑，不误弹手动解锁告警
+        val unlockedKeys = HashSet<String>()
+        val extraPrereqs = listOf(
+            node(1, 100, "前置1", owned = false, canUnlock = true, cost = 1000),
+            node(2, 100, "前置2", owned = false, canUnlock = true, cost = 1000),
+            node(3, 100, "前置3", owned = false, canUnlock = true, cost = 1000),
+            node(4, 100, "前置4", owned = false, canUnlock = true, cost = 1000),
+        )
+        val capGw = FakeJobTreeGateway(
+            treeProvider = {
+                val dynExtras = extraPrereqs.map { n ->
+                    val own = n.nodeKey in unlockedKeys
+                    n.copy(unlocked = own, promoted = own, canUnlock = !own)
+                }
+                PetResult.Ok(
+                    buildTree(
+                        str = 2500, intel = 2500, charm = 2500,
+                        h5Owned = true, h6Owned = true, h7Owned = true,
+                        masterOwned = false, masterUnlockable = false, masterCost = 80_000L,
+                        extraNodes = dynExtras,
+                    ),
+                )
+            },
+            unlockHandler = { t, l ->
+                unlockedKeys += "${t}_${l}"
+                PetResult.Ok(UnlockOutcome(0, ""))
+            },
+        )
+        val cfgAll = RunnerConfig(
+            careerMode = true,
+            careerTarget = CareerPlanner.CareerTarget.MASTER,
+            jobAutoUnlockOn = true,
+            jobAutoUnlockScope = JobAutoUnlocker.SCOPE_ALL,
+            goldReserve = 300,
+        )
+        val capAlerts = Alerts()
+        val capView = RunnerView()
+        val capRunner = AutoRunner(
+            service = service, daily = daily, friends = null, policy = null,
+            scheduler = scheduler, config = cfgAll, log = {}, alerts = capAlerts, view = capView,
+            jobTreeGateway = capGw,
+            readCoinsForUnlock = { 200_000L },
+        )
+        val res = capRunner.runCareerTickAt(testSnapshot(gold = 200_000), minuteOfDayOverride = 12 * 60) { _, _ ->
+            error("满单轮上限应等 60s 续跑而非派学/工")
+        }
+        assertEquals(3, capGw.unlockCalls.size)
+        assertEquals("career-unlock-cap-loop:4_100", res)
+        assertEquals("career-unlock-next", scheduler.scheduled.last().second)
+        assertNull("不应误弹手动解锁告警", capAlerts.get(Alerts.CAREER_DONE))
     }
 }

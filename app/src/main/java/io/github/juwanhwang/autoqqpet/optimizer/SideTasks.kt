@@ -298,9 +298,12 @@ class SideTasks(
         lastAt = daily.lastJobUnlockAt(),
     )
 
+    private fun currentOwnerKey(): String =
+        runCatching { service.petId.ifBlank { service.selfUin() } }.getOrDefault("")
+
     private fun noteJobTreeAndPreview(tree: JobTree, forceRefreshSnapshot: Boolean = false) {
         val now = System.currentTimeMillis()
-        view.noteJobTree(tree, now)
+        view.noteJobTree(tree, now, owner = currentOwnerKey())
         val summary = currentUnlockSummary()
         view.unlockSummary = summary
         if (config.careerMode && tree.attrs != null) {

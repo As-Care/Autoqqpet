@@ -641,20 +641,27 @@ object CareerPlanner {
                 compareByDescending<Pair<Attr, Long>> { it.second }
                     .thenBy { MASTER_ATTR_ORDER.indexOf(it.first) },
             )
-            var chosenAttr = sortedUnreached.first().first
-            var courseDecision: CareerDecision? = null
+            // 优先选第一个可直接 Study 的未满属性；全部无 Study 时再按 NeedPreCare > FallbackEarnGold > RetryRead 回退
+            var chosenStudy: Pair<Attr, CareerDecision.Study>? = null
+            var firstPreCare: Pair<Attr, CareerDecision.NeedPreCare>? = null
+            var firstEarnGold: Pair<Attr, CareerDecision.FallbackEarnGold>? = null
             var firstRetry: Pair<Attr, CareerDecision.RetryRead>? = null
             for ((attr, curVal) in sortedUnreached) {
-                val cand = pickMasterCourse(input, attr, curVal, masterName)
-                if (cand !is CareerDecision.RetryRead) {
-                    chosenAttr = attr
-                    courseDecision = cand
-                    break
+                when (val cand = pickMasterCourse(input, attr, curVal, masterName)) {
+                    is CareerDecision.Study -> {
+                        chosenStudy = attr to cand
+                        break
+                    }
+                    is CareerDecision.NeedPreCare -> if (firstPreCare == null) firstPreCare = attr to cand
+                    is CareerDecision.FallbackEarnGold -> if (firstEarnGold == null) firstEarnGold = attr to cand
+                    is CareerDecision.RetryRead -> if (firstRetry == null) firstRetry = attr to cand
+                    else -> Unit
                 }
-                if (firstRetry == null) firstRetry = attr to cand
             }
-            val finalDecision = courseDecision ?: firstRetry!!.second
-            if (courseDecision == null) chosenAttr = firstRetry!!.first
+            val (chosenAttr, finalDecision) = chosenStudy
+                ?: firstPreCare
+                ?: firstEarnGold
+                ?: firstRetry!!
             val phase = if (finalDecision is CareerDecision.RetryRead) "error" else "master"
             val reason = decisionReason(finalDecision)
             return PlanResult(

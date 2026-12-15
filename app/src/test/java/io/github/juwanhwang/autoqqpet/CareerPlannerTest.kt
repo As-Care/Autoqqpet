@@ -517,4 +517,42 @@ class CareerPlannerTest {
         assertEquals(201L, study.course.subEventType)
         assertEquals("智力", res.snapshot.activeAttr)
     }
+
+    @Test
+    fun masterPrioritizesStudyOverFallbackEarnGoldOrNeedPreCareAcrossUnreachedAttrs() {
+        // 1) 力量 2400 仅有一门高学费课（会返 FallbackEarnGold），智力 2100 有可直接学的低费课 → 优先学智力课
+        val mixedFee = listOf(
+            course("贵力量课", 101, Attr.STRENGTH, gain = 40, dur = 30, fee = 2000, canDo = true),
+            course("便宜智力课", 201, Attr.INTEL, gain = 20, dur = 20, fee = 50, canDo = true),
+        )
+        val rFee = CareerPlanner.decide(
+            Input(CareerTarget.MASTER, sampleTree(s = 2400, i = 2100, c = 2500), mixedFee, gold = 500, goldReserve = 300, fatigueMin = 0)
+        )
+        val sFee = rFee.decision as CareerDecision.Study
+        assertEquals(Attr.INTEL, sFee.targetAttr)
+        assertEquals(201L, sFee.course.subEventType)
+        assertEquals("智力", rFee.snapshot.activeAttr)
+
+        // 2) 力量 2400 仅有一门高耗体力不可做课（会返 NeedPreCare），智力 2100 有可直接学的低耗课 → 优先学智力课
+        val mixedCare = listOf(
+            course("高耗力量课", 101, Attr.STRENGTH, gain = 45, dur = 30, fee = 100, canDo = false, staminaCost = 40, cleanCost = 10),
+            course("低耗智力课", 202, Attr.INTEL, gain = 20, dur = 20, fee = 50, canDo = true, staminaCost = 10, cleanCost = 10),
+        )
+        val rCare = CareerPlanner.decide(
+            Input(
+                target = CareerTarget.MASTER,
+                tree = sampleTree(s = 2400, i = 2100, c = 2500),
+                courses = mixedCare,
+                gold = 5000,
+                goldReserve = 300,
+                fatigueMin = 0,
+                stamina = 32,
+                clean = 80,
+            )
+        )
+        val sCare = rCare.decision as CareerDecision.Study
+        assertEquals(Attr.INTEL, sCare.targetAttr)
+        assertEquals(202L, sCare.course.subEventType)
+        assertEquals("智力", rCare.snapshot.activeAttr)
+    }
 }
