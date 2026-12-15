@@ -12,10 +12,22 @@ import io.github.juwanhwang.autoqqpet.pet.ManualAction
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
 
 internal object ManualCommands {
-    // 此标记及所有分批工作都在同一条 tick 线程读写。
-    private var sparkRunning = false
+    enum class ScheduledSparkOutcome {
+        COMPLETED,
+        EMPTY_TARGETS,
+        INCOMPLETE,
+    }
+
+    // 此标记及所有分批工作都在同一条 tick 线程读写，@Volatile 供心跳补触发线程安全只读防重入。
+    @Volatile private var sparkRunning = false
     private const val MAX_MANUAL_COOLDOWN_RESUMES = 6
     private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    internal fun isSparkRunning(): Boolean = sparkRunning
+
+    internal fun setSparkRunningForTest(running: Boolean) {
+        sparkRunning = running
+    }
 
     val spec = CommandSpec(ManualAction.COMMAND, Lane.TICK, "执行设置页手动操作") { c ->
         @Suppress("DEPRECATION")
@@ -95,7 +107,7 @@ internal object ManualCommands {
     /** 供 [DailySparkScheduler] 定时自动踩一踩调用：必须在 tick 线程上运行，完成后回调结果。 */
     fun runScheduledSpark(
         onBatchHeartbeat: () -> Unit = {},
-        onComplete: (summary: String, completedAll: Boolean, acctUin: String) -> Unit,
+        onComplete: (summary: String, outcome: ScheduledSparkOutcome, acctUin: String) -> Unit,
     ) {
         runCatching {
             startSpark(
@@ -105,20 +117,32 @@ internal object ManualCommands {
                 onFinished = onComplete,
             )
         }.onFailure {
-            onComplete("未完成 · ${it.message ?: "请查看当日日志"}", false, "")
+            onComplete("未完成 · ${it.message ?: "请查看当日日志"}", ScheduledSparkOutcome.INCOMPLETE, "")
         }
     }
 
-    private fun startSpark(
+    private fun refreshSparkProgress(
+        friends: io.github.juwanhwang.autoqqpet.pet.FriendManager,
+        plan: io.github.juwanhwang.autoqqpet.pet.FriendManager.ManualSparkPlan,
+        pushStatus: Boolean = false,
+    ) {
+        runCatching {
+            HostRuntime.view.sparkProgress = friends.sparkProgress(plan.selfUin, plan.customTargets)
+            if (pushStatus) HostRuntime.sendStatus(HostRuntime.lastState, heartbeat = true)
+        }
+    }
+
+    internal fun startSpark(
         report: (String, Boolean) -> Unit,
         overrideQuickTargets: String? = null,
         onBatchHeartbeat: () -> Unit = {},
-        onFinished: ((summary: String, completedAll: Boolean, acctUin: String) -> Unit)? = null,
+        onFinished: ((summary: String, outcome: ScheduledSparkOutcome, acctUin: String) -> Unit)? = null,
     ) {
+        val isScheduled = onFinished != null
         if (sparkRunning) {
             val msg = "已有一轮踩踩正在进行"
             report(msg, true)
-            onFinished?.invoke(msg, false, "")
+            onFinished?.invoke(msg, ScheduledSparkOutcome.INCOMPLETE, "")
             return
         }
         val friends = HostRuntime.friends ?: error("好友列表还未就绪")
@@ -130,13 +154,24 @@ internal object ManualCommands {
         val targets = plan.targets
         val acctTag = "账号 ${plan.selfUin}"
         if (targets.isEmpty()) {
-            val msg = if (plan.customMode) "$acctTag 专属踩踩好友今天已全部踩完" else "$acctTag 今天没有待踩的好友"
-            report(msg, true)
-            if (plan.selfUin.isNotBlank()) {
-                HostRuntime.daily?.setCount(io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.doneKey(plan.selfUin), 1)
+            refreshSparkProgress(friends, plan, pushStatus = true)
+            val msg = when {
+                plan.eligibleCount <= 0 -> "$acctTag 当前没有可踩的好友"
+                plan.customMode -> "$acctTag 专属踩踩好友今天已全部踩完"
+                else -> "$acctTag 今天没有待踩的好友"
             }
-            if (onFinished != null) onFinished(msg, true, plan.selfUin)
-            else io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.sync()
+            report(msg, true)
+            if (onFinished != null) {
+                if (plan.eligibleCount > 0) {
+                    if (plan.selfUin.isNotBlank()) {
+                        HostRuntime.daily?.setCount(io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.doneKey(plan.selfUin), 1)
+                    }
+                    onFinished(msg, ScheduledSparkOutcome.COMPLETED, plan.selfUin)
+                } else {
+                    // 有效名单为空、未实际完成任何目标：不写死 daily_spark_done，避免误锁死当天
+                    onFinished(msg, ScheduledSparkOutcome.EMPTY_TARGETS, plan.selfUin)
+                }
+            }
             return
         }
         var offset = 0
@@ -154,12 +189,13 @@ internal object ManualCommands {
                 val backoffLeft = (policy.sparkBackoffUntil() - now).coerceAtLeast(0L)
                 if (backoffLeft > 0L && offset < targets.size) {
                     // 定时任务交给 DailySparkScheduler 用抗 Doze 闹钟在冷却后补跑；手动触发则在退避后自动续踩
-                    if (onFinished != null || cooldownResumes >= MAX_MANUAL_COOLDOWN_RESUMES) {
+                    if (isScheduled || cooldownResumes >= MAX_MANUAL_COOLDOWN_RESUMES) {
                         sparkRunning = false
+                        refreshSparkProgress(friends, plan, pushStatus = true)
                         val rem = targets.size - offset
                         val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人 · 触发冷却（剩余 $rem 人，冷却后自动续踩）"
                         report(msg, true)
-                        onFinished?.invoke(msg, false, plan.selfUin)
+                        onFinished?.invoke(msg, ScheduledSparkOutcome.INCOMPLETE, plan.selfUin)
                         return
                     }
                     cooldownResumes++
@@ -177,14 +213,20 @@ internal object ManualCommands {
                 }
                 if (stop != null || offset >= targets.size) {
                     sparkRunning = false
+                    refreshSparkProgress(friends, plan, pushStatus = true)
                     val completedAll = stop == null || stop == "已达每日上限"
                     val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人" + (stop?.let { " · $it" } ?: "")
                     report(msg, true)
-                    if (completedAll && plan.selfUin.isNotBlank()) {
-                        HostRuntime.daily?.setCount(io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.doneKey(plan.selfUin), 1)
+                    if (onFinished != null) {
+                        if (completedAll && plan.selfUin.isNotBlank()) {
+                            HostRuntime.daily?.setCount(io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.doneKey(plan.selfUin), 1)
+                        }
+                        onFinished(
+                            msg,
+                            if (completedAll) ScheduledSparkOutcome.COMPLETED else ScheduledSparkOutcome.INCOMPLETE,
+                            plan.selfUin,
+                        )
                     }
-                    if (onFinished != null) onFinished(msg, completedAll, plan.selfUin)
-                    else io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.sync()
                     return
                 }
                 val size = SettingKeys.int(settings, SettingKeys.SPARK_PER_ROUND).coerceIn(1, 30)
@@ -199,23 +241,25 @@ internal object ManualCommands {
                 done += res.done
                 // 只按实际处理完的人数推进 offset，遇瞬态失败/离线时绝不跳过本批剩下的未踩好友
                 offset += res.processed
+                refreshSparkProgress(friends, plan, pushStatus = res.offline || res.hitCap)
                 if (res.offline) {
                     sparkRunning = false
                     val rem = (targets.size - offset).coerceAtLeast(0)
                     val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人 · QQ 已离线（剩余 $rem 人）"
                     report(msg, true)
-                    onFinished?.invoke(msg, false, plan.selfUin)
+                    onFinished?.invoke(msg, ScheduledSparkOutcome.INCOMPLETE, plan.selfUin)
                     return
                 }
                 if (res.hitCap) {
                     sparkRunning = false
                     val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人 · 已达每日上限"
                     report(msg, true)
-                    if (plan.selfUin.isNotBlank()) {
-                        HostRuntime.daily?.setCount(io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.doneKey(plan.selfUin), 1)
+                    if (onFinished != null) {
+                        if (plan.selfUin.isNotBlank()) {
+                            HostRuntime.daily?.setCount(io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.doneKey(plan.selfUin), 1)
+                        }
+                        onFinished(msg, ScheduledSparkOutcome.COMPLETED, plan.selfUin)
                     }
-                    if (onFinished != null) onFinished(msg, true, plan.selfUin)
-                    else io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.sync()
                     return
                 }
                 if (offset < targets.size) {
@@ -224,9 +268,10 @@ internal object ManualCommands {
                 Workers.tick.execute(::batch)
             } catch (e: Exception) {
                 sparkRunning = false
+                refreshSparkProgress(friends, plan, pushStatus = true)
                 val msg = "$acctTag · 本次已踩 $done 人，未完成 · ${e.message}"
                 report(msg, true)
-                onFinished?.invoke(msg, false, plan.selfUin)
+                onFinished?.invoke(msg, ScheduledSparkOutcome.INCOMPLETE, plan.selfUin)
             }
         }
         batch()

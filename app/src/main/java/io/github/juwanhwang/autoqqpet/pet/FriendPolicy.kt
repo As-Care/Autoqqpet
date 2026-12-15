@@ -41,6 +41,7 @@ class FriendPolicy(context: Context) {
         const val KEY_ROSTER_FULL_AT = "roster_full_at"
         const val KEY_SPARK_BL = "spark_bl"
         const val KEY_SPARK_POKED = "spark_poked"
+        const val KEY_SPARK_SELF_UIN = "spark_self_uin"
         const val KEY_SPARKS = "sparks"
         const val KEY_SPARKS_AT = "sparks_at"
         const val KEY_HIRE_ACTIVE = "hire.active"
@@ -411,12 +412,15 @@ class FriendPolicy(context: Context) {
 
     /** 记“今天踩过”（不再截 300：好友可能上千，重启也不能重踩；按 QQ 号隔离，避免 A/B 切号互挡）+ 上次互动日。 */
     fun markPoked(uin: String, accountUin: String = "") {
-        val key = pokedKey(accountUin)
-        val cur = pokedToday(accountUin) + uin
+        val cleanAcc = accountUin.trim()
+        val key = pokedKey(cleanAcc)
+        val cur = pokedToday(cleanAcc) + uin
         val last = LinkedHashMap(sparkLastDays()); last.remove(uin); last[uin] = today()
         val lastText = last.entries.toList().takeLast(3000).joinToString(",") { "${it.key}:${it.value}" }
-        prefs.edit().putString(key, (listOf(today().toString()) + cur.toList()).joinToString(";"))
-            .putString(KEY_SPARK_LAST, lastText).apply()
+        val ed = prefs.edit().putString(key, (listOf(today().toString()) + cur.toList()).joinToString(";"))
+            .putString(KEY_SPARK_LAST, lastText)
+        if (cleanAcc.isNotEmpty()) ed.putString(KEY_SPARK_SELF_UIN, cleanAcc)
+        ed.apply()
         syncUp()
     }
 

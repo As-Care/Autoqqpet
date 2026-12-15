@@ -37,16 +37,115 @@ internal object DailySparkScheduler {
     private val FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
 
     private val handler by lazy { Handler(Looper.getMainLooper()) }
+    @Volatile internal var clockMillis: () -> Long = { System.currentTimeMillis() }
     @Volatile private var generation = 0
     @Volatile private var lastRunGen = 0
     @Volatile private var lastAttemptAt: Long = 0L
     @Volatile private var retryDay: Int = 0
     @Volatile private var retryCountToday: Int = 0
+    @Volatile private var emptySkipDay: Int = 0
+    @Volatile private var emptySkipUin: String = ""
     @Volatile var nextCheckAt: Long = 0L
         private set
     private var fastTask: Runnable? = null
 
     fun doneKey(uin: String): String = "daily_spark_done_${uin.trim()}"
+
+    @Synchronized
+    internal fun resetForTest() {
+        generation = 0
+        lastRunGen = 0
+        lastAttemptAt = 0L
+        retryDay = 0
+        retryCountToday = 0
+        emptySkipDay = 0
+        emptySkipUin = ""
+        nextCheckAt = 0L
+        fastTask?.let { runCatching { handler.removeCallbacks(it) } }
+        fastTask = null
+        clockMillis = { System.currentTimeMillis() }
+    }
+
+    /**
+     * 判断某项定时踩踩设置变更后是否需要清理今天的完成标记（纯函数，可单测）：
+     *  - 打开 `DAILY_SPARK_ON`：清理，允许今天按新状态排程/补跑；
+     *  - 修改 `DAILY_SPARK_AT_MIN`：仅当新设定的时间今天还未过时清理（已过且今日已跑完的不重复触发）；
+     *  - 修改 `QUICK_SPARK_TARGETS`：清理，让新名单立即在今天生效（已踩好友由 `pokedToday` 自动去重）。
+     */
+    internal fun shouldClearDoneOnSettingChange(
+        key: String,
+        newEnabled: Boolean,
+        newAtMin: Int,
+        valueChanged: Boolean = true,
+        nowMillis: Long = clockMillis(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Boolean = when (key) {
+        SettingKeys.DAILY_SPARK_ON.key -> newEnabled && valueChanged
+        SettingKeys.DAILY_SPARK_AT_MIN.key -> {
+            val m = newAtMin.coerceIn(0, 1439)
+            val todaySlot = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
+                .atTime(m / 60, m % 60).atZone(zone).toInstant().toEpochMilli()
+            todaySlot > nowMillis
+        }
+        SettingKeys.QUICK_SPARK_TARGETS.key -> valueChanged
+        else -> false
+    }
+
+    private fun clearTodayStateLocked(selfUin: String) {
+        if (selfUin.isNotEmpty()) {
+            HostRuntime.daily?.setCount(doneKey(selfUin), 0)
+        }
+        emptySkipDay = 0
+        emptySkipUin = ""
+        retryCountToday = 0
+        lastAttemptAt = 0L
+    }
+
+    /** 设置变更入口（由 `setopt` 调用）：按需清理今日完成标记并重新排程。 */
+    @Synchronized
+    fun onSettingChanged(
+        key: String,
+        valueChanged: Boolean = true,
+        ctx: Context? = HostRuntime.appContext(),
+    ) {
+        val sp = HostRuntime.settings()
+        if (sp != null) {
+            val on = SettingKeys.bool(sp, SettingKeys.DAILY_SPARK_ON)
+            val atMin = SettingKeys.int(sp, SettingKeys.DAILY_SPARK_AT_MIN)
+            if (shouldClearDoneOnSettingChange(key, on, atMin, valueChanged, clockMillis())) {
+                clearTodayStateLocked(currentSelfUin())
+                PLog.i(TAG, "🔄 检测到 $key 变更，已重置今日定时踩踩完成标记并重新排程")
+            }
+        }
+        sync(ctx, forceTomorrow = false)
+    }
+
+    /** 火花黑/白名单或名单模式变更入口：清理今日完成标记并重新排程（已踩好友自动去重）。 */
+    @Synchronized
+    fun onSparkListChanged(ctx: Context? = HostRuntime.appContext()) {
+        clearTodayStateLocked(currentSelfUin())
+        PLog.i(TAG, "🔄 检测到火花名单变更，已重置今日定时踩踩完成标记并重新排程")
+        sync(ctx, forceTomorrow = false)
+    }
+
+    /** 主存回灌迟到恢复入口：若恢复的键包含定时踩踩核心设置，同样按需清理今日完成标记。 */
+    @Synchronized
+    fun onSettingsRestored(changedKeys: Set<String>, ctx: Context? = HostRuntime.appContext()) {
+        val sp = HostRuntime.settings()
+        if (sp != null && changedKeys.isNotEmpty()) {
+            val on = SettingKeys.bool(sp, SettingKeys.DAILY_SPARK_ON)
+            val atMin = SettingKeys.int(sp, SettingKeys.DAILY_SPARK_AT_MIN)
+            val now = clockMillis()
+            val needClear = changedKeys.any { k ->
+                shouldClearDoneOnSettingChange(k, on, atMin, valueChanged = true, nowMillis = now)
+            }
+            if (needClear) {
+                clearTodayStateLocked(currentSelfUin())
+                PLog.i(TAG, "🔄 主存恢复变更定时踩踩设置，已重置今日完成标记并重新排程")
+            }
+        }
+        sync(ctx, forceTomorrow = false)
+    }
 
     private fun tickIntent(ctx: Context, gen: Int): Intent =
         Intent(HostEntry.ACTION_TICK).setPackage(ctx.packageName)
@@ -78,7 +177,7 @@ internal object DailySparkScheduler {
         val atMin = SettingKeys.int(sp, SettingKeys.DAILY_SPARK_AT_MIN)
         val selfUin = currentSelfUin()
         val doneToday = forceTomorrow || (selfUin.isNotEmpty() && (HostRuntime.daily?.count(doneKey(selfUin)) ?: 0) > 0)
-        val now = System.currentTimeMillis()
+        val now = clockMillis()
         val baseAt = ProfileLikeSchedule.nextTriggerAtMillis(now, atMin, doneToday)
         val rawAt = baseAt + HumanJitter.forDailyShare()
         // 依次避开每日分享与好友名片赞的触发窗口（1 分钟错峰），既防并发又准时触发
@@ -111,7 +210,7 @@ internal object DailySparkScheduler {
         fastTask?.let { handler.removeCallbacks(it) }
         fastTask = null
         nextCheckAt = at
-        val delay = (at - System.currentTimeMillis()).coerceAtLeast(1_000L)
+        val delay = (at - clockMillis()).coerceAtLeast(1_000L)
         if (delay <= FAST_MAX_MS) {
             val task = Runnable { if (my == generation) fireFast(ctx, my) }
             fastTask = task
@@ -138,7 +237,7 @@ internal object DailySparkScheduler {
             runCatching { am.canScheduleExactAlarms() }.getOrDefault(false)
         if (alarmClock && canExact) {
             return runCatching {
-                am.setAlarmClock(AlarmManager.AlarmClockInfo(at, op), op)
+                am.setAlarmClock(AlarmManager.AlarmClockInfo(at, null), op)
                 "alarmClock"
             }.getOrElse { setIdleFallback(am, at, op, canExact) }
         }
@@ -155,27 +254,35 @@ internal object DailySparkScheduler {
     }
 
     /**
-     * 兜底补触发（由 AutoRunner 心跳/复查调用，零网络开销）：
-     * 若系统 Doze 吞掉闹钟或跨零点后尚未排上今日踩踩，立即补排在 15s 后触发。
+     * 兜底补触发（由 AutoRunner 主循环与 HostEntry 60s 心跳线程共用，零网络开销、非阻塞、幂等）：
+     * 若未开托管或长任务期间系统 Doze 吞掉闹钟、或跨零点后尚未排上今日踩踩，立即补排触发。
      */
-    fun maybeCatchUpIfOverdue(ctx: Context? = HostRuntime.appContext()) {
-        val appCtx = ctx ?: return
-        val sp = HostRuntime.settings() ?: return
-        if (!SettingKeys.bool(sp, SettingKeys.DAILY_SPARK_ON)) return
+    @Synchronized
+    fun maybeCatchUpIfOverdue(ctx: Context? = HostRuntime.appContext()): Boolean {
+        val appCtx = ctx ?: return false
+        val sp = HostRuntime.settings() ?: return false
+        if (!SettingKeys.bool(sp, SettingKeys.DAILY_SPARK_ON)) return false
+        if (ManualCommands.isSparkRunning()) return false
+        if (HostRuntime.friends == null || HostRuntime.policy == null) return false
+        if (HostRuntime.service?.isLoggedIn() == false) return false
         val selfUin = currentSelfUin()
-        if (selfUin.isEmpty()) return
-        if ((HostRuntime.daily?.count(doneKey(selfUin)) ?: 0) > 0) return
-        val now = System.currentTimeMillis()
-        if (now - lastAttemptAt < 15 * 60_000L) return
+        if (selfUin.isEmpty()) return false
+        if ((HostRuntime.daily?.count(doneKey(selfUin)) ?: 0) > 0) return false
+        val now = clockMillis()
+        val today = io.github.juwanhwang.autoqqpet.pet.Day.of(now)
+        if (emptySkipDay == today && emptySkipUin == selfUin) return false
+        if (retryDay == today && retryCountToday >= MAX_RETRY_PER_DAY) return false
+        if (lastAttemptAt > 0L && now - lastAttemptAt < 15 * 60_000L) return false
         val atMin = SettingKeys.int(sp, SettingKeys.DAILY_SPARK_AT_MIN)
         val zone = ZoneId.systemDefault()
         val todaySlot = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
             .atTime(atMin / 60, atMin % 60).atZone(zone).toInstant().toEpochMilli()
-        if (now < todaySlot + 60_000L) return
+        if (now < todaySlot + 60_000L) return false
         val scheduled = nextCheckAt
-        if (scheduled in (now - 60_000L)..(now + 10 * 60_000L)) return
+        if (scheduled in (now - 60_000L)..(now + 15 * 60_000L)) return false
         PLog.i(TAG, "⏰ 检测到今日定时自动踩踩已过设定时刻且未执行，立即补排触发")
         sync(appCtx, forceTomorrow = false)
+        return true
     }
 
     fun onTickBroadcast(ctx: Context, intent: Intent) {
@@ -189,7 +296,7 @@ internal object DailySparkScheduler {
             fastTask?.let { handler.removeCallbacks(it) }
             fastTask = null
         }
-        lastAttemptAt = System.currentTimeMillis()
+        lastAttemptAt = clockMillis()
         Workers.tick.execute {
             val wl = acquireWake(ctx)
             try {
@@ -207,15 +314,29 @@ internal object DailySparkScheduler {
                 }
                 ManualCommands.runScheduledSpark(
                     onBatchHeartbeat = { renewWake(wl) },
-                ) { summary, completedAll, _ ->
+                ) { summary, outcome, acctUin ->
                     HostRuntime.logLine("🔥 定时自动踩踩 · $summary")
-                    if (completedAll) {
-                        sync(ctx, forceTomorrow = true)
-                    } else {
-                        // 中途遇退避/离线/异常未踩完：绝不直接跳过今天排到明天，按冷却时间自动补排当天续踩
-                        val backoffWait = HostRuntime.friends?.sparkBackoffWaitMs() ?: 0L
-                        val delayMs = maxOf(backoffWait + 15_000L, 5 * 60_000L)
-                        scheduleRetryToday(ctx, delayMs, "未踩完自动续踩")
+                    when (outcome) {
+                        ManualCommands.ScheduledSparkOutcome.COMPLETED -> {
+                            synchronized(this) {
+                                emptySkipDay = 0
+                                emptySkipUin = ""
+                            }
+                            sync(ctx, forceTomorrow = true)
+                        }
+                        ManualCommands.ScheduledSparkOutcome.EMPTY_TARGETS -> {
+                            synchronized(this) {
+                                emptySkipDay = io.github.juwanhwang.autoqqpet.pet.Day.of(clockMillis())
+                                emptySkipUin = acctUin.ifBlank { currentSelfUin() }
+                            }
+                            sync(ctx, forceTomorrow = true)
+                        }
+                        ManualCommands.ScheduledSparkOutcome.INCOMPLETE -> {
+                            // 中途遇退避/离线/异常未踩完：绝不直接跳过今天排到明天，按冷却时间自动补排当天续踩
+                            val backoffWait = HostRuntime.friends?.sparkBackoffWaitMs() ?: 0L
+                            val delayMs = maxOf(backoffWait + 15_000L, 5 * 60_000L)
+                            scheduleRetryToday(ctx, delayMs, "未踩完自动续踩")
+                        }
                     }
                     releaseWake(wl)
                 }
@@ -235,7 +356,8 @@ internal object DailySparkScheduler {
             return
         }
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val today = io.github.juwanhwang.autoqqpet.pet.Day.today()
+        val now = clockMillis()
+        val today = io.github.juwanhwang.autoqqpet.pet.Day.of(now)
         if (retryDay != today) {
             retryDay = today
             retryCountToday = 0
@@ -245,7 +367,7 @@ internal object DailySparkScheduler {
             sync(ctx, forceTomorrow = true)
             return
         }
-        val at = System.currentTimeMillis() + delayMs.coerceAtLeast(30_000L)
+        val at = now + delayMs.coerceAtLeast(30_000L)
         if (io.github.juwanhwang.autoqqpet.pet.Day.of(at) != today) {
             sync(ctx, forceTomorrow = true)
             return

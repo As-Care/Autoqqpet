@@ -1064,7 +1064,11 @@ object SettingsRegistry {
 
     /** 火花页入口的摘要：火花名单人数 + 最近一次读到的火花人数。 */
     fun sparkSummary(env: SettingsEnv): String {
-        val m = io.github.juwanhwang.autoqqpet.ui.data.SparkModel.parse(Store.prefs(env.context).getString(Store.EXTRACT_FRIENDS, "{}"))
+        val fallbackUin = env.string("profile_like_last_uin", "")
+        val m = io.github.juwanhwang.autoqqpet.ui.data.SparkModel.parse(
+            Store.prefs(env.context).getString(Store.EXTRACT_FRIENDS, "{}"),
+            fallbackSelfUin = fallbackUin,
+        )
         val on = listOfNotNull(
             if (env.bool(K.SPARK_ON.key, bd(K.SPARK_ON))) "每天自动踩" else null,
             if (env.bool(K.SPARK_RETURN_ON.key, bd(K.SPARK_RETURN_ON))) "回踩" else null,

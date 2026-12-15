@@ -151,9 +151,13 @@ class ManualDailyShareUiTest {
         compose.waitForIdle()
 
         assertFalse(live.backend.bool(SettingKeys.DAILY_SPARK_ON.key, false))
+        compose.onNodeWithText("未开启 · 开启「定时自动踩一踩」后每天 08:20 触发").assertExists()
+        compose.onNodeWithText("每天 08:20 触发（自动附加随机抖动，并与名片赞/每日分享错峰）").assertDoesNotExist()
+
         compose.onNodeWithText("定时自动踩一踩").performClick()
         compose.waitForIdle()
         assertTrue(live.backend.bool(SettingKeys.DAILY_SPARK_ON.key, false))
+        compose.onNodeWithText("每天 08:20 触发（自动附加随机抖动，并与名片赞/每日分享错峰）").assertExists()
         val toggleIntent = shadowOf(app).broadcastIntents.last {
             it.getStringExtra("action") == Backend.SETOPT && it.getStringExtra("key") == SettingKeys.DAILY_SPARK_ON.key
         }
@@ -167,6 +171,7 @@ class ManualDailyShareUiTest {
 
         assertEquals(15, live.backend.int(SettingKeys.DAILY_SPARK_AT_MIN.key, 0))
         assertEquals(15, Store.settingsJson(ctx).optInt(SettingKeys.DAILY_SPARK_AT_MIN.key))
+        compose.onNodeWithText("每天 00:15 触发（自动附加随机抖动，并与名片赞/每日分享错峰）").assertExists()
         val timeIntent = shadowOf(app).broadcastIntents.last {
             it.getStringExtra("action") == Backend.SETOPT && it.getStringExtra("key") == SettingKeys.DAILY_SPARK_AT_MIN.key
         }

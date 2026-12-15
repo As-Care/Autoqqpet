@@ -146,7 +146,7 @@ class SideTasks(
             step((config.sparkOn || config.sparkRemindOn || (config.patOn && config.patSparkOnly)) && due("sparklist", SPARK_LIST_EVERY_MS)) { sparkList(f) }
             step((config.sparkOn || config.sparkReturnOn) && due("spark", SPARK_EVERY_MS)) {
                 val n = f.sparkRound(config.sparkPerRound, config.sparkMaxPerDay, config.sparkReturnOn, f.cachedSparks(), dailyOn = config.sparkOn)
-                view.sparkProgress = SparkPolicy.progress(f.sparkRosterCached(), f.sparkRosterCached().filter { !f.sparkAllows(it) }.toSet(), f.pokedToday(), f.selfUinOrEmpty())
+                view.sparkProgress = f.sparkProgress()
                 if (n > 0) "踩踩 $n 人" else null
             }
             step(config.patOn && due("pat", SPARK_EVERY_MS)) {

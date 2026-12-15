@@ -63,6 +63,11 @@ object SideStore {
     @Volatile
     var onRestored: (() -> Unit)? = null
 
+    /** 最近一次 [applySettings] 实际变更的设置键集合（供 [onRestored] 按键触发定向同步）。 */
+    @Volatile
+    var lastChangedKeys: Set<String> = emptySet()
+        private set
+
     private var latch = CountDownLatch(1)
 
     private val receiver = object : BroadcastReceiver() {
@@ -135,6 +140,13 @@ object SideStore {
             if (v != null && (k.startsWith("whitelist") || k.startsWith("blacklist") || k.startsWith("friend_list") || k.startsWith("hire_list") ||
                     k.startsWith("auto:") || k.startsWith("last.pk") || k.startsWith("roster") || k.startsWith("spark"))
             ) obj.put(k, v)
+        }
+        val liveSelfUin = runCatching {
+            io.github.juwanhwang.autoqqpet.hook.HostRuntime.service?.selfUin()?.takeIf { it.isNotBlank() && it != "0" }
+                ?: io.github.juwanhwang.autoqqpet.hook.HostRuntime.selfUin?.takeIf { it.isNotBlank() && it != "0" }
+        }.getOrNull()
+        if (!liveSelfUin.isNullOrBlank()) {
+            obj.put(FriendPolicy.KEY_SPARK_SELF_UIN, liveSelfUin)
         }
         obj.put("__at", System.currentTimeMillis())
         runCatching { ctx.sendBroadcast(Store.hostIntent(friendsJson = obj.toString())) }
@@ -227,7 +239,7 @@ object SideStore {
         }
         val ed = sp.edit()
         val before = sp.all
-        var changed = 0
+        val changedKeys = LinkedHashSet<String>()
         obj.keys().forEach { k ->
             if (k == SettingsStamp.KEY || k == Store.KEY_CHANGED_KEYS) return@forEach
             val v = obj.get(k)
@@ -251,10 +263,11 @@ object SideStore {
                 else -> false
             }
             if (!wrote) return@forEach
-            changed++
+            changedKeys += k
         }
         if (inAt > localAt) ed.putLong(SettingsStamp.KEY, inAt)
-        if (changed > 0 || inAt > localAt) ed.apply()
-        changed
+        if (changedKeys.isNotEmpty() || inAt > localAt) ed.apply()
+        lastChangedKeys = changedKeys
+        changedKeys.size
     }
 }

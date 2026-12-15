@@ -129,7 +129,7 @@ object HostEntry {
             HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("主存恢复")
             DailyShareScheduler.sync(ctx)
             ProfileLikeScheduler.sync(ctx)
-            DailySparkScheduler.sync(ctx)
+            DailySparkScheduler.onSettingsRestored(SideStore.lastChangedKeys, ctx)
             QQQuickEntry.refreshAll()
         }
         if (SideStore.requestRestore(ctx)) PLog.i(TAG, "🗂 已从主存恢复设置")
@@ -230,6 +230,8 @@ object HostEntry {
         val p = HostRuntime.policy ?: return
         HostRuntime.friends = FriendManager(s, p, HostRuntime.selfUin, HostRuntime.daily, HostRuntime::logLine) {
             HostRuntime.settings()?.let { SettingKeys.bool(it, SettingKeys.PK_BLACKLIST_ON_LOSS) } ?: true
+        }.also {
+            runCatching { HostRuntime.view.sparkProgress = it.sparkProgress() }
         }
     }
 
@@ -331,6 +333,7 @@ object HostEntry {
                 if (HostRuntime.autoEnabled) HostRuntime.sendStatus(HostRuntime.lastState, heartbeat = true)
                 healClassLoader(onBridgeReady)
                 runCatching { HostRuntime.maybeCfgCheck() }
+                runCatching { DailySparkScheduler.maybeCatchUpIfOverdue() }
             }
         }.apply { name = "AsyncWorker-Hb"; isDaemon = true; start() }
     }

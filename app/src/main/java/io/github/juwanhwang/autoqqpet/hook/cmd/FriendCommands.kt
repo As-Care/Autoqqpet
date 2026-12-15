@@ -47,9 +47,16 @@ object FriendCommands {
         },
         CommandSpec("spark", Lane.CMD, "火花名单整份写回 --es bl c,d；op=mode --es mode wl|bl 切模式（默认黑名单模式）") { c ->
             HostRuntime.policy?.let { p ->
-                if (c.op == "mode") { p.setSparkListMode(c.str("mode")); c.log("🔥 火花名单模式=${p.sparkListMode()}"); return@let }
-                val bl = c.str("bl").split(",").map { it.trim() }.filter { it.isNotEmpty() && it.all(Char::isDigit) }
-                p.setSparkBlacklist(bl); c.log("🔥 火花名单=${p.sparkBlacklist().size} 人 模式=${p.sparkListMode()}")
+                if (c.op == "mode") {
+                    p.setSparkListMode(c.str("mode"))
+                    c.log("🔥 火花名单模式=${p.sparkListMode()}")
+                } else {
+                    val bl = c.str("bl").split(",").map { it.trim() }.filter { it.isNotEmpty() && it.all(Char::isDigit) }
+                    p.setSparkBlacklist(bl)
+                    c.log("🔥 火花名单=${p.sparkBlacklist().size} 人 模式=${p.sparkListMode()}")
+                }
+                HostRuntime.friends?.let { HostRuntime.view.sparkProgress = it.sparkProgress() }
+                io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.onSparkListChanged()
             }
         },
         CommandSpec("sparks", Lane.CMD, "现读火花列表并交主存（实验）") { c ->
@@ -61,7 +68,10 @@ object FriendCommands {
             val f = HostRuntime.friends ?: run { c.log("好友模块未就绪"); return@CommandSpec }
             val ret = HostRuntime.settings()?.let { SettingKeys.bool(it, SettingKeys.SPARK_RETURN_ON) } ?: false
             val on = HostRuntime.settings()?.let { SettingKeys.bool(it, SettingKeys.SPARK_ON) } ?: true
-            c.log("👣 本轮踩了 ${f.sparkRound(cfgInt(SettingKeys.SPARK_PER_ROUND), cfgInt(SettingKeys.SPARK_MAX), ret, f.cachedSparks(), dailyOn = on)} 人")
+            val n = f.sparkRound(cfgInt(SettingKeys.SPARK_PER_ROUND), cfgInt(SettingKeys.SPARK_MAX), ret, f.cachedSparks(), dailyOn = on)
+            HostRuntime.view.sparkProgress = f.sparkProgress()
+            HostRuntime.sendStatus(HostRuntime.lastState, heartbeat = true)
+            c.log("👣 本轮踩了 $n 人")
         },
         CommandSpec("lists", Lane.CMD, "打印各名单与模式") { c -> HostRuntime.policy?.let { c.log("互动名单=${it.friendList()}（${it.friendListMode()}） 雇佣名单=${it.hireList()}（${it.hireListMode()}） 火花名单=${it.sparkBlacklist()}（${it.sparkListMode()}）") } },
         CommandSpec("friendpet", Lane.CMD, "好友三属性（f1=好友 petId）--es pet") { c ->

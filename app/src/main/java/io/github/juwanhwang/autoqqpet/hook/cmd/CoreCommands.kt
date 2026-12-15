@@ -263,7 +263,10 @@ object CoreCommands {
         CommandSpec("setopt", Lane.CMD, "通用设置：--es key <键> --es value <值>（按 SettingKeys 登记表校验类型与范围）") { c ->
             val key = c.str("key"); val value = c.str("value")
             if (key == SettingKeys.AUTO_ON.key) { c.log("⚠️ auto_on 请用 auto/autooff 命令"); return@CommandSpec }
+            val prevVal = HostRuntime.settings()?.all?.get(key)
             if (!HostRuntime.setOption(key, value)) { c.log("⚠️ setopt 拒绝：键 '$key' 未登记或值 '$value' 不合法"); return@CommandSpec }
+            val curVal = HostRuntime.settings()?.all?.get(key)
+            val valueChanged = prevVal == null || curVal == null || !io.github.juwanhwang.autoqqpet.store.Store.sameValue(prevVal, curVal)
             if (key == SettingKeys.HIRE_ALERT_ON.key && value.lowercase() in setOf("false", "0", "off")) HostRuntime.alerts.clear(Alerts.RECALL)
             if (key == SettingKeys.CAREER_TARGET.key) HostRuntime.alerts.clear(Alerts.CAREER_DONE)
             if (key == SettingKeys.PRESET_SCHEDULE.key) HostRuntime.daily?.setSchedule(0, 0)
@@ -275,7 +278,7 @@ object CoreCommands {
                 io.github.juwanhwang.autoqqpet.hook.ProfileLikeScheduler.sync()
             }
             if (key == SettingKeys.DAILY_SPARK_ON.key || key == SettingKeys.DAILY_SPARK_AT_MIN.key || key == SettingKeys.QUICK_SPARK_TARGETS.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
-                io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.sync()
+                io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler.onSettingChanged(key, valueChanged)
             }
             if (key == SettingKeys.QQ_QUICK_ENTRY_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.QQQuickEntry.refreshAll()

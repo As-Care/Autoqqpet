@@ -182,7 +182,11 @@ fun ManualScreen(live: LiveState, onBack: () -> Unit, onOpen: (io.github.juwanhw
                     Hairline(inset = 62.dp)
                     ListRow(
                         title = "定时踩踩时间",
-                        summary = "每天 $dailySparkTime 触发（自动附加随机抖动，并与名片赞/每日分享错峰）",
+                        summary = if (dailySparkOn) {
+                            "每天 $dailySparkTime 触发（自动附加随机抖动，并与名片赞/每日分享错峰）"
+                        } else {
+                            "未开启 · 开启「定时自动踩一踩」后每天 $dailySparkTime 触发"
+                        },
                         glyph = Glyphs.Clock,
                         glyphTint = if (dailySparkOn) c.accent else c.inkMuted,
                         onClick = { showDailySparkTimeSheet = true },
@@ -341,7 +345,13 @@ fun ManualScreen(live: LiveState, onBack: () -> Unit, onOpen: (io.github.juwanhw
                 showDailySparkTimeSheet = false
                 backend.setDailySparkTime(m)
                 live.refresh()
-                toast.show("定时踩踩时间已设为 ${formatManualMinutes(m)}")
+                toast.show(
+                    if (dailySparkOn) {
+                        "定时踩踩时间已设为 ${formatManualMinutes(m)}"
+                    } else {
+                        "定时踩踩时间已设为 ${formatManualMinutes(m)}（未开启定时，打开上方开关后生效）"
+                    },
+                )
             },
         )
     }

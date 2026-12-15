@@ -88,9 +88,14 @@ fun SparkScreen(live: LiveState, onBack: () -> Unit) {
     val c = Aevum.colors
     val toast = rememberToast()
     var bump by remember { mutableIntStateOf(0) }
-    val version = live.dataVersion + bump + (live.now / 5000).toInt()   // 每 5 秒重读一次主存副本
-    val model = remember(version) { SparkModel.parse(Store.prefs(ctx).getString(Store.EXTRACT_FRIENDS, "{}")) }
     val backend = live.backend
+    val version = live.dataVersion + bump + (live.now / 5000).toInt()   // 每 5 秒重读一次主存副本
+    val model = remember(version) {
+        SparkModel.parse(
+            Store.prefs(ctx).getString(Store.EXTRACT_FRIENDS, "{}"),
+            fallbackSelfUin = backend.lastProfileLikeUin(),
+        )
+    }
     fun bool(d: SettingKeys.Def) = backend.bool(d.key, d.default as Boolean)
     /** 名单成员增删（原始名单口径，与模式无关）。 */
     fun setListed(uins: Collection<String>, add: Boolean) {

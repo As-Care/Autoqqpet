@@ -46,7 +46,12 @@ data class SparkModel(
     companion object {
         val EMPTY = SparkModel(emptyList(), 0, 0, 0, 0, emptySet(), 0L)
 
-        fun parse(friendsJson: String?, today: Int = Day.today()): SparkModel {
+        fun parse(
+            friendsJson: String?,
+            today: Int = Day.today(),
+            selfUin: String = "",
+            fallbackSelfUin: String = "",
+        ): SparkModel {
             val f = runCatching { JSONObject(friendsJson ?: "{}") }.getOrDefault(JSONObject())
             val sparks: List<SparkEntry> = FriendPolicy.decodeSparks(f.optString("sparks"))
             val roster = f.optString("roster").split("~").mapNotNull {
@@ -54,8 +59,41 @@ data class SparkModel(
             }.distinctBy { it.first }
             val bl = f.optString("spark_bl").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             val listMode = f.optString("spark_list_mode").takeIf { it == "wl" || it == "bl" } ?: "bl"
-            val pokedParts = f.optString("spark_poked").split(";")
-            val poked = if (pokedParts.firstOrNull() == today.toString()) pokedParts.drop(1).filter { it.isNotEmpty() }.toSet() else emptySet()
+            fun parseDaySet(raw: String): Set<String> {
+                val parts = raw.split(";")
+                return if (parts.firstOrNull() == today.toString()) parts.drop(1).filter { it.isNotEmpty() }.toSet() else emptySet()
+            }
+            val legacyPoked = parseDaySet(f.optString(FriendPolicy.KEY_SPARK_POKED))
+            val resolvedSelfUin = selfUin.trim()
+                .ifEmpty { f.optString(FriendPolicy.KEY_SPARK_SELF_UIN).trim() }
+                .ifEmpty { f.optString("self_uin").trim() }
+                .ifEmpty { fallbackSelfUin.trim() }
+            val poked: Set<String> = if (resolvedSelfUin.isNotEmpty()) {
+                val scopedKey = "${FriendPolicy.KEY_SPARK_POKED}_$resolvedSelfUin"
+                val scoped = parseDaySet(f.optString(scopedKey))
+                if (scoped.isNotEmpty() || f.has(scopedKey)) scoped else legacyPoked
+            } else {
+                // 兼容尚未携带 spark_self_uin 的旧版副本：扫描按账号隔离的今日 spark_poked_<uin>，最后回退旧裸键 spark_poked
+                val prefix = "${FriendPolicy.KEY_SPARK_POKED}_"
+                val scopedToday = buildList {
+                    val keys = f.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (k.startsWith(prefix) && k.length > prefix.length) {
+                            val set = parseDaySet(f.optString(k))
+                            if (set.isNotEmpty()) add(k.removePrefix(prefix) to set)
+                        }
+                    }
+                }
+                when {
+                    scopedToday.size == 1 -> scopedToday[0].second
+                    scopedToday.size > 1 -> {
+                        val rosterSet = roster.mapTo(HashSet()) { it.first }
+                        scopedToday.maxByOrNull { (_, s) -> s.count { it in rosterSet } }?.second ?: legacyPoked
+                    }
+                    else -> legacyPoked
+                }
+            }
             val bySpark = sparks.associateBy { it.uin }
             val uins = LinkedHashSet<String>().apply { roster.forEach { add(it.first) }; sparks.forEach { add(it.uin) } }
             val names = roster.toMap()
@@ -65,7 +103,7 @@ data class SparkModel(
                     s?.pokedToday == true, u in poked, !FriendPolicy.listAllows(listMode, bl, u))
             }
             val excluded = roster.map { it.first }.filter { !FriendPolicy.listAllows(listMode, bl, it) }.toSet()
-            val (x, y) = SparkPolicy.progress(roster.map { it.first }, excluded, poked, "")
+            val (x, y) = SparkPolicy.progress(roster.map { it.first }, excluded, poked, resolvedSelfUin)
             return SparkModel(rows, rows.count { it.stage == SparkStage.LIT && !it.blocked }, rows.count { it.stage == SparkStage.REKINDLE && !it.blocked },
                 x, y, bl, f.optString("sparks_at").toLongOrNull() ?: 0L, listMode)
         }
