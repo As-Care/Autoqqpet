@@ -60,6 +60,8 @@ object CareerPlanner {
         val clean: Int = 100,
         val feedBlocked: Boolean = false,
         val bathBlocked: Boolean = false,
+        /** 同时有多项等待工分时，优先选择这轮能实际开工的职业。 */
+        val readyWorkCareers: Set<Int> = emptySet(),
     )
 
     sealed interface CareerDecision {
@@ -99,7 +101,7 @@ object CareerPlanner {
             val reason: String,
         ) : CareerDecision
 
-        /** 三属性已满 2500 但万象宗师尚未拥有且暂未可解锁：停学不溢出，等待开放或手动解锁（含可解锁前置节点）。 */
+        /** 仍缺打工、晋升或前置解锁条件，继续刷属性无法推进。 */
         data class WaitingManualUnlock(
             val node: CareerNode,
             val reason: String,
@@ -370,15 +372,17 @@ object CareerPlanner {
                     )
                 }
                 val pick = remaining.sortedWith(
-                    compareByDescending<Triple<Int, Attr, CareerNode>> { attrs.of(it.second) }
+                    compareBy<Triple<Int, Attr, CareerNode>> { hiddenWaitReason(it.third) != null }
+                        .thenByDescending { attrs.of(it.second) }
                         .thenBy { it.first },
                 ).first()
                 val node = pick.third
+                val wait = hiddenWaitReason(node)
                 return finish(
-                    phase = "hidden",
+                    phase = if (wait != null) "waiting_unlock" else "hidden",
                     activeAttr = attrCn(pick.second),
                     activeName = node.displayName,
-                    defaultReason = "冲刺${node.displayName}（${attrCn(pick.second)} ${attrs.of(pick.second)}）",
+                    defaultReason = wait ?: "冲刺${node.displayName}（${attrCn(pick.second)} ${attrs.of(pick.second)}）",
                     activeHiddenType = pick.first,
                 )
             }
@@ -427,6 +431,21 @@ object CareerPlanner {
         )
     }
 
+    private fun hiddenWaitReason(node: CareerNode): String? = when {
+        node.canGoWork && !node.canGoStudy -> "「${node.displayName}」仍需打工积累工分，暂停该项学习"
+        node.unlocked && !node.promoted && !node.isUnlockable -> "「${node.displayName}」仍需晋升，请检查职业树中的晋升条件"
+        else -> null
+    }
+
+    /** 两个阶段都优先能直接开课的目标，相同条件沿用属性优先级。 */
+    private fun coursePriority(decision: CareerDecision): Int = when (decision) {
+        is CareerDecision.Study -> 0
+        is CareerDecision.NeedPreCare -> 1
+        is CareerDecision.FallbackEarnGold -> 2
+        is CareerDecision.WaitingManualUnlock -> 4
+        else -> 5
+    }
+
     /** 分析三属性满 2500 但万象宗师暂未 `isUnlockable` 时的缺失前置与可推进前置节点。 */
     private fun analyzeMasterBlocked(
         tree: JobTree,
@@ -438,7 +457,7 @@ object CareerPlanner {
             .filter { it.isUnlockable }
             .sortedWith(compareBy<CareerNode> { it.level }.thenBy { it.unlockCost }.thenBy { it.careerType })
         val unlockableOther = tree.unlockableNodes()
-            .filter { it.nodeKey != masterNode.nodeKey && it.careerType !in CareerNode.HIDDEN_TYPES }
+            .filter { it.nodeKey != masterNode.nodeKey }
             .sortedWith(compareBy<CareerNode> { it.level }.thenBy { it.unlockCost }.thenBy { it.careerType })
         val prereq = unlockableHidden.firstOrNull() ?: unlockableOther.firstOrNull()
         val reason = when {
@@ -581,19 +600,27 @@ object CareerPlanner {
                     )
                 }
 
-                // 选当前对应属性最高的一组（同分按 5 → 6 → 7）
-                val pick = remaining.sortedWith(
+                val (pick, courseDecision) = remaining.sortedWith(
                     compareByDescending<Triple<Int, Attr, CareerNode>> { attrs.of(it.second) }
                         .thenBy { it.first },
-                ).first()
-                val activeType = pick.first
-                val targetAttr = pick.second
-                val activeNode = pick.third
+                ).map { group ->
+                    val node = group.third
+                    val wait = hiddenWaitReason(node)
+                    group to if (wait == null) pickHiddenCourse(input, attrs, group.second, node.displayName)
+                    else CareerDecision.WaitingManualUnlock(node, wait)
+                }.minBy { (group, decision) ->
+                    val workNow = decision is CareerDecision.WaitingManualUnlock &&
+                        group.third.canGoWork && !group.third.canGoStudy && group.first in input.readyWorkCareers
+                    if (workNow) 3 else coursePriority(decision)
+                }
+                val (activeType, targetAttr, activeNode) = pick
                 val activeName = activeNode.displayName
                 val hiddenSnap = buildHiddenProgress(activeType)
-
-                val courseDecision = pickHiddenCourse(input, attrs, targetAttr, activeName)
-                val phase = if (courseDecision is CareerDecision.RetryRead) "error" else "hidden"
+                val phase = when (courseDecision) {
+                    is CareerDecision.RetryRead -> "error"
+                    is CareerDecision.WaitingManualUnlock -> "waiting_unlock"
+                    else -> "hidden"
+                }
                 val reason = decisionReason(courseDecision)
                 return PlanResult(
                     decision = courseDecision,
@@ -641,27 +668,9 @@ object CareerPlanner {
                 compareByDescending<Pair<Attr, Long>> { it.second }
                     .thenBy { MASTER_ATTR_ORDER.indexOf(it.first) },
             )
-            // 优先选第一个可直接 Study 的未满属性；全部无 Study 时再按 NeedPreCare > FallbackEarnGold > RetryRead 回退
-            var chosenStudy: Pair<Attr, CareerDecision.Study>? = null
-            var firstPreCare: Pair<Attr, CareerDecision.NeedPreCare>? = null
-            var firstEarnGold: Pair<Attr, CareerDecision.FallbackEarnGold>? = null
-            var firstRetry: Pair<Attr, CareerDecision.RetryRead>? = null
-            for ((attr, curVal) in sortedUnreached) {
-                when (val cand = pickMasterCourse(input, attr, curVal, masterName)) {
-                    is CareerDecision.Study -> {
-                        chosenStudy = attr to cand
-                        break
-                    }
-                    is CareerDecision.NeedPreCare -> if (firstPreCare == null) firstPreCare = attr to cand
-                    is CareerDecision.FallbackEarnGold -> if (firstEarnGold == null) firstEarnGold = attr to cand
-                    is CareerDecision.RetryRead -> if (firstRetry == null) firstRetry = attr to cand
-                    else -> Unit
-                }
-            }
-            val (chosenAttr, finalDecision) = chosenStudy
-                ?: firstPreCare
-                ?: firstEarnGold
-                ?: firstRetry!!
+            val (chosenAttr, finalDecision) = sortedUnreached.map { (attr, curVal) ->
+                attr to pickMasterCourse(input, attr, curVal, masterName)
+            }.minBy { coursePriority(it.second) }
             val phase = if (finalDecision is CareerDecision.RetryRead) "error" else "master"
             val reason = decisionReason(finalDecision)
             return PlanResult(
@@ -739,6 +748,17 @@ object CareerPlanner {
         }
 
         val (prereqNode, waitReason) = analyzeMasterBlocked(tree, masterNode, hiddenResolved)
+        // 即使只允许手动解锁，仍要先攒够前置职业费用，避免带着金币缺口无限等待。
+        if (prereqNode != null && prereqNode.unlockCost > 0 &&
+            input.gold.toLong() - prereqNode.unlockCost < input.goldReserve
+        ) {
+            val deficit = prereqNode.unlockCost + input.goldReserve - input.gold
+            val reason = "正在攒前置「${prereqNode.displayName}」解锁金币（还差 $deficit）"
+            return PlanResult(
+                CareerDecision.FallbackEarnGold(Stage.MASTER, null, masterName, reason),
+                CareerProgressSnapshot(input.nowMs, input.target.key, "master", "", masterName, reason, hiddenSnap, masterProgress),
+            )
+        }
         return PlanResult(
             decision = CareerDecision.WaitingManualUnlock(masterNode, waitReason, prerequisiteNode = prereqNode),
             snapshot = CareerProgressSnapshot(
@@ -779,10 +799,11 @@ object CareerPlanner {
             )
         }
         val minFactor = studyMinFactor(input.studyBrake)
-        val allowTiredPush = (stage == Stage.HIDDEN && input.hiddenPushTired)
-        val studyableByBrake = affordableRaw.filter {
-            allowTiredPush || OptimalPlanner.tierFactor(input.fatigueMin, it.durationMin) >= minFactor - EPS
+        val withinBrake = affordableRaw.filter {
+            OptimalPlanner.tierFactor(input.fatigueMin, it.durationMin) >= minFactor - EPS
         }
+        val tiredPush = withinBrake.isEmpty() && stage == Stage.HIDDEN && input.hiddenPushTired
+        val studyableByBrake = if (tiredPush) affordableRaw else withinBrake
         if (studyableByBrake.isEmpty()) {
             return CareerDecision.FallbackEarnGold(
                 stage = stage,
@@ -794,10 +815,11 @@ object CareerPlanner {
         val careBlocked = studyableByBrake.filter { c ->
             val needFeed = c.staminaCost > input.stamina
             val needBath = c.cleanCost > input.clean
-            (needFeed || needBath) && !(needFeed && input.feedBlocked) && !(needBath && input.bathBlocked)
+            (needFeed || needBath) && c.staminaCost <= 100 && c.cleanCost <= 100 &&
+                !(needFeed && input.feedBlocked) && !(needBath && input.bathBlocked)
         }
         if (careBlocked.isNotEmpty()) {
-            val best = careBlocked.sortedWith(NORMAL_COURSE_ORDER).first()
+            val best = careBlocked.minWith(if (tiredPush) TIRED_PUSH_ORDER else NORMAL_COURSE_ORDER)
             return CareerDecision.NeedPreCare(
                 course = best,
                 targetAttr = targetAttr,
@@ -808,7 +830,31 @@ object CareerPlanner {
                 reason = "「${best.name}」需体力 ${best.staminaCost}/清洁 ${best.cleanCost}（当前 ${input.stamina}/${input.clean}），先预补给",
             )
         }
-        return CareerDecision.RetryRead("目录中${attrCn(targetAttr)}课程暂不可选，稍后重试")
+        val blocked = studyableByBrake.any { c ->
+            (c.staminaCost > input.stamina && input.feedBlocked) ||
+                (c.cleanCost > input.clean && input.bathBlocked)
+        }
+        return if (blocked) CareerDecision.RetryRead("${attrCn(targetAttr)}课程补给受限，请检查饼干、香皂库存和照顾冷却")
+        else CareerDecision.RetryRead("目录中${attrCn(targetAttr)}课程暂不可选，稍后重试")
+    }
+
+    /** 目录标注可学也要核对当前耗量。反之，定向课全锁时仍检查随机课是否只缺预补给。 */
+    private fun canStudyNow(input: Input, course: CourseInfo): Boolean =
+        course.canDo && course.staminaCost <= input.stamina && course.cleanCost <= input.clean
+
+    private fun unavailableCourse(
+        input: Input,
+        validCourses: List<CourseInfo>,
+        targetAttr: Attr,
+        stage: Stage,
+        activeName: String,
+    ): CareerDecision {
+        val candidates = listOf(targetAttr, Attr.RANDOM).mapNotNull { attr ->
+            val pool = validCourses.filter { it.attr == attr }
+            if (pool.isEmpty()) null else resolveUnavailableReason(input, pool, targetAttr, stage, activeName)
+        }
+        return candidates.minByOrNull(::coursePriority)
+            ?: CareerDecision.RetryRead("目录中无${attrCn(targetAttr)}或随机属性课程，稍后重试")
     }
 
     private fun pickHiddenCourse(
@@ -821,16 +867,11 @@ object CareerPlanner {
         if (validCourses.isEmpty()) {
             return CareerDecision.RetryRead("课程目录为空或暂无可学课程，稍后重试")
         }
-        val learnable = validCourses.filter { it.canDo }
+        val learnable = validCourses.filter { canStudyNow(input, it) }
         val exact = learnable.filter { it.attr == targetAttr }
         val pool = if (exact.isNotEmpty()) exact else learnable.filter { it.attr == Attr.RANDOM }
         if (pool.isEmpty()) {
-            val rawExact = validCourses.filter { it.attr == targetAttr }
-            val rawPool = if (rawExact.isNotEmpty()) rawExact else validCourses.filter { it.attr == Attr.RANDOM }
-            if (rawPool.isEmpty()) {
-                return CareerDecision.RetryRead("目录中无${attrCn(targetAttr)}或随机属性课程，稍后重试")
-            }
-            return resolveUnavailableReason(input, rawPool, targetAttr, Stage.HIDDEN, activeName)
+            return unavailableCourse(input, validCourses, targetAttr, Stage.HIDDEN, activeName)
         }
 
         val affordable = pool.filter { input.gold - it.fee >= input.goldReserve }
@@ -892,16 +933,11 @@ object CareerPlanner {
         if (validCourses.isEmpty()) {
             return CareerDecision.RetryRead("课程目录为空或暂无可学课程，稍后重试")
         }
-        val learnable = validCourses.filter { it.canDo }
+        val learnable = validCourses.filter { canStudyNow(input, it) }
         val exact = learnable.filter { it.attr == targetAttr }
         val pool = if (exact.isNotEmpty()) exact else learnable.filter { it.attr == Attr.RANDOM }
         if (pool.isEmpty()) {
-            val rawExact = validCourses.filter { it.attr == targetAttr }
-            val rawPool = if (rawExact.isNotEmpty()) rawExact else validCourses.filter { it.attr == Attr.RANDOM }
-            if (rawPool.isEmpty()) {
-                return CareerDecision.RetryRead("目录中无${attrCn(targetAttr)}或随机属性课程，稍后重试")
-            }
-            return resolveUnavailableReason(input, rawPool, targetAttr, Stage.MASTER, masterName)
+            return unavailableCourse(input, validCourses, targetAttr, Stage.MASTER, masterName)
         }
 
         val affordable = pool.filter { input.gold - it.fee >= input.goldReserve }

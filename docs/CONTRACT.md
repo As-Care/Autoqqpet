@@ -40,6 +40,12 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 （「空」= 没有 `counts` 且没有 `ledger`，保守口径）。判定点两处共用 `Store.dailyEmptyOverwriteBlocked`：主存收 QQ 上交落盘前（`saveBackup`）、QQ 启动把备份灌回本地前（`DailyStore.adoptFromStore`，拦下后把本地这份强制上交让主存自愈）。
 只拦「带有效日号且同日 + 来件空 + 本地有内容」；跨天的新账本为空是正常的，不拦。起因是 2026-10-19 卸载重装模块 App 后，空账本经同步盖掉了全天记录、今日统计从零重记。
 
+**职业解锁账本**按当前 QQ 号和宠物分开保存。写入前先同步保存待确认请求和尝试次数，职业树确认已拥有该节点后才记账。即使自动解锁已关闭，读取属性时也会用同一份职业树核销旧请求，不会发起新的解锁。
+
+- `job_unlock_<字段>:<uin>:<petId>` 中的 `spent`、`count`、`attempts` 和 `observed` 按日清零。同日恢复时各项取较大值，尝试次数逐节点比较。
+- `pending`、`last_at` 和 `last_text` 跨天保留。两端合并备份时，即使空白台账被拦下也会合并解锁记录。每个节点保留最新请求，登记时间相同时优先保留核销标记。
+- 旧版没有账号标识的记录不归入当前账号。旧请求在登记后 10 分钟内用于防重复，当日旧花费和尝试次数仍参与上限检查。
+
 **单实例（R10）**：只有 QQ 主进程 `com.tencent.mobileqq` 跑循环。进程名依次取 `ActivityThread.currentProcessName()` → `Application.getProcessName()` → `/proc/self/cmdline`；
 再加跨进程文件锁 `files/autoqqpet-runner.lock`（`FileChannel.tryLock`，进程退出即释放），拿不到锁的进程不建 runner、不发心跳。
 
@@ -62,7 +68,7 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `adv_max` | int 0..1000000 | 0 | 每日冒险上限，0=不限（无上界） | U,Q / R |
 | `adv_only_name` | string | `""` | 只冒险（`only`）固定刷哪一个冒险，按名字存；空=自动（每轮选当时最划算的一条）。所选的一时不可做时回退自动。主页选了「只冒险」时可直接切换 | U,Q / R |
 | `adv_weather_recall_on` | bool | true | 天色不对自动召回：模块派出的冒险（自动/只冒险/最优调度/排班）出发满 6.5 秒起查 0x975f 进度，没读到结果（没回包/条目为空）隔 8 秒再查、最多 4 次，条目含「天色不对」就立刻召回重开（召回写失败最多再试 2 次）；派出时没挂上记号的自家冒险由进行中的 tick 接手补查；天气召回的趟与普通结算一样计入连续无金币连段（连续 30 趟无金币判冒险金币到顶、当天停派）；手动/外部故事不查 | U,Q / R |
-| `work_career` | **long** 0..99 | 0 | 打工方向（职业 type 1..8），0=自动；档位每轮按实时读数选。界面入口在**主页**（“工作优先”时显示“去哪打工”），设置页已不再列出 | U,Q / R |
+| `work_career` | **long** 0..99 | 0 | 打工方向（职业 type 1..8），0 表示自动。仅打工优先、最优排班的工分方案和最优调度的工分目标使用该偏好。首选职业没有可做岗位时查其他已解锁职业。自定义排班按步骤选职业。 | U,Q / R |
 | `hire_alert_on` | bool | false | 被雇佣提醒：确认被雇（state=51 + 0x994a“雇佣了”通知）且进度≥71% 时提醒；`recall_on` 开着时不提醒；`recall_external_on`（增强识别）开着时亲手开的打工也会提醒 | U,Q / R |
 | `recall_on` | bool | **true** | 被雇走时自动召回：不是本模块开的 + 确认被雇 + 进度≥71%（**不看 recallable**，实测缺省也能召回） | U,Q / R |
 | `recall_mode` | string | `best_split` | `best_split` 进度≥71% / `immediate` 立即 | U,Q / R |
@@ -79,6 +85,9 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `feed_full_on` | bool | false | 饱食不足马上喂：照顾检查时只要饱食没满就喂到满，不等低于 `stamina_floor`；食物不够或喂食被临时禁止（冷却中）时照旧跳过；只管喂食，不管洗澡 | U,Q / R |
 | `auto_buy_supplies` | bool | true | 饼干/香皂用完自动买 10 个 | U,Q / R |
 | `hire_max` | int -1.. | -1 | 每日雇佣开工次数上限，新建立与复用每次开工都计一次，达到上限后复用也不再雇；-1=不限（默认） | U,Q / R |
+| `hire_feed_mode` | string | off | 雇佣成功后自动喂食。off 关闭，fixed 按块数，target 按饱食度。自动开工（含复用）、手动雇佣开工及冒险均可触发。只用已有饼干，不受普通照顾开关或次数限制，也不占用这些次数。自己开工、推断开工或重复登记不触发 | U,Q / R |
+| `hire_feed_count` | int 1..10 | 1 | fixed 模式每次雇佣喂几块饼干。喂饱或库存用完即停 | U,Q / R |
+| `hire_feed_target` | int 1..100 | 80 | target 模式的饱食度百分比。每块回读，达到或超过目标就停，每次雇佣最多喂 10 块。两种模式下读不到数值或未确认上涨均停止 | U,Q / R |
 | `pk_on` | bool | true | 主任务进行中随机顺带 PK（每轮复查约三分之一概率；只挑战力 ≤ 我方 `pk_margin`% 的；胜负按结算称号；输了是否拉黑看 `pk_blacklist_on_loss`） | U,Q / R |
 | `pk_blacklist_on_loss` | bool | true | PK 输了拉黑对方：输局后把对方排除出互动（互动名单黑名单模式加进名单、白名单模式从名单移除；设置页可改回）；关掉后输了不处理 | U,Q / R |
 | `pk_max` | int -1.. | 10 | 每日 PK 上限；-1=不限 | U,Q / R |
@@ -93,7 +102,7 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `coinbag_max` | int -1.. | **-1** | 每日领福袋上限；-1=不限（默认）。风控靠每轮上限 `spark_per_round` 与间隔抖动 | U,Q / R |
 | `coinbag_every_min` | int 1..60 | **5** | 福袋扫描间隔（分钟）：下一次扫描时刻加进主循环唤醒排程，到点准时扫，不等手头任务结束/复查/结算 | U,Q / R |
 | `friend_care_on` | bool | false | 替好友喂食洗澡，用自己的饼干、香皂 | U,Q / R |
-| `friend_care_max` | int -1.. | 10 | 每天最多帮几次，喂食和洗澡合计；-1=不限 | U,Q / R |
+| `friend_care_max` | int -1.. | 10 | 普通代喂和代洗的每日合计上限，-1 表示不限，雇佣后喂食独立于此上限 | U,Q / R |
 | `friend_care_floor` | int 0..100 | 60 | 好友体力/清洁低于此才动手 | U,Q / R |
 | `friend_oneclick_on` | bool | false | 好友一键照顾 0x9b80，道具不够时服务器自动花金币补；与替好友喂食洗澡同开时以那个为准 | U,Q / R |
 | `friend_oneclick_max` | int -1.. | 3 | 每日一键照顾上限；-1=不限 | U,Q / R |
@@ -135,7 +144,7 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
 |---|---|---|---|
 | `status_snapshot` | string(JSON) | StatusReceiver 每帧 | 最近一帧快照（§2），界面可挂 prefs 监听实时刷新 |
 | `status_snapshot_at` | long | StatusReceiver | 收到该快照的本机时刻 |
-| `work_catalog` / `_at` | string / long | JobCatalogReceiver | 岗位目录（`JobCatalog.decode`） |
+| `work_catalog` / `_at` / `_owner` | string / long / string | JobCatalogReceiver | 岗位目录（`JobCatalog.decode`）、时间戳与所属账号和宠物。缺少归属或归属不符时不回填 QQ 侧决策缓存 |
 | `course_catalog` / `_at` | string / long | JobCatalogReceiver | 课程目录（`JobCatalog.decodeCourses`） |
 | `adventure_catalog` / `_at` | string / long | JobCatalogReceiver | 冒险目录（`JobCatalog.decodeAdventures`） |
 | `ui_theme_accent` | string | 界面 | 主题色：`ocean`(v2.1 起默认 海蓝；一次性把仍停在旧默认 `teal` 的切到 `ocean`，标记 `ui_ocean_default_v21`)/`teal`(青碧)/`pine`/`amber`/`coral`/`graphite`；旧 `ui_dynamic_color`（跟随壁纸取色）已删除，启动时移除 |
@@ -155,7 +164,7 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
 ## 2. 状态心跳广播（QQ → 模块 App）
 
 `action = io.github.juwanhwang.autoqqpet.STATUS`，`setPackage(com.juwanh.autoqqpet)`。
-时机：每轮 tick 结束一帧；auto 开着时每 60s 一帧心跳；命令 `snapshot`/`refresh`/`setopt` 后各一帧。
+每轮 tick 结束后推一帧，auto 开着时每 60s 推一帧心跳。`snapshot`、`refresh` 和 `setopt` 命令会立即推送快照，异步补读职业树时还会再推一帧。
 清单里的 `StatusReceiver` 收；界面进程也可以动态注册同 action 的 receiver（显式包广播会同时送达），或监听 `status_snapshot` prefs。
 
 ### 2.1 Extras（v1 兼容字段保留）
@@ -273,7 +282,10 @@ R7：新版本第一轮（`autoqqpet_alerts/mail_reset_v2` 一次性标记）清
 | `auto` | `attr`? | 开托管并立刻跑一轮 |
 | `autooff` | — | 关托管 |
 | `refresh` | — | 立即刷新：开着=立刻跑一轮；关着=只读数值/任务并推一帧快照 |
-| `snapshot` | — | 立刻推一帧快照（不发网络请求） |
+| `snapshot` | 可选 `op=career_preview` | 立刻推一帧离线快照。指定该选项且当前为开职业模式时，若职业树缺失或已过期，异步只读拉取后再推一帧，暂停托管时也可预览。 |
+| `adall` | 可选 `max` | 启动一轮历史广告补领。已有任务时只回传当前进度，不排队重复启动。 |
+| `adsweepstop` | 可选 `startedAt`（long） | 取消指定轮次，忽略已过期的取消指令。旧客户端省略轮次时取消当前任务。 |
+| `adsweepstatus` | — | 仅回传当前进度，不改变任务状态。 |
 | `setopt` | `key`,`value` | 通用设置（§1.2 任一键，`auto_on` 除外）；非法键/值拒绝并打日志 |
 | `setattr` | `attr` | 改目标属性 |
 | `adv` | `op`=mix\|work\|only\|custom；`op=limit --ei n` | 任务模式 / 冒险上限 |
@@ -305,8 +317,9 @@ R7：新版本第一轮（`autoqqpet_alerts/mail_reset_v2` 一次性标记）清
 
 | action | 方向 | 内容 |
 |---|---|---|
-| `io.github.juwanhwang.autoqqpet.JOBS` | QQ → App | `catalog`/`courses`/`adventures`（`JobCatalog.encode*`）、`at` |
-| `io.github.juwanhwang.autoqqpet.STORE` | 双向 | 主存备份/恢复（`settings_json`/`daily_json`/`friends_json`/`ask`/`diag_json`/`work_catalog`）。`settings_json` 带 `__at`；模块 App 收到 QQ 的设置后同步进 `autoqqpet_ui`（R8） |
+| `io.github.juwanhwang.autoqqpet.AD_SWEEP` | QQ → App | `progress` 为 JSON，`startedAt` 标识轮次，`cancelling` 表示正在退出，`running=false` 表示已可再次启动。界面按 `revision`（设备开机后的纳秒数）丢弃迟到的旧进度。 |
+| `io.github.juwanhwang.autoqqpet.JOBS` | QQ → App | `catalog`/`courses`/`adventures`（`JobCatalog.encode*`）、`at`、`work_catalog_owner` |
+| `io.github.juwanhwang.autoqqpet.STORE` | 双向 | 主存备份/恢复（`settings_json`/`daily_json`/`friends_json`/`ask`/`diag_json`/`work_catalog`/`work_catalog_owner`）。`settings_json` 带 `__at`；模块 App 收到 QQ 的设置后同步进 `autoqqpet_ui`（R8） |
 | `io.github.juwanhwang.autoqqpet.TICK` | QQ 进程内 | 闹钟 tick（`action=tick`、`src`、`gen`），不导出，见 §3 鉴权段 |
 
 广播鉴权口径（v2.0.2）：合法发送方是模块 App 的接收端一律挂签名级权限（CMD、QQ 侧的 STORE 接收端）；发送方是 QQ 进程的接收端（STATUS/JOBS/主存 StoreReceiver）挂不了——QQ 是腾讯签名——保持导出，`from` extra 只作日志标记不作鉴权，载荷靠时间戳守卫判新旧。BootReceiver 挂签名级权限挡显式伪造触发，系统广播不受影响。

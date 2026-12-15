@@ -10,6 +10,7 @@ import io.github.juwanhwang.autoqqpet.hook.cmd.CmdContext
 import io.github.juwanhwang.autoqqpet.hook.cmd.CoreCommands
 import io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService
 import io.github.juwanhwang.autoqqpet.optimizer.Alerts
+import io.github.juwanhwang.autoqqpet.optimizer.AutoGoal
 import io.github.juwanhwang.autoqqpet.optimizer.AutoRunner
 import io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner
 import io.github.juwanhwang.autoqqpet.optimizer.CfgCheck
@@ -1357,5 +1358,190 @@ class CareerIntegrationTest {
         assertEquals("career-unlock-cap-loop:4_100", res)
         assertEquals("career-unlock-next", scheduler.scheduled.last().second)
         assertNull("不应误弹手动解锁告警", capAlerts.get(Alerts.CAREER_DONE))
+    }
+
+    @Test fun settleUsesActualFirstTierAndDefersOnlyThisOwnersPeriodicCheck() {
+        var owner = "a:pet1"
+        val store = DailyStore(app) { owner }
+        var owned = false
+        val gateway = FakeJobTreeGateway(
+            treeProvider = {
+                val tree = buildTree(1100, 1200, 1300)
+                val hidden = node(5, 200, "武术家", owned, !owned, 200L)
+                PetResult.Ok(tree.copy(columns = tree.columns.map {
+                    if (it.careerType == 5) it.copy(nodes = listOf(hidden)) else it
+                }))
+            },
+            unlockHandler = { _, _ -> owned = true; PetResult.Ok(UnlockOutcome()) },
+        )
+        val config = RunnerConfig(
+            careerMode = true, careerTarget = CareerPlanner.CareerTarget.HIDDEN, jobAutoUnlockOn = true,
+            attrReadOn = false, expReadOn = false, hiredPollOn = false, checkinFoodOn = false, mailClaimOn = false,
+        )
+        val runner = AutoRunner(service, store, null, null, scheduler, config, {},
+            jobTreeGateway = gateway, readCoinsForUnlock = { 5000L })
+        val report = runner.maybeAutoUnlockAfterSettle("study", stale = false, abortedEarly = false)
+        assertEquals(listOf("5_200"), report?.unlocked?.map { it.nodeKey })
+        assertEquals(listOf(5 to 200), gateway.unlockCalls)
+        val side = SideTasks(service, store, null, config, RunnerView(), Alerts(), {},
+            jobUnlocker = runner.jobUnlocker, jobTreeGateway = gateway)
+        val fetched = gateway.fetchCalls
+        side.runDue()
+        assertEquals(fetched, gateway.fetchCalls)
+        owner = "b:pet2"
+        owned = false
+        side.runDue()
+        assertEquals(listOf(5 to 200, 5 to 200), gateway.unlockCalls)
+        assertEquals(200L, store.jobUnlockSpentToday())
+    }
+
+    @Test fun readAttrsReconcilesWithoutNewUnlockWhenDisabled() {
+        val tree = buildTree(1100, 1200, 1300, h5Owned = true,
+            extraNodes = listOf(node(1, 100, "厨师", canUnlock = true, cost = 500L)))
+        val gateway = FakeJobTreeGateway(treeProvider = { PetResult.Ok(tree) })
+        daily.putJobUnlockPending("5_100", System.currentTimeMillis(), 100L, "武术家")
+        val view = RunnerView()
+        val alerts = Alerts()
+        alerts.set(Alerts.CAREER_DONE, "等待", incident = "manual_unlock_5_100")
+        val side = SideTasks(service, daily, null, RunnerConfig(jobAutoUnlockOn = false), view, alerts, {},
+            jobTreeGateway = gateway)
+        side.readAttrs()
+        assertEquals(1, gateway.fetchCalls)
+        assertTrue(gateway.unlockCalls.isEmpty())
+        assertEquals(100L, daily.jobUnlockSpentToday())
+        assertEquals(0, view.unlockSummary?.pendingCount)
+        assertNull(alerts.get(Alerts.CAREER_DONE))
+    }
+
+    @Test fun unrelatedPendingConfirmationCannotMaskCurrentTargetCap() {
+        val tree = buildTree(2500, 2500, 2500, h5Owned = true, h6Owned = true, h7Owned = true,
+            masterUnlockable = true, masterCost = 50_000L)
+        val gateway = FakeJobTreeGateway(treeProvider = { PetResult.Ok(tree) })
+        daily.putJobUnlockPending("5_100", System.currentTimeMillis(), 100L, "武术家")
+        val messages = mutableListOf<String>()
+        val runner = AutoRunner(service, daily, null, null, scheduler,
+            RunnerConfig(careerMode = true, careerTarget = CareerPlanner.CareerTarget.MASTER,
+                jobAutoUnlockOn = true, jobUnlockMaxSingle = 1000),
+            {}, jobTreeGateway = gateway, onStatusChanged = { messages += it })
+        val result = runner.runCareerTick(testSnapshot()) { _, _ -> error("受限时不应派单") }
+        assertEquals("career-unlock-cap:8_400", result)
+        assertTrue(messages.none { it.startsWith("已解锁") })
+        assertEquals(1, daily.jobUnlockCountToday())
+        assertTrue(gateway.unlockCalls.isEmpty())
+    }
+
+    @Test fun solverAndCareerFallbackDoNotPrescribeUnavailableCare() {
+        val high = testSnapshot().jobs.single().copy(staminaCost = 45, cleanCost = 45)
+        val low = high.copy(name = "低耗岗位", subEventType = 6402, income = 150, staminaCost = 10, cleanCost = 10)
+        val base = testSnapshot().copy(stamina = 32, clean = 32, jobs = listOf(high, low))
+        for (blocked in listOf(
+            base.copy(biscuits = 0), base.copy(soap = 0), base.copy(feedBlocked = true), base.copy(bathBlocked = true),
+        )) {
+            val config = RunnerConfig(solverMode = true, autoGoal = AutoGoal.GOLD, autoBuySupplies = false)
+            val runner = AutoRunner(service, daily, null, null, scheduler, config, {})
+            val solver = runner.decideForTest(blocked, minuteOfDayOverride = 12 * 60).first
+            assertEquals(Kind.WORK, solver.kind)
+            assertEquals(low.subEventType, solver.sub)
+            val earn = runner.resolveCareerEarnGoldDecision(blocked, "解锁金币不足", 12 * 60)
+            assertEquals(Kind.WORK, earn.kind)
+            assertEquals(low.subEventType, earn.sub)
+            val idle = runner.resolveCareerEarnGoldDecision(blocked.copy(jobs = listOf(high)), "解锁金币不足", 12 * 60)
+            assertEquals(Kind.IDLE, idle.kind)
+            assertTrue(idle.reason.contains("补给受限"))
+        }
+        val withSupplies = AutoRunner(service, daily, null, null, scheduler, RunnerConfig(), {})
+        val care = withSupplies.resolveCareerEarnGoldDecision(base.copy(jobs = listOf(high)), "解锁金币不足", 12 * 60)
+        assertEquals(Kind.FEED, care.kind)
+    }
+
+    @Test fun careerDryRunDoesNotConsumeMoodAdventureCooldown() {
+        val runner = AutoRunner(service, daily, null, null, scheduler, RunnerConfig(careerMode = true), {})
+        val short = AdventureInfo("短冒险", 6701, 0, attr = Attr.NONE, attrGain = 0, staminaCost = 1,
+            cleanCost = 1, durationMin = 1, durationSec = 45, canDo = true)
+        val snap = testSnapshot().copy(feel = 10, adventures = listOf(short))
+        val saved = AutoRunner.lastMoodAdvAt
+        try {
+            AutoRunner.lastMoodAdvAt = 0L
+            val preview = runner.resolveCareerEarnGoldDecision(snap, "停课", 12 * 60, dryRun = true)
+            assertEquals(Kind.ADVENTURE, preview.kind)
+            assertEquals(0L, AutoRunner.lastMoodAdvAt)
+            assertEquals(preview, runner.resolveCareerEarnGoldDecision(snap, "停课", 12 * 60))
+            assertTrue(AutoRunner.lastMoodAdvAt > 0L)
+        } finally {
+            AutoRunner.lastMoodAdvAt = saved
+        }
+    }
+
+    @Test fun accountChangeDuringCareerTreeReadCannotPublishOrUnlock() {
+        var owner = "a:pet1"
+        val store = DailyStore(app) { owner }
+        val gateway = FakeJobTreeGateway(treeProvider = {
+            owner = "b:pet2"
+            PetResult.Ok(buildTree(2000, 1000, 500, h5Unlockable = true))
+        })
+        val cfg = RunnerConfig(careerMode = true, jobAutoUnlockOn = true)
+        val runner = AutoRunner(service, store, null, null, scheduler, cfg, {}, jobTreeGateway = gateway)
+        val result = runner.runCareerTick(testSnapshot()) { _, _ -> error("切号后不能继续派单") }
+        assertTrue(result.startsWith("career-retry:"))
+        assertTrue(gateway.unlockCalls.isEmpty())
+        assertNull(runner.view.jobTree)
+        assertNull(runner.view.careerSnapshot)
+        assertEquals("career-owner-changed", scheduler.scheduled.last().second)
+    }
+
+    @Test fun hiddenWorkRequiresMatchingCareerSuppliesAndRemainingTime() {
+        val base = buildTree(1500, 1000, 600, h6Owned = true, h7Owned = true)
+        val tree = base.copy(columns = base.columns.map {
+            if (it.careerType == 5) it.copy(nodes = listOf(node(5, 100, "武术家", canGoWork = true))) else it
+        })
+        val gateway = FakeJobTreeGateway(treeProvider = { PetResult.Ok(tree) })
+        val runner = AutoRunner(service, daily, null, null, scheduler,
+            RunnerConfig(careerMode = true, careerTarget = CareerPlanner.CareerTarget.HIDDEN),
+            {}, jobTreeGateway = gateway)
+        val snap = testSnapshot()
+        val job = snap.jobs.single().copy(name = "武馆", careerType = 5, subEventType = 6450, points = 12)
+        val options = snap.copy(jobs = snap.jobs + job)
+        fun plan(input: Snapshot, minute: Int = 12 * 60) = runner.runCareerTickAt(input, minute) { d, _ ->
+            "${d.kind}:${d.detail}"
+        }
+        assertEquals("career-waiting-manual:5_100", plan(snap))
+        assertTrue(runner.view.careerSnapshot!!.reason.contains("暂无该职业"))
+        assertEquals("career-waiting-manual:5_100", plan(options.copy(clean = 1)))
+        assertTrue(runner.view.careerSnapshot!!.reason.contains("清洁不足"))
+        assertEquals("career-waiting-manual:5_100", plan(options, 23 * 60 + 15))
+        assertTrue(runner.view.careerSnapshot!!.reason.contains("剩余时间不足"))
+        assertEquals("WORK:武馆", plan(options))
+        assertEquals("hidden", runner.view.careerSnapshot!!.phase)
+        assertTrue(gateway.unlockCalls.isEmpty())
+    }
+
+    @Test fun hiddenWorkFallsBackWhenOnlySecondTargetHasAvailableJob() {
+        val base = buildTree(1500, 1100, 700, h7Owned = true)
+        val tree = base.copy(columns = base.columns.map { col ->
+            if (col.careerType in 5..6) col.copy(nodes = col.nodes.map { it.copy(canGoWork = true) }) else col
+        })
+        val runner = AutoRunner(service, daily, null, null, scheduler, RunnerConfig(careerMode = true), {},
+            jobTreeGateway = FakeJobTreeGateway(treeProvider = { PetResult.Ok(tree) }))
+        val snap = testSnapshot()
+        val job = snap.jobs.single().copy(careerType = 6L, name = "梦境岗位")
+        val result = runner.runCareerTickAt(snap.copy(jobs = listOf(job)), 720) { d, _ -> "${d.kind}:${d.detail}" }
+        assertEquals("WORK:梦境岗位", result)
+        assertEquals("梦境旅人", runner.view.careerSnapshot?.activeName)
+    }
+
+    @Test fun readAttrsCannotUseOldTreeToReconcileNewOwnersPending() {
+        var owner = "1:A"
+        val store = DailyStore(app) { owner }
+        val gateway = FakeJobTreeGateway(treeProvider = {
+            owner = "2:B"
+            store.putJobUnlockPending("5_100", System.currentTimeMillis(), 300L, "武术家")
+            PetResult.Ok(buildTree(1200, 1300, 1400, h5Owned = true))
+        })
+        val view = RunnerView()
+        SideTasks(service, store, null, RunnerConfig(careerMode = true), view, Alerts(), {},
+            jobTreeGateway = gateway).readAttrs()
+        assertNull(view.jobTree)
+        assertTrue("5_100" in store.jobUnlockPending())
+        assertEquals(0L, store.jobUnlockSpentToday())
     }
 }

@@ -17,6 +17,7 @@ import io.github.juwanhwang.autoqqpet.ui.screens.EarningsHero
 import io.github.juwanhwang.autoqqpet.ui.screens.careerAlertTitle
 import io.github.juwanhwang.autoqqpet.ui.screens.earningsHero
 import io.github.juwanhwang.autoqqpet.ui.screens.idleStageLookSpec
+import io.github.juwanhwang.autoqqpet.ui.screens.stagePhase
 import io.github.juwanhwang.autoqqpet.ui.settings.Choice
 import io.github.juwanhwang.autoqqpet.ui.settings.Group
 import io.github.juwanhwang.autoqqpet.ui.settings.NumberSetting
@@ -292,6 +293,34 @@ class CareerUiTest {
         assertEquals("all", setopts[SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key])
         assertEquals("20000", setopts[SettingKeys.JOB_UNLOCK_MAX_SINGLE.key])
         assertEquals("50000", setopts[SettingKeys.JOB_UNLOCK_MAX_DAILY.key])
+    }
+
+    @Test
+    fun careerIdleShowsSupplyFailuresAndUnrecognizedReasons() {
+        fun stage(reason: String, phase: String = "hidden") = idleStageLookSpec(
+            PetSnapshot.EMPTY.copy(
+                mode = "career",
+                phase = Phase.IDLE,
+                career = CareerSnap(
+                    at = 123L, target = "hidden", phase = phase, activeAttr = "", activeName = "", reason = reason,
+                ),
+            ),
+            now = 123L,
+        )
+        val message = "无香皂或清洁未上涨（32→32），60秒后复查"
+        assertEquals(Triple("等待补给", message, "warning"), stage(message, "master"))
+        assertEquals("等待补给", stage("课前补给受限，60秒后复查", "error").first)
+        assertEquals("课程目录暂不可用", stage("课程目录暂不可用").second)
+        val retry = PetSnapshot.EMPTY.copy(
+            mode = "career", phase = Phase.CARE,
+            career = CareerSnap(
+                at = 123L, target = "hidden", phase = "hidden", activeAttr = "", activeName = "",
+                reason = "喂食未生效，60秒后复查",
+            ),
+        )
+        assertEquals(Phase.IDLE, stagePhase(retry))
+        assertEquals("等待补给", idleStageLookSpec(retry, 123L).first)
+        assertEquals(Phase.CARE, stagePhase(retry.copy(mode = "auto")))
     }
 
     @Test

@@ -1,13 +1,18 @@
 package io.github.juwanhwang.autoqqpet.pet
 
 import android.content.Context
+import android.content.SharedPreferences
 import io.github.juwanhwang.autoqqpet.log.PLog
+import org.json.JSONObject
 
 /**
  * 每日持久化（幂等基础）：按天记录各动作次数、已结算的 storyId、上次执行时间。
  * 跨天自动清零计数；storyId 结算去重避免重复领奖。存于 QQ 进程内 SharedPreferences。
  */
-class DailyStore(context: Context) : JobUnlockStore {
+class DailyStore(
+    context: Context,
+    private val unlockOwner: () -> String = { "local" },
+) : JobUnlockStore {
 
     /**
      * 计数（"counts" 整串）的读-改-写锁：主循环、PK 旁路、杂事等通道会并发运行，
@@ -16,7 +21,6 @@ class DailyStore(context: Context) : JobUnlockStore {
      * 读改写入口（increment / setCount / noteDone / noteHire）统一锁在这把锁上。
      */
     private val countsLock = Any()
-    private val jobUnlockLock = Any()
 
     private val prefs = context.applicationContext.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE)
     private val appCtx = context.applicationContext
@@ -42,16 +46,27 @@ class DailyStore(context: Context) : JobUnlockStore {
      */
     fun adoptFromStore(): Int {
         val json = SideStore.takePendingDaily() ?: return 0
-        val obj = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return 0
+        val obj = runCatching { JSONObject(json) }.getOrNull() ?: return 0
+        return adoptDaily(obj)
+    }
+
+    internal fun adoptDaily(obj: JSONObject): Int = synchronized(jobUnlockLock) {
+        val incomingDay = obj.optInt("day", -1)
+        val localDay = prefs.getInt("day", -1)
+        if (localDay >= 0 && incomingDay == today() && localDay < incomingDay) rollDayIfNeeded()
         // 防清空保护：主存回送的是今天的空账本、本地已有今天的记录 → 不许整表盖回。
         // 空账本的典型成因是主存那份曾被一份空上交占住（见 Store.saveBackup 的同口径拦截），
         // 或模块 App 刚重装完主存还没攒下东西。拦下后把本地这份强制上交，主存随即自愈。
-        if (io.github.juwanhwang.autoqqpet.store.Store.dailyEmptyOverwriteBlocked(
-                obj.optInt("day", -1), obj.optString("counts", ""), obj.optString("ledger", ""),
+        if (incomingDay < localDay || io.github.juwanhwang.autoqqpet.store.Store.dailyEmptyOverwriteBlocked(
+                incomingDay, obj.optString("counts", ""), obj.optString("ledger", ""),
                 prefs.getInt("day", -1), prefs.getString("counts", ""), prefs.getString("ledger", ""),
             )
         ) {
-            PLog.i("DailyStore", "🛡 主存备份是今天的空账本，本地已有今天的记录，不覆盖；把本地这份重新上交主存")
+            // 空台账也可能携带新登记的解锁。旧日备份只补跨天保留的待确认及最近结果。
+            val ed = prefs.edit()
+            mergeUnlockBackup(obj, ed, includeToday = incomingDay == localDay)
+            ed.apply()
+            PLog.i("DailyStore", "🛡 跳过过期或空白日账本，合并职业解锁记录后重新上交主存")
             syncUpNow()
             return 0
         }
@@ -60,9 +75,15 @@ class DailyStore(context: Context) : JobUnlockStore {
         // 单调类数据做合并：计数/奖励/决策统计逐项取大、疲劳与冒险分钟取大、id 集取并集、
         // 台账按 storyId 并集、金币曲线按时刻并集；其余键（pend.* 等状态）仍以备份为准。
         val sameDay = obj.optInt("day", -1) == prefs.getInt("day", -2)
+        // 若本地已用解锁支出解释过一次余额下跌，旧余额也不能恢复，否则下次观测会误判为手动消费。
+        val keepBalance = sameDay && prefs.all.any { (k, v) ->
+            k.startsWith("job_unlock_observed:") && v is Number && v.toLong() > obj.optLong(k)
+        }
         val ed = prefs.edit()
         var n = 0
         obj.keys().forEach { k ->
+            if (k.startsWith(UNLOCK_PREFIX)) return@forEach
+            if (keepBalance && k.startsWith("gold.")) return@forEach
             val v = obj.get(k)
             when {
                 // 同 SideStore：pend.end 是按 Long 读的，JSON 会把它降级成 Int，必须强制写回
@@ -74,6 +95,7 @@ class DailyStore(context: Context) : JobUnlockStore {
             }
             n++
         }
+        mergeUnlockBackup(obj, ed, includeToday = true)
         if (sameDay) {
             for (k in listOf("counts", "rewards", "dec_stats")) {
                 if (obj.has(k)) ed.putString(k, mergePairsMax(prefs.getString(k, "") ?: "", obj.optString(k, "")))
@@ -99,10 +121,12 @@ class DailyStore(context: Context) : JobUnlockStore {
         }
         ed.apply()
         PLog.i("DailyStore", "🗂 已从主存恢复当日进度 $n 项：${snapshot()}")
-        return n
+        n
     }
 
     companion object {
+        private const val UNLOCK_PREFIX = JobUnlockBackup.PREFIX
+        private val jobUnlockLock = Any()
         /** 任务台账比日志长寿：每条任务一行，专治“汇总数对不上但现场日志已被冲掉”这类问题。
          * 上限要盖住一整天的行数：「今天」计数是从台账现算的，行被挤掉计数就跟着丢——
          * 最密口径（45 秒冒险 + 10 秒间隔）一天约 1600 趟，旧上限 300 在真机 2026-10-16
@@ -246,7 +270,9 @@ class DailyStore(context: Context) : JobUnlockStore {
         }
         val stored = prefs.getInt("day", -1)
         val t = today()
-        if (stored != t) {
+        if (stored != t) synchronized(jobUnlockLock) {
+            // 同时跨天的另一线程可能已清账，不能在本轮登记解锁之后二次清空尝试数。
+            if (prefs.getInt("day", -1) == t) return
             // 先把昨天收成一份报告（清零之前；报告本身跨天保留，供界面与 report 广播读）
             if (stored > 0) runCatching { archiveReport(stored) }
             // 冒险学习值按天重开（必须赶在 counts 清零前结算）：先把昨天「池子还活着时」的
@@ -301,9 +327,14 @@ class DailyStore(context: Context) : JobUnlockStore {
                 .remove("adv_gold_capped")  // 冒险金币到顶标记按天重开（累计/连段在 counts 里，随 counts 一起清）
                 .remove("feed-fail-ban-until")  // 照顾 Ban 冷却的到期时刻按天重开（命中次数在 counts 里同清）
                 .remove("bath-fail-ban-until")
-                .remove("job_unlock_spent")     // 职业自动解锁当日花费/次数/尝试按天清（job_unlock_pending 跨天保留）
-                .remove("job_unlock_count")
-                .remove("job_unlock_attempts")
+                .also { ed ->
+                    // 跨天只清各账号的日累计。待确认、已核销请求的时间戳和最近结果必须保留。
+                    for (key in prefs.all.keys) {
+                        if (key.startsWith(UNLOCK_PREFIX) &&
+                            key.removePrefix(UNLOCK_PREFIX).substringBefore(':') in JobUnlockBackup.dailyFields
+                        ) ed.remove(key)
+                    }
+                }
                 .apply()
             dropOlderLogs()                 // 日志文件一天一个，保留 log_keep_days 天（默认 3）
         }
@@ -1155,9 +1186,16 @@ class DailyStore(context: Context) : JobUnlockStore {
      * 界面手动花的，把基线等额下调（口径见 [GoldBaseline]）。观测后自家支出累计清零。
      * @return 本次判定的非模块支出额（基线下调额）；0 = 本轮没有下调。
      */
-    fun noteGold(gold: Int, now: Long = System.currentTimeMillis()): Int {
+    fun noteGold(gold: Int, now: Long = System.currentTimeMillis()): Int = synchronized(jobUnlockLock) {
         rollDayIfNeeded()
         val ed = prefs.edit()
+        // 解锁花费按账号消费一次。未观测的 A 号支出既不能抵扣 B 号余额，也不能被旧备份重复抵扣。
+        val unlockCredit = jobUnlockOwner().takeIf { it.isNotEmpty() }?.let { owner ->
+            val spent = unlockLong("spent", owner)
+            val observed = unlockLong("observed", owner)
+            if (spent > observed) ed.putLong(unlockKey("observed", owner), spent)
+            (spent - observed).coerceAtLeast(0L)
+        } ?: 0L
         var unexplained = 0
         if (!prefs.contains("gold.start")) {
             ed.putInt("gold.start", gold).putLong("gold.start.at", now)
@@ -1170,7 +1208,7 @@ class DailyStore(context: Context) : JobUnlockStore {
             val r = GoldBaseline.adjusted(
                 start = start,
                 last = prefs.getInt("gold.last", gold),
-                selfSpend = prefs.getInt("gold.self", 0),
+                selfSpend = (prefs.getInt("gold.self", 0) + unlockCredit).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                 observed = gold,
             )
             unexplained = r.unexplained
@@ -1184,7 +1222,7 @@ class DailyStore(context: Context) : JobUnlockStore {
             ed.putString("gold_curve", kept.joinToString(";") { "${it.first}:${it.second}" })
         }
         ed.apply()
-        return unexplained
+        unexplained
     }
 
     /**
@@ -1629,47 +1667,100 @@ class DailyStore(context: Context) : JobUnlockStore {
 
     // ---- 职业树自动解锁持久化（pending 与最近结果跨天保留；当日花费/次数/尝试跨天清零）----
 
-    private fun getLongCompat(key: String, default: Long = 0L): Long = when (val v = prefs.all[key]) {
-        is Number -> v.toLong()
-        is String -> v.toLongOrNull() ?: default
-        else -> default
+    override fun jobUnlockOwner(): String =
+        runCatching { unlockOwner().trim() }.getOrDefault("").takeUnless { it == "0" }.orEmpty()
+
+    /** 空 owner 只在读旧版匿名数据时传入，绝不能作为新请求的归属。 */
+    private fun unlockKey(field: String, owner: String): String =
+        UNLOCK_PREFIX + field + if (owner.isBlank()) "" else ":$owner"
+
+    private fun unlockLong(field: String, owner: String): Long =
+        (prefs.all[unlockKey(field, owner)]?.toString()?.toLongOrNull() ?: 0L).coerceAtLeast(0L)
+
+    private fun requests(owner: String): JSONObject = JobUnlockBackup.requests(prefs.getString(unlockKey("pending", owner), null))
+
+    private fun pending(item: JSONObject?): PendingUnlock? {
+        if (item == null || item.optBoolean("closed") || item.optLong("at") <= 0) return null
+        return PendingUnlock(item.optLong("at"), item.optLong("cost").coerceAtLeast(0L), item.optString("name"))
     }
 
-    private fun getIntCompat(key: String, default: Int = 0): Int = when (val v = prefs.all[key]) {
-        is Number -> v.toInt()
-        is String -> v.toIntOrNull() ?: default
-        else -> default
-    }
-
-    /** 待服务端职业树确认的解锁请求（不随零点清零，避免跨零点重复发写包扣双份金币）。 */
-    override fun jobUnlockPending(): Map<String, PendingUnlock> = synchronized(jobUnlockLock) {
-        val raw = prefs.getString("job_unlock_pending", "") ?: ""
-        if (raw.isBlank()) return emptyMap()
-        val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return emptyMap()
+    private fun pendingFor(owner: String): Map<String, PendingUnlock> {
+        val all = requests(owner)
         val out = LinkedHashMap<String, PendingUnlock>()
-        obj.keys().forEach { key ->
-            val item = obj.optJSONObject(key) ?: return@forEach
-            val atMs = item.optLong("at", 0L)
-            val cost = item.optLong("cost", 0L)
-            val name = item.optString("name", "")
-            if (atMs > 0L) out[key] = PendingUnlock(atMs = atMs, cost = cost, name = name)
+        all.keys().forEach { key -> pending(all.optJSONObject(key))?.let { out[key] = it } }
+        return out
+    }
+
+    private fun mergeUnlockBackup(obj: JSONObject, ed: SharedPreferences.Editor, includeToday: Boolean) {
+        val merged = JSONObject(prefs.all.filterKeys { it.startsWith(UNLOCK_PREFIX) })
+        JobUnlockBackup.mergeInto(merged, obj, includeToday)
+        merged.keys().forEach { k ->
+            when (val value = merged.get(k)) {
+                is String -> ed.putString(k, value)
+                is Long -> ed.putLong(k, value)
+                is Int -> ed.putInt(k, value)
+            }
         }
-        out
+    }
+
+    override fun unassignedUnlocks(): UnassignedUnlocks = synchronized(jobUnlockLock) {
+        rollDayIfNeeded()
+        UnassignedUnlocks(unlockLong("spent", ""), parsePairs("job_unlock_attempts"), pendingFor(""))
+    }
+
+    override fun jobUnlockPending(): Map<String, PendingUnlock> = synchronized(jobUnlockLock) {
+        val owner = jobUnlockOwner()
+        if (owner.isEmpty()) emptyMap() else pendingFor(owner)
+    }
+
+    private fun PendingUnlock.asJson(): JSONObject = JSONObject().put("at", atMs)
+        .put("cost", cost.coerceAtLeast(0L)).put("name", name)
+
+    /** 涉及真实扣费，先同步落盘再强制上交，不等待普通计数的 50 秒防抖。 */
+    private fun persistUnlock(ed: SharedPreferences.Editor): Boolean {
+        val saved = ed.commit()
+        syncUpNow()
+        return saved
+    }
+
+    override fun beginJobUnlock(owner: String, nodeKey: String, request: PendingUnlock): Boolean =
+        synchronized(jobUnlockLock) {
+            if (owner.isEmpty() || owner != jobUnlockOwner() || nodeKey.isBlank()) return false
+            rollDayIfNeeded()
+            val all = requests(owner)
+            val previous = all.optJSONObject(nodeKey)
+            if (pending(previous) != null || request.atMs <= (previous?.optLong("at") ?: 0L)) return false
+            val key = unlockKey("attempts", owner)
+            val attempts = parsePairs(key)
+            attempts[nodeKey] = (attempts[nodeKey] ?: 0) + 1
+            persistUnlock(prefs.edit().putString(key, writePairs(attempts))
+                .putString(unlockKey("pending", owner), all.put(nodeKey, request.asJson()).toString()))
+        }
+
+    override fun finishJobUnlock(
+        owner: String, nodeKey: String, request: PendingUnlock, text: String?, atMs: Long,
+    ): Boolean = synchronized(jobUnlockLock) {
+        if (owner.isEmpty() || owner != jobUnlockOwner()) return false
+        rollDayIfNeeded()
+        val all = requests(owner)
+        if (pending(all.optJSONObject(nodeKey)) != request) return false
+        all.put(nodeKey, JSONObject().put("at", request.atMs).put("closed", true))
+        val ed = prefs.edit().putString(unlockKey("pending", owner), all.toString())
+        if (text != null) {
+            addUnlockSpend(ed, owner, request.cost)
+            ed.putString(unlockKey("last_text", owner), text).putLong(unlockKey("last_at", owner), atMs)
+        }
+        persistUnlock(ed)
     }
 
     override fun putJobUnlockPending(nodeKey: String, atMs: Long, cost: Long, name: String) {
-        if (nodeKey.isBlank()) return
         synchronized(jobUnlockLock) {
-            val raw = prefs.getString("job_unlock_pending", "") ?: ""
-            val obj = runCatching { org.json.JSONObject(raw) }.getOrDefault(org.json.JSONObject())
-            obj.put(
-                nodeKey,
-                org.json.JSONObject()
-                    .put("at", atMs)
-                    .put("cost", cost.coerceAtLeast(0L))
-                    .put("name", name),
-            )
-            prefs.edit().putString("job_unlock_pending", obj.toString()).apply()
+            val owner = jobUnlockOwner()
+            if (nodeKey.isBlank() || owner.isEmpty()) return
+            val all = requests(owner)
+            if (atMs <= (all.optJSONObject(nodeKey)?.optLong("at") ?: 0L)) return
+            all.put(nodeKey, PendingUnlock(atMs, cost, name).asJson())
+            persistUnlock(prefs.edit().putString(unlockKey("pending", owner), all.toString()))
         }
     }
 
@@ -1678,76 +1769,72 @@ class DailyStore(context: Context) : JobUnlockStore {
     }
 
     override fun removeJobUnlockPending(nodeKey: String) {
-        if (nodeKey.isBlank()) return
         synchronized(jobUnlockLock) {
-            val raw = prefs.getString("job_unlock_pending", "") ?: ""
-            if (raw.isBlank()) return
-            val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return
-            if (!obj.has(nodeKey)) return
-            obj.remove(nodeKey)
-            val ed = prefs.edit()
-            if (obj.length() == 0) ed.remove("job_unlock_pending") else ed.putString("job_unlock_pending", obj.toString())
-            ed.apply()
+            val owner = jobUnlockOwner()
+            if (owner.isEmpty()) return
+            val request = pendingFor(owner)[nodeKey] ?: return
+            finishJobUnlock(owner, nodeKey, request, null, System.currentTimeMillis())
         }
     }
 
-    /** 今日职业自动解锁已消耗金币总额（跨天清零）。 */
-    override fun jobUnlockSpentToday(): Long {
+    private fun currentUnlockLong(field: String): Long = synchronized(jobUnlockLock) {
         rollDayIfNeeded()
-        return synchronized(jobUnlockLock) { getLongCompat("job_unlock_spent", 0L).coerceAtLeast(0L) }
+        jobUnlockOwner().takeIf { it.isNotEmpty() }?.let { unlockLong(field, it) } ?: 0L
     }
 
-    /** 今日职业自动解锁已确认次数（跨天清零）。 */
-    override fun jobUnlockCountToday(): Int {
-        rollDayIfNeeded()
-        return synchronized(jobUnlockLock) { getIntCompat("job_unlock_count", 0).coerceAtLeast(0) }
+    override fun jobUnlockSpentToday(): Long = currentUnlockLong("spent")
+
+    override fun jobUnlockCountToday(): Int = currentUnlockLong("count").toInt()
+
+    private fun addUnlockSpend(ed: SharedPreferences.Editor, owner: String, cost: Long) {
+        ed.putLong(unlockKey("spent", owner), unlockLong("spent", owner) + cost.coerceAtLeast(0L))
+            .putInt(unlockKey("count", owner), unlockLong("count", owner).toInt() + 1)
     }
 
-    /** 记录一笔已确认的职业自动解锁花费（同时累加当日花费与次数；跨天清零）。 */
     override fun addJobUnlockSpend(cost: Long) {
-        rollDayIfNeeded()
         synchronized(jobUnlockLock) {
-            val spent = getLongCompat("job_unlock_spent", 0L).coerceAtLeast(0L) + cost.coerceAtLeast(0L)
-            val count = getIntCompat("job_unlock_count", 0).coerceAtLeast(0) + 1
-            prefs.edit()
-                .putLong("job_unlock_spent", spent)
-                .putInt("job_unlock_count", count)
-                .apply()
+            val owner = jobUnlockOwner()
+            if (owner.isEmpty()) return
+            rollDayIfNeeded()
+            val ed = prefs.edit()
+            addUnlockSpend(ed, owner, cost)
+            persistUnlock(ed)
         }
     }
 
-    /** 今日针对某职业节点发起过多少次解锁尝试（跨天清零）。 */
-    override fun jobUnlockAttemptsToday(nodeKey: String): Int {
-        if (nodeKey.isBlank()) return 0
+    override fun jobUnlockAttemptsToday(nodeKey: String): Int = synchronized(jobUnlockLock) {
+        val owner = jobUnlockOwner()
+        if (owner.isEmpty() || nodeKey.isBlank()) return 0
         rollDayIfNeeded()
-        return synchronized(jobUnlockLock) {
-            parsePairs("job_unlock_attempts")[nodeKey] ?: 0
-        }
+        parsePairs(unlockKey("attempts", owner))[nodeKey] ?: 0
     }
 
-    /** 累加某职业节点当日解锁尝试次数并返回新值（跨天清零）。 */
-    override fun incJobUnlockAttempt(nodeKey: String): Int {
-        if (nodeKey.isBlank()) return 0
+    override fun incJobUnlockAttempt(nodeKey: String): Int = synchronized(jobUnlockLock) {
+        val owner = jobUnlockOwner()
+        if (owner.isEmpty() || nodeKey.isBlank()) return 0
         rollDayIfNeeded()
-        return synchronized(jobUnlockLock) {
-            val map = parsePairs("job_unlock_attempts")
-            val next = (map[nodeKey] ?: 0) + 1
-            map[nodeKey] = next
-            prefs.edit().putString("job_unlock_attempts", writePairs(map)).apply()
-            next
-        }
+        val key = unlockKey("attempts", owner)
+        val map = parsePairs(key)
+        val next = (map[nodeKey] ?: 0) + 1
+        map[nodeKey] = next
+        persistUnlock(prefs.edit().putString(key, writePairs(map)))
+        next
     }
 
-    /** 最近一次职业自动解锁摘要文案（跨天保留，供 UI 展示）。 */
-    override fun lastJobUnlockText(): String = prefs.getString("job_unlock_last_text", "") ?: ""
+    override fun lastJobUnlockText(): String {
+        val owner = jobUnlockOwner()
+        if (owner.isEmpty()) return ""
+        return prefs.getString(unlockKey("last_text", owner), "").orEmpty()
+    }
 
-    /** 最近一次职业自动解锁时间戳 ms（跨天保留，供 UI 展示）。 */
-    override fun lastJobUnlockAt(): Long = getLongCompat("job_unlock_last_at", 0L)
+    override fun lastJobUnlockAt(): Long = currentUnlockLong("last_at")
 
     override fun noteLastJobUnlock(text: String, atMs: Long) {
-        prefs.edit()
-            .putString("job_unlock_last_text", text)
-            .putLong("job_unlock_last_at", atMs)
-            .apply()
+        synchronized(jobUnlockLock) {
+            val owner = jobUnlockOwner()
+            if (owner.isEmpty()) return
+            persistUnlock(prefs.edit().putString(unlockKey("last_text", owner), text)
+                .putLong(unlockKey("last_at", owner), atMs))
+        }
     }
 }

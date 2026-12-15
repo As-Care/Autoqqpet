@@ -7,7 +7,10 @@ import io.github.juwanhwang.autoqqpet.net.Proto
  * 主任务的**手动入口**（调试广播 learn/work/adventure/settle/recall/hirework…）。
  * 自动循环不走这里（AutoRunner 自己按规划器的决策开任务），但两边共用 [gateAndReport] 与服务层，口径一致。
  */
-class TaskManager(private val service: QQPetService) {
+class TaskManager(
+    private val service: QQPetService,
+    private val onHired: (Pair<String, String>) -> Unit = {},
+) {
 
     companion object {
         private const val TAG = "TaskManager"
@@ -83,15 +86,18 @@ class TaskManager(private val service: QQPetService) {
                 continue
             }
             val job = jobs.maxByOrNull { SceneEconomics.parseJob(it, career.careerType).pointsPerHour } ?: continue
+            var actualHire = hired
             var r = PetResult.write { service.story.startWork(job, hired) }
             if (hired != null && r is PetResult.Rejected && r.message.contains(HIRE_TIRED)) {
                 PLog.w(TAG, "🤝 好友 ${hired.first} 已疲劳，改为自己开工")
+                actualHire = null
                 r = PetResult.write { service.story.startWork(job) }
             }
             val sid = r.getOrNull()?.storyId.orEmpty()
             if (sid.isEmpty()) { PLog.w(TAG, "开工失败 ${career.name}/${job.name}: ${r.describe()}"); continue }
-            PLog.i(TAG, "💼 ${if (hired != null) "雇佣${hired.first}开工" else "开工"}「${job.name}」(${job.duration}) → storyId=$sid")
+            PLog.i(TAG, "💼 ${if (actualHire != null) "雇佣${actualHire.first}开工" else "开工"}「${job.name}」(${job.duration}) → storyId=$sid")
             PetResult.write { service.story.encourage(sid) }
+            actualHire?.let(onHired)
             return sid
         }
         PLog.w(TAG, "没有可开工的岗位（已解锁职业 ${careers.size} 个）")
@@ -112,6 +118,7 @@ class TaskManager(private val service: QQPetService) {
         }
         val sid = service.story.startAdventure(option, hired).storyId
         PLog.i(TAG, "🗺️ 冒险「${option.name}」(${option.duration}) → storyId=$sid")
+        if (sid.isNotEmpty()) hired?.let(onHired)
         return sid
     }
 

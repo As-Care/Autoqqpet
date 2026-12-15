@@ -3,6 +3,8 @@ package io.github.juwanhwang.autoqqpet.optimizer
 import android.content.Context
 import io.github.juwanhwang.autoqqpet.pet.AdSweepState
 import io.github.juwanhwang.autoqqpet.pet.OutingKind
+import io.github.juwanhwang.autoqqpet.pet.OutingPage
+import io.github.juwanhwang.autoqqpet.pet.service.RewardAdApi
 import io.github.juwanhwang.autoqqpet.pet.OutingRecord
 import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.QQPetService
@@ -18,12 +20,21 @@ import kotlin.random.Random
  * 下一轮不再碰。加载阶段失败的条目不落盘，留到下次再试；连续 [FAIL_STREAK_LIMIT] 条失败就停手。
  * 进度通过 [onProgress] 交给调用方广播给界面。
  */
-class AdHistorySweeper(
-    private val service: QQPetService,
+class AdHistorySweeper internal constructor(
     private val context: Context,
     private val log: (String) -> Unit,
-    private val onProgress: (AdSweepState.Progress) -> Unit = {},
+    private val onProgress: (AdSweepState.Progress) -> Unit,
+    private val getPetId: () -> String,
+    private val history: (Int, Long) -> OutingPage,
+    private val watch: (String, String, Boolean, () -> Boolean) -> RewardAdApi.AdResult,
 ) {
+    constructor(
+        service: QQPetService,
+        context: Context,
+        log: (String) -> Unit,
+        onProgress: (AdSweepState.Progress) -> Unit = {},
+    ) : this(context, log, onProgress, service::ensurePetId, service.story::history, service.rewardAd::watchStoryCoin)
+
     companion object {
         private const val PREFS = "autoqqpet_ad_history"
         private const val KEY_DONE = "done_csv"
@@ -31,7 +42,6 @@ class AdHistorySweeper(
         private const val KEY_PENDING = "pending_csv"
         private const val KEY_SCAN_DONE = "scan_done"
         private const val MAX_DONE = 1500
-        private const val MAX_PENDING = 2000
         private const val PAGE = 20
         private const val FAIL_STREAK_LIMIT = 4
         const val DEFAULT_MAX_SCAN = 500
@@ -92,21 +102,20 @@ class AdHistorySweeper(
         }
 
         report(current = "正在读取记录")
-        val petId = runCatching { service.ensurePetId() }.getOrElse {
-            report(running = false, stop = "还没读到 petId")
-            return Outcome(stop = "还没读到 petId")
-        }
-        if (petId.isEmpty()) {
-            report(running = false, stop = "还没读到 petId")
-            return Outcome(stop = "还没读到 petId")
+        val petId = if (cancelled()) "" else runCatching { getPetId() }.getOrDefault("")
+        if (petId.isEmpty() || cancelled()) {
+            val reason = if (cancelled()) "已取消" else "还没读到 petId"
+            report(running = false, stop = reason)
+            return Outcome(stop = reason)
         }
 
         val done = doneSet().toMutableSet()
         // 已扫出来但还没补的条目。只有这一段扫描真的扫完了，才会拿它们去补；
         // 扫到一半取消的，下一轮先把这段扫完再一起补。
         val pending = pendingIds().toMutableSet().apply { removeAll { it in done } }
-        val seen = HashSet<String>()
-        val candidates = ArrayList<OutingRecord>()
+        val seen = HashSet(pending)
+        // 上次扫描中断时找到的条目也要进入本轮候选，交叠的页按 storyId 去重。
+        val candidates = pending.mapTo(ArrayList()) { OutingRecord(it, it, 1, "") }
         // 上次扫到哪：从更早的记录接着扫，条数上限才不会被最新那批已处理的记录白白吃掉。
         var cursor = savedCursor()
         val resumedFrom = cursor
@@ -119,9 +128,9 @@ class AdHistorySweeper(
         var reachedEnd = false
         var lastScannedAt = 0L
 
-        if (scanDoneFlag() && pending.isNotEmpty()) {
+        var scanComplete = scanDoneFlag() && pending.isNotEmpty()
+        if (scanComplete) {
             log("📺 上一段已扫描完，接着补 ${pending.size} 条")
-            pending.forEach { candidates += OutingRecord(it, it, 1, "") }
         } else {
             if (pending.isNotEmpty()) log("📺 继续上次没扫完的那段（已有 ${pending.size} 条待补），扫完一起补")
             log(
@@ -131,7 +140,8 @@ class AdHistorySweeper(
             scan@ while (pages < maxPages) {
                 if (cancelled()) { stop = "已取消"; break }
                 if (scanned >= scanLimit) { hitScanLimit = true; break }
-                val page = PetResult.read { service.story.history(PAGE, cursor) }.getOrNull()
+                val page = PetResult.read { history(PAGE, cursor) }.getOrNull()
+                if (cancelled()) { stop = "已取消"; break }
                 if (page == null) { stop = "记录读取失败"; break }
                 if (page.records.isEmpty()) { reachedEnd = true; break }
                 for (r in page.records) {
@@ -154,17 +164,24 @@ class AdHistorySweeper(
                     current = (if (resumedFrom > 0L) "接着上次的位置" else "从最新记录开始") + " · 本轮已扫描 $scanned 条",
                 )
                 val next = page.nextCursorMs
-                if (next <= 0L || next == cursor) { reachedEnd = true; break }
+                if (next <= 0L || (cursor > 0L && next >= cursor)) { reachedEnd = true; break }
                 cursor = next
-                saveCursor(cursor)
+                saveCheckpoint(cursor, pending, scanComplete = false)
             }
             if (hitScanLimit) {
                 stop = if (scanLimit == Int.MAX_VALUE) "" else "本次扫描条数已扫完"
-                if (lastScannedAt > 0L) saveCursor(lastScannedAt)
+                if (lastScannedAt > 0L) cursor = lastScannedAt
             }
-            savePending(pending)
-            // 扫到一半取消/读取失败 → 这一段还没扫完，下一轮继续扫
-            saveScanDone(reachedEnd || hitScanLimit)
+            if (reachedEnd) cursor = 0L
+            scanComplete = reachedEnd || hitScanLimit
+            saveCheckpoint(cursor, pending, scanComplete)
+        }
+        if (!scanComplete || cancelled()) {
+            if (cancelled()) stop = "已取消"
+            if (stop.isBlank()) stop = "扫描未完成"
+            report(running = false, scanned = scanned, skippedDone = skippedDone, pending = pending.size,
+                scanAt = lastScannedAt, stop = stop)
+            return Outcome(scanned = scanned, work = work, skippedDone = skippedDone, stop = stop)
         }
 
         var tried = 0
@@ -176,8 +193,9 @@ class AdHistorySweeper(
         for (r in candidates) {
             if (cancelled()) { stop = "已取消"; break }
             tried++
-            val res = service.rewardAd.watchStoryCoin(petId, r.storyId, background, cancelled = cancelled)
-            if (res.code == io.github.juwanhwang.autoqqpet.pet.service.RewardAdApi.CODE_CANCELLED || cancelled()) {
+            val res = watch(petId, r.storyId, background, cancelled)
+            // 取消与已确认的结果同时到达时，先记下结果再停止，避免再次补领同一条。
+            if (res.code == RewardAdApi.CODE_CANCELLED || (cancelled() && !res.ok && res.remote.isEmpty())) {
                 tried--
                 stop = "已取消"
                 break
@@ -198,13 +216,14 @@ class AdHistorySweeper(
                     if (streak >= FAIL_STREAK_LIMIT) { stop = "连续 $FAIL_STREAK_LIMIT 条失败，停手"; break }
                 }
             }
-            saveDone(done)
-            savePending(pending)
+            saveCheckpoint(cursor, pending, scanComplete = true, done = done)
             report(
                 scanned = scanned, total = candidates.size, done = tried, ok = ok,
                 refused = refused, failed = failed, skippedDone = skippedDone, pending = pending.size,
                 scanAt = lastScannedAt, current = r.title, stop = "",
             )
+            if (cancelled()) { stop = "已取消"; break }
+            if (tried == candidates.size) break
             val gapEnd = System.currentTimeMillis() + 1_000L + Random.nextLong(600L)
             while (!cancelled()) {
                 val rem = gapEnd - System.currentTimeMillis()
@@ -217,13 +236,6 @@ class AdHistorySweeper(
                 }
             }
             if (cancelled() || stop == "已取消") { stop = "已取消"; break }
-        }
-        saveDone(done)
-        savePending(pending)
-        if (pending.isEmpty()) {
-            // 这一段全部补完：下次重新开始新的一段；整轮扫到底了才回到最新记录
-            saveScanDone(false)
-            if (reachedEnd) saveCursor(0L)
         }
         if (stop.isEmpty() && candidates.isEmpty()) stop = "没有可补领的记录"
         report(
@@ -245,30 +257,21 @@ class AdHistorySweeper(
     private fun stamp(ms: Long): String =
         java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(ms))
 
-    private fun saveCursor(ms: Long) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong(KEY_CURSOR, ms).apply()
-    }
-
     private fun pendingIds(): Set<String> =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_PENDING, "").orEmpty()
             .split(',').filter { it.isNotBlank() }.toSet()
 
-    private fun savePending(ids: Collection<String>) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_PENDING, ids.take(MAX_PENDING).joinToString(",")).apply()
-    }
-
-    /** 这一段记录是否已经扫完（扫完才能拿 pending 去补）。 */
     private fun scanDoneFlag(): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SCAN_DONE, false)
 
-    private fun saveScanDone(v: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_SCAN_DONE, v).apply()
-    }
-
-    private fun saveDone(set: Set<String>) {
-        val csv = set.toList().takeLast(MAX_DONE).joinToString(",")
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_DONE, csv).apply()
+    /** 游标与待处理条目一起提交，避免取消后只推进了游标。不限条数时也不能截掉队尾。 */
+    private fun saveCheckpoint(cursor: Long, pending: Set<String>, scanComplete: Boolean, done: Set<String>? = null) {
+        val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong(KEY_CURSOR, cursor)
+            .putString(KEY_PENDING, pending.joinToString(","))
+            .putBoolean(KEY_SCAN_DONE, scanComplete && pending.isNotEmpty())
+        if (done != null) edit.putString(KEY_DONE, done.toList().takeLast(MAX_DONE).joinToString(","))
+        edit.apply()
     }
 }

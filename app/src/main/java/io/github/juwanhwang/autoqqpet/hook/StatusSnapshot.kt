@@ -1,5 +1,6 @@
 package io.github.juwanhwang.autoqqpet.hook
 
+import io.github.juwanhwang.autoqqpet.optimizer.Alerts
 import io.github.juwanhwang.autoqqpet.optimizer.AutoRunner
 import io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner
 import io.github.juwanhwang.autoqqpet.optimizer.JobAutoUnlocker
@@ -23,6 +24,8 @@ object StatusSnapshot {
         val v = rt.view
         val d = rt.daily
         val cfg = rt.runner?.config
+        val owner = rt.currentCareerOwner()
+        val sameOwner = owner == v.jobTreeOwner
         val o = JSONObject()
         o.put("v", VERSION)
         o.put("at", now)
@@ -37,7 +40,7 @@ object StatusSnapshot {
                 .put("total", round1(it.total)).put("gold", it.gold.toLong()).put("at", v.valuesAt)
         }
         pet.put("stage", v.stage)
-        v.attrs?.let { a ->
+        v.attrs?.takeIf { sameOwner }?.let { a ->
             pet.put("attrs", JSONObject().put("strength", a.strength).put("intel", a.intel).put("charm", a.charm)
                 .put("power", a.power).put("at", v.attrsAt))
         }
@@ -134,8 +137,13 @@ object StatusSnapshot {
             .put("pet_ready", rt.service?.petId?.isNotEmpty() == true)
             .put("loader", rt.loaderMode))
         o.put("alerts", JSONArray().apply {
-            rt.alerts.all().forEach { a -> put(JSONObject().put("id", a.id).put("level", a.level.name.lowercase()).put("text", a.text).put("at", a.at)
-                .put("incident", a.incident).put("src", a.src)) }
+            rt.alerts.all().forEach { a ->
+                if (a.id == Alerts.CAREER_DONE &&
+                    (!sameOwner || (cfg?.careerMode == false && !a.incident.startsWith("switched_")))
+                ) return@forEach
+                put(JSONObject().put("id", a.id).put("level", a.level.name.lowercase()).put("text", a.text).put("at", a.at)
+                    .put("incident", a.incident).put("src", a.src))
+            }
         })
         if (cfg != null) o.put("config", JSONObject()
             .put("mode", cfg.mode).put("attr", if (cfg.balancedStudy) "均衡" else cfg.targetAttr.name).put("work_career", cfg.workCareerType)
@@ -144,7 +152,7 @@ object StatusSnapshot {
             .put("hire_alert_on", cfg.hireReminder)
             .put("summary", cfg.summary())
             .put("settings_at", rt.settings()?.getLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, 0L) ?: 0L))
-        buildCareerJson(cfg, v, d, now, currentOwner = rt.currentCareerOwner())?.let { o.put("career", it) }
+        buildCareerJson(cfg, v, d, now, currentOwner = owner)?.let { o.put("career", it) }
         return o.toString()
     }
 
@@ -180,21 +188,22 @@ object StatusSnapshot {
         v: RunnerView,
         d: DailyStore?,
         now: Long = System.currentTimeMillis(),
-        currentOwner: String = "",
+        currentOwner: String = v.jobTreeOwner,
     ): JSONObject? {
-        val unlock = buildUnlockSummary(cfg, d, v.unlockSummary)
+        val ownerMismatch = v.jobTreeOwner != currentOwner
+        val store = d?.takeUnless { ownerMismatch && it.jobUnlockOwner() != currentOwner }
+        val unlock = buildUnlockSummary(cfg, store, v.unlockSummary.takeUnless { ownerMismatch })
         val hasUnlockActivity = unlock.todayCount > 0 || unlock.pendingCount > 0 || unlock.lastAt > 0L
         val inCareerMode = cfg?.careerMode == true
         val unlockOn = cfg?.jobAutoUnlockOn == true
         if (!inCareerMode && !unlockOn && !hasUnlockActivity) return null
 
         val target = cfg?.careerTarget ?: CareerPlanner.CareerTarget.ALL_IN_ONE
-        val ownerMismatch = currentOwner.isNotBlank() && v.jobTreeOwner.isNotBlank() && v.jobTreeOwner != currentOwner
         val cachedSnap = if (ownerMismatch) null else v.careerSnapshot
         val cachedTree = if (ownerMismatch) null else v.jobTree
         val cachedAttrs = if (ownerMismatch) null else v.attrs
         val snap = when {
-            cachedSnap != null && (!inCareerMode || cachedSnap.target == target.key || cachedTree == null) -> cachedSnap
+            cachedSnap != null && (!inCareerMode || cachedSnap.target == target.key) -> cachedSnap
             inCareerMode && cachedTree != null -> CareerPlanner.buildProgressSnapshot(
                 tree = cachedTree,
                 target = target,

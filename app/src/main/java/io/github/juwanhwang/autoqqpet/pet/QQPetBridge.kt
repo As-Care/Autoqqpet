@@ -217,6 +217,9 @@ class QQPetBridge(private val classLoader: ClassLoader) {
             } catch (e: ServerError) {
                 IoStats.readOk.incrementAndGet()   // 服务器回了业务码 = 会话是通的
                 throw e // 业务错误不重试
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
             } catch (e: Exception) {
                 last = e
                 // 回调压根没来（到点没任何回音）——原地重试只是把一轮 tick 多拖十几秒（默认 3 次×15s），
@@ -226,8 +229,9 @@ class QQPetBridge(private val classLoader: ClassLoader) {
             }
             try {
                 Thread.sleep(350)
-            } catch (_: InterruptedException) {
+            } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
+                throw e
             }
         }
         IoStats.readFail.incrementAndGet()

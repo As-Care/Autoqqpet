@@ -1,6 +1,9 @@
 package io.github.juwanhwang.autoqqpet
 
+import io.github.juwanhwang.autoqqpet.optimizer.AutoGoal
 import io.github.juwanhwang.autoqqpet.optimizer.CatalogReader
+import io.github.juwanhwang.autoqqpet.pet.QQPetBridge
+import io.github.juwanhwang.autoqqpet.pet.Schedule
 import io.github.juwanhwang.autoqqpet.optimizer.RunnerConfig
 import io.github.juwanhwang.autoqqpet.pet.CareerInfo
 import io.github.juwanhwang.autoqqpet.pet.SceneOption
@@ -29,7 +32,7 @@ class CatalogReaderRosterFocusTest {
 
     private fun reader(cache: MemCache, now: () -> Long, calls: MutableList<String>) =
         CatalogReader(
-            null, null, RunnerConfig(workCareerType = 1L), {}, cache,
+            null, null, RunnerConfig(workCareerType = 1L, workFirst = true), {}, cache,
             fetchJobs = { t, _ -> calls += "jobs$t"; listOf(SceneOption("岗$t", 6400000L + t, true, duration = "45分钟", extra = "+14点")) },
             fetchCareers = { calls += "careers"; listOf(CareerInfo("A", 1), CareerInfo("B", 2)) },
             fetchStage = { calls += "stage"; 2L },
@@ -54,5 +57,102 @@ class CatalogReaderRosterFocusTest {
         val forced = r.read(extraFocusCareers = setOf(2L))
         assertTrue(calls.contains("jobs2"))
         assertTrue(forced.jobs.any { it.name == "岗2" && it.careerType == 2L })
+    }
+
+    @Test fun onlyModesWithACareerPickerApplyTheSavedDirection() {
+        val base = RunnerConfig(workCareerType = 2L)
+        for (cfg in listOf(base, base.copy(careerMode = true), base.copy(adventureOnly = true),
+            base.copy(solverMode = true), base.copy(solverMode = true, autoGoal = AutoGoal.GOLD),
+            base.copy(presetMode = true), base.copy(scheduleMode = true)
+        )) assertEquals(cfg.mode, 0L, cfg.activeWorkCareer)
+        for (cfg in listOf(base.copy(workFirst = true), base.copy(solverMode = true, autoGoal = AutoGoal.POINTS),
+            base.copy(presetMode = true, presetSchedule = Schedule.PRESET_POINTS_SAFE)
+        )) assertEquals(cfg.mode, 2L, cfg.activeWorkCareer)
+    }
+
+    @Test fun gatedEmptyAndDisabledJobsAllTriggerFreshFallbackEvenOnWarmCache() {
+        for (pin in listOf(0L, 1L)) for (reason in listOf("gated", "empty", "disabled")) {
+            CatalogReader.resetMemoryForTest()
+            var warm = false
+            var freshReads = 0
+            val r = CatalogReader(null, null, RunnerConfig(workFirst = true, workCareerType = pin), {}, MemCache(),
+                fetchJobs = { type, _ ->
+                    when {
+                        type == 2L -> {
+                            freshReads++
+                            listOf(SceneOption("可用$freshReads", 6402L, true, duration = "45分钟", extra = "+10点"))
+                        }
+                        !warm -> listOf(SceneOption("旧首选", 6401L, true, duration = "45分钟", extra = "+20点"))
+                        reason == "gated" -> throw QQPetBridge.ServerError(14561, "未达到该职业参与要求")
+                        reason == "empty" -> emptyList()
+                        else -> listOf(SceneOption("不可做", 6401L, false, duration = "45分钟"))
+                    }
+                },
+                fetchCareers = { listOf(CareerInfo("A", 1), CareerInfo("B", 2)) },
+                fetchStage = { 2L }, fetchCourses = { emptyList() },
+            )
+            r.read()
+            warm = true
+            val next = r.read()
+            assertFalse(next.fullRefresh)
+            assertEquals("$pin/$reason", "可用2", next.jobs.single().name)
+            assertEquals("fresh", next.jobSources[2L])
+        }
+    }
+
+    @Test fun switchingAccountsDropsPriorCareersJobsAndCourseFallbacks() {
+        CatalogReader.resetMemoryForTest()
+        val cache = MemCache()
+        var owner = "a:1"
+        var fail = false
+        val r = CatalogReader(null, null, RunnerConfig(careerMode = true, workCareerType = 5L), {}, cache,
+            fetchJobs = { type, _ ->
+                if (fail) error("读取失败")
+                listOf(SceneOption("$owner-岗$type", 6400L + type, true, duration = "45分钟"))
+            },
+            fetchCareers = {
+                if (fail) error("读取失败")
+                if (owner == "a:1") listOf(CareerInfo("隐藏", 5)) else listOf(CareerInfo("普通", 1))
+            },
+            fetchStage = { if (owner == "a:1") 3L else 1L },
+            fetchCourses = { if (fail) error("读取失败") else listOf(SceneOption("旧课程", 6101L, true)) },
+            currentOwner = { owner },
+        )
+        assertEquals("a:1-岗5", r.read().jobs.single().name)
+        owner = "b:2"
+        fail = true
+        assertTrue(r.cachedTiers().isEmpty())
+        val noLeak = r.read()
+        assertTrue(noLeak.fullRefresh)
+        assertTrue(noLeak.jobs.isEmpty())
+        assertTrue(noLeak.courses.isEmpty())
+        assertEquals(1L, noLeak.stage)
+        fail = false
+        val b = r.read()
+        assertEquals("b:2-岗1", b.jobs.single().name)
+        assertEquals(listOf(1L), r.cachedTiers().map { it.careerType })
+        fail = true
+        assertEquals("b:2-岗1", r.read().jobs.single().name)
+    }
+
+    @Test fun firstReadMayBindThePetButCannotPublishAResultForAnotherAccount() {
+        CatalogReader.resetMemoryForTest()
+        val cache = MemCache()
+        var owner = "a"
+        var newOwner = "a:1"
+        val r = CatalogReader(null, null, RunnerConfig(), {}, cache,
+            fetchJobs = { _, _ ->
+                owner = newOwner
+                listOf(SceneOption("普通岗", 6401L, true, duration = "45分钟"))
+            },
+            fetchCareers = { listOf(CareerInfo("职业1", 1)) },
+            fetchStage = { 1L }, fetchCourses = { emptyList() }, currentOwner = { owner },
+        )
+        assertEquals("普通岗", r.read().jobs.single().name)
+        assertTrue(cache.loadFor("a:1").isNotBlank())
+        newOwner = "b:2"
+        assertTrue(runCatching { r.read() }.isFailure)
+        assertTrue(cache.loadFor("b:2").isBlank())
+        assertTrue(r.cachedTiers().isEmpty())
     }
 }

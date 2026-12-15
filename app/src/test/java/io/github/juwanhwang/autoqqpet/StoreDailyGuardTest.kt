@@ -1,6 +1,8 @@
 package io.github.juwanhwang.autoqqpet
 
 import io.github.juwanhwang.autoqqpet.store.Store
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -92,5 +94,24 @@ class StoreDailyGuardTest {
         assertFalse(Store.dailyOverwriteBlocked(empty, """{"day":99,"counts":"done_work:9","ledger":"x"}"""))
         assertFalse(Store.dailyOverwriteBlocked(empty, null))
         assertFalse(Store.dailyOverwriteBlocked("not json", full))
+    }
+
+    @Test fun guardKeepsUnlockChangesEvenIfLedgerIsEmptyOrDeliveryIsReordered() {
+        val key = "job_unlock_pending:100:pet"
+        val spent = "job_unlock_spent:100:pet"
+        val old = JSONObject().put("day", 100).put("ledger", ledger)
+            .put(key, """{"5_100":{"at":300,"cost":100}}""")
+        val confirmed = JSONObject().put("day", 100).put(spent, 100L)
+            .put(key, """{"5_100":{"at":300,"closed":true}}""")
+        val accepted = Store.mergeDailyBackup(confirmed.toString(), old.toString())
+        val replayed = JSONObject(Store.mergeDailyBackup(old.toString(), accepted))
+        assertEquals(ledger, replayed.getString("ledger"))
+        assertEquals(100L, replayed.getLong(spent))
+        assertTrue(JSONObject(replayed.getString(key)).getJSONObject("5_100").getBoolean("closed"))
+        val nextDay = Store.mergeDailyBackup("""{"day":101}""", accepted)
+        val late = JSONObject(Store.mergeDailyBackup(old.toString(), nextDay))
+        assertEquals(101, late.getInt("day"))
+        assertFalse(late.has(spent))
+        assertTrue(JSONObject(late.getString(key)).getJSONObject("5_100").getBoolean("closed"))
     }
 }

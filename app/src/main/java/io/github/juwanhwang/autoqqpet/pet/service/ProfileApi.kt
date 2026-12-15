@@ -13,13 +13,18 @@ import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 /** 数值族：0x96f2 数值/金币（自己与好友同一条）、0x9ad4 战力。 */
 class ProfileApi(private val s: PetSession) {
 
+    private fun commonValues(petId: String) =
+        Parsers.displayRoot(s.read(Commands.DISPLAY, pb { str(1, petId); bytes(2, byteArrayOf(0x01)) }))
+
+    fun friendHunger(friendPetId: String): Double? = Parsers.hungerOrNull(commonValues(friendPetId))
+
     /**
      * 数值 DISPLAY(0x96f2_1)：body f1=petId, f2=0x01 取四维；f2=0x06 取金币。
      * **f1 传好友 petId 就是好友的数值**（抓包实测 2026-10-14 20:49:32，回包 100.0/60.0 两个 float 对得上）。
      * [withGold]=false 时少发一个包（好友不需要金币）。
      */
     fun values(petId: String = s.ensurePetId(), withGold: Boolean = true): PetValues {
-        val common = Parsers.displayRoot(s.read(Commands.DISPLAY, pb { str(1, petId); bytes(2, byteArrayOf(0x01)) }))
+        val common = commonValues(petId)
         val gold = if (withGold) Parsers.displayRoot(s.read(Commands.DISPLAY, pb { str(1, petId); bytes(2, byteArrayOf(0x06)) })) else null
         return Parsers.values(common, gold)
     }

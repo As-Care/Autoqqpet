@@ -18,6 +18,7 @@ object JobCatalog {
     // UI 进程 prefs（ModulePrefs.NAME）里的键
     const val KEY_CATALOG = "work_catalog"
     const val KEY_CATALOG_AT = "work_catalog_at"
+    const val KEY_CATALOG_OWNER = "work_catalog_owner"
     const val KEY_CAREER = "work_career"   // 0 = 自动（哪里划算去哪里）
     // 打工时长档与具体课程不存全局键：要钉哪一档是排班步骤自己的事（见 pet/Schedule.kt）
     /** 课程目录（排班要能选到具体哪门课，所以与岗位一样得跨过进程送一份） */

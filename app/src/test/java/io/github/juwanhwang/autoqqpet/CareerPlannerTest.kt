@@ -555,4 +555,85 @@ class CareerPlannerTest {
         assertEquals(202L, sCare.course.subEventType)
         assertEquals("智力", rCare.snapshot.activeAttr)
     }
+
+    @Test
+    fun hiddenAndAllInOneCanSwitchToAnotherStudyBeforeSpendingOnSupplies() {
+        val tree = sampleTree(s = 1800, i = 900, c = 400)
+        val courses = listOf(
+            course("高耗力量课", 1, Attr.STRENGTH, gain = 50, dur = 30, staminaCost = 45, canDo = false),
+            course("高价智力课", 2, Attr.INTEL, gain = 50, dur = 30, fee = 5_000),
+            course("魅力课", 3, Attr.CHARM, gain = 10, dur = 15),
+        )
+        for (target in listOf(CareerTarget.HIDDEN, CareerTarget.ALL_IN_ONE)) {
+            val input = Input(target, tree, courses, gold = 500, goldReserve = 300, fatigueMin = 0, stamina = 32)
+            val plan = CareerPlanner.decide(input)
+            assertEquals(3L, (plan.decision as CareerDecision.Study).course.subEventType)
+            assertEquals(7, plan.snapshot.hidden.single { it.active }.type)
+            val care = CareerPlanner.decide(input.copy(courses = courses.take(2)))
+            assertTrue(care.decision is CareerDecision.NeedPreCare)
+            val work = CareerPlanner.decide(input.copy(courses = courses.take(2), feedBlocked = true))
+            assertTrue(work.decision is CareerDecision.FallbackEarnGold)
+            assertEquals("梦境旅人", work.snapshot.activeName)
+        }
+    }
+
+    @Test
+    fun hiddenWorkOrPromotionDoesNotKeepStudyingAlreadyQualifiedAttribute() {
+        val base = sampleTree(s = 1800, i = 900, c = 400, h6Owned = true, h7Owned = true)
+        for (blocked in listOf(node(5).copy(canGoWork = true), node(5).copy(unlocked = true))) {
+            val tree = base.copy(columns = base.columns.map { if (it.careerType == 5) it.copy(nodes = listOf(blocked)) else it })
+            val input = Input(CareerTarget.HIDDEN, tree, sampleCourses(), 5000, 300, 0)
+            val wait = CareerPlanner.decide(input)
+            assertTrue(wait.decision is CareerDecision.WaitingManualUnlock)
+            assertEquals("waiting_unlock", wait.snapshot.phase)
+            assertEquals("waiting_unlock", CareerPlanner.buildProgressSnapshot(tree, CareerTarget.HIDDEN).phase)
+            val alternate = tree.copy(columns = tree.columns.map { if (it.careerType == 6) it.copy(nodes = listOf(node(6))) else it })
+            val changed = CareerPlanner.decide(input.copy(tree = alternate))
+            assertEquals(Attr.INTEL, (changed.decision as CareerDecision.Study).targetAttr)
+        }
+    }
+
+    @Test
+    fun tiredPushPrefersShortCourseEvenWhenPreCareNeeded() {
+        val courses = listOf(
+            course("长课", 1, Attr.STRENGTH, 100, 30, staminaCost = 45, canDo = false),
+            course("短课", 2, Attr.STRENGTH, 10, 10, staminaCost = 36, canDo = false),
+        )
+        val input = Input(CareerTarget.HIDDEN, sampleTree(h6Owned = true, h7Owned = true), courses,
+            5000, 300, 720, hiddenPushTired = true, stamina = 32)
+        val plan = CareerPlanner.decide(input)
+        assertEquals(2L, (plan.decision as CareerDecision.NeedPreCare).course.subEventType)
+        assertTrue(CareerPlanner.decide(input.copy(hiddenPushTired = false)).decision is CareerDecision.FallbackEarnGold)
+    }
+
+    @Test
+    fun lockedExactCourseDoesNotHideRandomPreCareOrForceImpossibleCare() {
+        val courses = listOf(
+            course("不可选", 1, Attr.STRENGTH, 100, 30, canDo = false),
+            course("高耗随机", 2, Attr.RANDOM, 10, 10, cleanCost = 36, canDo = false),
+        )
+        for (target in listOf(CareerTarget.HIDDEN, CareerTarget.MASTER)) {
+            val tree = sampleTree(s = 1200, i = 2500, c = 2500, h6Owned = true, h7Owned = true)
+            val input = Input(target, tree, courses, 5000, 300, 0, clean = 32)
+            val plan = CareerPlanner.decide(input)
+            assertEquals(2L, (plan.decision as CareerDecision.NeedPreCare).course.subEventType)
+            val noSoap = CareerPlanner.decide(input.copy(bathBlocked = true, courses = listOf(courses[1].copy(canDo = true))))
+            assertTrue(noSoap.decision is CareerDecision.RetryRead)
+            assertTrue(noSoap.snapshot.reason.contains("补给"))
+        }
+    }
+
+    @Test
+    fun masterRecognizesUpperHiddenPrerequisiteAndSavesBeforeManualUnlock() {
+        val base = sampleTree(2500, 2500, 2500, h5Owned = true, h6Owned = true, h7Owned = true, masterCost = 200)
+        val higher = node(5, level = 300, name = "中级武术家", canUnlock = true, cost = 5000)
+        val tree = base.copy(columns = base.columns.map { if (it.careerType == 5) it.copy(nodes = it.nodes + higher) else it })
+        val input = Input(CareerTarget.MASTER, tree, emptyList(), 1000, 300, 0)
+        val saving = CareerPlanner.decide(input)
+        assertTrue(saving.decision is CareerDecision.FallbackEarnGold)
+        assertTrue(saving.snapshot.reason.contains("中级武术家"))
+        assertTrue(saving.snapshot.reason.contains("4300"))
+        val funded = CareerPlanner.decide(input.copy(gold = 5300))
+        assertEquals("5_300", (funded.decision as CareerDecision.WaitingManualUnlock).prerequisiteNode?.nodeKey)
+    }
 }

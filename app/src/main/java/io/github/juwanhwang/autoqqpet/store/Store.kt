@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.SharedPreferences
 import io.github.juwanhwang.autoqqpet.BuildConfig
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.pet.JobCatalog
+import io.github.juwanhwang.autoqqpet.pet.JobUnlockBackup
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -73,15 +75,27 @@ object Store {
     /** 收到 QQ 进程送来的备份，落盘（模块自有目录）。 */
     fun saveBackup(context: Context, slot: String, json: String?) {
         if (json.isNullOrEmpty()) return
-        if (slot == EXTRACT_DAILY && dailyOverwriteBlocked(json, prefs(context).getString(EXTRACT_DAILY, null))) {
-            // 防清空保护：主存里已是今天有内容的账本，QQ 上交一份同日空账本（典型成因是那一侧
-            // 刚被重装/清数据、本地还没记上数）——收下就会把唯一的完整备份换成空壳，
-            // 下次恢复只能从零重记（2026-10-19 卸载重装模块 App 后今日统计被清的事故链一环）。
-            PLog.i(TAG, "🛡 QQ 上交的是今天的空账本，主存里已有今天的记录，不收下，保留主存这份")
-            return
-        }
-        prefs(context).edit().putString(slot, json).apply()
-        PLog.d(TAG, "已收下主存备份 $slot（${json.length} 字节）")
+        val sp = prefs(context)
+        val data = if (slot == EXTRACT_DAILY) mergeDailyBackup(json, sp.getString(slot, null)) else json
+        sp.edit().putString(slot, data).apply()
+        PLog.d(TAG, "已收下主存备份 $slot（${data.length} 字节）")
+    }
+
+    /** 空台账不能清空已有统计，但其中的职业解锁请求仍须保存。广播乱序时也不能回滚限额。 */
+    internal fun mergeDailyBackup(incomingJson: String, localJson: String?): String {
+        if (localJson.isNullOrBlank()) return incomingJson
+        val local = runCatching { JSONObject(localJson) }.getOrNull() ?: return incomingJson
+        val inc = runCatching { JSONObject(incomingJson) }.getOrNull() ?: return localJson
+        val day = inc.optInt("day", -1)
+        val oldDay = local.optInt("day", -1)
+        val keepLocal = day < oldDay || dailyEmptyOverwriteBlocked(
+            day, inc.optString("counts"), inc.optString("ledger"),
+            oldDay, local.optString("counts"), local.optString("ledger"),
+        )
+        val target = if (keepLocal) local else inc
+        val other = if (keepLocal) inc else local
+        JobUnlockBackup.mergeInto(target, other, includeToday = day == oldDay)
+        return target.toString()
     }
 
     /** 日账本载荷算不算「空」：没有一行计数（`counts` 缺失/空白）且没有台账（`ledger` 缺失/空白）。保守口径，两样都缺才算空。 */
@@ -530,10 +544,16 @@ object Store {
     }
 
     /** 把主存内容回送给 QQ 进程（恢复用）。显式指名目标包，不需要对方“看得见”我们。 */
-    fun sendToHost(context: Context, settingsJson: String?, dailyJson: String?, friendsJson: String? = null, catalog: String? = null) {
+    fun sendToHost(
+        context: Context, settingsJson: String?, dailyJson: String?, friendsJson: String? = null,
+        catalog: String? = null, catalogOwner: String? = null,
+    ) {
         val i = Intent(ACTION).setPackage(QQ_PKG).apply {
             putExtra(EXTRA_FROM, MODULE_PKG)
-            catalog?.takeIf { it.isNotBlank() }?.let { putExtra(EXTRACT_CATALOG, it) }
+            catalog?.takeIf { it.isNotBlank() }?.let {
+                putExtra(EXTRACT_CATALOG, it)
+                putExtra(JobCatalog.KEY_CATALOG_OWNER, catalogOwner)
+            }
             settingsJson?.let { putExtra(EXTRACT_SETTINGS, it) }
             dailyJson?.let { putExtra(EXTRACT_DAILY, it) }
             friendsJson?.let { putExtra(EXTRACT_FRIENDS, it) }

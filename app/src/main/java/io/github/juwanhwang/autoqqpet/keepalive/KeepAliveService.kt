@@ -49,6 +49,8 @@ class KeepAliveService : Service() {
         /** 开职业完成 / 自动切挡 / 等待手动解锁提醒——独立渠道与通知 id。 */
         const val CAREER_CHANNEL_ID = "autoqqpet_career"
         const val CAREER_NOTIF_ID = 1007
+        private const val CAREER_NOTIF_PREFS = "autoqqpet_career_notifications"
+        private const val CAREER_POSTED = "posted"
         const val ACTION_REFRESH = "io.github.juwanhwang.autoqqpet.REFRESH"
         private const val TAG = "KeepAlive"
         private const val QQ = "com.tencent.mobileqq"
@@ -117,6 +119,7 @@ class KeepAliveService : Service() {
         /** 根据开职业提醒文案选择合适的系统通知标题。 */
         internal fun careerNotificationTitle(text: String): String = when {
             text.contains("自动切换") -> "开职业完成 · 已自动切换模式"
+            text.contains("被拒") || text.contains("拒绝") -> "职业自动解锁受阻"
             text.contains("仅提醒") || text.contains("已全部解锁") || text.contains("万象宗师已解锁") -> "开职业目标已达成"
             text.contains("手动解锁") || text.contains("等待解锁") -> "开职业等待手动解锁"
             text.contains("上限") -> "职业自动解锁受上限暂停"
@@ -135,8 +138,23 @@ class KeepAliveService : Service() {
         }
 
         fun refresh(ctx: Context) {
-            active?.let { s -> s.handler.post { s.updateNotification() } }
+            val service = active
+            if (service != null) {
+                service.handler.post { service.updateNotification() }
+            } else {
+                // 暂停托管时可能没有前台服务，配置变更后的首帧仍需撤下旧的职业提醒。
+                val snapshot = StatusStore.snapshotJson
+                if (snapshot.isNotBlank() && extractCareerAlert(snapshot) == null) {
+                    clearCareerNotification(ctx, ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                }
+            }
             ctx.sendBroadcast(Intent(ACTION_REFRESH).setPackage(ctx.packageName))
+        }
+
+        private fun clearCareerNotification(ctx: Context, nm: NotificationManager) {
+            nm.cancel(CAREER_NOTIF_ID)
+            val prefs = ctx.getSharedPreferences(CAREER_NOTIF_PREFS, Context.MODE_PRIVATE)
+            if (prefs.contains(CAREER_POSTED)) prefs.edit().remove(CAREER_POSTED).apply()
         }
     }
 
@@ -163,8 +181,6 @@ class KeepAliveService : Service() {
         return (SILENT_RETRY_MS shl shift).coerceAtMost(MAX_SILENT_RETRY_MS)
     }
     private var lastReminder = ""
-    /** 上一次已发出的开职业通知去重键（`at|text`），避免每 15s/60s 心跳重复弹出。 */
-    private var lastCareerNotifKey = ""
     private val ticker = object : Runnable {
         override fun run() {
             updateNotification()
@@ -259,16 +275,17 @@ class KeepAliveService : Service() {
 
     /** 同步开职业提醒（`career_done`）：按 `(at, text)` 去重，不随心跳反复打扰；提醒撤掉后同步撤通知。 */
     private fun syncCareerAlert(nm: NotificationManager) {
-        val alert = extractCareerAlert(StatusStore.snapshotJson)
+        val snapshot = StatusStore.snapshotJson
+        if (snapshot.isBlank()) return // 进程重建后首帧未到，保留去重记录
+        val alert = extractCareerAlert(snapshot)
         if (alert == null) {
-            nm.cancel(CAREER_NOTIF_ID)
-            lastCareerNotifKey = ""
+            clearCareerNotification(this, nm)
             return
         }
         val (at, text) = alert
         val key = "$at|$text"
-        if (key == lastCareerNotifKey) return
-        lastCareerNotifKey = key
+        val prefs = getSharedPreferences(CAREER_NOTIF_PREFS, Context.MODE_PRIVATE)
+        if (key == prefs.getString(CAREER_POSTED, null)) return
         val title = careerNotificationTitle(text)
         val launch = tapLaunchIntent()
         val pi = launch?.let {
@@ -287,6 +304,7 @@ class KeepAliveService : Service() {
                 .apply { if (pi != null) setContentIntent(pi) }
                 .build(),
         )
+        prefs.edit().putString(CAREER_POSTED, key).apply()
     }
 
     private fun postSpark(nm: NotificationManager, id: Int, channel: String, title: String, text: String?) {

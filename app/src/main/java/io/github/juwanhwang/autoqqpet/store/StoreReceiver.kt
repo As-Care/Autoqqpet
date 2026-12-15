@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.pet.JobCatalog
 
 /**
  * 主存备份的接收端（跑在模块 App 进程）。QQ 进程与它之间只能靠广播：
@@ -39,13 +40,14 @@ class StoreReceiver : BroadcastReceiver() {
 
         if (intent.getStringExtra(Store.EXTRA_ASK) != null) {
             val sp = Store.prefs(context)
+            val catalogPrefs = context.getSharedPreferences(io.github.juwanhwang.autoqqpet.ModulePrefs.NAME, Context.MODE_PRIVATE).all
             Store.sendToHost(
                 context,
                 sp.getString(Store.EXTRACT_SETTINGS, null),
                 sp.getString(Store.EXTRACT_DAILY, null),
                 sp.getString(Store.EXTRACT_FRIENDS, null),
-                catalog = context.getSharedPreferences(io.github.juwanhwang.autoqqpet.ModulePrefs.NAME, Context.MODE_PRIVATE)
-                    .getString(io.github.juwanhwang.autoqqpet.pet.JobCatalog.KEY_CATALOG, null),
+                catalog = catalogPrefs[JobCatalog.KEY_CATALOG] as? String,
+                catalogOwner = catalogPrefs[JobCatalog.KEY_CATALOG_OWNER] as? String,
             )
             PLog.i(TAG, "🗂 QQ 索要主存备份 → 已回送（设置 ${sp.getString(Store.EXTRACT_SETTINGS, "")?.length ?: 0}B、" +
                 "进度 ${sp.getString(Store.EXTRACT_DAILY, "")?.length ?: 0}B）")

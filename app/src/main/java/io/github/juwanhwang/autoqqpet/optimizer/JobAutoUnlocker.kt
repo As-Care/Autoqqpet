@@ -3,6 +3,7 @@ package io.github.juwanhwang.autoqqpet.optimizer
 import io.github.juwanhwang.autoqqpet.pet.CareerNode
 import io.github.juwanhwang.autoqqpet.pet.JobTree
 import io.github.juwanhwang.autoqqpet.pet.JobUnlockStore
+import io.github.juwanhwang.autoqqpet.pet.PendingUnlock
 import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import java.util.concurrent.ConcurrentHashMap
@@ -15,12 +16,12 @@ import java.util.concurrent.locks.ReentrantLock
  * 1. `ReentrantLock.tryLock()` 防并发重入；
  * 2. 未开启或范围不匹配时绝不发送任何写请求；
  * 3. 任何写请求前先将持久化 `job_unlock_pending` 与最新 `0x9b62` 对账：
- *    - 已确认 `isOwned == true` → 清理 pending、补记花费与 `noteModuleGoldSpend`、触发目录失效；
+ *    - 已确认 `isOwned == true` → 一次性核销 pending 与记账、触发目录失效；
  *    - 仍未拥有且距今 `< 10 分钟` → 跳过绝不重发；
  *    - 距今 `>= 10 分钟` → 清理陈旧 pending（仍受单节点每日最多 2 次尝试上限约束）；
  * 4. 逐节点校验金币预留、单次上限、每日上限、30 分钟拒绝冷却与每日 2 次尝试上限；
  * 5. 单次运行最多确认 3 个解锁，**每次写包后立刻重读最新 `0x9b62` 验证**；
- *    `Unverified`/`Transport`/重读失败或未点亮一律转入 `job_unlock_pending`，绝不在同轮重发。
+ *    `Unverified`/`Transport`/重读失败或未点亮保留写前登记的 `job_unlock_pending`，绝不在同轮重发。
  */
 class JobAutoUnlocker(
     private val gateway: JobTreeGateway,
@@ -39,6 +40,9 @@ class JobAutoUnlocker(
         const val PENDING_TTL_MS = 10 * 60_000L
         const val REJECT_COOLDOWN_MS = 30 * 60_000L
         const val LOG_THROTTLE_MS = 30 * 60_000L
+
+        // 重建托管实例时，旧实例可能还在等待回包。限额检查到写前登记之间也不能并发。
+        private val lock = ReentrantLock()
     }
 
     data class Policy(
@@ -54,6 +58,8 @@ class JobAutoUnlocker(
     enum class SkipReason {
         DISABLED,
         LOCK_BUSY,
+        OWNER_CHANGED,
+        STORE_FAILED,
         SCOPE_EMPTY,
         TREE_READ_FAILED,
         COINS_READ_FAILED,
@@ -97,7 +103,6 @@ class JobAutoUnlocker(
         val anyUnlocked: Boolean get() = unlocked.isNotEmpty()
     }
 
-    private val lock = ReentrantLock()
     private val rejectCooldownUntil = ConcurrentHashMap<String, Long>()
     private val logThrottle = ConcurrentHashMap<String, Long>()
 
@@ -107,6 +112,7 @@ class JobAutoUnlocker(
         policy: Policy,
         initialTree: JobTree? = null,
         initialCoins: Long? = null,
+        expectedOwner: String = store.jobUnlockOwner(),
     ): RunReport = run(
         policy = policy.copy(
             scope = SCOPE_TARGET,
@@ -115,6 +121,19 @@ class JobAutoUnlocker(
         ),
         initialTree = initialTree,
         initialCoins = initialCoins,
+        expectedOwner = expectedOwner,
+    )
+
+    /** 用已有的只读结果核销待确认项。无目标、无额外读请求，也绝不写入职业树。 */
+    fun reconcileOnly(tree: JobTree, owner: String): RunReport =
+        run(Policy(enabled = true), initialTree = tree, expectedOwner = owner)
+
+    private fun ownerChanged() = RunReport(
+        ran = false, abortReason = SkipReason.OWNER_CHANGED, message = "当前账号或宠物已变化，等待重新读取职业树",
+    )
+
+    private fun storeFailed() = RunReport(
+        ran = false, abortReason = SkipReason.STORE_FAILED, message = "解锁记录未能确认保存，已停止本轮解锁",
     )
 
     /** 执行一轮职业树对账与自动解锁。 */
@@ -122,17 +141,21 @@ class JobAutoUnlocker(
         policy: Policy,
         initialTree: JobTree? = null,
         initialCoins: Long? = null,
+        expectedOwner: String = store.jobUnlockOwner(),
+        policyForTree: ((JobTree) -> Policy)? = null,
     ): RunReport {
         if (!policy.enabled) {
             return RunReport(ran = false, abortReason = SkipReason.DISABLED, message = "职业自动解锁未开启")
         }
 
-        val hasPendingBefore = store.jobUnlockPending().isNotEmpty()
-        if (policy.scope != SCOPE_ALL && policy.targetKeys.isEmpty() && !hasPendingBefore) {
+        if (expectedOwner != store.jobUnlockOwner() || (initialTree != null && expectedOwner.isBlank())) return ownerChanged()
+        if (policyForTree == null && policy.scope != SCOPE_ALL &&
+            policy.targetKeys.isEmpty() && store.jobUnlockPending().isEmpty()
+        ) {
             return RunReport(ran = false, abortReason = SkipReason.SCOPE_EMPTY, message = "当前范围无目标职业")
         }
 
-        if (!lock.tryLock()) {
+        if (lock.isHeldByCurrentThread || !lock.tryLock()) {
             return RunReport(ran = false, abortReason = SkipReason.LOCK_BUSY, message = "职业自动解锁正在执行中")
         }
 
@@ -145,14 +168,20 @@ class JobAutoUnlocker(
                 }
             }
 
+            // 首次 fetchTree 可能同时完成宠物绑定。外部传入的树必须在读取前捕获归属。
+            val owner = expectedOwner.ifBlank { store.jobUnlockOwner() }
+            if (owner.isBlank() || owner != store.jobUnlockOwner()) return ownerChanged()
+            val active = policyForTree?.invoke(tree) ?: policy
             val unlocked = ArrayList<UnlockedEntry>()
             val pendingMarked = ArrayList<String>()
             val blocked = ArrayList<BlockedEntry>()
 
             // 第 1 步：任何写操作之前，先拿最新 0x9b62 对账所有 pending 项
-            reconcilePending(tree, unlocked)
+            val reconciled = reconcilePending(owner, tree, unlocked)
+            if (owner != store.jobUnlockOwner()) return ownerChanged()
+            if (!reconciled) return storeFailed()
 
-            if (policy.scope != SCOPE_ALL && policy.targetKeys.isEmpty()) {
+            if (!active.enabled || (active.scope != SCOPE_ALL && active.targetKeys.isEmpty())) {
                 return RunReport(
                     ran = true,
                     unlocked = unlocked,
@@ -161,7 +190,7 @@ class JobAutoUnlocker(
                 )
             }
 
-            val initialCandidates = tree.unlockableNodes().filter { scopeMatches(it, policy) }
+            val initialCandidates = tree.unlockableNodes().filter { scopeMatches(it, active) }
             if (initialCandidates.isEmpty()) {
                 return RunReport(
                     ran = true,
@@ -172,6 +201,7 @@ class JobAutoUnlocker(
             }
 
             val initialCoinsVal = initialCoins ?: readCoins()
+            if (owner != store.jobUnlockOwner()) return ownerChanged()
             if (initialCoinsVal == null || initialCoinsVal < 0L) {
                 logThrottled("_coins", "read_fail", "⚠️ 职业自动解锁跳过：读取金币余额失败")
                 return RunReport(
@@ -189,11 +219,16 @@ class JobAutoUnlocker(
             val visitedThisRun = HashSet<String>()
 
             while (confirmedThisRun < MAX_UNLOCKS_PER_RUN) {
-                val pendingNow = store.jobUnlockPending()
+                if (owner != store.jobUnlockOwner()) return ownerChanged()
                 val now = nowMs()
+                val legacy = store.unassignedUnlocks()
+                val pendingNow = legacy.pending.filterValues { now - it.atMs < PENDING_TTL_MS } + store.jobUnlockPending()
+                // 待确认项可能已经扣费。先占用限额，核销后改由已确认支出占用，避免连续解锁越限。
+                val pendingCost = pendingNow.values.sumOf { it.cost }
+                val spentToday = store.jobUnlockSpentToday() + legacy.spent
                 val ordered = sortCandidates(
-                    tree.unlockableNodes().filter { scopeMatches(it, policy) && it.nodeKey !in visitedThisRun },
-                    policy.preferredKeys,
+                    tree.unlockableNodes().filter { scopeMatches(it, active) && it.nodeKey !in visitedThisRun },
+                    active.preferredKeys,
                 )
                 if (ordered.isEmpty()) break
 
@@ -211,7 +246,7 @@ class JobAutoUnlocker(
                         continue
                     }
 
-                    val coolUntil = rejectCooldownUntil[key] ?: 0L
+                    val coolUntil = rejectCooldownUntil["$owner|$key"] ?: 0L
                     if (now < coolUntil) {
                         visitedThisRun += key
                         val msg = "职业「$name」处于拒绝冷却中"
@@ -220,7 +255,7 @@ class JobAutoUnlocker(
                         continue
                     }
 
-                    if (store.jobUnlockAttemptsToday(key) >= MAX_ATTEMPTS_PER_DAY_PER_NODE) {
+                    if (store.jobUnlockAttemptsToday(key) + (legacy.attempts[key] ?: 0) >= MAX_ATTEMPTS_PER_DAY_PER_NODE) {
                         visitedThisRun += key
                         val msg = "职业「$name」今日解锁尝试已达上限（${MAX_ATTEMPTS_PER_DAY_PER_NODE}次）"
                         blocked += BlockedEntry(key, name, cost, SkipReason.DAILY_ATTEMPT_LIMIT, msg)
@@ -236,27 +271,26 @@ class JobAutoUnlocker(
                         continue
                     }
 
-                    if (policy.maxSingleCost > 0 && cost > policy.maxSingleCost.toLong()) {
+                    if (active.maxSingleCost > 0 && cost > active.maxSingleCost.toLong()) {
                         visitedThisRun += key
-                        val msg = "职业「$name」需 $cost 金币，超出单次上限 ${policy.maxSingleCost}"
+                        val msg = "职业「$name」需 $cost 金币，超出单次上限 ${active.maxSingleCost}"
                         blocked += BlockedEntry(key, name, cost, SkipReason.EXCEEDS_SINGLE_CAP, msg)
                         logThrottled(key, "single_cap", "🛡 $msg")
                         continue
                     }
 
-                    val spentToday = store.jobUnlockSpentToday()
-                    if (policy.maxDailyCost > 0 && spentToday + cost > policy.maxDailyCost.toLong()) {
+                    if (active.maxDailyCost > 0 && cost > active.maxDailyCost.toLong() - spentToday - pendingCost) {
                         visitedThisRun += key
-                        val msg = "职业「$name」需 $cost 金币，今日已花 $spentToday 将超出每日上限 ${policy.maxDailyCost}"
+                        val msg = "职业「$name」需 $cost 金币，今日已花 $spentToday、待确认 $pendingCost，将超出每日上限 ${active.maxDailyCost}"
                         blocked += BlockedEntry(key, name, cost, SkipReason.EXCEEDS_DAILY_CAP, msg)
                         logThrottled(key, "daily_cap", "🛡 $msg")
                         continue
                     }
 
-                    if (coins - cost < policy.goldReserve.toLong()) {
+                    if (coins - cost - pendingCost < active.goldReserve.toLong()) {
                         visitedThisRun += key
-                        val need = (cost + policy.goldReserve.toLong() - coins).coerceAtLeast(1L)
-                        val msg = "职业「$name」需 $cost 金币且保留 ${policy.goldReserve}，当前 $coins（还差 $need）"
+                        val need = (cost + pendingCost + active.goldReserve.toLong() - coins).coerceAtLeast(1L)
+                        val msg = "职业「$name」需 $cost 金币且保留 ${active.goldReserve}，当前 $coins（还差 $need）"
                         blocked += BlockedEntry(key, name, cost, SkipReason.INSUFFICIENT_COINS, msg)
                         logThrottled(key, "insufficient_coins", "💰 $msg")
                         continue
@@ -271,37 +305,36 @@ class JobAutoUnlocker(
                 val name = cand.displayName
                 val cost = cand.unlockCost
 
-                // 同轮绝不重发同一节点；写前先计尝试次数
+                // 先把尝试次数和待确认一起落盘，再发送。即使此刻进程被杀，重启也会先对账。
                 visitedThisRun += key
-                store.incJobUnlockAttempt(key)
-
-                when (val writeRes = gateway.unlockCareer(cand.careerType, cand.level)) {
+                val request = PendingUnlock(nowMs(), cost, name)
+                if (owner != store.jobUnlockOwner()) return ownerChanged()
+                if (!store.beginJobUnlock(owner, key, request)) return storeFailed()
+                if (owner != store.jobUnlockOwner()) return ownerChanged()
+                val writeRes = gateway.unlockCareerForOwner(owner, cand.careerType, cand.level)
+                if (owner != store.jobUnlockOwner()) return ownerChanged()
+                when (writeRes) {
                     is PetResult.Ok -> {
                         // 写包返回成功后立即重读最新 0x9b62 验证
-                        when (val reread = gateway.fetchTree()) {
+                        val reread = gateway.fetchTree()
+                        if (owner != store.jobUnlockOwner()) return ownerChanged()
+                        when (reread) {
                             is PetResult.Ok -> {
                                 tree = reread.value
                                 val freshNode = tree.findNode(cand.careerType, cand.level)
                                 if (freshNode != null && freshNode.isOwned) {
+                                    if (!recordConfirmedUnlock(owner, key, name, request, false, unlocked)) return storeFailed()
                                     confirmedThisRun++
-                                    recordConfirmedUnlock(
-                                        nodeKey = key,
-                                        name = name,
-                                        cost = cost,
-                                        fromPending = false,
-                                        unlocked = unlocked,
-                                    )
                                     coins = readCoins()?.takeIf { it >= 0L } ?: (coins - cost).coerceAtLeast(0L)
                                 } else {
-                                    store.putJobUnlockPending(key, nowMs(), cost, name)
                                     pendingMarked += key
                                     val msg = "职业「$name」写包成功但重读尚未点亮，已标记待确认"
                                     blocked += BlockedEntry(key, name, cost, SkipReason.REREAD_PENDING, msg)
                                     logThrottled(key, "reread_not_owned", "⏳ $msg")
+                                    break
                                 }
                             }
                             else -> {
-                                store.putJobUnlockPending(key, nowMs(), cost, name)
                                 pendingMarked += key
                                 val msg = "职业「$name」写包成功但重读职业树失败，已标记待确认"
                                 blocked += BlockedEntry(key, name, cost, SkipReason.REREAD_PENDING, msg)
@@ -312,7 +345,6 @@ class JobAutoUnlocker(
                     }
 
                     is PetResult.Unverified, is PetResult.Transport -> {
-                        store.putJobUnlockPending(key, nowMs(), cost, name)
                         pendingMarked += key
                         val msg = "职业「$name」解锁结果未确认（${writeRes.describe()}），已标记待确认且本轮停止继续解锁"
                         blocked += BlockedEntry(key, name, cost, SkipReason.WRITE_UNVERIFIED, msg)
@@ -321,18 +353,21 @@ class JobAutoUnlocker(
                     }
 
                     is PetResult.Rejected -> {
-                        rejectCooldownUntil[key] = nowMs() + REJECT_COOLDOWN_MS
+                        if (!store.finishJobUnlock(owner, key, request, null, nowMs())) return storeFailed()
+                        rejectCooldownUntil["$owner|$key"] = nowMs() + REJECT_COOLDOWN_MS
                         val msg = "职业「$name」解锁被服务端拒绝（${writeRes.describe()}），30分钟内冷却"
                         blocked += BlockedEntry(key, name, cost, SkipReason.WRITE_REJECTED, msg)
                         logThrottled(key, "rejected_${writeRes.code}", "⛔ $msg")
                     }
 
                     is PetResult.Skipped -> {
+                        if (!store.finishJobUnlock(owner, key, request, null, nowMs())) return storeFailed()
                         logThrottled(key, "skipped", "⏭ 职业「$name」跳过：${writeRes.reason}")
                     }
                 }
             }
 
+            if (owner != store.jobUnlockOwner()) return ownerChanged()
             val summary = when {
                 unlocked.isNotEmpty() -> "本次确认解锁 ${unlocked.size} 项（${unlocked.joinToString("、") { it.name }}）"
                 pendingMarked.isNotEmpty() -> "已标记 ${pendingMarked.size} 项待确认"
@@ -354,54 +389,43 @@ class JobAutoUnlocker(
         }
     }
 
-    private fun reconcilePending(tree: JobTree, unlocked: MutableList<UnlockedEntry>) {
+    private fun reconcilePending(owner: String, tree: JobTree, unlocked: MutableList<UnlockedEntry>): Boolean {
         val pendingMap = store.jobUnlockPending()
-        if (pendingMap.isEmpty()) return
+        if (owner != store.jobUnlockOwner()) return false
         val now = nowMs()
         for ((nodeKey, pending) in pendingMap) {
-            val node = tree.findNodeByKey(nodeKey)
-            if (node != null && node.isOwned) {
-                store.removeJobUnlockPending(nodeKey)
-                val label = pending.name.ifBlank { node.displayName }
-                recordConfirmedUnlock(
-                    nodeKey = nodeKey,
-                    name = label,
-                    cost = pending.cost.coerceAtLeast(0L),
-                    fromPending = true,
-                    unlocked = unlocked,
-                )
-            } else {
-                val age = now - pending.atMs
-                if (age >= PENDING_TTL_MS) {
-                    store.removeJobUnlockPending(nodeKey)
-                    val label = pending.name.ifBlank { nodeKey }
-                    logThrottled(nodeKey, "pending_expired", "⏳ 职业「$label」待确认已满 10 分钟仍未解锁，已清理待确认标记")
-                }
+            // 残缺树不能证明职业未解锁。只有读到该节点且仍未拥有，才可按超时清除。
+            val node = tree.findNodeByKey(nodeKey) ?: continue
+            val label = pending.name.ifBlank { node.displayName }
+            if (node.isOwned) {
+                if (!recordConfirmedUnlock(owner, nodeKey, label, pending, true, unlocked)) return false
+            } else if (now - pending.atMs >= PENDING_TTL_MS) {
+                if (!store.finishJobUnlock(owner, nodeKey, pending, null, now)) return false
+                logThrottled(nodeKey, "pending_expired", "⏳ 职业「$label」待确认已满 10 分钟仍未解锁，已清理待确认标记")
             }
         }
+        return true
     }
 
     private fun recordConfirmedUnlock(
+        owner: String,
         nodeKey: String,
         name: String,
-        cost: Long,
+        request: PendingUnlock,
         fromPending: Boolean,
         unlocked: MutableList<UnlockedEntry>,
-    ) {
-        val safeCost = cost.coerceAtLeast(0L)
-        store.addJobUnlockSpend(safeCost)
-        if (safeCost > 0L) {
-            store.noteModuleGoldSpend(safeCost.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
-        }
+    ): Boolean {
+        val safeCost = request.cost.coerceAtLeast(0L)
         val text = if (fromPending) {
             "已对账确认解锁「$name」（消耗 $safeCost 金币）"
         } else {
             "已自动解锁「$name」（消耗 $safeCost 金币）"
         }
-        store.noteLastJobUnlock(text, nowMs())
+        if (!store.finishJobUnlock(owner, nodeKey, request, text, nowMs())) return false
         onCatalogChanged("职业树解锁：$name")
         log("🔓 $text")
         unlocked += UnlockedEntry(nodeKey = nodeKey, name = name, cost = safeCost, fromPendingReconcile = fromPending)
+        return true
     }
 
     private fun scopeMatches(node: CareerNode, policy: Policy): Boolean = when (policy.scope) {
@@ -421,7 +445,7 @@ class JobAutoUnlocker(
     }
 
     private fun logThrottled(nodeKey: String, reason: String, message: String) {
-        val k = "$nodeKey|$reason"
+        val k = "${store.jobUnlockOwner()}|$nodeKey|$reason"
         val now = nowMs()
         val prev = logThrottle[k]
         if (prev == null || now - prev >= LOG_THROTTLE_MS) {

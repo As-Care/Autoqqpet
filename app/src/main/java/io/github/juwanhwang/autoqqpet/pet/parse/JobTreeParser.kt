@@ -76,6 +76,9 @@ object JobTreeParser {
         if (body.isEmpty()) return UnlockOutcome(retCode = 0, retMsg = "")
         val root = runCatching { ProtoBuf.parseMessage(body) }.getOrNull()
             ?: return UnlockOutcome(retCode = -1, retMsg = "晋升回包解析失败")
+        if (root.isEmpty() || root[1]?.any { it.wireType != ProtoBuf.WIRE_VARINT } == true ||
+            root[2]?.any { it.wireType != ProtoBuf.WIRE_LEN } == true
+        ) return UnlockOutcome(retCode = -1, retMsg = "晋升回包字段损坏")
         val retCode = ProtoBuf.firstVarint(root, 1, 0L).toInt()
         val retMsg = ProtoBuf.firstString(root, 2).trim()
         return UnlockOutcome(retCode = retCode, retMsg = retMsg)

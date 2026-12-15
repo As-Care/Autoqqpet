@@ -8,9 +8,9 @@
 学习、打工、冒险、喂食洗澡，按你的意思安排，在你自己的手机 QQ 里自己跑。</p>
 
 <p align="center">
-  <a href="https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases/latest"><b>下载最新版</b></a>
+  <a href="https://github.com/As-Care/Autoqqpet/releases/latest"><b>下载最新版</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases">更新日志</a>
+  <a href="https://github.com/As-Care/Autoqqpet/releases">更新日志</a>
   &nbsp;·&nbsp;
   <a href="LICENSE.md">源码许可</a>
   &nbsp;·&nbsp;
@@ -20,8 +20,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases/latest"><img src="https://img.shields.io/github/v/release/Xposed-Modules-Repo/com.juwanh.autoqqpet" alt="最新版本"></a>
-  <a href="https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases"><img src="https://img.shields.io/github/downloads/Xposed-Modules-Repo/com.juwanh.autoqqpet/total" alt="总下载量"></a>
+  <a href="https://github.com/As-Care/Autoqqpet/releases/latest"><img src="https://img.shields.io/github/v/release/As-Care/Autoqqpet" alt="最新版本"></a>
+  <a href="https://github.com/As-Care/Autoqqpet/releases"><img src="https://img.shields.io/github/downloads/As-Care/Autoqqpet/total" alt="总下载量"></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84" alt="Android 8.0 以上">
   <img src="https://img.shields.io/badge/LSPosed-模块-009688" alt="LSPosed 模块">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/源码许可-PolyForm%20Noncommercial%201.0.0-8899BB" alt="源码许可：PolyForm Noncommercial 1.0.0"></a>
@@ -75,7 +75,8 @@ QQ 更新后想自己适配，命令表、抓包工具和流程都在仓库里�
 | **排班** | 自己定顺序：每一步“做什么、做哪一条、做几次或做多久”，做完进下一步；可设例外规则，比如“体力低于 30 时，先照顾”。 |
 | **学累了自动收手** | 不靠猜：读服务器发下来的结算明细，实收比预期少了，才判定这一档今天干累了，第二天自动重来。 |
 | **算得清账** | 今天净赚多少金币、一整天的金币曲线、服务器实发了哪些奖励，主页一眼看完；每天零点归档成「昨天」报告。 |
-| **雇好友一起干**（默认关） | 250 金币只在第一次雇时扣，当天复用不再花钱；只在预期多赚够 250 的长单上新雇；开工前先问服务器对方能不能雇。 |
+| **雇好友一起干**（默认关） | 开工前按雇佣名单和岗位加成挑选可雇的好友。当天可复用同一位好友，每次雇佣开工都计入雇佣次数。 |
+| **雇佣后自动喂食**（默认关） | 在「设置 → 金币与雇佣」选择每次喂 1～10 块饼干，或喂到指定饱食度（默认 80%）。每次成功雇到好友都会按设置执行，只用已有饼干。普通照顾关闭或次数用完也能喂，不占照顾好友次数。 |
 | **被雇走自动召回**（默认开） | 确认被好友雇走（服务器通知里有“雇佣了”）后，进度到 71% 叫回来，拿满基础工资和 75% 分成；可改成“立刻召回”。 |
 | **属性与经验** | 主页显示力量、智力、魅力、战力和今日经验；PK 按真实战力只挑弱一截的对手，胜负按服务器结算称号判断。 |
 | **火花** | 你定每天踩谁、谁永远不踩；每天各踩一次不断线，快断了提醒你。可选回踩（默认关）。「手动操作」页另支持按 QQ 号配置**快捷踩踩多号名单**以及独立的**定时自动踩一踩**开关与时间（与主托管开关解耦，自动与每日分享/名片赞错峰）。 |
@@ -98,16 +99,16 @@ QQ 更新后想自己适配，命令表、抓包工具和流程都在仓库里�
 
 ## 安装
 
-**0. 先校验（建议）。** 下载后核对 SHA-256 与发布页写明的值一致；不一致就不要装。文件名形如 `autoqqpet-v<版本号>.apk`，
+**0. 先校验（建议）。** 下载后核对 SHA-256 与发布页写明的值一致。下面以 v2.2.21 为例。
 
 ```
-certutil -hashfile autoqqpet-v<版本号>.apk SHA256   # Windows
-shasum -a 256 autoqqpet-v<版本号>.apk                # macOS / Linux
+certutil -hashfile Autoqqpet-v2.2.21-signed.apk SHA256   # Windows
+shasum -a 256 Autoqqpet-v2.2.21-signed.apk              # macOS / Linux
 ```
 
 ### 方式一：Zygisk 零 Hook 模式（推荐，大幅降低环境检测掉线风险）
 
-1. 从 Releases 下载并安装主程序 APK（`Autoqqpet-v<版本号>-signed.apk`），以及对应的 Zygisk 刷机包（`Autoqqpet-Zygisk-v<版本号>.zip`）。
+1. 从[本仓库的 Releases](https://github.com/As-Care/Autoqqpet/releases/latest) 下载并安装主程序 APK。v2.2.21 沿用 [Zygisk v2.2.18](https://github.com/As-Care/Autoqqpet/releases/download/v2.2.18/Autoqqpet-Zygisk-v2.2.18.zip)，已经刷过该版本的用户直接看第 5 步。
 2. 若之前使用过 LSPosed：**请先在 LSPosed 中停用 Autoqqpet（或取消勾选 QQ），切勿双重注入**。
 3. 打开 **KernelSU / Magisk / APatch** → 模块 → 刷入 `Autoqqpet-Zygisk-v<版本号>.zip` 并重启手机（使用 Zygisk Next 时也支持其软重启）。
 4. 重启后打开一次手机 QQ 并停留 10~15 秒，再打开 **Autoqqpet → 运行诊断**，看到「已通过 Zygisk 注入（零 Hook · 卸载式）」即表示已生效。
@@ -115,7 +116,7 @@ shasum -a 256 autoqqpet-v<版本号>.apk                # macOS / Linux
 
 ### 方式二：LSPosed / Vector 模式
 
-1. 从 [模块仓库 Releases](https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases/latest) 下载最新 APK 并安装（LSPosed / Vector 商店里点“下载”也是这里）。升级直接覆盖安装，设置与当日进度都在。
+1. 从[本仓库的 Releases](https://github.com/As-Care/Autoqqpet/releases/latest) 下载最新 APK 并安装。从本仓库上一版升级可直接覆盖安装，保留设置与当日进度。
 2. 打开 LSPosed / Vector，启用 **Autoqqpet**，作用域勾选 **QQ**。
 3. **彻底关掉 QQ 再打开**（模块只在 QQ 启动时加载）。
 
@@ -150,7 +151,7 @@ shasum -a 256 autoqqpet-v<版本号>.apk                # macOS / Linux
 
 **设置** —— 每一项都写清楚开或关会发生什么。
 - 干活：干活方式（五挡）、去哪打工、刷新打工目录、排班、学习停课线、每天最多冒险几次、任务间隔、学习/打工鼓励次数、实时叙事、读结算明细、用实收校准收益。
-- 金币与雇佣：金币底线、开工时雇好友与每日上限、被雇走自动召回与召回时机。花金币的开关打开前都会先说清楚。
+- 「金币与雇佣」可设置金币底线、雇佣名单、每日雇佣上限和雇佣后自动喂食。自动召回和召回时机在「被好友雇走」里设置。
 - 照顾与补给：体力和清洁低于多少就照顾、用完自动补货。
 - 每日白捡：签到领食物、信箱一键领取与提醒、福袋。
 - 好友：火花（每天踩谁/不踩谁、回踩、快断提醒）、任务间隙 PK 与上限和对手强弱比例、替好友喂食洗澡（可选喂完告诉对方）、一键照顾、黑名单、白名单、刷新好友列表。
@@ -205,4 +206,4 @@ shasum -a 256 autoqqpet-v<版本号>.apk                # macOS / Linux
 
 ## 版本
 
-各版本变化见 [模块仓库 Releases](https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases)。
+查看 [v2.2.21 更新说明](releases/v2.2.21.md) 或[所有历史版本](https://github.com/As-Care/Autoqqpet/releases)。

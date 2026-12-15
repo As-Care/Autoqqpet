@@ -172,8 +172,39 @@ data class PendingUnlock(
     val name: String,
 )
 
+/** 老版本没有记录所属账号。仅用于升级当天限额及短期防重，不作为任何账号的对账依据。 */
+data class UnassignedUnlocks(
+    val spent: Long = 0L,
+    val attempts: Map<String, Int> = emptyMap(),
+    val pending: Map<String, PendingUnlock> = emptyMap(),
+)
+
 /** 职业自动解锁状态持久化接口（生产由 [DailyStore] 实现，单测可直连或内存替换）。 */
 interface JobUnlockStore {
+    /** 生产环境必须绑定当前 QQ 与宠物。空值表示尚未识别，不能提交写请求。 */
+    fun jobUnlockOwner(): String = "local"
+    fun unassignedUnlocks(): UnassignedUnlocks = UnassignedUnlocks()
+
+    /** 发包前登记，及按原请求核销。生产实现把各步骤的变更分别放入同一次落盘。 */
+    fun beginJobUnlock(owner: String, nodeKey: String, request: PendingUnlock): Boolean {
+        if (owner != jobUnlockOwner() || nodeKey in jobUnlockPending()) return false
+        incJobUnlockAttempt(nodeKey)
+        putJobUnlockPending(nodeKey, request.atMs, request.cost, request.name)
+        return true
+    }
+
+    /** text 为空表示拒绝或过期，仅清除待确认，不扣账。 */
+    fun finishJobUnlock(owner: String, nodeKey: String, request: PendingUnlock, text: String?, atMs: Long): Boolean {
+        if (owner != jobUnlockOwner() || jobUnlockPending()[nodeKey] != request) return false
+        removeJobUnlockPending(nodeKey)
+        if (text != null) {
+            addJobUnlockSpend(request.cost)
+            if (request.cost > 0L) noteModuleGoldSpend(request.cost.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            noteLastJobUnlock(text, atMs)
+        }
+        return true
+    }
+
     fun jobUnlockPending(): Map<String, PendingUnlock>
     fun putJobUnlockPending(nodeKey: String, atMs: Long, cost: Long, name: String)
     fun removeJobUnlockPending(nodeKey: String)

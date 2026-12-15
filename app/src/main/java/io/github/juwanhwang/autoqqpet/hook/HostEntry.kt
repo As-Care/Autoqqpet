@@ -6,8 +6,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import io.github.juwanhwang.autoqqpet.BuildConfig
 import io.github.juwanhwang.autoqqpet.hook.cmd.CommandRouter
+import io.github.juwanhwang.autoqqpet.hook.cmd.CoreCommands
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.optimizer.Alerts
 import io.github.juwanhwang.autoqqpet.optimizer.HumanJitter
+import io.github.juwanhwang.autoqqpet.optimizer.RunnerConfig
 import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.FriendManager
 import io.github.juwanhwang.autoqqpet.pet.FriendPolicy
@@ -127,6 +130,14 @@ object HostEntry {
             PLog.i(TAG, "🗂 主存回信晚到了：按恢复后的设置重建循环")
             SettingKeys.migrate(settings)
             HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("主存恢复")
+            if (HostRuntime.runner != null) {
+                SideStore.lastChangedKeys.firstOrNull { it in HostRuntime.careerPreviewKeys }?.let { key ->
+                    HostRuntime.alerts.clear(Alerts.CAREER_DONE)
+                    val rebuilt = CoreCommands.refreshCareerPreviewAfterSetOpt(key)
+                    HostRuntime.sendStatus(HostRuntime.lastState)
+                    CoreCommands.maybeFetchCareerPreviewAfterSetOpt(key, rebuilt)
+                }
+            }
             DailyShareScheduler.sync(ctx)
             ProfileLikeScheduler.sync(ctx)
             DailySparkScheduler.onSettingsRestored(SideStore.lastChangedKeys, ctx)
@@ -142,7 +153,8 @@ object HostEntry {
             it.migrateSpark().takeIf { n -> n > 0 }?.let { n -> PLog.i(TAG, "🔥 火花名单迁移：改动 $n 项（白名单作废，默认踩所有好友）") }
             it.migrateFriendLists().takeIf { n -> n > 0 }?.let { n -> PLog.i(TAG, "👥 互动名单迁移：改动 $n 项（黑白双名单合并为一份名单 + 模式）") }
         }
-        HostRuntime.daily = DailyStore(ctx).also { it.adoptFromStore() }
+        HostRuntime.daily = DailyStore(ctx) { HostRuntime.service?.session?.boundCareerOwner().orEmpty() }
+            .also { it.adoptFromStore() }
         HostRuntime.installAlerts(ctx)
         rebuildFriends()
 
@@ -168,6 +180,7 @@ object HostEntry {
                 scheduleStartupLoginGrace()
             } else {
                 HostRuntime.sendStatus("待命")
+                if (HostRuntime.runner?.config?.careerMode == true) scheduleStartupLoginGrace()
             }
             return
         }
@@ -177,6 +190,7 @@ object HostEntry {
             TickDriver.request("resume") { r -> PLog.i(TAG, "续跑 tick → $r") }
         } else {
             HostRuntime.sendStatus("待命")
+            HostRuntime.refreshCareerPreview()
         }
     }
 
@@ -191,9 +205,13 @@ object HostEntry {
             try {
                 for ((idx, waitMs) in STARTUP_LOGIN_GRACE_MS.withIndex()) {
                     try { Thread.sleep(waitMs) } catch (_: InterruptedException) { return@Thread }
-                    if (!HostRuntime.autoEnabled) return@Thread
+                    if (!HostRuntime.autoEnabled && HostRuntime.runner?.config?.careerMode != true) return@Thread
                     val svc = HostRuntime.service
                     if (svc != null && svc.isLoggedIn()) {
+                        if (!HostRuntime.autoEnabled) {
+                            HostRuntime.refreshCareerPreview()
+                            return@Thread
+                        }
                         PLog.i(TAG, "✅ 冷启动登录态已恢复（第 ${idx + 1} 次复检），恢复探针并续跑托管")
                         val uin = runCatching { svc.selfUin() }.getOrDefault("")
                         if (uin.isNotBlank()) HostRuntime.selfUin = uin
@@ -228,9 +246,11 @@ object HostEntry {
     private fun rebuildFriends() {
         val s = HostRuntime.service ?: return
         val p = HostRuntime.policy ?: return
-        HostRuntime.friends = FriendManager(s, p, HostRuntime.selfUin, HostRuntime.daily, HostRuntime::logLine) {
-            HostRuntime.settings()?.let { SettingKeys.bool(it, SettingKeys.PK_BLACKLIST_ON_LOSS) } ?: true
-        }.also {
+        HostRuntime.friends = FriendManager(
+            s, p, HostRuntime.selfUin, HostRuntime.daily, HostRuntime::logLine,
+            hireFeedCurrent = { plan -> HostRuntime.settings()?.let { RunnerConfig.hireFeedFromPrefs(it) } == plan },
+            pkBlacklistOnLoss = { HostRuntime.settings()?.let { SettingKeys.bool(it, SettingKeys.PK_BLACKLIST_ON_LOSS) } ?: true },
+        ).also {
             runCatching { HostRuntime.view.sparkProgress = it.sparkProgress() }
         }
     }
@@ -350,6 +370,7 @@ object HostEntry {
             rebuildFriends()
             HostRuntime.rebuildRunner()
             if (HostRuntime.autoEnabled) TickDriver.request("heal") { r -> PLog.i(TAG, "🩹 重建后复查 → $r") }
+            else HostRuntime.refreshCareerPreview()
         }.onFailure { PLog.w(TAG, "🩹 重建失败：${it.message?.take(90)}") }
     }
 }

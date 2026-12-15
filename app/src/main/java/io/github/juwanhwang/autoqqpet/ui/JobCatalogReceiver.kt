@@ -40,6 +40,7 @@ class JobCatalogReceiver : BroadcastReceiver() {
         val ed = ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
         if (tiers.isNotEmpty()) {
             ed.putString(JobCatalog.KEY_CATALOG, text).putLong(JobCatalog.KEY_CATALOG_AT, at)
+                .putString(JobCatalog.KEY_CATALOG_OWNER, intent.getStringExtra(JobCatalog.KEY_CATALOG_OWNER))
         }
         if (courses.isNotEmpty()) {
             ed.putString(JobCatalog.KEY_COURSES, courseText).putLong(JobCatalog.KEY_COURSES_AT, at)

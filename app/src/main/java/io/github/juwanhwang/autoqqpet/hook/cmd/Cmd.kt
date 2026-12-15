@@ -70,12 +70,17 @@ object CommandRouter {
         }.getOrNull()?.let { HostRuntime.openAppPendingIntent = it }
         val c = CmdContext(intent)
         val spec = table[c.action] ?: run { c.log("未知指令: ${c.action}"); return }
-        runCatching { HostRuntime.daily?.pushEvent("▶ 指令 ${c.action} op=${c.op}") }
         val job = Runnable {
             try { spec.run(c) } catch (t: Throwable) { PLog.e("Autoqqpet", "❌ 指令 ${c.action} 失败", t) }
         }
+        // 立即控制命令不能在 QQ 主线程等待日志文件锁，进度轮询也无需反复写入日志。
+        val record = Runnable { runCatching { HostRuntime.daily?.pushEvent("▶ 指令 ${c.action} op=${c.op}") } }
+        if (spec.lane != Lane.IMMEDIATE) record.run()
         when (spec.lane) {
-            Lane.IMMEDIATE -> job.run()
+            Lane.IMMEDIATE -> {
+                job.run()
+                if (c.action != io.github.juwanhwang.autoqqpet.pet.AdSweepState.CMD_STATUS) Workers.cmd.execute(record)
+            }
             Lane.TICK -> Workers.tick.execute(job)
             Lane.CMD -> Workers.cmd.execute(job)
         }

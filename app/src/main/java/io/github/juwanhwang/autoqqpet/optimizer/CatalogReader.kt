@@ -45,6 +45,7 @@ class CatalogReader(
     private val fetchCourses: (Long) -> List<SceneOption> = { service!!.story.courses(it) },
     /** 岗位学习读数：种子/首个真实样本即可用（minSamples=1）——岗位工资近乎固定，攒到 2 个才定价会让新账空窗期里金币优先无工可打。 */
     private val learnedGold: (String) -> Double? = { k -> daily?.learnedGold(k, 1) },
+    private val currentOwner: () -> String = { service?.session?.careerOwner() ?: "local" },
 ) {
     data class Catalog(
         val courses: List<CourseInfo>, val rawCourses: List<SceneOption>,
@@ -65,6 +66,13 @@ class CatalogReader(
     interface JobCache {
         fun load(): String
         fun save(json: String)
+
+        /** 旧缓存缺少归属时不能推断它属于当前登录账号。 */
+        fun loadFor(owner: String): String {
+            if (owner.isBlank()) return ""
+            val json = runCatching { load() }.getOrDefault("")
+            return json.takeIf { runCatching { JSONObject(it).optString("owner") }.getOrNull() == owner }.orEmpty()
+        }
 
         companion object {
             val NONE = object : JobCache { override fun load() = ""; override fun save(json: String) = Unit }
@@ -123,11 +131,20 @@ class CatalogReader(
         var failRead: String = ""
 
         /** 进程内上一份（跨 runner 重建保留：改设置会重建 runner，不该把“上一份”一起丢掉）。 */
-        private val memJobs = HashMap<Long, List<SceneOption>>()
-        private val memNames = HashMap<Long, String>()
-        @Volatile private var lastCareersMem: List<CareerInfo> = emptyList()
+        private class Memory(val owner: String) {
+            val jobs = HashMap<Long, List<SceneOption>>()
+            var careers: List<CareerInfo> = emptyList()
+        }
 
-        fun resetMemoryForTest() { synchronized(memJobs) { memJobs.clear(); memNames.clear() }; lastCareersMem = emptyList(); coldReason = "启动" }
+        private var activeMemory: Memory? = null
+
+        @Synchronized
+        private fun memoryFor(owner: String): Memory =
+            activeMemory?.takeIf { owner.isNotBlank() && it.owner == owner }
+                ?: Memory(owner).also { activeMemory = it }
+
+        @Synchronized
+        fun resetMemoryForTest() { activeMemory = null; coldReason = "启动" }
 
         /** 游戏日：每天 5:00（设备本地时区）刷新。 */
         fun gameDay(ms: Long, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): Long =
@@ -162,6 +179,7 @@ class CatalogReader(
     private var packets = 0
     private fun <T> counted(what: String, block: () -> T): PetResult<T> { packets++; return guarded(what, block) }
 
+    private var lastOwner = ""
     private var lastStage = 0L
     private var lastCourses: List<CourseInfo> = emptyList()
     private var lastRawCourses: List<SceneOption> = emptyList()
@@ -174,9 +192,17 @@ class CatalogReader(
      * 打工方向收窄、且每轮现读。排班是用户指令——最优调度的选职业逻辑（钉子＋单焦点）若把步骤的职业
      * 挡在快照外，排班每轮都在空名单里找岗位、判 NO_SUCH_SUB 全表停摆（2026-10-30 群友实报）。
      */
+    @Synchronized
     fun read(extraFocusCareers: Set<Long> = emptySet()): Catalog {
         packets = 0
-        val rawCache = runCatching { cache.load() }.getOrDefault("")
+        val owner = currentOwner()
+        if (owner.isBlank() || lastOwner != owner) {
+            lastOwner = owner
+            lastStage = 0L
+            lastCourses = emptyList()
+            lastRawCourses = emptyList()
+        }
+        val rawCache = cache.loadFor(owner)
         val meta = Meta.decode(rawCache)
         val today = gameDay(clock())
         // 进程重启时若磁盘缓存已是当日完整结构，不再重复发起 9 包全量刷新，减少冷启动发包突刺
@@ -185,7 +211,7 @@ class CatalogReader(
         ) {
             coldReason = ""
         }
-        var full = coldReason.isNotEmpty() || meta.day != today
+        val full = coldReason.isNotEmpty() || meta.day != today
         val why = when { coldReason.isNotEmpty() -> coldReason; meta.day != today -> "新的一天（5:00 刷新）"; else -> "" }
         if (full) {
             counted("stage") { fetchStage() }.getOrNull()?.let { st ->
@@ -207,13 +233,12 @@ class CatalogReader(
             log("🎓 学院课程本轮读失败（不是没课），沿用上一份 ${courses.size} 门：${cr.describe()}")
         }
 
-        val (rawJobs, sources) = readJobs(full, meta, extraFocusCareers)
+        val (rawJobs, sources) = readJobs(full, meta, extraFocusCareers, owner, rawCache, today, stage)
         val jobs = rawJobs.map { (type, o) -> withLearned(SceneEconomics.parseJob(o, type)) }
         if (full) {
             coldReason = ""
             log("📚 目录结构全量刷新（$why）：职业 ${sources.size} 个，读包 $packets 个")
         }
-        saveMeta(today, stage)
         return Catalog(courses, rawCourses, jobs, rawJobs.map { it.second }, stage, sources, packets, full)
     }
 
@@ -231,137 +256,131 @@ class CatalogReader(
         }
     }
 
-    private fun saveMeta(day: Long, stage: Long, careers: List<CareerInfo>? = null) = runCatching {
-        val o = runCatching { JSONObject(cache.load()) }.getOrNull() ?: JSONObject()
-        o.put("day", day).put("stage", stage)
-        if (careers != null) o.put("career_list", JSONArray().apply { careers.forEach { put(JSONObject().put("t", it.careerType).put("name", it.name)) } })
-        cache.save(o.toString())
-    }
-
     /** 缓存里所有职业的岗位结构（给界面 work_catalog 用：runner 与界面共用一个数据源）。 */
-    fun cachedTiers(): List<JobCatalog.Tier> = JobCache.decode(runCatching { cache.load() }.getOrDefault("")).flatMap { (type, v) ->
+    fun cachedTiers(owner: String = currentOwner()): List<JobCatalog.Tier> = JobCache.decode(cache.loadFor(owner)).flatMap { (type, v) ->
         v.second.map { o -> JobCatalog.of(SceneEconomics.parseJob(o, type), v.first, o.duration) }
     }
 
     /** @return (careerType, 条目) 列表（只含 canDo），以及每个职业的来源。 */
-    private fun readJobs(full0: Boolean, meta: Meta, extraFocusCareers: Set<Long> = emptySet()): Pair<List<Pair<Long, SceneOption>>, Map<Long, String>> {
-        var full = full0
-        val cached by lazy { JobCache.decode(runCatching { cache.load() }.getOrDefault("")) }
-
-        val careers: List<CareerInfo> = if (!full && meta.careers.isNotEmpty()) meta.careers else {
-            val careersR = counted("careers") { fetchCareers() }
-            careersR.getOrNull()?.filter { it.unlocked }?.also { fresh ->
-                lastCareersMem = fresh
-                if (meta.careers.isNotEmpty() && fresh.map { it.careerType }.toSet() != meta.careers.map { it.careerType }.toSet()) {
-                    log("💼 已解锁职业变化（${meta.careers.size}→${fresh.size} 个），岗位全量重读"); full = true
-                }
-                saveMeta(meta.day, meta.stage, fresh)
-            } ?: lastCareersMem.ifEmpty { meta.careers.ifEmpty { cached.map { (t, v) -> CareerInfo(v.first, t) } } }
-                .also { log("💼 职业列表本轮读失败，沿用上一份 ${it.size} 个：${careersR.describe()}") }
+    private fun readJobs(
+        full: Boolean, meta: Meta, extraFocusCareers: Set<Long>, owner: String,
+        rawCache: String, today: Long, stage: Long,
+    ): Pair<List<Pair<Long, SceneOption>>, Map<Long, String>> {
+        val cached = JobCache.decode(rawCache)
+        val memory = memoryFor(owner)
+        val careers = if (!full && meta.careers.isNotEmpty()) meta.careers else {
+            val response = counted("careers") { fetchCareers() }
+            response.getOrNull()?.filter { it.unlocked }
+                ?: synchronized(memory) { memory.careers }.ifEmpty {
+                    meta.careers.ifEmpty { cached.map { (type, v) -> CareerInfo(v.first, type) } }
+                }.also { log("💼 职业列表本轮读失败，沿用上一份 ${it.size} 个：${response.describe()}") }
         }
-
-        val pool = if (config.workCareerType > 0) {
-            val pinHit = careers.filter { it.careerType == config.workCareerType }
-            val extras = careers.filter { it.careerType in extraFocusCareers }
-            when {
-                // 钉子与必读职业都落空才走原有兜底；必读职业命中时钉子失效也不连累它
-                pinHit.isEmpty() && extras.isEmpty() && careers.isNotEmpty() -> {
-                    log("⚠️ 指定的打工方向 type=${config.workCareerType} 当前不可用，本轮回到全职业横比")
-                    careers
-                }
-                pinHit.isEmpty() && extras.isEmpty() ->
-                    listOf(CareerInfo(cached[config.workCareerType]?.first ?: "type=${config.workCareerType}", config.workCareerType))
-                else -> pinHit + extras
+        val pin = config.activeWorkCareer
+        val pinned = careers.firstOrNull { it.careerType == pin }
+        val pool = when {
+            pin <= 0L -> careers
+            pinned != null -> careers.filter { it.careerType == pin || it.careerType in extraFocusCareers }
+            careers.isEmpty() -> listOf(CareerInfo(cached[pin]?.first ?: "type=$pin", pin))
+            else -> {
+                log("⚠️ 指定的打工方向 type=$pin 当前不可用，本轮回到全职业横比")
+                careers
             }
-        } else careers
-
+        }
         val out = ArrayList<Pair<Long, SceneOption>>()
         val sources = LinkedHashMap<Long, String>()
         val fresh = LinkedHashMap<Long, Pair<String, List<SceneOption>>>()
+        val invalid = HashSet<Long>()
         val failedNames = ArrayList<String>()
-        // 只读一个职业的动态读数：钉住的职业；否则缓存里最划算的那个（各职业四档实测常常完全相同）。
-        // 全量刷新（每天第一次/失效）或缓存里缺这个职业时才把池子里的都读一遍。
-        val focus0: Set<Long> = when {
+        // 预设/手动步骤点名的岗位都要现读。其他职业常态下只查单个焦点，失效再扩展。
+        val focus = when {
             full -> pool.map { it.careerType }.toSet()
-            pool.any { cached[it.careerType] == null } -> pool.filter { cached[it.careerType] == null }.map { it.careerType }.toSet() +
-                setOfNotNull(bestCached(pool, cached))
-            else -> setOfNotNull(bestCached(pool, cached) ?: pool.firstOrNull()?.careerType)
+            else -> pool.filter { cached[it.careerType] == null || it.careerType in extraFocusCareers }
+                .map { it.careerType }.toSet() + setOfNotNull(pinned?.careerType ?: bestCached(pool, cached) ?: pool.firstOrNull()?.careerType)
         }
-        // 必读职业（排班步骤点名的）恒在焦点内：不现读就进不了决策，排班会拿着缓存名单判死步骤
-        val focus: Set<Long> = if (extraFocusCareers.isEmpty()) focus0
-            else focus0 + pool.map { it.careerType }.filter { it in extraFocusCareers }
-        for (c in pool) {
-            if (c.careerType !in focus && cached[c.careerType] != null) {
-                // 非焦点职业：结构在缓存里，但报酬/可做是动态的 → **不进决策**（缓存里的旧数可能偏高，会把决策带偏）；
-                // 只留给界面列表。焦点职业每轮现读，决策只用现读数。
-                sources[c.careerType] = "cache"
-                continue
-            }
-            var r = counted("jobs") { fetchJobs(c.careerType, Proto.OUTDOOR_V) }
+
+        fun readCareer(c: CareerInfo, forDecision: Boolean) {
+            val type = c.careerType
+            var r = counted("jobs") { fetchJobs(type, Proto.OUTDOOR_V) }
             if (r is PetResult.Ok && r.value.isEmpty()) {
-                // 读成功但空：用 f100=3 再试一次（冒险目录的实锤教训；岗位目录 f100=2 已验证能回全量，这只是兜底）
-                val r3 = counted("jobs") { fetchJobs(c.careerType, Proto.ADVENTURE_CATALOG_V) }
-                if (r3 is PetResult.Ok && r3.value.isNotEmpty()) { log("💼 「${c.name}」f100=2 回空、f100=3 回 ${r3.value.size} 条"); r = r3 }
+                val r3 = counted("jobs") { fetchJobs(type, Proto.ADVENTURE_CATALOG_V) }
+                if (r3 is PetResult.Ok && r3.value.isNotEmpty()) r = r3
             }
-            when {
+            val jobs = when {
                 r is PetResult.Ok && r.value.isNotEmpty() -> {
-                    fresh[c.careerType] = c.name to r.value
-                    synchronized(memJobs) { memJobs[c.careerType] = r.value; memNames[c.careerType] = c.name }
-                    r.value.filter { it.canDo }.forEach { out += c.careerType to it }
-                    sources[c.careerType] = "fresh"
+                    fresh[type] = c.name to r.value
+                    sources[type] = "fresh"
+                    r.value
                 }
-                r is PetResult.Ok -> sources[c.careerType] = "empty"   // 照实：服务器说这个职业没岗位
+                r is PetResult.Ok -> {
+                    sources[type] = "empty"
+                    invalid += type
+                    emptyList()
+                }
                 r is PetResult.Rejected && (r.code in Proto.CAREER_GATE_CODES || r.message.contains("未达到该职业参与要求")) -> {
-                    log("💼 「${c.name}」未达参与要求，跳过"); sources[c.careerType] = "gated"
+                    log("💼 「${c.name}」未达参与要求，跳过")
+                    sources[type] = "gated"
+                    invalid += type
+                    emptyList()
                 }
                 else -> {
-                    // 只有这个职业读失败：单独回落，不连累别的职业
-                    val mem = synchronized(memJobs) { memJobs[c.careerType] }
-                    val fallback = mem ?: cached[c.careerType]?.second
-                    if (fallback != null) {
-                        fallback.filter { it.canDo }.forEach { out += c.careerType to it }
-                        sources[c.careerType] = if (mem != null) "memory" else "cache"
-                    } else sources[c.careerType] = "missing"
-                    failedNames += "${c.name}(${(r as? PetResult.Rejected)?.code ?: r.describe().take(30)})"
+                    // 只有传输失败才允许回落本号缓存，明确返回空/未达门槛的旧岗位不能再用。
+                    val mem = synchronized(memory) { memory.jobs[type] }
+                    val fallback = mem ?: cached[type]?.second
+                    sources[type] = when {
+                        mem != null -> "memory"
+                        fallback != null -> "cache"
+                        else -> "missing"
+                    }
+                    failedNames += "${c.name}(${r.describe().take(30)})"
+                    fallback.orEmpty()
                 }
             }
+            if (forDecision) jobs.filter { it.canDo }.forEach { out += type to it }
         }
-        if (failedNames.isNotEmpty()) {
-            val fb = sources.count { it.value == "memory" || it.value == "cache" }
-            log("💼 岗位本轮 ${failedNames.size}/${pool.size} 个职业读失败（不是没岗位）：${failedNames.joinToString("、")}；" +
-                "新读 ${sources.count { it.value == "fresh" }} 个，回落 $fb 个（进程内 ${sources.count { it.value == "memory" }} / 缓存 ${sources.count { it.value == "cache" }}），合计 ${out.size} 档")
-        }
-        if (full) {
-            // 目录补全（只写缓存，不进决策）：界面目录是这份持久缓存的镜像，决策每轮只现读焦点职业，
-            // 其余职业若从没被读过就永远不在缓存里，界面名单会少职业（2026-10-29 报修：开了 7 个只显示 2 个）。
-            // 全量刷新时把决策没读的已解锁职业顺带读一遍并入缓存，名单才跟得上解锁进度。
-            val rest = careers.filter { c -> sources[c.careerType] == null }
-            var filled = 0
-            for (c in rest) {
-                var r = counted("jobs") { fetchJobs(c.careerType, Proto.OUTDOOR_V) }
-                if (r is PetResult.Ok && r.value.isEmpty()) {
-                    val r3 = counted("jobs") { fetchJobs(c.careerType, Proto.ADVENTURE_CATALOG_V) }
-                    if (r3 is PetResult.Ok && r3.value.isNotEmpty()) r = r3
-                }
-                if (r is PetResult.Ok && r.value.isNotEmpty()) {
-                    fresh[c.careerType] = c.name to r.value
-                    filled++
-                }
+
+        pool.filter { it.careerType in focus }.forEach { readCareer(it, forDecision = true) }
+        val rest = careers.filter { it.careerType !in sources }
+        when {
+            out.isEmpty() && rest.isNotEmpty() -> {
+                log("💼 首选职业暂无可做岗位，本轮改查其他已解锁职业")
+                rest.forEach { readCareer(it, forDecision = true) }
             }
-            if (filled > 0) log("💼 目录补全：另把 $filled 个职业的岗位读进缓存，界面目录共 ${fresh.size + cached.count { it.key !in fresh }} 个职业")
+            // 保持全量界面目录，但指定职业可用时不把其他职业混入决策。
+            full -> rest.forEach { readCareer(it, forDecision = false) }
+            else -> rest.forEach { sources[it.careerType] = "cache" }
         }
-        if (fresh.isNotEmpty()) runCatching {
-            // 结构对比：读到的岗位名/subEvent 与缓存不一致 → 记一笔（缓存随即被新读数覆盖）
-            fresh.forEach { (t, v) ->
-                val old = cached[t]?.second?.map { it.subEventType to it.name }?.toSet()
-                if (old != null && old != v.second.map { it.subEventType to it.name }.toSet()) log("💼 「${v.first}」岗位结构与缓存不一致，已按新读数更新")
+        if (failedNames.isNotEmpty()) log("💼 岗位读失败：${failedNames.joinToString("、")}；可用 ${out.size} 档")
+
+        // 所有请求结束后再发布本轮结果，切号期间的混合目录不能进内存或落盘。
+        val resolvedOwner = currentOwner()
+        if (owner != resolvedOwner && !(owner.isNotBlank() && ':' !in owner && resolvedOwner.startsWith("$owner:"))) {
+            lastOwner = ""
+            error("读取学工目录期间账号或宠物已切换，请重新读取")
+        }
+        // 首次读资料时会由 UIN 补齐 petId。本轮结果归到完整身份下。
+        lastOwner = resolvedOwner
+        val resolvedMemory = if (owner == resolvedOwner) memory else memoryFor(resolvedOwner)
+        val types = careers.map { it.careerType }.toSet()
+        synchronized(resolvedMemory) {
+            resolvedMemory.careers = careers
+            resolvedMemory.jobs.keys.retainAll(types)
+            invalid.forEach { resolvedMemory.jobs.remove(it) }
+            fresh.forEach { (type, v) -> resolvedMemory.jobs[type] = v.second }
+        }
+        if (resolvedOwner.isNotBlank()) runCatching {
+            synchronized(cache) {
+                // 保留 joblist 在本轮中途补入的同号数据，清除已失效的岗位。
+                val merged = LinkedHashMap(JobCache.decode(cache.loadFor(resolvedOwner)))
+                merged.keys.retainAll(types)
+                invalid.forEach { merged.remove(it) }
+                merged.putAll(fresh)
+                val root = JSONObject(JobCache.encode(merged, clock()))
+                    .put("owner", resolvedOwner).put("day", today).put("stage", stage)
+                    .put("career_list", JSONArray().apply {
+                        careers.forEach { put(JSONObject().put("t", it.careerType).put("name", it.name)) }
+                    })
+                cache.save(root.toString())
             }
-            // 按职业合并进持久缓存：本轮读到的覆盖，没读到的保留旧的；元数据保留
-            val merged = LinkedHashMap(cached); merged.putAll(fresh)
-            val root = runCatching { JSONObject(cache.load()) }.getOrNull() ?: JSONObject()
-            val enc = JSONObject(JobCache.encode(merged, clock()))
-            root.put("at", enc.get("at")).put("careers", enc.get("careers"))
-            cache.save(root.toString())
         }
         return out to sources
     }

@@ -34,18 +34,29 @@ internal object PetIdRefresh {
  */
 class PetSession(val bridge: QQPetBridge) {
 
-    @Volatile
-    var petId: String = ""
-        private set
-
-    @Volatile
-    private var petIdOwnerUin: String = ""
-
-    @Volatile
-    var petName: String = ""
-        private set
+    // 账号、宠物必须成对发布，心跳/预览不能在更新中途读到另一号的 petId。
+    private data class Binding(val uin: String, val petId: String, val name: String)
+    @Volatile private var binding: Binding? = null
+    val petId: String get() = binding?.petId.orEmpty()
+    val petName: String get() = binding?.name.orEmpty()
 
     fun selfUin(): String = runCatching { bridge.getSelfUin() }.getOrDefault("").orEmpty()
+
+    /** 仅查当前登录态。尚未读取本号资料时，UIN 只用于隔离预览，不能用来扣费。 */
+    fun careerOwner(): String {
+        val uin = selfUin().trim()
+        if (uin.isEmpty() || uin == "0") return ""
+        val pet = binding?.takeIf { it.uin == uin }?.petId
+        return if (pet.isNullOrBlank()) uin else "$uin:$pet"
+    }
+
+    fun boundCareerOwner(): String = careerOwner().takeIf { ':' in it && isLoggedIn() }.orEmpty()
+
+    /** 首次读树可能刚好补齐本号 petId，切号或已知宠物变化则丢弃旧响应。 */
+    fun matchesCareerOwner(before: String): Boolean {
+        val after = careerOwner()
+        return before == after || (before.isNotEmpty() && ':' !in before && after.startsWith("$before:"))
+    }
 
     fun isLoggedIn(): Boolean = runCatching { bridge.isLoggedIn() }.getOrDefault(true)
 
@@ -54,23 +65,16 @@ class PetSession(val bridge: QQPetBridge) {
         val uin = selfUin()
         val p = Parsers.ownProfile(bridge.read(Commands.OWN_PROFILE, ByteArray(0)))
             ?: throw QQPetBridge.NotReady("服务器未返回本人宠物资料或缺 petId（账号可能未开通 QQ 宠物）")
-        petId = p.petId
-        petIdOwnerUin = uin
-        petName = p.petName
+        if (uin != selfUin()) throw QQPetBridge.NotReady("读取宠物资料期间账号已切换")
+        binding = Binding(uin, p.petId, p.petName)
         return p
     }
 
     fun ensurePetId(): String {
         val curUin = selfUin()
-        val switched = curUin.isNotEmpty() && petIdOwnerUin.isNotEmpty() && curUin != petIdOwnerUin
-        if (petId.isEmpty() || switched) {
-            if (switched) {
-                PLog.i("PetSession", "🔄 检测到当前 QQ 账号已切换（$petIdOwnerUin → $curUin），清空旧 petId 并重新获取")
-                petId = ""
-            }
-            loadProfile()
-        }
-        return petId
+        val cached = binding
+        if (cached != null && cached.petId.isNotEmpty() && curUin == cached.uin) return cached.petId
+        return loadProfile().petId
     }
 
     /**
@@ -79,7 +83,7 @@ class PetSession(val bridge: QQPetBridge) {
      */
     private fun refreshPetId(): String {
         val old = petId
-        petId = ""
+        binding = null
         val fresh = runCatching { loadProfile().petId }
             .onFailure { PLog.w("PetSession", "petId 刷新失败：${it.message}") }
             .getOrDefault("")

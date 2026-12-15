@@ -50,6 +50,7 @@ class LiveState(context: Context) {
     /** 历史广告补领进度（QQ 进程广播，断线后从缓存恢复）。 */
     var adSweep by mutableStateOf(AdSweepState.Progress.parse(cache.getString(KEY_AD_SWEEP, null)) ?: AdSweepState.Progress())
         private set
+    private var sweepRevision = 0L
 
     /** 每当跨进程数据（目录、名单、诊断快照）有变化就 +1，供设置页等重读。 */
     var dataVersion by mutableIntStateOf(0)
@@ -74,7 +75,7 @@ class LiveState(context: Context) {
             intent ?: return
             when (intent.action) {
                 ACTION_STATUS -> intent.extras?.let { saveHeartbeat(it) }
-                AdSweepState.ACTION -> saveAdSweep(intent)
+                AdSweepState.ACTION -> return saveAdSweep(intent)
                 JobCatalog.ACTION -> dataVersion++
             }
             // 心跳先到 StatusReceiver 还是先到这里不确定：稍等一拍再读，拿到的就是它写完的值
@@ -97,7 +98,11 @@ class LiveState(context: Context) {
     }
 
     private fun saveAdSweep(intent: Intent) {
+        val revision = intent.getLongExtra(AdSweepState.REVISION, 0L)
+        if (revision > 0L && revision <= sweepRevision) return
         val p = AdSweepState.Progress.parse(intent.getStringExtra(AdSweepState.EXTRA)) ?: return
+        if (revision > 0L) sweepRevision = revision
+        if (p == adSweep) return
         adSweep = p
         cache.edit().putString(KEY_AD_SWEEP, p.json()).apply()
     }
@@ -119,8 +124,12 @@ class LiveState(context: Context) {
         }
         backend.prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         Store.prefs(ctx).registerOnSharedPreferenceChangeListener(prefsListener)
+        // 播放期间界面可能在后台，重新注册后补取错过的结束帧。
+        if (adSweep.running) backend.queryAdSweep()
         // 主动向已注入的 QQ 主进程请求一帧零网络快照，Zygisk 模式下无需 XposedService 即可立即确认在线
-        backend.send("snapshot")
+        backend.send("snapshot") {
+            if (backend.mode == "career") putExtra("op", "career_preview")
+        }
         main.post(ticker)
     }
 

@@ -16,6 +16,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
@@ -254,6 +256,40 @@ class RewardAdApiTest {
         assertEquals(RewardAdApi.CODE_CANCELLED, res.code)
         assertEquals("已取消", res.message)
         assertTrue("取消应在 2s 内立即生效，实际=${elapsed}ms", elapsed < 2_000L)
+    }
+
+    @Test fun cancelledSweepCanLeaveWhileAnotherAdStillOwnsTheComponent() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        handler = { _, _, cb, _ ->
+            entered.countDown()
+            release.await(4, TimeUnit.SECONDS)
+            cb.invoke(JSONObject().put("code", 10))
+        }
+        val api = newApi()
+        val first = Thread { api.watchDailyGift("pet") }.apply { start() }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val result = api.watchStoryCoin("pet", "s1", cancelled = { true })
+            assertEquals(RewardAdApi.CODE_CANCELLED, result.code)
+            assertTrue("等待组件的补领应该可取消", first.isAlive)
+        } finally {
+            release.countDown()
+            first.join(3000)
+        }
+    }
+
+    @Test fun cancellationBeforeMainThreadDispatchDoesNotOpenQueuedVideo() {
+        var cancelled = false
+        val methods = mutableListOf<String>()
+        handler = { method, _, cb, _ ->
+            methods += method
+            cb.invoke(JSONObject().put("code", 0).put("adSequence", 88L))
+        }
+        val api = RewardAdApi(javaClass.classLoader!!, FakeRewardVideoModule::class.java.name, { activity },
+            { block -> cancelled = true; block() }, { 0L }, { 0 }, 0L, 0L)
+        assertEquals(RewardAdApi.CODE_CANCELLED, api.watchStoryCoin("pet", "s1", cancelled = { cancelled }).code)
+        assertEquals(listOf("loadRewardVideoAd"), methods)
     }
 
     @Test fun coldStartCode13RetriesLoadBeforeFailing() {

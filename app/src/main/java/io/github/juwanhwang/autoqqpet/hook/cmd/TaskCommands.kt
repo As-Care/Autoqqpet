@@ -5,6 +5,7 @@ import io.github.juwanhwang.autoqqpet.hook.AdSweepHost
 import io.github.juwanhwang.autoqqpet.net.Proto
 import io.github.juwanhwang.autoqqpet.optimizer.AdHistorySweeper
 import io.github.juwanhwang.autoqqpet.optimizer.Alerts
+import io.github.juwanhwang.autoqqpet.optimizer.RunnerConfig
 import io.github.juwanhwang.autoqqpet.optimizer.SideTasks
 import io.github.juwanhwang.autoqqpet.pet.CareManager
 import io.github.juwanhwang.autoqqpet.pet.HirePolicy
@@ -19,38 +20,47 @@ object TaskCommands {
 
     private fun orFail(sid: String) = if (sid.isEmpty()) "失败（见上一条原因）" else "storyId=$sid"
 
+    private fun hire(c: CmdContext, adventure: Boolean) {
+        val s = c.service() ?: return
+        val plan = HostRuntime.settings()?.let { RunnerConfig.hireFeedFromPrefs(it) }
+        val owner = if (plan?.enabled == true) {
+            s.ensurePetId()
+            s.session.boundCareerOwner()
+        } else ""
+        val pair = if (c.uin.isNotEmpty()) c.uin to c.pet
+            else HirePolicy.pickHireable(s, HostRuntime.policy, s.selfUin(), log = c::log)
+        if (pair == null) { c.log("🤝 没有可雇佣的好友"); return }
+        val task = TaskManager(s) { hired ->
+            HostRuntime.daily?.noteHire()
+            if (plan != null) HostRuntime.friends?.feedAfterHire(hired, owner, plan)
+        }
+        val sid = if (adventure) task.adventure(hired = pair) else task.work(pair)
+        c.log("🤝 ${if (adventure) "冒险" else "开工"} → ${orFail(sid)}")
+    }
+
     fun register(r: CommandRouter) = r.register(
         /**
          * 批量补领历史结算广告奖励（正式包也注册）。默认**正常播放广告后上报**；
          * `--es background 1` 跳过播放直接上报完成 = 伪造广告曝光，可能触发账号风控/封禁，界面已注明风险，仅显式传参才走。
          */
-        CommandSpec("adall", Lane.CMD, "批量补领历史结算广告 --ei max 500（0=不限）--es kind work|all --es background 1（默认 0=正常播放；1=跳过播放，伪造曝光有风控风险）") { c ->
-            val s = c.service() ?: return@CommandSpec
-            val ctx = HostRuntime.appContext() ?: run { c.log("📺 拿不到 context"); return@CommandSpec }
-            if (AdSweepHost.current().running) { c.log("📺 已有补领在跑"); return@CommandSpec }
+        CommandSpec("adall", Lane.IMMEDIATE, "批量补领历史结算广告 --ei max 500（0=不限）--es kind work|all --es background 1（默认 0=正常播放；1=跳过播放，伪造曝光有风控风险）") { c ->
             val max = c.int("max", 500)
             val maxScan = if (max <= 0) 0 else max.coerceIn(10, 2000)
             val workOnly = c.str("kind", "work") != "all"
             val background = c.str("background") == "1"
-            AdSweepHost.clearCancel()
-            val curThread = Thread.currentThread()
-            AdSweepHost.attachWorker(curThread)
-            try {
-                val out = AdHistorySweeper(s, ctx, { c.log(it) }, { AdSweepHost.publish(it) })
-                    .sweep(maxScan, workOnly, background, cancelled = { AdSweepHost.isCancelRequested() || curThread.isInterrupted })
+            AdSweepHost.start { cancelled, progress ->
+                val s = c.service() ?: return@start
+                val ctx = HostRuntime.appContext() ?: return@start
+                val out = AdHistorySweeper(s, ctx, c::log, progress)
+                    .sweep(maxScan, workOnly, background, cancelled = cancelled)
                 c.log("📺 adall " + out.describe())
-            } finally {
-                AdSweepHost.detachWorker(curThread)
-                // 清理线程中断位，避免影响线程池复用后的下一条命令
-                Thread.interrupted()
             }
         },
         CommandSpec("adsweepstop", Lane.IMMEDIATE, "取消正在跑的历史广告补领") { c ->
-            AdSweepHost.requestCancel()
-            c.log("📺 已请求取消历史广告补领")
+            AdSweepHost.cancel(c.long("startedAt"))
         },
         CommandSpec("adsweepstatus", Lane.IMMEDIATE, "查历史广告补领进度") { _ ->
-            AdSweepHost.publish(AdSweepHost.current())
+            AdSweepHost.query()
         },
         CommandSpec("read", Lane.CMD, "只读自检：资料/数值/库存/商城") { c ->
             val s = c.service() ?: return@CommandSpec
@@ -114,22 +124,10 @@ object TaskCommands {
             }
         },
         CommandSpec("hirework", Lane.TICK, "雇佣好友开工（--es uin/pet，留空则用挑一个可雇的）") { c ->
-            val s = c.service() ?: return@CommandSpec
-            val pair = if (c.uin.isNotEmpty()) c.uin to c.pet else HirePolicy.pickHireable(s, HostRuntime.policy, s.selfUin(), log = c::log)
-            if (pair == null) c.log("🤝 没有可雇佣的好友") else {
-                val sid = TaskManager(s).work(pair)
-                if (sid.isNotEmpty()) HostRuntime.daily?.noteHire()
-                c.log("🤝 雇佣开工 ${pair.first} → ${orFail(sid)}")
-            }
+            hire(c, adventure = false)
         },
         CommandSpec("hireadv", Lane.TICK, "雇佣好友冒险") { c ->
-            val s = c.service() ?: return@CommandSpec
-            val pair = if (c.uin.isNotEmpty()) c.uin to c.pet else HirePolicy.pickHireable(s, HostRuntime.policy, s.selfUin(), log = c::log)
-            if (pair == null) c.log("🤝 没有可雇佣的好友") else {
-                val sid = TaskManager(s).adventure("", pair)
-                if (sid.isNotEmpty()) HostRuntime.daily?.noteHire()
-                c.log("🤝 雇佣冒险 ${pair.first} → ${orFail(sid)}")
-            }
+            hire(c, adventure = true)
         },
         CommandSpec("hirecheck", Lane.CMD, "查好友能否被雇--es uin --es pet") { c ->
             val s = c.service() ?: return@CommandSpec
@@ -139,6 +137,7 @@ object TaskCommands {
         },
         CommandSpec("joblist", Lane.CMD, "枚举已解锁职业×档位并回传界面（同时回传课程与冒险）") { c ->
             val s = c.service() ?: return@CommandSpec
+            val owner = s.session.careerOwner()
             val careers = PetResult.read { s.story.careers() }.getOrNull() ?: run { c.log("读职业列表失败"); return@CommandSpec }
             val catalog = ArrayList<JobCatalog.Tier>()
             c.log("🧭 职业 ${careers.size} 个，其中可做 ${careers.count { it.unlocked }} 个")
@@ -152,11 +151,13 @@ object TaskCommands {
             }
             JobCatalog.verdict(catalog)?.let { c.log("🧭 本次读数性价比：$it") }
             // 全量读到的也灌进 QQ 侧岗位缓存（R3：循环里某职业读失败时回落用）
-            runCatching { HostRuntime.seedJobCache(JobCatalog.encode(catalog)) }
+            val catalogOwner = s.session.careerOwner()
+            if (!s.session.matchesCareerOwner(owner)) return@CommandSpec
+            runCatching { HostRuntime.seedJobCache(JobCatalog.encode(catalog), catalogOwner) }
             val stage = PetResult.read { s.story.schoolStage() }.getOrNull() ?: 0L
             val courses = PetResult.read { s.story.courses(stage) }.getOrNull().orEmpty().map { JobCatalog.ofCourse(SceneEconomics.parseCourse(it), it.duration, stage) }
             val advs = PetResult.read { s.story.adventures() }.getOrNull().orEmpty().map { JobCatalog.ofAdventure(SceneEconomics.parseAdventure(it), it.duration) }
-            HostRuntime.sendCatalog(catalog, courses, advs)
+            HostRuntime.sendCatalog(catalog, courses, advs, catalogOwner)
         },
         CommandSpec("rules", Lane.CMD, "页面规则 --ei page（默认 6000）") { c ->
             val s = c.service() ?: return@CommandSpec

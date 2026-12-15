@@ -2,6 +2,7 @@ package io.github.juwanhwang.autoqqpet.optimizer
 
 import android.content.SharedPreferences
 import io.github.juwanhwang.autoqqpet.pet.Attr
+import io.github.juwanhwang.autoqqpet.pet.HireFeedPlan
 import io.github.juwanhwang.autoqqpet.store.SettingKeys as K
 
 /**
@@ -33,6 +34,7 @@ data class RunnerConfig(
     val recallExternalOn: Boolean = false,
     val autoHireFriend: Boolean = false,
     val hireMaxPerDay: Int = -1,
+    val hireFeed: HireFeedPlan = HireFeedPlan(),
     val autoBuySupplies: Boolean = true,
     val goldPerAttr: Double = 40.0,
     val adventureOnly: Boolean = false,
@@ -151,12 +153,26 @@ data class RunnerConfig(
         else -> "mix"
     }
 
+    /** 与首页职业选择器的可见范围一致。其他模式只保留用户设置，不限制候选岗位。 */
+    val activeWorkCareer: Long get() = when (mode) {
+        "work" -> workCareerType
+        "auto" -> if (autoGoal == AutoGoal.POINTS) workCareerType else 0L
+        "preset" -> if (presetSchedule == io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_POINTS_SAFE) workCareerType else 0L
+        else -> 0L
+    }
+
     /** 是否应由结算后/定时杂事触发职业树自动解锁。 */
     fun shouldRunPeriodicJobUnlock(): Boolean =
         jobAutoUnlockOn && (jobAutoUnlockScope == JobAutoUnlocker.SCOPE_ALL || careerMode)
 
     companion object {
         fun attrOf(name: String): Attr = when (name) { "智力" -> Attr.INTEL; "魅力" -> Attr.CHARM; else -> Attr.STRENGTH }
+
+        fun hireFeedFromPrefs(sp: SharedPreferences) = HireFeedPlan(
+            mode = K.string(sp, K.HIRE_FEED_MODE),
+            count = K.int(sp, K.HIRE_FEED_COUNT),
+            target = K.int(sp, K.HIRE_FEED_TARGET),
+        )
 
         fun fromPrefs(sp: SharedPreferences): RunnerConfig {
             val mode = K.string(sp, K.ADV_MODE).let { if (it == "off") "mix" else it }
@@ -176,6 +192,7 @@ data class RunnerConfig(
                 recallExternalOn = K.bool(sp, K.RECALL_EXTERNAL_ON),
                 autoHireFriend = K.bool(sp, K.HIRE_ON),
                 hireMaxPerDay = K.int(sp, K.HIRE_MAX),
+                hireFeed = hireFeedFromPrefs(sp),
                 autoBuySupplies = K.bool(sp, K.AUTO_BUY),
                 adventureOnly = mode == "only",
                 adventureOnlyName = K.string(sp, K.ADV_ONLY_NAME),
@@ -255,10 +272,11 @@ data class RunnerConfig(
 
     /** 一行人读摘要（启动日志/诊断）。 */
     fun summary(): String =
-        "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode${if (solverMode && autoAdvName.isNotBlank()) " 最优冒险=$autoAdvName" else ""} 打工方向=${if (workCareerType > 0) "type=$workCareerType" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
+        "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode${if (solverMode && autoAdvName.isNotBlank()) " 最优冒险=$autoAdvName" else ""} 打工方向=${if (activeWorkCareer > 0) "type=$activeWorkCareer" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
             "召回=${if (recallEnabled) recallMode else "关"}${if (recallExternalOn) "+外部" else ""} 雇佣=${if (!autoHireFriend) "关" else if (hireMaxPerDay < 0) "开·不限" else "开≤$hireMaxPerDay 次/天"} PK=${if (pkOn) "≤$pkMaxPerDay/天" else "关"} " +
             "结算明细=$settleViewOn 实收校准=$learnRewardsOn 信箱=${if (mailClaimOn) "领" else if (mailCheckOn) "提醒" else "关"} 签到=$checkinFoodOn 福袋=$coinBagOn SVIP礼包=$svipGiftOn 日记点赞=$diaryLikeOn 每日道具=$dailyItemOn 广告福利=$adGiftOn 结算广告=$adCoinOn 打工道具=$workItemOn 学习道具=$studyItemOn 代照顾=$friendCareOn 一键照顾=$friendOneClickOn " +
             "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$hiredPollOn 鼓励=${encourageTimes}次/趟 " +
+            "雇佣喂食=${hireFeed.summary()} " +
             "开职业=${careerTarget.key}/${careerAfterDone}/${careerPrevMode}${if (careerHiddenPushTired) "/疲惫强推" else ""} " +
             "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"}"
 }

@@ -84,7 +84,8 @@ object SideStore {
             i.getStringExtra(Store.EXTRACT_DAILY)?.let { pendingDailyJson = it }
             i.getStringExtra(Store.EXTRACT_FRIENDS)?.let { pendingFriendsJson = it }
             i.getStringExtra(Store.EXTRACT_CATALOG)?.let { cat ->
-                runCatching { io.github.juwanhwang.autoqqpet.hook.HostRuntime.seedJobCache(cat) }
+                val owner = i.getStringExtra(JobCatalog.KEY_CATALOG_OWNER).orEmpty()
+                runCatching { io.github.juwanhwang.autoqqpet.hook.HostRuntime.seedJobCache(cat, owner) }
                     .onSuccess { n -> if (n > 0) PLog.i(TAG, "💼 用模块 App 的打工目录补了 $n 个职业的岗位缓存") }
             }
             restored = true

@@ -18,15 +18,18 @@ object CoreCommands {
 
     @Volatile private var lastScheduleStamp: Long = 0L
 
-    private val CAREER_PREVIEW_KEYS = setOf(
-        SettingKeys.ADV_MODE.key,
-        SettingKeys.CAREER_TARGET.key,
-        SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key,
-        SettingKeys.JOB_AUTO_UNLOCK_ON.key,
-        SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key,
-        SettingKeys.JOB_UNLOCK_MAX_SINGLE.key,
-        SettingKeys.JOB_UNLOCK_MAX_DAILY.key,
-    )
+    /** 普通快照完全离线。仅界面主动请求开职业预览时，在首帧发出后补读缺失或过期的树。 */
+    internal fun handleSnapshot(
+        c: CmdContext,
+        syncPreview: Boolean = false,
+        gatewayOverride: JobTreeGateway? = null,
+    ) {
+        runCatching { SideStore.refreshSettingsIfDue() }
+        HostRuntime.sendStatus(HostRuntime.lastState)
+        if (c.op == "career_preview" && HostRuntime.careerPreviewStale()) {
+            HostRuntime.refreshCareerPreview(sync = syncPreview, pushStatus = true, gatewayOverride = gatewayOverride)
+        }
+    }
 
     internal fun handleRefresh(c: CmdContext, gatewayOverride: JobTreeGateway? = null) {
         val s = c.service()
@@ -73,7 +76,8 @@ object CoreCommands {
     }
 
     internal fun refreshCareerPreviewAfterSetOpt(key: String): Boolean {
-        if (key !in CAREER_PREVIEW_KEYS) return false
+        if (key !in HostRuntime.careerPreviewKeys) return false
+        HostRuntime.view.ensureJobTreeOwner(HostRuntime.currentCareerOwner())
         HostRuntime.view.unlockSummary = StatusSnapshot.buildUnlockSummary(
             HostRuntime.runner?.config,
             HostRuntime.daily,
@@ -88,7 +92,7 @@ object CoreCommands {
         syncPreview: Boolean = false,
         gatewayOverride: JobTreeGateway? = null,
     ) {
-        if (key in CAREER_PREVIEW_KEYS && !rebuiltFromCache && HostRuntime.runner?.config?.careerMode == true) {
+        if (key in HostRuntime.careerPreviewKeys && (!rebuiltFromCache || HostRuntime.careerPreviewStale())) {
             HostRuntime.refreshCareerPreview(forceFetch = false, sync = syncPreview, pushStatus = true, gatewayOverride = gatewayOverride)
         }
     }
@@ -263,9 +267,8 @@ object CoreCommands {
         CommandSpec("refresh", Lane.TICK, "立即同步状态：先从 QQ 现读数值/任务并立刻推快照，托管开着时跳过冷却补跑一轮") { c ->
             handleRefresh(c)
         },
-        CommandSpec("snapshot", Lane.CMD, "立刻推一帧状态快照（不发网络请求）") { _ ->
-            runCatching { SideStore.refreshSettingsIfDue() }
-            HostRuntime.sendStatus(HostRuntime.lastState)
+        CommandSpec("snapshot", Lane.CMD, "立刻推一帧离线快照，op=career_preview 可异步补读职业树") { c ->
+            handleSnapshot(c)
         },
         CommandSpec("align_fatigue", Lane.TICK, "对齐当日学工疲劳值：--ei minutes <目标分钟，-1=按今日实际台账自动对齐>") { c ->
             @Suppress("DEPRECATION")
@@ -318,7 +321,6 @@ object CoreCommands {
             val curVal = HostRuntime.settings()?.all?.get(key)
             val valueChanged = prevVal == null || curVal == null || !io.github.juwanhwang.autoqqpet.store.Store.sameValue(prevVal, curVal)
             if (key == SettingKeys.HIRE_ALERT_ON.key && value.lowercase() in setOf("false", "0", "off")) HostRuntime.alerts.clear(Alerts.RECALL)
-            if (key == SettingKeys.CAREER_TARGET.key) HostRuntime.alerts.clear(Alerts.CAREER_DONE)
             if (key == SettingKeys.PRESET_SCHEDULE.key) HostRuntime.daily?.setSchedule(0, 0)
             HostRuntime.rebuildRunner()
             val previewRebuilt = refreshCareerPreviewAfterSetOpt(key)

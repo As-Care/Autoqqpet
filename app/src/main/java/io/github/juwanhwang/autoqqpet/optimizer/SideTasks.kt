@@ -57,9 +57,9 @@ class SideTasks(
         @Volatile private var tonightKey: String? = null
 
         @Synchronized
-        private fun due(key: String, everyMs: Long, now: Long = System.currentTimeMillis()): Boolean {
+        private fun due(key: String, everyMs: Long, now: Long = System.currentTimeMillis(), force: Boolean = false): Boolean {
             val next = nextDue[key] ?: 0L
-            if (next > 0L && now < next) return false
+            if (!force && next > 0L && now < next) return false
             last[key] = now
             nextDue[key] = now + everyMs + HumanJitter.forInterval(everyMs)
             return true
@@ -116,7 +116,7 @@ class SideTasks(
     private val freebies = DailyFreebies(daily)
     private val defaultJobUnlocker: JobAutoUnlocker by lazy {
         JobAutoUnlocker(
-            gateway = service.jobTree,
+            gateway = jobTreeGateway,
             store = daily,
             readCoins = {
                 PetResult.read { service.readValues() }.getOrNull()?.let { v ->
@@ -140,10 +140,10 @@ class SideTasks(
         step(config.dailyItemOn) { freebies.claim(service, DailyFreebies.Reward.ITEM, manual = false) }
         step(config.adGiftOn && daily.count("ad_gift_try") == 0) { adGift() }
         step((config.mailClaimOn || config.mailCheckOn) && due("mail", MAIL_EVERY_MS) && mailDue()) { mail() }
-        step(config.attrReadOn && due("attrs", READ_EVERY_MS)) { readAttrs() }
+        step(config.attrReadOn && due("attrs:${currentOwnerKey()}", READ_EVERY_MS)) { readAttrs() }
         step(config.expReadOn && due("exp", READ_EVERY_MS)) { readExp() }
         step(config.hiredPollOn && due("notice", NOTICE_EVERY_MS)) { pollHired() }
-        step(config.shouldRunPeriodicJobUnlock() && due("job_unlock", JOB_UNLOCK_EVERY_MS)) { runJobUnlock() }
+        step(config.shouldRunPeriodicJobUnlock() && due(unlockDueKey(), JOB_UNLOCK_EVERY_MS)) { runJobUnlock() }
         val f = friends
         if (f != null) {
             step((config.sparkOn || config.sparkRemindOn || (config.patOn && config.patSparkOnly)) && due("sparklist", SPARK_LIST_EVERY_MS)) { sparkList(f) }
@@ -288,7 +288,7 @@ class SideTasks(
         return "SVIP 礼包"
     }
 
-    private fun currentUnlockSummary(): CareerPlanner.UnlockSummary = CareerPlanner.UnlockSummary(
+    internal fun currentUnlockSummary(): CareerPlanner.UnlockSummary = CareerPlanner.UnlockSummary(
         enabled = config.jobAutoUnlockOn,
         scope = config.jobAutoUnlockScope,
         todaySpent = daily.jobUnlockSpentToday(),
@@ -298,12 +298,14 @@ class SideTasks(
         lastAt = daily.lastJobUnlockAt(),
     )
 
-    private fun currentOwnerKey(): String =
-        runCatching { service.petId.ifBlank { service.selfUin() } }.getOrDefault("")
+    private fun currentOwnerKey(): String = service.session.careerOwner()
+
+    private fun unlockDueKey() = "job_unlock:${daily.jobUnlockOwner().ifBlank { currentOwnerKey() }}"
 
     private fun noteJobTreeAndPreview(tree: JobTree, forceRefreshSnapshot: Boolean = false) {
         val now = System.currentTimeMillis()
         view.noteJobTree(tree, now, owner = currentOwnerKey())
+        RunnerView.clearResolvedCareerAlert(alerts, tree)
         val summary = currentUnlockSummary()
         view.unlockSummary = summary
         if (config.careerMode && tree.attrs != null) {
@@ -324,30 +326,62 @@ class SideTasks(
     }
 
     fun readAttrs(): String? {
-        // 优先走 0x9b62_1 完整职业树解析，零额外发包同时同步三属性与开职业进度预览
-        val treeRes = jobTreeGateway.fetchTree()
-        if (treeRes is PetResult.Ok) {
-            val tree = treeRes.value
-            noteJobTreeAndPreview(tree, forceRefreshSnapshot = true)
-            if (tree.attrs == null) {
-                PetResult.read { service.profile.attributes() }.getOrNull()?.let { a ->
-                    view.attrs = a
-                    view.attrsAt = System.currentTimeMillis()
-                }
+        val owner = currentOwnerKey()
+        val priorBinding = daily.jobUnlockOwner()
+        view.ensureJobTreeOwner(owner)
+        val tree = jobTreeGateway.fetchTree().getOrNull()
+        if (!service.session.matchesCareerOwner(owner)) return null
+        val boundOwner = daily.jobUnlockOwner()
+        if (priorBinding.isNotEmpty() && priorBinding != boundOwner) return null
+        if (tree != null) {
+            // 复用属性读包。即使已关闭自动解锁，也只核销之前的待确认项，绝不触发新写入。
+            if (boundOwner.isNotEmpty() && daily.jobUnlockPending().isNotEmpty()) {
+                val report = (jobUnlocker ?: defaultJobUnlocker).reconcileOnly(tree, boundOwner)
+                if (daily.jobUnlockOwner() != boundOwner || !service.session.matchesCareerOwner(owner)) return null
+                if (report.anyUnlocked) onJobUnlocked(report)
             }
-            return null
+            noteJobTreeAndPreview(tree, forceRefreshSnapshot = true)
+            if (tree.attrs != null) return null
         }
+        val fallbackOwner = currentOwnerKey()
         val r = PetResult.read { service.profile.attributes() }
+        if (!service.session.matchesCareerOwner(fallbackOwner)) return null
         val a = r.getOrNull() ?: run { log("💪 读三属性失败：${r.describe()}"); return null }
-        view.attrs = a; view.attrsAt = System.currentTimeMillis()
+        view.ensureJobTreeOwner(currentOwnerKey())
+        view.attrs = a
+        view.attrsAt = System.currentTimeMillis()
         return null
     }
 
-    /** 跨模式周期性职业树自动解锁检查（8 分钟节流；全模式 `scope=all` 或 `career` 模式生效）。 */
+    /** 结算立即查一次并推迟同号的周期检查，避免同轮重复解锁。 */
+    internal fun runJobUnlockAfterSettle(): JobAutoUnlocker.RunReport? {
+        if (!config.shouldRunPeriodicJobUnlock()) return null
+        due(unlockDueKey(), JOB_UNLOCK_EVERY_MS, force = true)
+        return checkJobUnlock()
+    }
+
     internal fun runJobUnlock(): String? {
         if (!config.shouldRunPeriodicJobUnlock()) return null
-        val unlocker = jobUnlocker ?: defaultJobUnlocker
-        val report = unlocker.run(AutoRunner.buildJobUnlockPolicy(config))
+        val report = checkJobUnlock() ?: return null
+        return if (report.anyUnlocked) "职业自动解锁 ${report.unlocked.joinToString("、") { it.name }}" else null
+    }
+
+    private fun checkJobUnlock(): JobAutoUnlocker.RunReport? {
+        val owner = currentOwnerKey()
+        val dueKey = unlockDueKey()
+        val report = (jobUnlocker ?: defaultJobUnlocker).run(AutoRunner.buildJobUnlockPolicy(config)) { tree ->
+            AutoRunner.buildJobUnlockPolicy(config, tree)
+        }
+        if (!service.session.matchesCareerOwner(owner)) return null
+        // 首次拉树会补齐宠物身份，节流也要跟随完整的账号和宠物。
+        if (unlockDueKey() != dueKey) due(unlockDueKey(), JOB_UNLOCK_EVERY_MS, force = true)
+        refreshUnlockView(report)
+        if (report.anyUnlocked) onJobUnlocked(report)
+        return report
+    }
+
+    internal fun refreshUnlockView(report: JobAutoUnlocker.RunReport) {
+        view.ensureJobTreeOwner(currentOwnerKey())
         val latestTree = report.latestTree
         if (latestTree != null) {
             noteJobTreeAndPreview(latestTree, forceRefreshSnapshot = report.anyUnlocked || view.careerSnapshot == null)
@@ -356,11 +390,6 @@ class SideTasks(
             view.unlockSummary = summary
             view.careerSnapshot?.let { cur -> view.careerSnapshot = cur.copy(unlock = summary) }
         }
-        if (report.anyUnlocked) {
-            onJobUnlocked(report)
-            return "职业自动解锁 ${report.unlocked.joinToString("、") { it.name }}"
-        }
-        return null
     }
 
     fun readExp(): String? {

@@ -571,7 +571,7 @@ class Backend(context: Context) {
         putExtra("max", prefs.getInt(SettingKeys.AD_SWEEP_MAX.key, 500))
         putExtra("background", if (prefs.getBoolean(SettingKeys.AD_BACKGROUND_CLAIM_ON.key, false)) "1" else "0")
     }
-    fun cancelAdSweep() = send("adsweepstop")
+    fun cancelAdSweep(startedAt: Long) = send("adsweepstop") { putExtra("startedAt", startedAt) }
     fun refreshNow() = send("refresh")
 
     /** 只要一帧最新快照（不发网络请求）。 */

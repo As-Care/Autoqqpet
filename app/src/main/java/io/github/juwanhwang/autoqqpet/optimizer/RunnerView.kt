@@ -11,7 +11,20 @@ import io.github.juwanhwang.autoqqpet.pet.StoryStatus
  * 循环最近一次看到的世界（只由 tick 线程写，心跳线程读；字段各自 volatile，读到的是“某一刻”的一致近似即可）。
  * 心跳快照（hook/StatusSnapshot）只读这里与 DailyStore，**不发任何网络请求**——心跳必须在 QQ 连不上时也照常发。
  */
-class RunnerView {
+class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
+    companion object {
+        private val blockedNode = Regex("""(?:manual_unlock|cap|reject)_(\d+_\d+)(?:_.*)?""")
+
+        /** 只撤掉新树已确认拥有的节点提醒，保留其它节点的阻断和正常的完成通知。 */
+        fun clearResolvedCareerAlert(alerts: Alerts, tree: JobTree) {
+            val alert = alerts.get(Alerts.CAREER_DONE) ?: return
+            val key = blockedNode.matchEntire(alert.incident)?.groupValues?.get(1) ?: return
+            if (tree.findNodeByKey(key)?.isOwned == true && alerts.get(Alerts.CAREER_DONE) === alert) {
+                alerts.clear(Alerts.CAREER_DONE)
+            }
+        }
+    }
+
     @Volatile var values: PetValues? = null
     @Volatile var valuesAt: Long = 0
     @Volatile var story: StoryStatus? = null
@@ -61,28 +74,24 @@ class RunnerView {
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
 
     /** 切换账号/宠物时清理旧号残留的职业树、三属性与开职业进度快照（同号或未知不清空）。 */
+    @Synchronized
     fun ensureJobTreeOwner(owner: String) {
         val clean = owner.trim()
-        if (clean.isEmpty()) return
-        val prev = jobTreeOwner
-        if (prev.isNotEmpty() && prev != clean) {
-            jobTree = null
-            jobTreeAt = 0L
-            careerSnapshot = null
-            attrs = null
-            attrsAt = 0L
-        }
+        if (clean.isEmpty() || jobTreeOwner == clean) return
+        if (jobTreeOwner.isNotEmpty()) onCareerOwnerChanged()
+        jobTree = null
+        jobTreeAt = 0L
+        careerSnapshot = null
+        unlockSummary = null
+        attrs = null
+        attrsAt = 0L
+        jobTreeOwner = clean
     }
 
     /** 统一记录最新职业树并同步刷新三属性、所属账号与时间戳。 */
+    @Synchronized
     fun noteJobTree(tree: JobTree, atMs: Long = System.currentTimeMillis(), owner: String = "") {
-        val clean = owner.trim()
-        if (clean.isNotEmpty()) {
-            if (jobTreeOwner.isNotEmpty() && jobTreeOwner != clean) {
-                careerSnapshot = null
-            }
-            jobTreeOwner = clean
-        }
+        ensureJobTreeOwner(owner)
         jobTree = tree
         jobTreeAt = atMs
         tree.attrs?.let { a ->

@@ -61,6 +61,10 @@ object Parsers {
 
     fun currentOf(root: Msg, field: Int): Double = ProtoBuf.firstFloat(ProtoBuf.sub(root, field), 3)
 
+    /** 消耗饼干前须分清真正的 0 和缺字段，后者不能当成饿了。 */
+    fun hungerOrNull(root: Msg): Double? =
+        ProtoBuf.firstFloat(ProtoBuf.sub(root, 2), 3, Double.NaN).takeIf { it in 0.0..100.0 }
+
     fun values(common: Msg, gold: Msg?): PetValues = PetValues(
         feel = currentOf(common, 1), hunger = currentOf(common, 2), clean = currentOf(common, 3),
         total = currentOf(common, 4), gold = gold?.let { currentOf(it, 5) } ?: 0.0,

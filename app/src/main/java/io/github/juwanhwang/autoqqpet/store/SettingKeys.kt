@@ -77,6 +77,13 @@ object SettingKeys {
     val RECALL_MODE = Def("recall_mode", Type.STRING, "best_split", "召回时机", "best_split=进度到 71% 再召回；immediate=一发现立刻召回", choices = listOf("best_split", "immediate"))
     val RECALL_EXTERNAL_ON = b("recall_external_on", false, "增强识别", "被雇佣时模块偶尔认不出来、就不会召回。打开后模块不再核对通知：只要宠物在打工、这趟工又不是模块开的，就按上面选的时机召回。注意：你自己在 QQ 里亲手开的工也会被召回")
     val HIRE_ON = b("hire_on", false, "开工雇佣好友", "开工时雇佣一个好友，优先挑加成最高的，不能雇就换下一个")
+    val HIRE_FEED_MODE = Def(
+        "hire_feed_mode", Type.STRING, "off", "雇佣后自动喂食",
+        "每次雇佣成功后用自己的饼干喂好友，不占照顾好友次数。off=关闭，fixed=固定数量，target=按饱食度",
+        choices = listOf("off", "fixed", "target"),
+    )
+    val HIRE_FEED_COUNT = i("hire_feed_count", 1, "每次喂几块饼干", "固定数量模式下每次雇佣最多喂几块，喂饱即停", 1L..10L)
+    val HIRE_FEED_TARGET = i("hire_feed_target", 80, "目标饱食度", "按饱食度喂食时，达到这个百分比就停", 1L..100L)
     val SCHEDULE_JSON = Def("schedule_json", Type.STRING, "", "自定义排班", "整份排班的数据，干活方式选排班时生效")
 
     // —— v2 新增 ——
@@ -190,6 +197,7 @@ object SettingKeys {
 
     val ALL: List<Def> = listOf(
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
+        HIRE_FEED_MODE, HIRE_FEED_COUNT, HIRE_FEED_TARGET,
         GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, MOOD_ADV_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
         SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QUICK_SPARK_TARGETS, DAILY_SPARK_ON, DAILY_SPARK_AT_MIN, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
         WORK_ITEM_ON, STUDY_ITEM_ON,

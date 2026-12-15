@@ -14,6 +14,7 @@ import io.github.juwanhwang.autoqqpet.pet.JobTree
 import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.UnlockOutcome
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -438,11 +439,223 @@ class JobAutoUnlockerTest {
             val concurrent = unlocker.run(policy)
             assertFalse(concurrent.ran)
             assertEquals(SkipReason.LOCK_BUSY, concurrent.abortReason)
+            val rebuilt = JobAutoUnlocker(gw, daily, readCoins = { 10000L })
+            assertEquals(SkipReason.LOCK_BUSY, rebuilt.run(policy).abortReason)
             release.countDown()
             assertTrue(f.get(3, TimeUnit.SECONDS).ran)
         } finally {
             release.countDown()
             exec.shutdownNow()
         }
+    }
+
+    private fun backup(): JSONObject = JSONObject().also { json ->
+        ctx.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE).all.forEach { (k, v) -> json.put(k, v) }
+    }
+
+    @Test
+    fun pendingSpendAttemptsAndLastResultBelongToOneAccountAndPetOnly() {
+        var owner = "100:petA"
+        daily = DailyStore(ctx) { owner }
+        daily.putJobUnlockPending("5_100", 10_000L, 500L, "武术家")
+        daily.incJobUnlockAttempt("5_100")
+        daily.addJobUnlockSpend(200L)
+        daily.noteLastJobUnlock("之前的确认", 9_000L)
+        val gw = FakeGateway(treeOf(makeNode(5, 100, "武术家", 500L, owned = true)))
+        val unlocker = JobAutoUnlocker(gw, daily, { error("只读对账无需读金币") }, nowMs = { 11_000L })
+
+        for (other in listOf("200:petB", "100:anotherPet", "200:petA", "", "0")) {
+            owner = other
+            assertFalse(unlocker.reconcileOnly(gw.tree, owner).anyUnlocked)
+            assertTrue(daily.jobUnlockPending().isEmpty())
+            assertEquals(0, daily.jobUnlockAttemptsToday("5_100"))
+            assertEquals(0L, daily.jobUnlockSpentToday())
+            assertEquals(0, daily.jobUnlockCountToday())
+            assertEquals("", daily.lastJobUnlockText())
+            assertEquals(0L, daily.lastJobUnlockAt())
+        }
+        owner = "100:petA"
+        assertEquals("之前的确认", daily.lastJobUnlockText())
+        assertEquals(1, daily.jobUnlockAttemptsToday("5_100"))
+        assertEquals(1, unlocker.reconcileOnly(gw.tree, owner).unlocked.size)
+        assertEquals(700L, daily.jobUnlockSpentToday())
+        assertEquals(2, daily.jobUnlockCountToday())
+        assertTrue(daily.jobUnlockPending().isEmpty())
+        assertEquals(0, gw.fetchCount)
+        assertTrue(gw.writes.isEmpty())
+    }
+
+    @Test
+    fun switchDuringWriteKeepsOriginalPendingAndRejectsStaleTrees() {
+        var owner = "100:A"
+        daily = DailyStore(ctx) { owner }
+        val gw = FakeGateway(treeOf(makeNode(5, 100, "武术家", 500L)))
+        gw.unlockHandler = { _, _ ->
+            // 即使在写请求与回包之间进程重启，也已同时保存待确认与尝试次数。
+            val reopened = DailyStore(ctx) { owner }
+            assertEquals(1, reopened.jobUnlockAttemptsToday("5_100"))
+            assertEquals(500L, reopened.jobUnlockPending().getValue("5_100").cost)
+            owner = "200:B"
+            PetResult.Ok(UnlockOutcome())
+        }
+        val unlocker = JobAutoUnlocker(gw, daily, { 1_000L })
+        val policy = Policy(enabled = true, scope = JobAutoUnlocker.SCOPE_ALL)
+        assertEquals(SkipReason.OWNER_CHANGED, unlocker.run(policy).abortReason)
+        assertEquals(1, gw.fetchCount)
+        assertEquals(SkipReason.OWNER_CHANGED, unlocker.run(policy, initialTree = gw.tree, expectedOwner = "100:A").abortReason)
+        assertEquals(0L, daily.jobUnlockSpentToday())
+        assertTrue(daily.jobUnlockPending().isEmpty())
+        owner = ""
+        assertEquals(SkipReason.OWNER_CHANGED, unlocker.run(policy).abortReason)
+        assertEquals(1, gw.writes.size)
+        owner = "100:A"
+        assertEquals(1, daily.jobUnlockPending().size)
+        assertEquals(0L, daily.jobUnlockSpentToday())
+    }
+
+    @Test
+    fun staleBackupsCannotResurrectConfirmedRequestOrUndoAttemptAndCost() {
+        val owner = "100:A"
+        daily = DailyStore(ctx) { owner }
+        daily.noteGold(10_000)
+        daily.putJobUnlockPending("5_100", 50_000L, 500L, "武术家")
+        daily.incJobUnlockAttempt("5_100")
+        daily.noteLastJobUnlock("旧提示", 49_000L)
+        val before = backup()
+        daily.incJobUnlockAttempt("5_100")
+        val gw = FakeGateway(treeOf(makeNode(5, 100, "武术家", 500L, owned = true)))
+        val unlocker = JobAutoUnlocker(gw, daily, { error("只读对账无需读金币") }, nowMs = { 55_000L })
+        assertTrue(unlocker.reconcileOnly(gw.tree, owner).anyUnlocked)
+        val after = backup()
+        assertEquals(0, daily.noteGold(9_500))
+
+        val restarted = DailyStore(ctx) { owner }
+        restarted.adoptDaily(before)
+        assertTrue(restarted.jobUnlockPending().isEmpty())
+        assertFalse(unlocker.reconcileOnly(gw.tree, owner).anyUnlocked)
+        assertEquals(2, restarted.jobUnlockAttemptsToday("5_100"))
+        assertEquals(1, restarted.jobUnlockCountToday())
+        assertEquals(500L, restarted.jobUnlockSpentToday())
+        assertEquals(0, restarted.noteGold(9_500))
+        assertEquals(100, restarted.noteGold(9_400))
+        assertTrue(restarted.lastJobUnlockText().contains("武术家"))
+        assertEquals(55_000L, restarted.lastJobUnlockAt())
+
+        // 反向恢复时，新主存的核销也优先于本地未确认副本。
+        ctx.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE).edit().clear().commit()
+        restarted.adoptDaily(before)
+        assertTrue("5_100" in restarted.jobUnlockPending())
+        restarted.adoptDaily(after)
+        assertTrue(restarted.jobUnlockPending().isEmpty())
+        assertEquals(500L, restarted.jobUnlockSpentToday())
+        assertEquals(2, restarted.jobUnlockAttemptsToday("5_100"))
+    }
+
+    @Test
+    fun unobservedUnlockCostDoesNotOffsetAnotherOwnersPurchase() {
+        var owner = "100:A"
+        daily = DailyStore(ctx) { owner }
+        daily.noteGold(10_000)
+        daily.addJobUnlockSpend(500L)
+        owner = "200:B"
+        daily.noteGold(10_000)
+        assertEquals(500, daily.noteGold(9_500))
+        owner = "100:A"
+        assertEquals(0, daily.noteGold(9_000))
+        assertEquals(500, daily.noteGold(8_500))
+    }
+
+    @Test
+    fun mergePendingByNodeAndPreserveCurrentDayWhenOlderBackupArrives() {
+        var owner = "100:A"
+        daily = DailyStore(ctx) { owner }
+        daily.putJobUnlockPending("5_100", 100L, 200, "旧记录")
+        daily.putJobUnlockPending("6_100", 120L, 300, "梦境旅人")
+        val old = backup()
+        daily.putJobUnlockPending("5_100", 210L, 400, "新记录")
+        daily.putJobUnlockPending("7_100", 220L, 500, "大明星")
+        daily.addJobUnlockSpend(400L)
+        daily.increment("coinbag")
+        daily.adoptDaily(old) // 空台账不得覆盖非空日账
+        assertEquals(setOf("5_100", "6_100", "7_100"), daily.jobUnlockPending().keys)
+        assertEquals("新记录", daily.jobUnlockPending().getValue("5_100").name)
+
+        owner = "200:B"
+        daily.addJobUnlockSpend(600L)
+        daily.adoptDaily(old.put("day", Day.today() - 1))
+        assertTrue(daily.jobUnlockPending().isEmpty())
+        assertEquals(600L, daily.jobUnlockSpentToday())
+        owner = "100:A"
+        assertEquals(400L, daily.jobUnlockSpentToday())
+        assertEquals(1, daily.count("coinbag"))
+
+        ctx.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE).edit().putInt("day", Day.today() - 1).commit()
+        assertEquals(0L, daily.jobUnlockSpentToday())
+        assertEquals(3, daily.jobUnlockPending().size)
+        owner = "200:B"
+        assertEquals(0L, daily.jobUnlockSpentToday())
+    }
+
+    @Test
+    fun legacyAnonymousRecordsOnlyGuardLimitsAndNeverReconcileAsCurrentOwner() {
+        daily = DailyStore(ctx) { "100:A" }
+        val old = JSONObject().put("day", Day.today())
+            .put("job_unlock_pending", """{"5_100":{"at":50000,"cost":500,"name":"武术家"}}""")
+            .put("job_unlock_attempts", "6_100:2")
+            .put("job_unlock_spent", 400)
+            .put("job_unlock_count", 1)
+            .put("job_unlock_last_text", "旧号")
+            .put("job_unlock_last_at", 41000)
+        daily.adoptDaily(old)
+        val gw = FakeGateway(treeOf(
+            makeNode(5, 100, "武术家", 500L, owned = true),
+            makeNode(6, 100, "梦境旅人", 50L),
+            makeNode(7, 100, "大明星", 700L),
+        ))
+        val unlocker = JobAutoUnlocker(gw, daily, { 10_000L }, nowMs = { 60_000L })
+        val report = unlocker.run(Policy(enabled = true, scope = JobAutoUnlocker.SCOPE_ALL, maxDailyCost = 1_000))
+        assertTrue(gw.writes.isEmpty())
+        assertTrue(report.blocked.any { it.reason == SkipReason.DAILY_ATTEMPT_LIMIT })
+        assertTrue(report.blocked.any { it.reason == SkipReason.EXCEEDS_DAILY_CAP })
+        assertFalse(report.anyUnlocked)
+        assertEquals(0L, daily.jobUnlockSpentToday())
+        assertEquals(0, daily.jobUnlockCountToday())
+        assertEquals("", daily.lastJobUnlockText())
+        assertTrue(daily.jobUnlockPending().isEmpty())
+    }
+
+    @Test
+    fun differentAccountDoesNotInheritRejectionAndLiveTreeCanResolveNonStandardTarget() {
+        var owner = "100:A"
+        daily = DailyStore(ctx) { owner }
+        val gw = FakeGateway(treeOf(makeNode(5, 200, "武术家", 500L)))
+        val unlocker = JobAutoUnlocker(gw, daily, { 1_000L })
+        val policy = Policy(enabled = true, targetKeys = setOf("5_100"))
+        fun runTarget() = unlocker.run(policy) { tree ->
+            policy.copy(targetKeys = setOf(tree.hiddenTier1(5)!!.nodeKey))
+        }
+        gw.unlockHandler = { _, _ -> PetResult.Rejected(135099, "条件不足") }
+        assertTrue(runTarget().blocked.any { it.reason == SkipReason.WRITE_REJECTED })
+        owner = "200:B"
+        gw.unlockHandler = null
+        assertEquals("5_200", runTarget().unlocked.single().nodeKey)
+        assertEquals(2, gw.writes.size)
+        assertEquals(3, gw.fetchCount) // 每轮一次，加第二轮成功后的复读
+        assertEquals(1, daily.jobUnlockAttemptsToday("5_200"))
+    }
+
+    @Test
+    fun pendingCostReservesBudgetAndPartialTreeCannotClearIt() {
+        val owner = "100:A"
+        daily = DailyStore(ctx) { owner }
+        daily.putJobUnlockPending("5_100", 1_000L, 600, "武术家")
+        val gw = FakeGateway(treeOf(makeNode(6, 100, "梦境旅人", 500L)))
+        val unlocker = JobAutoUnlocker(gw, daily, { 5_000L }, nowMs = { 1_000_000L })
+        val policy = Policy(enabled = true, scope = JobAutoUnlocker.SCOPE_ALL, maxDailyCost = 1_000)
+        val result = unlocker.run(policy)
+        assertTrue(result.blocked.any { it.reason == SkipReason.EXCEEDS_DAILY_CAP })
+        assertTrue(gw.writes.isEmpty())
+        assertTrue("5_100" in daily.jobUnlockPending())
+        assertEquals(0L, daily.jobUnlockSpentToday())
     }
 }

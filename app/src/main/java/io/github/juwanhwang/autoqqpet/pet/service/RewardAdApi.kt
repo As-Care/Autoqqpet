@@ -14,6 +14,7 @@ import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.random.Random
 
 /**
@@ -263,6 +264,7 @@ class RewardAdApi internal constructor(
             .onFailure { PLog.w(TAG, "广告组件不可用（QQ 版本可能已变）：${it.javaClass.simpleName}: ${it.message}") }
             .getOrNull()
     }
+    private val watchLock = ReentrantLock(true)
 
     /**
      * 领取一次广告奖励。成功 = 服务器 remoteCode=0。任何失败都收成 [AdResult]，不抛给自动流程。
@@ -270,13 +272,34 @@ class RewardAdApi internal constructor(
      * [background]=true 时严格在后台完成上报领取，绝不拉起 QQ 前台播放广告；
      * [cancelled] 返回 true（或工作线程被 interrupt）时会立即中止当前等待与重试。
      */
-    @Synchronized
     fun watch(
         rewardType: Int,
         rewardItem: String,
         timeoutMs: Long = 180_000L,
         background: Boolean = false,
         cancelled: () -> Boolean = { false },
+    ): AdResult {
+        // 日常广告也使用这一个组件。等待前一条释放时同样必须可取消。
+        try {
+            while (!watchLock.tryLock(200, TimeUnit.MILLISECONDS)) {
+                if (cancelled()) return AdResult(false, CODE_CANCELLED, "已取消")
+            }
+        } catch (_: InterruptedException) {
+            return AdResult(false, CODE_CANCELLED, "已取消")
+        }
+        return try {
+            watchLocked(rewardType, rewardItem, timeoutMs, background, cancelled)
+        } finally {
+            watchLock.unlock()
+        }
+    }
+
+    private fun watchLocked(
+        rewardType: Int,
+        rewardItem: String,
+        timeoutMs: Long,
+        background: Boolean,
+        cancelled: () -> Boolean,
     ): AdResult {
         if (cancelled()) return AdResult(false, CODE_CANCELLED, "已取消")
         val m = meta ?: return AdResult(false, -1, "广告组件不可用（QQ 版本可能已变）")
@@ -302,7 +325,8 @@ class RewardAdApi internal constructor(
                 PLog.i(TAG, "广告已加载 type=$rewardType seq=$seq，开始播放")
                 val shown = show(m, seq, timeoutMs, cancelled)
                 if (!shown.isEnd) {
-                    runCatching { report(m, seq, false, rewardType, rewardItem, shown.elapsed.coerceAtLeast(0)) { false } }
+                    runCatching { report(m, seq, false, rewardType, rewardItem, shown.elapsed.coerceAtLeast(0), cancelled) }
+                    if (cancelled()) return AdResult(false, CODE_CANCELLED, "已取消")
                     return AdResult(false, 1, "广告没有看完", isEnd = false)
                 }
                 val actionVal = shown.elapsed.takeIf { it > 0 } ?: shown.total.coerceAtLeast(15)
@@ -490,6 +514,8 @@ class RewardAdApi internal constructor(
             },
         )
         val dispatch = {
+            // 切换到主线程期间可能已经取消，排队的播放回调也要作废。
+            if (cancelled()) throw CancelledError()
             try {
                 m.call.invoke(m.module, methodName, paramsJson, cb)
             } catch (e: java.lang.reflect.InvocationTargetException) {

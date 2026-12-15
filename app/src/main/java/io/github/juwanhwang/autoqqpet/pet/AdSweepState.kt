@@ -6,6 +6,7 @@ import org.json.JSONObject
 object AdSweepState {
     const val ACTION = "io.github.juwanhwang.autoqqpet.AD_SWEEP"
     const val EXTRA = "progress"
+    const val REVISION = "revision"
     const val CMD_STATUS = "adsweepstatus"
 
     data class Progress(
@@ -24,11 +25,13 @@ object AdSweepState {
         val stop: String = "",
         val startedAt: Long = 0L,
         val endedAt: Long = 0L,
+        val cancelling: Boolean = false,
     ) {
         val fraction: Float get() = if (total <= 0) 0f else (done.toFloat() / total).coerceIn(0f, 1f)
 
         fun json(): String = JSONObject()
             .put("running", running)
+            .put("cancelling", cancelling)
             .put("scanned", scanned)
             .put("total", total)
             .put("done", done)
@@ -49,6 +52,7 @@ object AdSweepState {
                 val o = JSONObject(raw ?: return null)
                 Progress(
                     running = o.optBoolean("running"),
+                    cancelling = o.optBoolean("cancelling"),
                     scanned = o.optInt("scanned"),
                     total = o.optInt("total"),
                     done = o.optInt("done"),

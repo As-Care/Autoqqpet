@@ -515,6 +515,31 @@ object SettingsRegistry {
             run = { env -> env.openFriendList("hire") },
             visible = { env -> env.bool(K.HIRE_ON.key, bd(K.HIRE_ON)) },
         ),
+        Choice(
+            K.HIRE_FEED_MODE.key, Group.MONEY, "雇佣后自动喂食", Glyphs.Heart,
+            options = listOf(
+                Option("off", "关闭", "雇佣成功后不喂食"),
+                Option("fixed", "固定数量", "每次雇到好友就喂指定数量的饼干，默认 1 块，喂饱即停"),
+                Option("target", "按饱食度", "低于目标才喂，达到或超过目标就停，默认 80%"),
+            ),
+            default = sd(K.HIRE_FEED_MODE), action = Backend.SETOPT,
+        ),
+        NumberSetting(
+            K.HIRE_FEED_COUNT.key, Group.MONEY, "每次喂几块饼干", Glyphs.Heart,
+            unit = "块", range = 1..10, default = id(K.HIRE_FEED_COUNT), presets = listOf(1, 2, 3, 5),
+            summary = { n -> "每次雇佣喂 $n 块，不占照顾好友次数" },
+            sheetNote = "再次雇到同一位好友也会喂。只用背包里的饼干，喂饱或用完就停。",
+            action = Backend.SETOPT,
+            visible = { it.string(K.HIRE_FEED_MODE.key, sd(K.HIRE_FEED_MODE)) == "fixed" },
+        ),
+        NumberSetting(
+            K.HIRE_FEED_TARGET.key, Group.MONEY, "目标饱食度", Glyphs.Heart,
+            unit = "%", range = 1..100, default = id(K.HIRE_FEED_TARGET), presets = listOf(70, 80, 90, 100),
+            summary = { n -> "雇佣后喂到 $n%，不占照顾好友次数" },
+            sheetNote = "只用背包里的饼干。每喂一块就检查饱食度，最后一块可能让饱食度略高于目标。",
+            action = Backend.SETOPT,
+            visible = { it.string(K.HIRE_FEED_MODE.key, sd(K.HIRE_FEED_MODE)) == "target" },
+        ),
         Toggle(
             K.RECALL_ON.key, Group.HIRED, "被雇走时自动召回", Glyphs.Bolt,
             on = "确认被好友雇走后，进度到 71% 自动叫回来：拿满基础工资和 75% 分成，干完不召回只拿 10% 分成。",
@@ -729,7 +754,7 @@ object SettingsRegistry {
         Toggle(
             K.FRIEND_CARE_ON.key, Group.FRIEND_CARE, "替好友喂食洗澡", Glyphs.Heart,
             on = "好友饿了脏了，用你自己的饼干和香皂帮一把。",
-            off = "只照顾自己的宠物。",
+            off = "不主动帮好友喂食洗澡，雇佣后喂食单独设置。",
             action = Backend.SETOPT, default = bd(K.FRIEND_CARE_ON),
         ),
         NumberSetting(

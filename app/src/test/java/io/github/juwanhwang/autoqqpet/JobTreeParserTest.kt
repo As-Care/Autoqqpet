@@ -6,6 +6,8 @@ import io.github.juwanhwang.autoqqpet.net.ProtoBuf
 import io.github.juwanhwang.autoqqpet.net.pb
 import io.github.juwanhwang.autoqqpet.pet.CareerNode
 import io.github.juwanhwang.autoqqpet.pet.parse.JobTreeParser
+import io.github.juwanhwang.autoqqpet.pet.service.JobTreeApi
+import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -255,5 +257,12 @@ class JobTreeParserTest {
         val tree = JobTreeParser.parseTree(body)!!
         val master = tree.masterNode()!!
         assertEquals(300, master.level)
+    }
+
+    @Test fun malformedUnlockRepliesRemainUnverifiedUntilTreeRecheck() {
+        assertTrue(JobTreeApi.decodeUnlockResult(byteArrayOf(0xFF.toByte())) is PetResult.Unverified)
+        assertTrue(JobTreeApi.decodeUnlockResult(pb { str(1, "损坏的返回码") }) is PetResult.Unverified)
+        assertTrue(JobTreeApi.decodeUnlockResult(pb { num(1, 135099) }) is PetResult.Rejected)
+        assertTrue(JobTreeApi.decodeUnlockResult(ByteArray(0)) is PetResult.Ok)
     }
 }

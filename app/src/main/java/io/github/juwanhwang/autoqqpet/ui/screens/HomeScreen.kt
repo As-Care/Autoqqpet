@@ -535,7 +535,7 @@ private data class StageLook(
 
 private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
     val task = s.task
-    return when (s.phase) {
+    return when (stagePhase(s)) {
         Phase.CHECKING -> StageLook(c.rest, PetMood.AWAKE, "正在检查", "确认模块是否已注入 QQ", null, true, null, null)
         Phase.MODULE_OFF -> StageLook(c.danger, PetMood.WORRIED, "模块还没启用", "刷入 Zygisk 模块后打开 QQ，或在 LSPosed 中启用", 0f, false, null, null)
         Phase.PAUSED -> StageLook(c.rest, PetMood.SLEEP, "托管已暂停", "已暂停，不会安排任务", 0f, false, null, null)
@@ -591,6 +591,12 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
     }
 }
 
+/** 状态解析器会把含“喂食/洗澡”的重试文案也判成正在照顾。实际已进入退避时显示原因和倒计时。 */
+internal fun stagePhase(s: PetSnapshot): Phase =
+    if (s.phase == Phase.CARE && s.mode == "career" && s.career?.reason?.endsWith("后复查") == true) {
+        Phase.IDLE
+    } else s.phase
+
 /**
  * 主页 `Phase.IDLE` 舞台文案解析：在「开职业」模式下若有明确的等待解锁、重读错误、已达成或休眠原因，
  * 直接展示真实 `career.reason`，避免笼统显示「稍作休息 · 下一次 HH:mm 醒来」。
@@ -602,17 +608,17 @@ internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String
     if (s.mode == "career") {
         val career = s.career
         val reason = career?.reason?.trim().orEmpty()
+        if (reason.contains("补给") || reason.contains("香皂") || reason.contains("饼干") ||
+            reason.contains("未上涨") || reason.contains("未生效")
+        ) return Triple("等待补给", reason, "warning")
         when (career?.phase) {
             "waiting_unlock" -> return Triple("等待解锁职业", reason.ifEmpty { "已达标，等待解锁职业节点" }, "warning")
-            "error" -> return Triple("等待重读职业树", reason.ifEmpty { "职业树读取异常，稍后自动重读" }, "warning")
+            "error" -> return Triple(
+                if (reason.isEmpty() || reason.contains("职业树")) "等待重读职业树" else "等待重试",
+                reason.ifEmpty { "职业树读取异常，稍后自动重读" }, "warning",
+            )
             "done" -> return Triple("开职业已达成", reason.ifEmpty { "开职业目标已全部达成" }, "success")
-            else -> if (reason.isNotEmpty() && (
-                    reason.contains("等待") || reason.contains("无事可做") || reason.contains("无划算") ||
-                        reason.contains("无可执行") || reason.contains("临近零点") || reason.contains("跨天") || reason.contains("暂停")
-                )
-            ) {
-                return Triple("稍作休息", reason, "accent")
-            }
+            else -> if (reason.isNotEmpty()) return Triple("稍作休息", reason, "accent")
         }
     }
     return Triple("稍作休息", defaultSub, "accent")
@@ -866,9 +872,9 @@ private data class AlertLook(
 
 internal fun careerAlertTitle(text: String): String = when {
     text.contains("自动切换") -> "开职业完成 · 已自动切换"
+    text.contains("被拒") || text.contains("拒绝") -> "职业自动解锁受阻"
     text.contains("手动解锁") || text.contains("等待解锁") -> "开职业等待手动解锁"
     text.contains("上限") -> "职业自动解锁受上限暂停"
-    text.contains("被拒") || text.contains("拒绝") -> "职业自动解锁受阻"
     text.contains("达成") || text.contains("已全部解锁") || text.contains("万象宗师已解锁") || text.contains("仅提醒") -> "开职业目标已达成"
     else -> "开职业进度提醒"
 }

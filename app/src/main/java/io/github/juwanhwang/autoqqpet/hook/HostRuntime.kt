@@ -63,7 +63,7 @@ object HostRuntime {
 
     /** 跨 runner 重建保留的提醒与视图（重建只换配置，不该把提醒与最近读数清掉）。 */
     val alerts = Alerts()
-    val view = RunnerView()
+    val view = RunnerView { alerts.clear(Alerts.CAREER_DONE) }
     /** 每日分享全局防并发锁（手动操作与定时检查共用，避免并发双发）。 */
     val dailyShareLock = java.util.concurrent.atomic.AtomicBoolean(false)
     /** 好友名片赞全局防并发锁（手动与定时共用）。 */
@@ -77,6 +77,13 @@ object HostRuntime {
     /** 职业树预览只读拉取节流（防连续点击狂发 0x9b62_1；按账号隔离防切号被旧号节流拦住）。 */
     private const val CAREER_PREVIEW_THROTTLE_MS = 15_000L
     private const val CAREER_PREVIEW_STALE_MS = 60_000L
+    internal val careerPreviewKeys = setOf(
+        SettingKeys.ADV_MODE.key, SettingKeys.CAREER_TARGET.key,
+        SettingKeys.CAREER_AFTER_DONE.key, SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key,
+        SettingKeys.JOB_AUTO_UNLOCK_ON.key, SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key,
+        SettingKeys.JOB_UNLOCK_MAX_SINGLE.key, SettingKeys.JOB_UNLOCK_MAX_DAILY.key,
+        SettingKeys.GOLD_RESERVE.key,
+    )
     private val careerPreviewLock = Any()
     @Volatile private var lastCareerPreviewFetchAt = 0L
     @Volatile private var lastCareerPreviewFetchOwner = ""
@@ -92,10 +99,11 @@ object HostRuntime {
 
     /** 当前活跃宠物/账号标识（零网络读内存，用于隔离多号职业树缓存）。 */
     internal fun currentCareerOwner(): String =
-        runCatching { service?.petId?.takeIf { it.isNotBlank() } ?: service?.selfUin()?.takeIf { it.isNotBlank() } }
-            .getOrNull()
-            ?: selfUin?.takeIf { it.isNotBlank() }
-            ?: ""
+        service?.session?.careerOwner() ?: selfUin.orEmpty()
+
+    internal fun careerPreviewStale(now: Long = System.currentTimeMillis()): Boolean =
+        view.jobTree == null || currentCareerOwner() != view.jobTreeOwner ||
+            now - view.jobTreeAt !in 0L until CAREER_PREVIEW_STALE_MS
 
     private fun currentCareerTargetIfActive(): CareerPlanner.CareerTarget? {
         val cfg = runner?.config
@@ -110,6 +118,7 @@ object HostRuntime {
         val owner = currentCareerOwner()
         view.ensureJobTreeOwner(owner)
         val target = currentCareerTargetIfActive() ?: return false
+        if (owner != view.jobTreeOwner) return false
         val tree = view.jobTree ?: return false
         val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
         view.unlockSummary = unlock
@@ -138,56 +147,57 @@ object HostRuntime {
     ): Boolean {
         val owner = currentCareerOwner()
         view.ensureJobTreeOwner(owner)
-        if (currentCareerTargetIfActive() == null) return false
-        val cachedRebuilt = rebuildCareerPreviewFromCache()
+        val target = currentCareerTargetIfActive() ?: return false
+        // 不用通用预览覆盖刚刚由调度写入的具体原因（如课前补给受阻）。
+        val hasSnapshot = owner == view.jobTreeOwner && view.careerSnapshot?.target == target.key && view.jobTree != null
+        val cachedRebuilt = hasSnapshot || rebuildCareerPreviewFromCache()
         val now = System.currentTimeMillis()
-        val stale = view.jobTree == null || (now - view.jobTreeAt >= CAREER_PREVIEW_STALE_MS)
-        if (!forceFetch && !stale) return cachedRebuilt
+        if (!forceFetch && !careerPreviewStale(now)) return cachedRebuilt
         val throttledSameOwner = (owner.isEmpty() || owner == lastCareerPreviewFetchOwner) &&
-            (now - lastCareerPreviewFetchAt < CAREER_PREVIEW_THROTTLE_MS)
+            (now - lastCareerPreviewFetchAt in 0L until CAREER_PREVIEW_THROTTLE_MS)
         if (!forceFetch && throttledSameOwner) return cachedRebuilt
 
-        val doFetch: () -> Boolean = {
-            val gw = gatewayOverride ?: service?.jobTree
+        fun doFetch(): Boolean {
+            val host = service
+            val gw = gatewayOverride ?: host?.jobTree ?: return cachedRebuilt
             val fetchOwner = currentCareerOwner()
-            val shouldFetch = gw != null && synchronized(careerPreviewLock) {
-                val fetchStart = System.currentTimeMillis()
+            if (currentCareerTargetIfActive() == null) return false
+            val ready = gatewayOverride != null || (fetchOwner.isNotBlank() && host?.isLoggedIn() == true)
+            val fetchStart = System.currentTimeMillis()
+            synchronized(careerPreviewLock) {
                 val sameOwner = fetchOwner.isEmpty() || fetchOwner == lastCareerPreviewFetchOwner
-                if (!forceFetch && sameOwner && fetchStart - lastCareerPreviewFetchAt < CAREER_PREVIEW_THROTTLE_MS) {
-                    false
-                } else {
-                    lastCareerPreviewFetchAt = fetchStart
-                    lastCareerPreviewFetchOwner = fetchOwner
-                    true
+                if (!forceFetch && sameOwner && fetchStart - lastCareerPreviewFetchAt in 0L until CAREER_PREVIEW_THROTTLE_MS) {
+                    return cachedRebuilt
                 }
+                lastCareerPreviewFetchAt = fetchStart
+                lastCareerPreviewFetchOwner = fetchOwner
             }
-            if (!shouldFetch) {
-                cachedRebuilt
-            } else {
-                val res = runCatching { gw.fetchTree() }.getOrNull()
+            val priorTree = view.jobTree
+            val res = if (ready) runCatching { gw.fetchTree() }.getOrNull() else null
+            synchronized(careerPreviewLock) {
+                // 切号/重建桥/较新的读树已完成时，旧请求不能把 A 的结果挂到 B 或覆盖新决策。
+                val latestOwner = currentCareerOwner()
+                val firstBinding = fetchOwner.isNotEmpty() && ':' !in fetchOwner && latestOwner.startsWith("$fetchOwner:")
+                if (host !== service || (fetchOwner != latestOwner && !firstBinding)) return false
+                if (lastCareerPreviewFetchAt != fetchStart || view.jobTree !== priorTree) return false
+                lastCareerPreviewFetchOwner = latestOwner
                 if (res is PetResult.Ok) {
-                    val fetchedAt = System.currentTimeMillis()
-                    val latestOwner = currentCareerOwner().ifBlank { fetchOwner }
-                    view.noteJobTree(res.value, fetchedAt, owner = latestOwner)
-                    val curTarget = currentCareerTargetIfActive()
-                    if (curTarget == null) {
-                        false
-                    } else {
-                        val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
-                        view.unlockSummary = unlock
-                        view.careerSnapshot = CareerPlanner.buildProgressSnapshot(
-                            tree = res.value,
-                            target = curTarget,
-                            unlock = unlock,
-                            nowMs = fetchedAt,
-                        )
-                        if (pushStatus) sendStatus(lastState)
-                        true
-                    }
+                    view.noteJobTree(res.value, owner = latestOwner)
+                    RunnerView.clearResolvedCareerAlert(alerts, res.value)
+                    if (!rebuildCareerPreviewFromCache()) return false
                 } else {
-                    cachedRebuilt
+                    // 冷启动读取失败时给出可操作的提示，保留同号旧进度和真实时间戳。
+                    val activeTarget = currentCareerTargetIfActive() ?: return false
+                    view.ensureJobTreeOwner(latestOwner)
+                    if (view.jobTree != null) return cachedRebuilt
+                    view.careerSnapshot = CareerPlanner.CareerProgressSnapshot(
+                        at = 0L, target = activeTarget.key, phase = "error", activeAttr = "", activeName = "",
+                        reason = "职业树读取失败，请确认 QQ 已登录后点「同步」重试", hidden = emptyList(), master = null,
+                    )
                 }
             }
+            if (pushStatus) sendStatus(lastState)
+            return res is PetResult.Ok
         }
 
         if (sync) return doFetch()
@@ -341,7 +351,7 @@ object HostRuntime {
         }
         runner = AutoRunner(
             s, d, friends, policy, sched, cfg, ::logLine, alerts, view,
-            pushCatalog = { tiers, courses, adv -> sendCatalog(tiers, courses, adv) },
+            pushCatalog = ::sendCatalog,
             liveScheduleJson = { settings()?.getString(Schedule.PREF_KEY, "") ?: "" },
             pullSettings = { SideStore.refreshSettings() },
             jobCache = jobCache,
@@ -371,16 +381,18 @@ object HostRuntime {
     const val CATALOG_PREFS = "autoqqpet_catalog"
 
     /** 模块 App 送来的 `work_catalog`（Tier 串）→ 只补 QQ 侧缓存里没有的职业。@return 补了几个职业。 */
-    fun seedJobCache(tierText: String): Int {
+    fun seedJobCache(tierText: String, owner: String): Int = synchronized(jobCache) {
+        if (owner.isBlank() || owner != currentCareerOwner()) return 0
         val add = CatalogReader.JobCache.fromTiers(JobCatalog.decode(tierText))
         if (add.isEmpty()) return 0
-        val have = CatalogReader.JobCache.decode(jobCache.load())
+        val raw = jobCache.loadFor(owner)
+        val have = CatalogReader.JobCache.decode(raw)
         val missing = add.filterKeys { it !in have }
         if (missing.isEmpty()) return 0
-        val root = runCatching { org.json.JSONObject(jobCache.load()) }.getOrNull() ?: org.json.JSONObject()
+        val root = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: org.json.JSONObject()
         val enc = org.json.JSONObject(CatalogReader.JobCache.encode(LinkedHashMap(have).apply { putAll(missing) }, System.currentTimeMillis()))
-        jobCache.save(root.put("careers", enc.get("careers")).put("at", enc.get("at")).toString())   // 保留 day/stage/职业列表元数据
-        return missing.size
+        jobCache.save(root.put("owner", owner).put("careers", enc.get("careers")).put("at", enc.get("at")).toString())
+        missing.size
     }
 
     /** 写设置（QQ 侧生效的那份）并上交主存；[changedKeys] 用于标明本次实际变更键，避免顺带拿陈旧键覆盖主存。 */
@@ -425,7 +437,10 @@ object HostRuntime {
         modeEpoch.incrementAndGet()
         lastObservedMode = coerced
         if (coerced == "preset") daily?.setSchedule(0, 0)
-        if (coerced == "career") alerts.clear(Alerts.CAREER_DONE)
+        if (coerced == "career" || oldMode != coerced) {
+            alerts.clear(Alerts.CAREER_DONE)
+            view.careerSnapshot = null
+        }
         true
     }
 
@@ -472,6 +487,7 @@ object HostRuntime {
             }
             var ok = false
             persist(setOf(key)) { ok = SettingKeys.put(it, def, coerced) }
+            if (ok && key in careerPreviewKeys) alerts.clear(Alerts.CAREER_DONE)
             return ok
         }
     }
@@ -531,12 +547,15 @@ object HostRuntime {
         tiers: List<JobCatalog.Tier>,
         courses: List<JobCatalog.CourseTier> = emptyList(),
         adventures: List<JobCatalog.AdventureTier> = emptyList(),
+        owner: String,
     ) {
+        if (owner.isBlank() || owner != currentCareerOwner()) return
         val ctx = appContext() ?: return
         try {
             ctx.sendBroadcast(
                 Intent(JobCatalog.ACTION).setPackage(BuildConfig.APPLICATION_ID)
                     .putExtra("catalog", JobCatalog.encode(tiers))
+                    .putExtra(JobCatalog.KEY_CATALOG_OWNER, owner)
                     .putExtra("courses", JobCatalog.encodeCourses(courses))
                     .putExtra("adventures", JobCatalog.encodeAdventures(adventures))
                     .putExtra("at", System.currentTimeMillis()),

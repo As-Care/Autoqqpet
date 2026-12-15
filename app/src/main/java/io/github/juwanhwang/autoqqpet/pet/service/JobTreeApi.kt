@@ -22,6 +22,10 @@ interface JobTreeGateway {
      * - 同时校验外层 OIDB 错误码与内层 `UnlockCareerRsp.retCode == 0`。
      */
     fun unlockCareer(careerType: Int, careerLevel: Int): PetResult<UnlockOutcome>
+
+    /** 由解锁账本传入读树时的账号和宠物；内存网关没有登录态，沿用普通接口。 */
+    fun unlockCareerForOwner(expectedOwner: String, careerType: Int, careerLevel: Int): PetResult<UnlockOutcome> =
+        unlockCareer(careerType, careerLevel)
 }
 
 /** 职业树命令族：`0x9b62_1`（读职业树）与 `0x9c1d_0`（职业晋升/解锁）。 */
@@ -33,38 +37,60 @@ class JobTreeApi(private val s: PetSession) : JobTreeGateway {
     fun fetchTree(petId: String): PetResult<JobTree> = fetchTreeFor(petId)
 
     private fun fetchTreeFor(petId: String?): PetResult<JobTree> = PetResult.read {
+        val owner = s.careerOwner()
         val id = petId?.takeIf { it.isNotBlank() } ?: s.ensurePetId()
         val raw = s.read(Commands.JOB_TREE, JobTreeParser.encodeTreeReq(id))
+        if (petId.isNullOrBlank()) check(s.matchesCareerOwner(owner) && s.petId == id) {
+            "读取职业树期间账号或宠物已切换"
+        }
         JobTreeParser.parseTree(raw) ?: throw IllegalStateException("职业树回包为空或解析失败")
     }
 
     override fun unlockCareer(careerType: Int, careerLevel: Int): PetResult<UnlockOutcome> =
         unlockCareerFor(null, careerType, careerLevel)
 
+    override fun unlockCareerForOwner(expectedOwner: String, careerType: Int, careerLevel: Int): PetResult<UnlockOutcome> {
+        if (expectedOwner.isBlank() || s.boundCareerOwner() != expectedOwner) {
+            return PetResult.Skipped("职业解锁前账号或宠物已切换")
+        }
+        return unlockCareerFor(expectedOwner.substringAfter(':'), careerType, careerLevel, expectedOwner)
+    }
+
     /** 解锁指定 petId 的职业节点（one-shot 写请求）。 */
     fun unlockCareer(petId: String, careerType: Int, careerLevel: Int): PetResult<UnlockOutcome> =
         unlockCareerFor(petId, careerType, careerLevel)
 
-    private fun unlockCareerFor(petId: String?, careerType: Int, careerLevel: Int): PetResult<UnlockOutcome> {
+    private fun unlockCareerFor(
+        petId: String?, careerType: Int, careerLevel: Int, owner: String = s.careerOwner(),
+    ): PetResult<UnlockOutcome> {
         if (careerType <= 0 || careerLevel !in CareerNode.VALID_LEVELS) {
             return PetResult.Skipped("无效职业节点 ${careerType}_${careerLevel}")
         }
         val writeRes = PetResult.write {
+            // 锁定读树时的宠物。135075 刷新出其他宠物也不能把这次扣费重试到新账号。
+            val id = petId?.takeIf { it.isNotBlank() } ?: s.ensurePetId()
             s.write(Commands.JOB_UNLOCK) {
-                val id = petId?.takeIf { it.isNotBlank() } ?: s.ensurePetId()
+                check(s.matchesCareerOwner(owner) && s.petId == id) { "职业解锁期间账号或宠物已切换" }
                 JobTreeParser.encodeUnlockReq(id, careerType, careerLevel)
             }
         }
         return when (writeRes) {
-            is PetResult.Ok -> {
-                val outcome = JobTreeParser.parseUnlockRsp(writeRes.value)
-                if (outcome.ok) PetResult.Ok(outcome)
-                else PetResult.Rejected(outcome.retCode, outcome.retMsg.ifBlank { "晋升失败" })
-            }
+            is PetResult.Ok -> decodeUnlockResult(writeRes.value)
             is PetResult.Rejected -> writeRes
             is PetResult.Unverified -> writeRes
             is PetResult.Transport -> writeRes
             is PetResult.Skipped -> writeRes
+        }
+    }
+
+    companion object {
+        internal fun decodeUnlockResult(body: ByteArray): PetResult<UnlockOutcome> {
+            val outcome = JobTreeParser.parseUnlockRsp(body)
+            return when {
+                outcome.ok -> PetResult.Ok(outcome)
+                outcome.retCode < 0 -> PetResult.Unverified(outcome.retMsg.ifBlank { "晋升回包未确认" })
+                else -> PetResult.Rejected(outcome.retCode, outcome.retMsg.ifBlank { "晋升失败" })
+            }
         }
     }
 }

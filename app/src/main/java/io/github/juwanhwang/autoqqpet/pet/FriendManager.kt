@@ -15,6 +15,8 @@ class FriendManager(
     private val selfUin: String?,
     private val daily: DailyStore? = null,
     private val log: (String) -> Unit = { PLog.i("Friend", it) },
+    /** 一次可能连喂多块，设置中途关闭或改量后不能继续执行旧计划。 */
+    private val hireFeedCurrent: (HireFeedPlan) -> Boolean = { true },
     /** PK 输了是否拉黑对方（设置「PK 输了拉黑对方」，默认开＝旧行为）；每次打之前现读，改设置立即生效。 */
     private val pkBlacklistOnLoss: () -> Boolean = { true },
 ) {
@@ -236,6 +238,38 @@ class FriendManager(
 
     /** 好友三属性（0x96f2 f1=好友 petId，抓包实测；取代旧 0x976c 递归找字段）。 */
     fun friendValues(petId: String): PetValues? = PetResult.read { service.profile.friendValues(petId) }.getOrNull()
+
+    /** 仅喂这趟实际雇到的好友。与 careRound 独立，不读写 fcare 额度，也不走一键照顾。 */
+    fun feedAfterHire(hired: Pair<String, String>, owner: String, plan: HireFeedPlan) {
+        if (!plan.enabled) return
+        val (uin, petId) = hired
+        val prefix = "🍪 雇佣后喂食 $uin"
+        runCatching {
+            fun allowed(): Boolean = !Thread.currentThread().isInterrupted &&
+                owner.isNotBlank() && service.session.boundCareerOwner() == owner &&
+                uin.isNotBlank() && uin != "0" && petId.isNotBlank() && petId != service.petId &&
+                policy.hireReuseAllowed(uin, owner.substringBefore(':')) && hireFeedCurrent(plan)
+
+            if (!allowed()) {
+                log("$prefix 跳过，账号、宠物、名单或喂食设置不符")
+                return
+            }
+            val result = plan.run(
+                hunger = { PetResult.read { service.profile.friendHunger(petId) }.getOrNull() },
+                stock = { PetResult.read { service.inventory.biscuits() }.getOrNull() },
+                feedOne = {
+                    pace()
+                    if (!allowed()) PetResult.Skipped("登录状态、名单或喂食设置已变化")
+                    else {
+                        val sent = PetResult.write { service.inventory.feedFriend(uin, petId) }
+                        if (sent !is PetResult.Rejected) sleepRandom(700, 1200)
+                        sent
+                    }
+                },
+            )
+            log("$prefix 确认喂了 ${result.confirmed} 块，${result.reason}")
+        }.onFailure { log("$prefix 中止，${it.message}") }
+    }
 
     /**
      * 代喂代洗一轮：好友体力/清洁低于 [floor] 就用**自己的**饼干/香皂（不替好友花金币买）照顾一下，
