@@ -165,7 +165,9 @@ class LiveState(context: Context) {
         val status = if (hbAt > 0) StatusStore.status else null
         val hint = StatusParser.parse(status)
         val daily = daily()
-        val full = fullSnapshot()
+        val mode = backend.mode
+        val careerTarget = backend.careerTarget
+        val full = fullSnapshot()?.let { if (mode == "career") it.forCareerTarget(careerTarget) else it }
         val enabled: Boolean? = resolveModuleEnabled(
             xposedBound = EnabledState.enabled,
             lastHeartbeatAt = hbAt,
@@ -203,13 +205,13 @@ class LiveState(context: Context) {
             agreed = backend.agreed(),
             autoOn = autoOn,
             attr = backend.attr,
-            mode = backend.mode,
+            mode = mode,
             advOnlyName = backend.advOnlyName,
             autoAdvName = backend.autoAdvName,
             autoGoal = backend.autoGoal,
             presetSchedule = backend.presetSchedule,
             career = full?.career,
-            careerTarget = backend.careerTarget,
+            careerTarget = careerTarget,
             careerAfterDone = backend.careerAfterDone,
             careerPrevMode = backend.careerPrevMode,
             careerHiddenPushTired = backend.careerHiddenPushTired,

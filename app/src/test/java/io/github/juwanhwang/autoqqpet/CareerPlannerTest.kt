@@ -405,6 +405,87 @@ class CareerPlannerTest {
         assertEquals("自定义预览原因", overridden.reason)
     }
 
+    private fun masterTreeWithPoints(
+        upgrade: String,
+        stars: Int = 2,
+        unlockable: Boolean = false,
+        owned: Boolean = false,
+    ): JobTree {
+        val tree = sampleTree(2507, 19376, 5807, true, true, true, masterUnlockable = unlockable, masterOwned = owned)
+        val beggar = node(8, 100, "小乞丐", owned = true).copy(
+            curStars = stars, detail = CareerNodeDetail(upgradeText = upgrade),
+        )
+        val master = tree.masterNode()!!.copy(detail = CareerNodeDetail(
+            conditionText = "[](mqqapi://markdown/html?tag=font&state=start&size=14)力量>? 智力>? 魅力>?",
+            upgradeText = "获得该星级工分 0/3840",
+        ))
+        val unrelated = CareerColumn(1, nodes = listOf(node(1, 200, "素描画手", canUnlock = true, cost = 1000)))
+        return tree.copy(columns = tree.columns.dropLast(1) + CareerColumn(8, nodes = listOf(beggar, master)) + unrelated)
+    }
+
+    @Test fun masterPreviewAndDecisionUseSameStarPointsAndNeverExposeConditions() {
+        for (target in listOf(CareerTarget.MASTER, CareerTarget.ALL_IN_ONE)) {
+            val tree = masterTreeWithPoints("获得该星级工分 3801 / ???")
+            val input = Input(target, tree, emptyList(), 100000, 0, 0)
+            val plan = CareerPlanner.decide(input)
+            val preview = CareerPlanner.buildProgressSnapshot(tree, target)
+            val wait = plan.decision as CareerDecision.WaitingManualUnlock
+            assertEquals("work", preview.phase)
+            assertEquals(preview.phase, plan.snapshot.phase)
+            assertEquals(preview.reason, plan.snapshot.reason)
+            assertEquals(4400, wait.work!!.goal)
+            assertTrue(wait.reason.contains("预计还差 599"))
+            assertTrue(preview.master!!.pointsText.contains("3801/4400"))
+            assertTrue(preview.master.pointsText.contains("估算"))
+            assertFalse(preview.toJson().toString().contains("mqqapi"))
+            assertEquals(null, wait.prerequisiteNode)
+            assertEquals(setOf(8L), CareerPlanner.workCareers(tree, target))
+            assertEquals(emptySet<Long>(), CareerPlanner.workCareers(tree, CareerTarget.HIDDEN))
+            assertTrue(CareerPlanner.decide(input.copy(gold = 400)).decision is CareerDecision.FallbackEarnGold)
+        }
+    }
+
+    @Test fun explicitStarGoalOverridesEstimateAndMaskedGoalsOnlyApplyToTwoStars() {
+        fun plan(text: String, stars: Int = 2) = CareerPlanner.decide(
+            Input(CareerTarget.MASTER, masterTreeWithPoints(text, stars), emptyList(), 100000, 0, 0),
+        ).decision as CareerDecision.WaitingManualUnlock
+        val explicit = plan("获得该星级工分：3801 ／ 4600")
+        assertEquals(4600, explicit.work!!.goal)
+        assertFalse(explicit.work.estimated)
+        assertTrue(explicit.reason.contains("还差 799"))
+        assertEquals(480, plan("工分90/480", 1).work!!.goal)
+        assertEquals(null, plan("工分90/???", 1).work)
+        assertEquals(null, plan("工分90/???", 0).work)
+        assertEquals(null, plan("工分4400/？？？").work)
+        for (text in listOf("", "力量 3801/0", "工分3801/0", "工分3/??? 工分99/200", "工分1/4,400", "工分 3/9999999999999")) {
+            val wait = plan(text)
+            assertEquals(text, null, wait.work)
+            assertEquals(null, wait.prerequisiteNode)
+            assertFalse(wait.reason.contains("mqqapi"))
+            assertFalse(wait.reason.contains("?"))
+        }
+    }
+
+    @Test fun serverUnlockAndOwnershipOverrideStaleApprenticePoints() {
+        val input = Input(CareerTarget.MASTER, masterTreeWithPoints("工分 1/???", unlockable = true), emptyList(), 100000, 0, 0)
+        val ready = CareerPlanner.decide(input)
+        assertTrue(ready.decision is CareerDecision.NeedUnlock)
+        assertEquals("", ready.snapshot.master!!.pointsText)
+        val owned = CareerPlanner.decide(input.copy(tree = masterTreeWithPoints("工分 1/???", owned = true)))
+        assertTrue(owned.decision is CareerDecision.Completed)
+        val missing = sampleTree(2507, 19376, 5807, true, true, true)
+        val blocked = CareerPlanner.decide(input.copy(tree = missing))
+        assertTrue(blocked.snapshot.reason.contains("小乞丐"))
+        assertEquals("waiting_unlock", blocked.snapshot.phase)
+        assertEquals(null, (blocked.decision as CareerDecision.WaitingManualUnlock).work)
+        val unrelated = CareerColumn(1, nodes = listOf(node(1, 200, "素描画手", canUnlock = true)))
+        val masked = missing.masterNode()!!.copy(detail = CareerNodeDetail(conditionText = "力量>? 智力>? 魅力>?"))
+        val maskedTree = missing.copy(columns = missing.columns.dropLast(1) + CareerColumn(8, nodes = listOf(masked)) + unrelated)
+        val wait = CareerPlanner.decide(input.copy(tree = maskedTree)).decision as CareerDecision.WaitingManualUnlock
+        assertEquals(null, wait.prerequisiteNode)
+        assertFalse(wait.reason.contains("?"))
+    }
+
     @Test
     fun masterAt2500NotUnlockableWithLowGoldFallsBackToEarnGold() {
         val tree = sampleTree(s = 2500, i = 2600, c = 2550, masterOwned = false, masterUnlockable = false, masterCost = 80_000L)

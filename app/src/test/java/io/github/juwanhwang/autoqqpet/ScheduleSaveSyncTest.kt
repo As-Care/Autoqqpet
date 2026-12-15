@@ -82,6 +82,94 @@ class ScheduleSaveSyncTest {
     }
 
     @Test
+    fun lateManualModeReplyCannotRollBackMoreRecentTabOrClearItsPendingEdit() {
+        val ui = Backend(app)
+        val key = SettingKeys.ADV_MODE.key
+        ui.setMode("preset")
+        val first = shadowOf(app).broadcastIntents.last { it.getStringExtra("action") == "adv" }
+        ui.setMode("auto")
+        val last = shadowOf(app).broadcastIntents.last { it.getStringExtra("action") == "adv" }
+        val host = HostRuntime.settings()!!
+        val late = System.currentTimeMillis() + 2000L
+        fun deliver(intent: Intent, at: Long): String {
+            CoreCommands.handleAdv(CmdContext(intent))
+            host.edit().putLong(SettingsStamp.KEY, at).commit()
+            return SideStore.buildSettingsBackupJson(host, setOf(key))
+        }
+
+        // QQ 先处理旧点击，但落盘时刻晚于用户第二次点击。
+        val old = deliver(first, late)
+        Store.receiveHostSettings(app, old, now = late)
+        assertEquals("auto", ui.mode)
+        assertEquals("auto", Store.settingsJson(app).getString(key))
+        assertTrue(key in Store.pendingKeyAts(app))
+        Store.receiveHostSettings(app, deliver(last, late + 10), now = late + 10)
+        assertEquals("auto", ui.mode)
+        assertFalse(key in Store.pendingKeyAts(app))
+
+        // 晚到的旧回执、旧命令及带着新整包时间的旧备份均不能再改回去。
+        val replay = JSONObject(old).put(SettingsStamp.KEY, late + 20).toString()
+        Store.receiveHostSettings(app, replay, now = late + 20)
+        assertEquals("auto", ui.mode)
+        CoreCommands.handleAdv(CmdContext(first))
+        assertEquals("auto", SettingKeys.string(host, SettingKeys.ADV_MODE))
+        SideStore.applySettings(app, replay)
+        assertEquals("auto", SettingKeys.string(host, SettingKeys.ADV_MODE))
+    }
+
+    @Test
+    fun outOfOrderClicksKeepLastSelectionAndAutoSwitchStillWorksOnce() {
+        val backend = Backend(app)
+        val key = SettingKeys.ADV_MODE.key
+        val host = HostRuntime.settings()!!
+        backend.setMode("preset")
+        backend.setChoice(key, "auto", Backend.SETOPT)
+        backend.setMode("career")
+        val clicks = shadowOf(app).broadcastIntents.filter { it.getStringExtra("action") == "adv" }
+        assertEquals(3, clicks.size)
+        val stamps = clicks.map { it.getLongExtra("stamp", 0) }
+        assertTrue(stamps.zipWithNext().all { (a, b) -> a > 0 && a < b })
+        clicks.reversed().forEach { CoreCommands.handleAdv(CmdContext(it)) }
+        assertEquals("career", SettingKeys.string(host, SettingKeys.ADV_MODE))
+        assertEquals("auto", SettingKeys.string(host, SettingKeys.CAREER_PREV_MODE))
+        val before = SideStore.buildSettingsBackupJson(host, setOf(key))
+        val later = System.currentTimeMillis() + 1000L
+        assertTrue(HostRuntime.autoSwitchFromCareer("auto", HostRuntime.modeEpoch.get(), "三隐藏已解锁"))
+        host.edit().putLong(SettingsStamp.KEY, later).commit()
+        Store.receiveHostSettings(app, SideStore.buildSettingsBackupJson(host, setOf(key)), now = later)
+        assertEquals("auto", backend.mode)
+        assertFalse(key in Store.pendingKeyAts(app))
+
+        val stale = JSONObject(before).put(SettingsStamp.KEY, later + 1).toString()
+        Store.receiveHostSettings(app, stale, now = later + 1)
+        SideStore.applySettings(app, stale)
+        CoreCommands.handleAdv(CmdContext(clicks.last()))
+        assertEquals("auto", backend.mode)
+        assertEquals("auto", SettingKeys.string(host, SettingKeys.ADV_MODE))
+    }
+
+    @Test
+    fun repeatedSameValueNeedsLatestClickAndDoesNotBlockOtherSettings() {
+        val backend = Backend(app)
+        val key = SettingKeys.ADV_MODE.key
+        backend.setMode("preset")
+        val old = Store.settingsJson(app)
+        backend.setMode("auto")
+        backend.setMode("preset")
+        val recent = Store.settingsJson(app)
+        val now = System.currentTimeMillis() + 1000
+        old.put(SettingsStamp.KEY, now).put(SettingKeys.AUTO_GOAL.key, "points")
+            .put(Store.KEY_CHANGED_KEYS, JSONArray(listOf(key, SettingKeys.AUTO_GOAL.key)))
+        Store.receiveHostSettings(app, old.toString(), now)
+        assertTrue(key in Store.pendingKeyAts(app))
+        assertEquals(recent.getLong(SettingsStamp.MODE), Store.settingsJson(app).getLong(SettingsStamp.MODE))
+        assertEquals("points", backend.autoGoal)
+        Store.receiveHostSettings(app, recent.put(SettingsStamp.KEY, now + 1).toString(), now + 1)
+        assertFalse(key in Store.pendingKeyAts(app))
+        assertEquals("preset", backend.mode)
+    }
+
+    @Test
     fun pendingScheduleSurvivesStaleHostBackupAfterTenMinutesWithAndWithoutChangedKeys() {
         val t0 = System.currentTimeMillis() + 1_000L
         val t10Min = t0 + 600_000L // 10 分钟后（远超旧 90s 窗口）

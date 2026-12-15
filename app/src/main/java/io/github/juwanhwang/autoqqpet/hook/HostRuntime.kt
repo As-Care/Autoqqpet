@@ -24,6 +24,7 @@ import io.github.juwanhwang.autoqqpet.pet.Schedule
 import io.github.juwanhwang.autoqqpet.pet.SideStore
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import io.github.juwanhwang.autoqqpet.store.SettingsStamp
 
 /**
  * QQ 进程内的全部运行时状态（v1 散落在 ApplicationHook 的 companion 里）。
@@ -343,7 +344,8 @@ object HostRuntime {
         val cfg = RunnerConfig.fromPrefs(sp)
         val epoch = synchronized(modeSwitchLock) {
             val prev = lastObservedMode
-            if (prev != null && prev != cfg.mode) {
+            val targetChanged = cfg.careerMode && runner?.config?.let { it.careerMode && it.careerTarget != cfg.careerTarget } == true
+            if ((prev != null && prev != cfg.mode) || targetChanged) {
                 modeEpoch.incrementAndGet()
             }
             lastObservedMode = cfg.mode
@@ -415,24 +417,31 @@ object HostRuntime {
      * - 递增 [modeEpoch] 防止旧的开职业完成回调误覆盖用户刚切的新模式；
      * - 切到 `preset` 时重置排班游标。
      */
-    fun setManualAdvMode(newMode: String): Boolean = synchronized(modeSwitchLock) {
+    fun setManualAdvMode(newMode: String, stamp: Long = 0L, previousMode: String = ""): Boolean = synchronized(modeSwitchLock) {
         val def = SettingKeys.ADV_MODE
         val coerced = SettingKeys.coerce(def, newMode) as? String ?: return false
         val sp = settings() ?: return false
-        val oldMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
-        val savePrev = coerced == "career" && oldMode != "career" &&
-            SettingKeys.coerce(SettingKeys.CAREER_PREV_MODE, oldMode) != null
-        val changed = buildSet {
-            if (!sp.contains(def.key) || oldMode != coerced) add(def.key)
-            if (savePrev && (!sp.contains(SettingKeys.CAREER_PREV_MODE.key) || SettingKeys.string(sp, SettingKeys.CAREER_PREV_MODE) != oldMode)) {
-                add(SettingKeys.CAREER_PREV_MODE.key)
+        val oldMode = synchronized(settingsLock) {
+            val last = sp.getLong(SettingsStamp.MODE, 0L)
+            if (stamp > 0L && stamp <= last) return false
+            val old = SettingKeys.string(sp, def)
+            val prevKey = SettingKeys.CAREER_PREV_MODE
+            val prev = previousMode.takeIf { stamp > 0L && it in prevKey.choices } ?: old
+            val savePrev = coerced == "career" && prev in prevKey.choices
+            val changed = buildSet {
+                // 连点后可能刚好又选回 QQ 当前模式，仍要确认最新点击，防旧命令稍后生效。
+                if (stamp > 0L || !sp.contains(def.key) || old != coerced) add(def.key)
+                if (savePrev && (!sp.contains(prevKey.key) || SettingKeys.string(sp, prevKey) != prev)) add(prevKey.key)
             }
-        }
-        if (changed.isNotEmpty()) {
-            persist(changed) { ed ->
-                SettingKeys.put(ed, def, coerced)
-                if (savePrev) SettingKeys.put(ed, SettingKeys.CAREER_PREV_MODE, oldMode)
+            if (changed.isNotEmpty()) {
+                persist(changed) { ed ->
+                    SettingKeys.put(ed, def, coerced)
+                    if (savePrev) SettingKeys.put(ed, prevKey, prev)
+                    if (stamp > 0L) ed.putLong(SettingsStamp.MODE, stamp)
+                    else if (last > 0L) ed.putLong(SettingsStamp.MODE, maxOf(last + 1, System.currentTimeMillis()))
+                }
             }
+            old
         }
         modeEpoch.incrementAndGet()
         lastObservedMode = coerced

@@ -138,6 +138,7 @@ data class CareerMasterSnap(
     val intel: Long,
     val charm: Long,
     val goal: Long = 2500L,
+    val pointsText: String = "",
 )
 
 /** 职业树自动解锁汇总（对齐 `CareerPlanner.UnlockSummary.toJson()`）。 */

@@ -59,7 +59,7 @@ object CoreCommands {
             // 七挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
             // 界面显示最优调度、实际跑学习优先，还连带后面切只冒险/排班滑回）
             "preset", "auto", "career", "mix", "only", "work", "custom" -> {
-                HostRuntime.setManualAdvMode(c.op)
+                if (!HostRuntime.setManualAdvMode(c.op, c.long("stamp"), c.str("previous_mode"))) return
             }
             "limit" -> HostRuntime.setOption(SettingKeys.ADV_MAX.key, c.n.coerceAtLeast(0).toString())
             else -> { c.log("⚠️ 未知任务模式：${c.op}"); return }

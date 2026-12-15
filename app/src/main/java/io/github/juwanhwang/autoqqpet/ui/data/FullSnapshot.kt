@@ -1,6 +1,7 @@
 package io.github.juwanhwang.autoqqpet.ui.data
 
 import androidx.compose.runtime.Immutable
+import io.github.juwanhwang.autoqqpet.pet.parse.RichText
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -156,6 +157,19 @@ data class FullSnapshot(
         val loader: String? = null,
     )
 
+    /** 偏好立即生效，QQ 的新进度稍后才到。切换期间只保留与目标无关的解锁统计。 */
+    fun forCareerTarget(target: String): FullSnapshot {
+        val previous = career ?: return this
+        if (previous.target == target) return this
+        return copy(
+            career = CareerSnap(
+                at = 0L, target = target, phase = "syncing", activeAttr = "", activeName = "",
+                reason = "正在同步职业进度…", unlock = previous.unlock,
+            ),
+            alerts = alerts.filterNot { it.id == "career_done" },
+        )
+    }
+
     companion object {
         /** 解析失败返回 null（交给旧数据源兜底），绝不抛。 */
         fun parse(raw: String?): FullSnapshot? {
@@ -174,7 +188,7 @@ data class FullSnapshot(
                 yesterday = o.optJSONObject("report_last")?.let(::report),
                 alerts = o.optJSONArray("alerts")?.let(::alerts).orEmpty(),
                 health = health(o.optJSONObject("health")),
-                activityText = act?.str("text"),
+                activityText = act?.str("text")?.let(RichText::career),
                 decision = act?.str("decision"),
                 config = o.optJSONObject("config")?.let(::config),
                 career = o.optJSONObject("career")?.let(::career),
@@ -185,19 +199,19 @@ data class FullSnapshot(
             val at = o.optLong("at", 0L)
             val target = o.strOrEmpty("target")
             val phase = o.strOrEmpty("phase")
-            val activeAttr = o.strOrEmpty("active_attr")
-            val activeName = o.strOrEmpty("active_name")
-            val reason = o.strOrEmpty("reason")
+            val activeAttr = RichText.career(o.strOrEmpty("active_attr"))
+            val activeName = RichText.career(o.strOrEmpty("active_name"))
+            val reason = RichText.careerMessage(o.strOrEmpty("reason"))
             val hiddenArr = o.optJSONArray("hidden")
             val hidden = if (hiddenArr == null) emptyList() else (0 until hiddenArr.length()).mapNotNull { i ->
                 val h = hiddenArr.optJSONObject(i) ?: return@mapNotNull null
                 val type = h.optInt("type", 0)
-                val name = h.strOrEmpty("name")
+                val name = RichText.career(h.strOrEmpty("name"))
                 if (type <= 0 && name.isEmpty()) return@mapNotNull null
                 CareerHiddenItem(
                     type = type,
                     name = name,
-                    attr = h.strOrEmpty("attr"),
+                    attr = RichText.career(h.strOrEmpty("attr")),
                     cur = h.optLong("cur", 0L),
                     unlocked = h.optBoolean("unlocked", false),
                     active = h.optBoolean("active", false),
@@ -206,7 +220,7 @@ data class FullSnapshot(
                 )
             }
             val master = o.optJSONObject("master")?.let { m ->
-                val name = m.strOrEmpty("name").ifEmpty { "万象宗师" }
+                val name = RichText.career(m.strOrEmpty("name")).ifEmpty { "万象宗师" }
                 CareerMasterSnap(
                     name = name,
                     unlocked = m.optBoolean("unlocked", false),
@@ -216,6 +230,7 @@ data class FullSnapshot(
                     intel = m.optLong("intel", 0L),
                     charm = m.optLong("charm", 0L),
                     goal = m.optLong("goal", 2500L).takeIf { it > 0L } ?: 2500L,
+                    pointsText = RichText.career(m.strOrEmpty("points_text")),
                 )
             }
             val unlock = o.optJSONObject("unlock")?.let { u ->
@@ -225,7 +240,7 @@ data class FullSnapshot(
                     todaySpent = u.optLong("today_spent", 0L),
                     todayCount = u.optInt("today_count", 0),
                     pendingCount = u.optInt("pending_count", 0),
-                    lastText = u.strOrEmpty("last_text"),
+                    lastText = RichText.career(u.strOrEmpty("last_text")),
                     lastAt = u.optLong("last_at", 0L),
                 )
             } ?: CareerUnlockSnap()
@@ -341,7 +356,7 @@ data class FullSnapshot(
             SnapAlert(
                 id = o.optString("id"),
                 level = if (o.optString("level") == "action") Level.ACTION else Level.INFO,
-                text = text,
+                text = if (o.optString("id") == "career_done") RichText.careerMessage(text) else text,
                 at = o.optLong("at", 0),
                 incident = o.optString("incident"),
                 src = o.optString("src"),

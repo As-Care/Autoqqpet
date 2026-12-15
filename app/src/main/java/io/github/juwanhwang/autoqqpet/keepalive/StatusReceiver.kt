@@ -7,6 +7,7 @@ import android.content.Intent
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.log.PLog
 import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
+import io.github.juwanhwang.autoqqpet.pet.parse.RichText
 import io.github.juwanhwang.autoqqpet.store.Store
 import io.github.juwanhwang.autoqqpet.ui.MainActivity
 import io.github.juwanhwang.autoqqpet.ui.data.Backend
@@ -60,7 +61,17 @@ class StatusReceiver : BroadcastReceiver() {
             }
             return
         }
-        val state = intent.getStringExtra("state") ?: "运行中"
+        val snap = intent.getStringExtra("snapshot")
+        val rawState = intent.getStringExtra("state") ?: "运行中"
+        val state = when {
+            rawState.startsWith("career-") -> {
+                val reason = runCatching { org.json.JSONObject(snap.orEmpty()).optJSONObject("career")?.optString("reason") }
+                    .getOrNull().orEmpty()
+                RichText.careerMessage(reason).ifBlank { "正在更新职业进度" }
+            }
+            rawState.contains("mqqapi", ignoreCase = true) -> RichText.careerMessage(rawState)
+            else -> rawState
+        }
         val auto = intent.getBooleanExtra("auto_on", StatusStore.autoOn)
         val offlineStopped = intent.getBooleanExtra("offline_stopped", TickStatus.isOfflineStopped(state))
         StatusStore.autoOn = auto
@@ -70,7 +81,6 @@ class StatusReceiver : BroadcastReceiver() {
         // “连续请求回不来”的标记也每帧带上来：进程活着时光看心跳看不出来它连不上
         StatusStore.netBadAt = intent.getLongExtra("net_bad_at", 0L)
         StatusStore.update(state)
-        val snap = intent.getStringExtra("snapshot")
         Store.runApplyingFromHost {
             val ed = context.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
                 .putBoolean(ModulePrefs.KEY_AUTO_ON, auto)

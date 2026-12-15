@@ -612,6 +612,9 @@ internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String
             reason.contains("未上涨") || reason.contains("未生效")
         ) return Triple("等待补给", reason, "warning")
         when (career?.phase) {
+            "syncing" -> return Triple("同步职业进度", "正在读取「${Copy.careerTargetLabel(s.careerTarget)}」的进度", "accent")
+            "work" -> return Triple("积累工分", reason, "accent")
+            "waiting_work" -> return Triple("等待打工", reason, "warning")
             "waiting_unlock" -> return Triple("等待解锁职业", reason.ifEmpty { "已达标，等待解锁职业节点" }, "warning")
             "error" -> return Triple(
                 if (reason.isEmpty() || reason.contains("职业树")) "等待重读职业树" else "等待重试",

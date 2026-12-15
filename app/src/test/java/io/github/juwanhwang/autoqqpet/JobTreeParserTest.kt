@@ -241,6 +241,34 @@ class JobTreeParserTest {
     }
 
     @Test
+    fun careerMarkupStripsFormattingWithoutReadingStyleNumbersAsProgress() {
+        val start = "[](mqqapi://markdown/html?tag=font&state=start&color=3C3C45C2&size=14)"
+        val end = "[](mqqapi://markdown/html?tag=font&state=end)"
+        val tree = JobTreeParser.parseTree(pb {
+            msg(3) {
+                num(1, 8)
+                str(3, "流浪散人")
+                bytes(4, buildNodePb(
+                    "${start}小乞丐$end", 100, unlocked = true, promoted = true, curStars = 2,
+                    upgradeText = "获得该星级工分 ${start}3801$end/???",
+                ))
+                bytes(4, buildNodePb(
+                    "???", 400, conditionText = "${start}力量>?$end ${start}智力>?$end ${start}魅力>?$end",
+                    upgradeText = "获得该星级工分 [](mqqapi://markdown/html?tag=font&state=start&color=0000",
+                ))
+            }
+        })!!
+        assertEquals("获得该星级工分 3801/???", tree.beggarNode()!!.detail.upgradeText)
+        val master = tree.masterNode()!!
+        assertEquals("万象宗师", master.displayName)
+        assertEquals("力量>? 智力>? 魅力>?", master.detail.conditionText)
+        assertEquals("", master.detail.upgradeText)
+        val column = tree.columns.single()
+        val apprenticeOnly = tree.copy(columns = listOf(column.copy(nodes = listOf(tree.beggarNode()!!))))
+        assertNull(apprenticeOnly.masterNode())
+    }
+
+    @Test
     fun masterNodeFallsBackToLowestValidWhen400Missing() {
         val body = pb {
             msg(2) {

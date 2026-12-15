@@ -425,6 +425,10 @@ private fun MasterCareerSection(master: CareerMasterSnap, activeAttr: String) {
                 )
             }
         }
+        if (master.pointsText.isNotBlank()) {
+            Spacer(Modifier.height(Space.sm))
+            Text(master.pointsText, style = AevumType.caption, color = c.inkMuted)
+        }
     }
 }
 
@@ -573,6 +577,9 @@ private fun fmtGoldCap(cap: Int): String = if (cap <= 0) "不限" else "$cap 金
 private fun phaseBadge(phase: String, c: io.github.juwanhwang.autoqqpet.ui.theme.AevumColors): Pair<String, Color> = when (phase) {
     "hidden" -> "冲刺三隐藏" to c.accent
     "master" -> "冲刺宗师" to c.accent
+    "work" -> "积累工分" to c.accent
+    "waiting_work" -> "等待打工" to c.warning
+    "syncing" -> "同步中" to c.inkMuted
     "waiting_unlock" -> "待解锁" to c.warning
     "done" -> "已达成" to c.success
     "error" -> "等待重读" to c.warning
@@ -582,6 +589,8 @@ private fun phaseBadge(phase: String, c: io.github.juwanhwang.autoqqpet.ui.theme
 private fun phaseFallbackText(phase: String): String = when (phase) {
     "hidden" -> "正在冲刺三隐藏职业…"
     "master" -> "正在冲刺万象宗师…"
+    "work" -> "正在为小乞丐积累工分"
+    "waiting_work" -> "等待小乞丐工分更新或岗位开放"
     "waiting_unlock" -> "已达标，等待解锁职业节点"
     "done" -> "开职业目标已全部达成"
     "error" -> "职业树读取异常，稍后自动重读"

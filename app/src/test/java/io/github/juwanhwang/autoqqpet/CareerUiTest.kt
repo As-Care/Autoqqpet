@@ -3,6 +3,7 @@ package io.github.juwanhwang.autoqqpet
 import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService
 import io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
 import io.github.juwanhwang.autoqqpet.store.Store
@@ -141,6 +142,56 @@ class CareerUiTest {
         assertEquals(1, c.unlock.pendingCount)
         assertEquals("已解锁 梦境旅人（1000 金币）", c.unlock.lastText)
         assertEquals(1_700_000_000_000L, c.unlock.lastAt)
+    }
+
+    @Test
+    fun legacyCareerFormattingCannotReachProgressAlertsOrNotifications() {
+        val style = "[](mqqapi://markdown/html?tag=font&state=start&color=3C3C45C2&size=14)"
+        val oldText = "三属性已满 2500，万象宗师暂未开放解锁（${style}力量>?），等待就绪或手动解锁"
+        val raw = """{
+            "career":{"at":123,"phase":"waiting_unlock","target":"master","reason":"$oldText",
+              "master":{"name":"${style}万象宗师","points_text":"小乞丐 2 星 · 工分 3801/4400（目标为估算值）"},
+              "unlock":{"last_text":"已解锁 [武术家](mqqapi://x)"}},
+            "alerts":[{"id":"career_done","at":123,"text":"$oldText"}]
+        }"""
+        val full = FullSnapshot.parse(raw)!!
+        val career = full.career!!
+        assertTrue(career.reason.contains("小乞丐"))
+        assertEquals("万象宗师", career.master!!.name)
+        assertTrue(career.master.pointsText.contains("3801/4400"))
+        assertEquals("已解锁 武术家", career.unlock.lastText)
+        assertEquals(career.reason, full.alerts.single().text)
+        assertEquals(career.reason, KeepAliveService.extractCareerAlert(raw)!!.second)
+        assertFalse(full.toString().contains("mqqapi"))
+        assertFalse(career.reason.contains("?"))
+        val truncated = FullSnapshot.parse(raw.replace(oldText, "解锁被拒 [](mqqapi://markdown/html?tag=fo"))!!
+        assertFalse(truncated.toString().contains("mqqapi"))
+        assertTrue(truncated.career!!.reason.isNotBlank())
+    }
+
+    @Test
+    fun switchedTargetNeverInheritsPreviousBadgeReasonActiveAttributeOrAlert() {
+        val old = FullSnapshot.parse("""{
+            "career":{"at":123,"target":"hidden","phase":"done","reason":"三隐藏已全部解锁",
+                "active_attr":"力量","unlock":{"today_count":2}},
+            "alerts":[{"id":"career_done","text":"三隐藏已全部解锁"},{"id":"spark","text":"火花"}]
+        }""")!!
+        assertEquals("done", old.forCareerTarget("hidden").career!!.phase)
+        for (target in listOf("master", "all_in_one")) {
+            val filtered = old.forCareerTarget(target)
+            val progress = filtered.career!!
+            assertEquals("syncing", progress.phase)
+            assertEquals("", progress.activeAttr)
+            assertEquals(0L, progress.at)
+            assertEquals(2, progress.unlock.todayCount)
+            assertEquals("spark", filtered.alerts.single().id)
+            val snap = PetSnapshot.EMPTY.copy(mode = "career", careerTarget = target, career = progress)
+            assertEquals("同步职业进度", idleStageLookSpec(snap, 124).first)
+            assertFalse(progress.reason.contains("已全部解锁"))
+        }
+        val fresh = old.copy(career = old.career!!.copy(target = "master", phase = "work"))
+        assertEquals("work", fresh.forCareerTarget("master").career!!.phase)
+        assertEquals("syncing", fresh.forCareerTarget("hidden").career!!.phase)
     }
 
     @Test

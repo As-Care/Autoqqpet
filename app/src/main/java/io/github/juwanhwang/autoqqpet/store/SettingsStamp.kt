@@ -14,6 +14,12 @@ package io.github.juwanhwang.autoqqpet.store
  */
 object SettingsStamp {
     const val KEY = "__at"
+    /** 干活方式按用户点击顺序同步，不能用 QQ 执行命令、打包整份设置的时刻代替。 */
+    const val MODE = "__mode_at"
+
+    /** 同一次点击只允许开职业完成后切出，迟到的「进入开职业」不能撤销这次自动切换。 */
+    fun staleMode(incoming: Long, local: Long, from: String, to: String): Boolean =
+        local > 0 && (incoming < local || (incoming == local && from != to && from != "career"))
 
     /** incoming 是否可以覆盖 local。 */
     fun accept(incomingAt: Long, localAt: Long): Boolean = when {

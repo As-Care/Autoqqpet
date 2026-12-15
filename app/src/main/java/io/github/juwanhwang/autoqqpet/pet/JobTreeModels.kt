@@ -53,9 +53,12 @@ data class CareerNode(
 
     /** 优先展示真实职业名，未解锁或占位时回退列标题或默认名。 */
     val displayName: String
-        get() = name.takeIf { it.isNotBlank() && it != "???" }
-            ?: careerName.takeIf { it.isNotBlank() && it != "???" }
-            ?: defaultCareerName(careerType)
+        get() = when {
+            name.isNotBlank() && name.none { it == '?' || it == '？' } -> name
+            careerType == MASTER_TYPE && level == MASTER_LEVEL -> defaultCareerName(MASTER_TYPE)
+            careerName.isNotBlank() && careerName.none { it == '?' || it == '？' } -> careerName
+            else -> defaultCareerName(careerType)
+        }
 
     /** 中文层级名。 */
     val tierLabel: String
@@ -145,12 +148,17 @@ data class JobTree(
 
     /**
      * 万象宗师节点：优先取 `careerType == 8 && level == 400 && !isBlank`，
-     * 若服务端后续调整层级，则回退 `careerType == 8` 中最低的有效非空节点。
+     * 若服务端后续调整层级，仅回退到明确标明宗师的节点，避免把同列的小乞丐当成已解锁的宗师。
      */
     fun masterNode(): CareerNode? {
         val col = column(CareerNode.MASTER_TYPE) ?: return null
         return col.nodes.firstOrNull { !it.isBlank && it.level == CareerNode.MASTER_LEVEL }
-            ?: col.nodes.filter { it.isValidTier }.minByOrNull { it.level }
+            ?: col.nodes.filter { it.isValidTier && "宗师" in it.name }.minByOrNull { it.level }
+    }
+
+    /** 按实际职业名找见习节点，不能把图上的列序号用作打工职业编号。 */
+    fun beggarNode(): CareerNode? = validNodes.singleOrNull {
+        it.level == CareerNode.LEVEL_APPRENTICE && it.name == "小乞丐"
     }
 
     /** 全树当前所有满足服务端解锁资格的有效节点（自动忽略 `isBlank` 与 `level=500`）。 */

@@ -17,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.R
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.pet.parse.RichText
 import io.github.juwanhwang.autoqqpet.optimizer.Alerts
 import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
@@ -109,7 +110,7 @@ class KeepAliveService : Service() {
             for (i in 0 until alerts.length()) {
                 val o = alerts.optJSONObject(i) ?: continue
                 if (o.optString("id") == Alerts.CAREER_DONE) {
-                    val text = o.optString("text")
+                    val text = RichText.careerMessage(o.optString("text"))
                     if (text.isNotBlank()) return o.optLong("at", 0L) to text
                 }
             }

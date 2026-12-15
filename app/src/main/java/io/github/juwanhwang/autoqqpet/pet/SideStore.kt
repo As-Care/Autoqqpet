@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.store.SettingKeys
 import io.github.juwanhwang.autoqqpet.store.SettingsStamp
 import io.github.juwanhwang.autoqqpet.store.Store
 import org.json.JSONObject
@@ -158,6 +159,7 @@ object SideStore {
         val obj = JSONObject()
         sp.all.forEach { (k, v) -> if (v != null && k in Store.SETTINGS_KEYS) obj.put(k, v) }
         obj.put(SettingsStamp.KEY, sp.getLong(SettingsStamp.KEY, 0L))
+        if (sp.contains(SettingsStamp.MODE)) obj.put(SettingsStamp.MODE, sp.getLong(SettingsStamp.MODE, 0L))
         if (changedKeys.isNotEmpty()) {
             val arr = org.json.JSONArray()
             changedKeys.filter { it in Store.SETTINGS_KEYS }.forEach { arr.put(it) }
@@ -241,8 +243,17 @@ object SideStore {
         val ed = sp.edit()
         val before = sp.all
         val changedKeys = LinkedHashSet<String>()
+        val mode = SettingKeys.ADV_MODE.key
+        val incomingModeAt = obj.optLong(SettingsStamp.MODE)
+        val localModeAt = sp.getLong(SettingsStamp.MODE, 0L)
+        val staleMode = SettingsStamp.staleMode(
+            incomingModeAt, localModeAt, SettingKeys.string(sp, SettingKeys.ADV_MODE), obj.optString(mode),
+        )
+        val advanceMode = incomingModeAt > localModeAt && obj.optString(mode) in SettingKeys.ADV_MODE.choices
+        if (advanceMode) ed.putLong(SettingsStamp.MODE, incomingModeAt)
         obj.keys().forEach { k ->
-            if (k == SettingsStamp.KEY || k == Store.KEY_CHANGED_KEYS) return@forEach
+            if (k == SettingsStamp.KEY || k == SettingsStamp.MODE || k == Store.KEY_CHANGED_KEYS) return@forEach
+            if (k == mode && staleMode) return@forEach
             val v = obj.get(k)
             // 只统计真变化的键：主存回包里每次都是全量，拿“键数”当变化量会让循环每 5 分钟重建一次
             val differs = when (v) {
@@ -252,10 +263,10 @@ object SideStore {
                 else -> true
             }
             if (!differs) return@forEach
-            val def = io.github.juwanhwang.autoqqpet.store.SettingKeys.def(k)
+            val def = SettingKeys.def(k)
             val wrote = when {
                 // 登记过的键按登记类型写（JSON 不区分 Int/Long：work_career 本地按 Long 读，不强制就“备份里有、读出来是默认”）
-                def != null -> io.github.juwanhwang.autoqqpet.store.SettingKeys.put(ed, def, v)
+                def != null -> SettingKeys.put(ed, def, v)
                 k in Store.LONG_KEYS && v is Number -> { ed.putLong(k, v.toLong()); true }
                 v is Int -> { ed.putInt(k, v); true }
                 v is Long -> { ed.putLong(k, v); true }
@@ -267,7 +278,7 @@ object SideStore {
             changedKeys += k
         }
         if (inAt > localAt) ed.putLong(SettingsStamp.KEY, inAt)
-        if (changedKeys.isNotEmpty() || inAt > localAt) ed.apply()
+        if (changedKeys.isNotEmpty() || inAt > localAt || advanceMode) ed.apply()
         lastChangedKeys = changedKeys
         changedKeys.size
     }

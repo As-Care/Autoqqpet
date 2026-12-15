@@ -1172,18 +1172,25 @@ class AutoRunner(
         }
     }
 
-    /** 只有服务端明确要求打工，且本职业有当前可做、不跨天的工分岗位时才自动衔接。 */
-    private fun hiddenWorkDecision(
+    /** 仅使用对应路线当前能做、有工分且不会跨天的岗位。 */
+    private fun careerWorkDecision(
         snap: Snapshot, wait: CareerPlanner.CareerDecision.WaitingManualUnlock, minuteOfDayOverride: Int,
     ): Decision? {
         val node = wait.node
-        if (node.careerType !in CareerNode.HIDDEN_TYPES || !node.canGoWork || node.canGoStudy) return null
-        val jobs = snap.jobs.filter { it.careerType == node.careerType.toLong() && it.canDo && it.durationMin > 0 && it.points > 0 }
+        val work = wait.work
+        if (work == null && (node.careerType !in CareerNode.HIDDEN_TYPES || !node.canGoWork || node.canGoStudy)) return null
+        if (work != null && view.lastBeggarWork == work) {
+            return Decision(Kind.IDLE, "小乞丐", "小乞丐工分尚未上涨，暂停打工，稍后复查", cause = "开职业·等待工分更新")
+        }
+        val type = (work?.type ?: node.careerType).toLong()
+        val jobs = snap.jobs.filter { it.careerType == type && it.canDo && it.durationMin > 0 && it.points > 0 }
         val ready = jobs.filter { it.staminaCost <= snap.stamina && it.cleanCost <= snap.clean }
-        val job = pointsJobs(snap, minuteOfDayOverride).filter { it.careerType == node.careerType.toLong() }
-            .maxByOrNull { it.pointsPerHour }
+        val available = pointsJobs(snap, minuteOfDayOverride).filter { it.careerType == type }
+        val closing = work?.let { need -> available.filter { it.points >= need.goal - need.current }.minByOrNull { it.durationMin } }
+        val job = closing ?: available.maxByOrNull { it.pointsPerHour }
+        val reason = if (work != null) wait.reason else "「${node.displayName}」需积累工分"
         if (job != null) return Decision(
-            Kind.WORK, job.name, "「${node.displayName}」需积累工分，先打工「${job.name}」",
+            Kind.WORK, job.name, "$reason，先打工「${job.name}」",
             sub = job.subEventType, cause = "开职业·积累工分",
         )
         val why = when {
@@ -1442,10 +1449,14 @@ class AutoRunner(
                     armCareerWait(CareerPlanner.RETRY_WAIT_MS, "career-unlock-next")
                     "career-unlock-cap-loop:${prereq.nodeKey}"
                 } else {
-                    val work = hiddenWorkDecision(snap, dec, minuteOfDayOverride)
+                    val work = careerWorkDecision(snap, dec, minuteOfDayOverride)
                     if (work != null) {
                         updateCareerSnapshot(plan.snapshot.copy(
-                            phase = if (work.kind == Kind.WORK) "hidden" else "waiting_unlock",
+                            phase = when {
+                                dec.work != null -> if (work.kind == Kind.WORK) "work" else "waiting_work"
+                                work.kind == Kind.WORK -> "hidden"
+                                else -> "waiting_unlock"
+                            },
                             reason = work.reason,
                         ))
                         if (work.kind == Kind.WORK) {
@@ -1453,7 +1464,11 @@ class AutoRunner(
                             daily.noteDecision(work.kind.name, work.cause)
                             view.lastDecision = "${work.kind} ${work.detail}"
                             log("🧮 ${work.reason}")
-                            return executeDecision(work, snap.copy(gold = currentGold))
+                            val result = executeDecision(work, snap.copy(gold = currentGold))
+                            if (dec.work != null && result.startsWith("started:work:") && stillCurrent()) {
+                                view.lastBeggarWork = dec.work
+                            }
+                            return result
                         }
                     }
                     val reason = work?.reason ?: dec.reason
@@ -2541,11 +2556,8 @@ class AutoRunner(
         val requiredCareers = when {
             scheduleActive -> schedule.steps.filter { it.kind == StepKind.WORK }
                 .mapNotNull { it.career.takeIf { c -> c > 0 } }.toSet()
-            config.careerMode && config.careerTarget != CareerPlanner.CareerTarget.MASTER &&
-                currentOwnerKey() == view.jobTreeOwner -> CareerNode.HIDDEN_TYPES.mapNotNull { type ->
-                    view.jobTree?.hiddenTier1(type)?.takeIf { !it.isOwned && it.canGoWork && !it.canGoStudy }
-                        ?.careerType?.toLong()
-                }.toSet()
+            config.careerMode && currentOwnerKey() == view.jobTreeOwner ->
+                view.jobTree?.let { CareerPlanner.workCareers(it, config.careerTarget) }.orEmpty()
             else -> emptySet()
         }
         val cat = catalogReader.read(requiredCareers)
@@ -2655,7 +2667,7 @@ class AutoRunner(
             is CareerPlanner.CareerDecision.NeedUnlock ->
                 Decision(Kind.IDLE, dec.node.displayName, "待解锁：${dec.reason}", cause = "开职业·待解锁")
             is CareerPlanner.CareerDecision.WaitingManualUnlock ->
-                hiddenWorkDecision(snap, dec, -1)
+                careerWorkDecision(snap, dec, -1)
                     ?: Decision(Kind.IDLE, dec.node.displayName, dec.reason, cause = "开职业·待手动解锁")
             is CareerPlanner.CareerDecision.RetryRead ->
                 Decision(Kind.IDLE, "", dec.reason, cause = "开职业·待重读")

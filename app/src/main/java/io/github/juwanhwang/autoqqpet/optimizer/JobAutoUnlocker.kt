@@ -5,6 +5,7 @@ import io.github.juwanhwang.autoqqpet.pet.JobTree
 import io.github.juwanhwang.autoqqpet.pet.JobUnlockStore
 import io.github.juwanhwang.autoqqpet.pet.PendingUnlock
 import io.github.juwanhwang.autoqqpet.pet.PetResult
+import io.github.juwanhwang.autoqqpet.pet.parse.RichText
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -328,7 +329,7 @@ class JobAutoUnlocker(
                                     coins = readCoins()?.takeIf { it >= 0L } ?: (coins - cost).coerceAtLeast(0L)
                                 } else {
                                     pendingMarked += key
-                                    val msg = "职业「$name」写包成功但重读尚未点亮，已标记待确认"
+                                    val msg = "职业「$name」尚未点亮，等待 QQ 确认解锁结果"
                                     blocked += BlockedEntry(key, name, cost, SkipReason.REREAD_PENDING, msg)
                                     logThrottled(key, "reread_not_owned", "⏳ $msg")
                                     break
@@ -336,7 +337,7 @@ class JobAutoUnlocker(
                             }
                             else -> {
                                 pendingMarked += key
-                                val msg = "职业「$name」写包成功但重读职业树失败，已标记待确认"
+                                val msg = "职业「$name」解锁后未能读取职业树，稍后再确认"
                                 blocked += BlockedEntry(key, name, cost, SkipReason.REREAD_PENDING, msg)
                                 logThrottled(key, "reread_fail", "⏳ $msg")
                                 break
@@ -346,7 +347,7 @@ class JobAutoUnlocker(
 
                     is PetResult.Unverified, is PetResult.Transport -> {
                         pendingMarked += key
-                        val msg = "职业「$name」解锁结果未确认（${writeRes.describe()}），已标记待确认且本轮停止继续解锁"
+                        val msg = "职业「$name」解锁结果未确认，本轮暂停解锁，稍后复查"
                         blocked += BlockedEntry(key, name, cost, SkipReason.WRITE_UNVERIFIED, msg)
                         logThrottled(key, "unverified", "⏳ $msg")
                         break
@@ -355,7 +356,9 @@ class JobAutoUnlocker(
                     is PetResult.Rejected -> {
                         if (!store.finishJobUnlock(owner, key, request, null, nowMs())) return storeFailed()
                         rejectCooldownUntil["$owner|$key"] = nowMs() + REJECT_COOLDOWN_MS
-                        val msg = "职业「$name」解锁被服务端拒绝（${writeRes.describe()}），30分钟内冷却"
+                        val detail = RichText.career(writeRes.message).takeIf { RichText.isNarrative(it) }
+                            ?.let { "（${RichText.truncate(it, 48)}）" }.orEmpty()
+                        val msg = "职业「$name」解锁被拒$detail，30 分钟后再试"
                         blocked += BlockedEntry(key, name, cost, SkipReason.WRITE_REJECTED, msg)
                         logThrottled(key, "rejected_${writeRes.code}", "⛔ $msg")
                     }

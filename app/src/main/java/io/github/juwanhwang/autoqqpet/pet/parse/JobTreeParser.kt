@@ -51,7 +51,7 @@ object JobTreeParser {
             val careerType = ProtoBuf.firstVarint(colMsg, 1, 0L).toInt()
             if (careerType <= 0) return@mapNotNull null
             val colIcon = ProtoBuf.firstString(colMsg, 2)
-            val careerName = ProtoBuf.firstString(colMsg, 3).trim()
+            val careerName = RichText.career(ProtoBuf.firstString(colMsg, 3))
             val nodes = ProtoBuf.repeated(colMsg, 4).map { nodeMsg ->
                 parseNode(careerType, careerName, nodeMsg)
             }
@@ -126,15 +126,15 @@ object JobTreeParser {
     private fun parseNode(careerType: Int, careerName: String, m: Msg): CareerNode {
         val detailMsg = ProtoBuf.sub(m, 7)
         val detail = CareerNodeDetail(
-            conditionText = ProtoBuf.firstString(detailMsg, 1).trim(),
+            conditionText = RichText.career(ProtoBuf.firstString(detailMsg, 1)),
             introText = ProtoBuf.firstString(detailMsg, 2).trim(),
-            upgradeText = ProtoBuf.firstString(detailMsg, 3).trim(),
+            upgradeText = RichText.career(ProtoBuf.firstString(detailMsg, 3)),
             rewardTitle = ProtoBuf.firstString(detailMsg, 6).trim(),
         )
         return CareerNode(
             careerType = careerType,
             careerName = careerName,
-            name = ProtoBuf.firstString(m, 1).trim(),
+            name = RichText.career(ProtoBuf.firstString(m, 1)),
             icon = ProtoBuf.firstString(m, 2),
             level = ProtoBuf.firstVarint(m, 3, 0L).toInt(),
             unlocked = ProtoBuf.firstVarint(m, 4, 0L) != 0L,

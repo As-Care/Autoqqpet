@@ -17,11 +17,35 @@ object RichText {
     private val TAG = Regex("""</?[a-zA-Z][^>]*>""")
     private val JUNK = Regex("""[\\"'“”‘’`*_~<>{}\[\]()（）【】|]+""")
     private val SPACE = Regex("""\s+""")
+    private val CAREER_MARKUP = Regex(
+        """mqqapi|://|markdown/html|(?:tag|state|color|size)=|\]\s*\(|</?[a-zA-Z]|\uFFFD""",
+        RegexOption.IGNORE_CASE,
+    )
     private val HAN = Regex("""\p{IsHan}""")
     /** 服务器叙事常是 JSON 片段 `[{"text":"巨星自我修养开始了!"}]`：先把 text 值抠出来。 */
     private val JSON_TEXT = Regex(""""text"\s*:\s*"((?:[^"\\]|\\.)*)"""")
     /** JSON 被截断/引号被吃掉后残留的 `text:` 前缀（真机 2026-10-16：主页显示“text:巨星自我修养开始了!”）。 */
     private val TEXT_KEY = Regex("""(?i)(?<![A-Za-z])text\s*[:：]\s*""")
+
+    /** 职业条件的斜杠、比较符和括号有含义。仅拆掉样式和链接，残缺的协议串整段丢弃。 */
+    fun career(raw: String): String {
+        if (raw.isBlank()) return ""
+        val plain = raw.replace("\\/", "/").replace("\\n", " ")
+            .replace(MD_IMAGE, " ")
+            .replace(MD_LINK) { it.groupValues[1] }
+            .replace(TAG, "")
+            .replace(SPACE, " ").trim()
+        return if (CAREER_MARKUP.containsMatchIn(plain)) "" else plain
+    }
+
+    /** 旧版 QQ 进程或缓存也可能带着样式代码和「力量>?」等隐藏条件。 */
+    fun careerMessage(raw: String): String {
+        if (raw.isBlank()) return ""
+        if ("万象宗师暂未开放解锁（" in raw) {
+            return "万象宗师暂不可解锁，请查看小乞丐的星级和工分"
+        }
+        return career(raw).ifBlank { "职业进度暂时无法显示，请同步职业树" }
+    }
 
     /** 一行富文本 → 干净文本（可能为空串）。 */
     fun clean(raw: String): String {

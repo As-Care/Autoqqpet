@@ -29,6 +29,7 @@ import io.github.juwanhwang.autoqqpet.pet.Attr
 import io.github.juwanhwang.autoqqpet.pet.Attributes
 import io.github.juwanhwang.autoqqpet.pet.CareerColumn
 import io.github.juwanhwang.autoqqpet.pet.CareerNode
+import io.github.juwanhwang.autoqqpet.pet.CareerNodeDetail
 import io.github.juwanhwang.autoqqpet.pet.CourseInfo
 import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.JobInfo
@@ -838,8 +839,10 @@ class CareerIntegrationTest {
         assertEquals("梦境旅人", HostRuntime.view.careerSnapshot?.activeName)
 
         // 切到万象宗师：零发包即时重算 target/phase
+        val oldEpoch = HostRuntime.modeEpoch.get()
         assertTrue(HostRuntime.setOption(SettingKeys.CAREER_TARGET.key, "master"))
         HostRuntime.rebuildRunner()
+        assertFalse(HostRuntime.autoSwitchFromCareer("auto", oldEpoch, "三隐藏已全部解锁"))
         assertTrue(CoreCommands.refreshCareerPreviewAfterSetOpt(SettingKeys.CAREER_TARGET.key))
         assertEquals("master", HostRuntime.view.careerSnapshot?.target)
         assertEquals("master", HostRuntime.view.careerSnapshot?.phase)
@@ -1513,6 +1516,48 @@ class CareerIntegrationTest {
         assertEquals("WORK:武馆", plan(options))
         assertEquals("hidden", runner.view.careerSnapshot!!.phase)
         assertTrue(gateway.unlockCalls.isEmpty())
+    }
+
+    @Test fun masterWorksOnlyOnMatchingJobsAndStopsIfPointsStallOrReachEstimate() {
+        var points = 3801
+        val gateway = FakeJobTreeGateway(treeProvider = {
+            val beggar = node(8, 100, "小乞丐", owned = true).copy(
+                curStars = 2, detail = CareerNodeDetail(upgradeText = "获得该星级工分 $points/???"),
+            )
+            val tree = buildTree(2507, 19376, 5807, h5Owned = true, h6Owned = true, h7Owned = true)
+            PetResult.Ok(tree.copy(columns = tree.columns.map {
+                if (it.careerType == 8) it.copy(nodes = listOf(beggar) + it.nodes) else it
+            }))
+        })
+        val runner = AutoRunner(service, daily, null, null, scheduler,
+            RunnerConfig(careerMode = true, careerTarget = CareerPlanner.CareerTarget.MASTER),
+            {}, jobTreeGateway = gateway)
+        val snap = testSnapshot(gold = 100000)
+        val short = snap.jobs.single().copy(name = "短工", careerType = 8, subEventType = 6481, points = 5, durationMin = 10)
+        val long = short.copy(name = "长工", subEventType = 6482, points = 45, durationMin = 45)
+        val options = snap.copy(jobs = snap.jobs + listOf(short, long))
+        fun run(input: Snapshot, minute: Int = 720) = runner.runCareerTickAt(input, minute) { d, _ ->
+            assertEquals("WORK", d.kind.name)
+            "started:work:${d.detail}"
+        }
+        assertEquals("career-waiting-manual:8_400", run(snap))
+        assertTrue(runner.view.careerSnapshot!!.reason.contains("暂无该职业"))
+        assertEquals("career-waiting-manual:8_400", run(options.copy(clean = 0)))
+        assertTrue(runner.view.careerSnapshot!!.reason.contains("清洁不足"))
+        assertEquals("career-waiting-manual:8_400", run(options, 1439))
+        assertTrue(runner.view.careerSnapshot!!.reason.contains("剩余时间不足"))
+        assertEquals("started:work:长工", run(options))
+        assertEquals("work", runner.view.careerSnapshot!!.phase)
+        assertEquals("career-waiting-manual:8_400", run(options))
+        assertTrue(runner.view.careerSnapshot!!.reason.contains("尚未上涨"))
+        points = 4399
+        assertEquals("started:work:短工", run(options))
+        points = 4400
+        assertEquals("career-waiting-manual:8_400", run(options))
+        assertTrue(runner.view.careerSnapshot!!.reason.contains("等待 QQ"))
+        assertTrue(gateway.unlockCalls.isEmpty())
+        runner.view.ensureJobTreeOwner("new:owner")
+        assertNull(runner.view.lastBeggarWork)
     }
 
     @Test fun hiddenWorkFallsBackWhenOnlySecondTargetHasAvailableJob() {

@@ -4,13 +4,18 @@ import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import androidx.compose.foundation.background
 import com.github.takahirom.roborazzi.captureRoboImage
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.pet.Schedule
+import io.github.juwanhwang.autoqqpet.store.SettingsStamp
+import io.github.juwanhwang.autoqqpet.store.Store
 import io.github.juwanhwang.autoqqpet.ui.data.CurrentTask
 import io.github.juwanhwang.autoqqpet.ui.data.LedgerEntry
 import io.github.juwanhwang.autoqqpet.ui.data.LiveState
@@ -143,6 +148,28 @@ class ScreenshotTest {
         val now = System.currentTimeMillis()
         val l = live().apply { debugSet(runningSnapshot(now), now) }
         shoot("home_running_light") { HomeScreen(l) {} }
+    }
+
+    @Test fun homeModeAndSettingsStayOnLastTapWhenPreviousReplyArrives() {
+        val state = live()
+        state.backend.setMode("auto")
+        state.refresh()
+        render { HomeScreen(state) {} }
+        compose.onNodeWithText("最优排班").performClick()
+        compose.onNodeWithText("最优排班").assertIsSelected()
+        val old = Store.settingsJson(ctx)
+        compose.onNodeWithText("最优调度").performClick()
+        compose.onNodeWithText("最优调度").assertIsSelected()
+        compose.runOnIdle {
+            val time = System.currentTimeMillis() + 1000
+            old.put(SettingsStamp.KEY, time)
+                .put(Store.KEY_CHANGED_KEYS, org.json.JSONArray().put("adv_mode"))
+            Store.receiveHostSettings(ctx, old.toString(), now = time)
+            state.refresh()
+        }
+        compose.onNodeWithText("最优调度").assertIsSelected()
+        compose.onNodeWithText("属性优先").assertExists()
+        compose.onNodeWithText("属性优先·速冲版").assertDoesNotExist()
     }
 
     @Test @Config(qualifiers = "w400dp-h3000dp-night-xxhdpi") fun home_running_dark() {

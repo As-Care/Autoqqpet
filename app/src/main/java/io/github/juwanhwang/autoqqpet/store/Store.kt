@@ -156,6 +156,9 @@ object Store {
                 .let { map -> if (forceTouch) map else map.filter { (k, v) -> !sameValue(obj.opt(k), v) } }
             if (usable.isEmpty()) return
             usable.forEach { (k, v) -> obj.put(k, v) }
+            if (SettingKeys.ADV_MODE.key in usable) {
+                obj.put(SettingsStamp.MODE, maxOf(now, obj.optLong(SettingsStamp.MODE) + 1L))
+            }
             val stampedAt = maxOf(now, obj.optLong(SettingsStamp.KEY, 0L))
             obj.put(SettingsStamp.KEY, stampedAt)
             // 分键新鲜度：记下每个键的本地修改时刻（receiveHostSettings 用），过期记录顺手清掉
@@ -307,6 +310,10 @@ object Store {
         val inc = runCatching { JSONObject(incomingJson) }.getOrDefault(JSONObject())
         inc.keys().forEach { k ->
             if (k == KEY_CHANGED_KEYS) return@forEach
+            if (k == SettingsStamp.MODE) {
+                val mode = SettingKeys.ADV_MODE.key
+                if (mode in protectedKeys || !inc.has(mode) || inc.optLong(k) < local.optLong(k)) return@forEach
+            }
             if (k in protectedKeys && local.has(k)) return@forEach
             local.put(k, inc.opt(k))
         }
@@ -350,9 +357,18 @@ object Store {
             val pendingMap = pendingKeyAts(context).toMutableMap()
             val localAts = localKeyAts(context)
             var pendingDirty = false
+            val mode = SettingKeys.ADV_MODE.key
+            val modeStamp = inc.optLong(SettingsStamp.MODE)
+            val currentStamp = cur.optLong(SettingsStamp.MODE)
+            // 旧版 QQ 没有点击戳，仍允许其报告开职业完成。其它模式不应被迟到的手动切换回执覆盖。
+            val legacyCompletion = modeStamp == 0L && cur.optString(mode) == "career"
+            val staleMode = inc.has(mode) && !legacyCompletion && SettingsStamp.staleMode(
+                modeStamp, currentStamp, cur.optString(mode), inc.optString(mode),
+            )
 
             // 1) 同键同值即视为 QQ 已 ACK，清除 pending
             for (k in pendingMap.keys.toList()) {
+                if (k == mode && staleMode) continue
                 if (inc.has(k) && cur.has(k) && sameValue(inc.opt(k), cur.opt(k))) {
                     pendingMap.remove(k)
                     pendingDirty = true
@@ -389,12 +405,17 @@ object Store {
                         continue
                     }
                     if (sameValue(inc.opt(k), cur.opt(k))) continue
+                    if (k == mode && staleMode) {
+                        protected += k
+                        continue
+                    }
 
                     val isPending = k in pendingMap
                     val localEditAt = maxOf(pendingMap[k] ?: 0L, localAts[k] ?: 0L)
 
                     if (k in HOST_AUTONOMOUS_KEYS && changedKeys != null && k in changedKeys) {
-                        if (!isPending || incAt > localEditAt) {
+                        val sameSelection = k == mode && modeStamp > 0L && modeStamp == currentStamp
+                        if (!isPending || incAt > localEditAt || sameSelection) {
                             if (pendingMap.remove(k) != null) pendingDirty = true
                             continue
                         }

@@ -19,6 +19,7 @@ import io.github.juwanhwang.autoqqpet.pet.AdSweepState
 import io.github.juwanhwang.autoqqpet.pet.JobCatalog
 import io.github.juwanhwang.autoqqpet.pet.Schedule
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import io.github.juwanhwang.autoqqpet.store.SettingsStamp
 import io.github.juwanhwang.autoqqpet.store.Store
 import io.github.juwanhwang.autoqqpet.ui.EulaTerms
 
@@ -329,10 +330,18 @@ class Backend(context: Context) {
     }
 
     fun setMode(key: String) = guard {
+        if (key !in SettingKeys.ADV_MODE.choices) return@guard
         recordPrevModeIfEnteringCareer(key)
+        // 先记录点击次序再发命令。偏好监听器随后看到相同的值，不会重复盖戳。
+        Store.mergeSettingsLocal(ctx, mapOf(KEY_MODE to key), forceTouch = true)
+        val stamp = Store.settingsJson(ctx).getLong(SettingsStamp.MODE)
         prefs.edit().putString(KEY_MODE, key).apply()
         touched()
-        send("adv") { putExtra("op", key) }
+        send("adv") {
+            putExtra("op", key)
+            putExtra("stamp", stamp)
+            if (key == "career") putExtra("previous_mode", careerPrevMode)
+        }
     }
 
     /** 切入「开职业」前记录原干活模式，供开完职业后「切回原模式」使用。 */
@@ -508,7 +517,10 @@ class Backend(context: Context) {
 
     /** 通用单选：写 prefs + 发 `action op=<值>`；action 为 [SETOPT] 时走通用通道。 */
     fun setChoice(key: String, value: String, action: String?) = guard {
-        if (key == KEY_MODE) recordPrevModeIfEnteringCareer(value)
+        if (key == KEY_MODE) {
+            setMode(value)
+            return@guard
+        }
         prefs.edit().putString(key, value).apply()
         touched()
         when (action) {

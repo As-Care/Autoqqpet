@@ -66,6 +66,7 @@ object RunnerDiagnostics {
                     })
                 }
                 cs.master?.let { m ->
+                    if (m.pointsText.isNotBlank()) appendLine("        ${m.pointsText}")
                     appendLine("        万象宗师：${if (m.unlocked) "已解锁" else if (m.canUnlock) "可解锁(${m.price}金)" else "未解锁"} 力量${m.strength}/智力${m.intel}/魅力${m.charm} (目标${m.goal})")
                 }
             }

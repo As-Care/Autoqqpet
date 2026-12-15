@@ -5,6 +5,7 @@ import io.github.juwanhwang.autoqqpet.pet.Attributes
 import io.github.juwanhwang.autoqqpet.pet.CareerNode
 import io.github.juwanhwang.autoqqpet.pet.CourseInfo
 import io.github.juwanhwang.autoqqpet.pet.JobTree
+import io.github.juwanhwang.autoqqpet.pet.parse.RichText
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
@@ -24,6 +25,9 @@ object CareerPlanner {
     const val WAITING_MANUAL_RECHECK_MS = 5 * 60_000L
 
     private const val EPS = 1e-9
+    // 玩家整理的二星晋升参考值。只在 QQ 隐藏分母时估算，不能据此认定可解锁。
+    private const val ESTIMATED_TWO_STAR_POINTS = 4400
+    private val STAR_POINTS = Regex("""工分\s*[:：]?\s*(\d+)\s*[/／]\s*(\d+|[?？]+)(?![\d?？]|[.,，]\d)""")
 
     val HIDDEN_GROUPS: List<Pair<Int, Attr>> = listOf(
         5 to Attr.STRENGTH,
@@ -106,6 +110,7 @@ object CareerPlanner {
             val node: CareerNode,
             val reason: String,
             val prerequisiteNode: CareerNode? = null,
+            val work: BeggarPoints? = null,
         ) : CareerDecision
 
         /** 职业树缺失/读取异常或无可用课程：等待重试，绝不误判已完成。 */
@@ -142,6 +147,35 @@ object CareerPlanner {
             .put("price", price)
     }
 
+    data class BeggarPoints(
+        val type: Int,
+        val stars: Int,
+        val current: Int,
+        val goal: Int,
+        val estimated: Boolean,
+    ) {
+        val label: String get() = buildString {
+            append("小乞丐 $stars 星 · 工分 $current/$goal")
+            if (estimated) append("（目标为估算值）")
+        }
+    }
+
+    /** 只读取小乞丐本星级的升星字段，属性条件及宗师自己的工分均不能代替。 */
+    private fun beggarPoints(node: CareerNode?): BeggarPoints? {
+        if (node == null || !node.isOwned || node.curStars !in 1..2) return null
+        val text = RichText.career(node.detail.upgradeText)
+        val match = STAR_POINTS.findAll(text).singleOrNull() ?: return null
+        val current = match.groupValues[1].toIntOrNull() ?: return null
+        val denominator = match.groupValues[2]
+        val estimated = denominator.first() in "?？"
+        val goal = when {
+            !estimated -> denominator.toIntOrNull()?.takeIf { it > 0 } ?: return null
+            node.curStars == 2 -> ESTIMATED_TWO_STAR_POINTS
+            else -> return null
+        }
+        return BeggarPoints(node.careerType, node.curStars, current, goal, estimated)
+    }
+
     data class MasterProgress(
         val name: String,
         val unlocked: Boolean,
@@ -151,6 +185,7 @@ object CareerPlanner {
         val intel: Long,
         val charm: Long,
         val goal: Long = MASTER_ATTR_GOAL,
+        val pointsText: String = "",
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("name", name)
@@ -161,7 +196,19 @@ object CareerPlanner {
             .put("intel", intel)
             .put("charm", charm)
             .put("goal", goal)
+            .put("points_text", pointsText)
     }
+
+    private fun masterProgress(node: CareerNode?, attrs: Attributes, points: BeggarPoints?) = MasterProgress(
+        name = node?.displayName ?: CareerNode.defaultCareerName(CareerNode.MASTER_TYPE),
+        unlocked = node?.isOwned == true,
+        canUnlock = node?.isUnlockable == true,
+        price = node?.unlockCost ?: 0L,
+        strength = attrs.strength,
+        intel = attrs.intel,
+        charm = attrs.charm,
+        pointsText = if (node?.isOwned == true || node?.isUnlockable == true) "" else points?.label.orEmpty(),
+    )
 
     data class UnlockSummary(
         val enabled: Boolean = false,
@@ -265,6 +312,22 @@ object CareerPlanner {
     fun defaultPhaseForTarget(target: CareerTarget?): String =
         if (target == CareerTarget.MASTER) "master" else "hidden"
 
+    /** 目录默认只现读一个职业，额外带上当前目标需要积累工分的路线。 */
+    internal fun workCareers(tree: JobTree, target: CareerTarget): Set<Long> {
+        val hidden = CareerNode.HIDDEN_TYPES.mapNotNull(tree::hiddenTier1)
+        val hiddenDone = hidden.size == CareerNode.HIDDEN_TYPES.size && hidden.all { it.isOwned }
+        if (target == CareerTarget.HIDDEN || (target == CareerTarget.ALL_IN_ONE && !hiddenDone)) {
+            return hidden.filter { !it.isOwned && it.canGoWork && !it.canGoStudy }
+                .map { it.careerType.toLong() }.toSet()
+        }
+        val master = tree.masterNode() ?: return emptySet()
+        val attrs = tree.attrs ?: return emptySet()
+        if (master.isOwned || master.isUnlockable || master.canGoStudy ||
+            MASTER_ATTR_ORDER.any { attrs.of(it) < MASTER_ATTR_GOAL }) return emptySet()
+        val points = beggarPoints(tree.beggarNode()?.takeUnless { it.canGoStudy }) ?: return emptySet()
+        return if (points.current < points.goal) setOf(points.type.toLong()) else emptySet()
+    }
+
     /**
      * 无课程目录依赖的纯进度快照构建器：
      * 供切入开职业、切换冲刺目标、右上角「同步」、长任务 `BUSY`/照顾早退期间与 `SideTasks.readAttrs()` 复用最新职业树，
@@ -314,16 +377,8 @@ object CareerPlanner {
                 )
             }
 
-        val masterProgress = MasterProgress(
-            name = masterName,
-            unlocked = masterNode?.isOwned == true,
-            canUnlock = masterNode?.isUnlockable == true,
-            price = masterNode?.unlockCost ?: 0L,
-            strength = attrs.strength,
-            intel = attrs.intel,
-            charm = attrs.charm,
-            goal = MASTER_ATTR_GOAL,
-        )
+        val points = beggarPoints(tree.beggarNode())
+        val masterProgress = masterProgress(masterNode, attrs, points)
 
         fun finish(
             phase: String,
@@ -422,12 +477,12 @@ object CareerPlanner {
                 defaultReason = "三属性已满 $MASTER_ATTR_GOAL，万象宗师可解锁（需 ${masterNode.unlockCost} 金币）",
             )
         }
-        val (_, waitReason) = analyzeMasterBlocked(tree, masterNode, hiddenResolved)
+        val wait = analyzeMasterBlocked(tree, masterNode, hiddenResolved, points)
         return finish(
-            phase = "waiting_unlock",
+            phase = if (wait.work != null) "work" else "waiting_unlock",
             activeAttr = "",
             activeName = masterName,
-            defaultReason = waitReason,
+            defaultReason = wait.reason,
         )
     }
 
@@ -451,15 +506,28 @@ object CareerPlanner {
         tree: JobTree,
         masterNode: CareerNode,
         hiddenResolved: List<Triple<Int, Attr, CareerNode?>>,
-    ): Pair<CareerNode?, String> {
+        points: BeggarPoints?,
+    ): CareerDecision.WaitingManualUnlock {
+        val beggar = tree.beggarNode()
+        if (points != null && points.current < points.goal && !masterNode.canGoStudy && beggar?.canGoStudy == false) {
+            val gap = points.goal - points.current
+            val gapText = if (points.estimated) "预计还差 $gap 工分" else "还差 $gap 工分"
+            return CareerDecision.WaitingManualUnlock(
+                masterNode, "三属性已达标，小乞丐$gapText", work = points,
+            )
+        }
         val missingHidden = hiddenResolved.mapNotNull { it.third }.filter { !it.isOwned }
         val unlockableHidden = missingHidden
             .filter { it.isUnlockable }
             .sortedWith(compareBy<CareerNode> { it.level }.thenBy { it.unlockCost }.thenBy { it.careerType })
-        val unlockableOther = tree.unlockableNodes()
-            .filter { it.nodeKey != masterNode.nodeKey }
-            .sortedWith(compareBy<CareerNode> { it.level }.thenBy { it.unlockCost }.thenBy { it.careerType })
-        val prereq = unlockableHidden.firstOrNull() ?: unlockableOther.firstOrNull()
+        // 识别到小乞丐或 QQ 明确隐藏条件时，不把其它列碰巧可买的职业误作宗师前置。
+        val prereq = unlockableHidden.firstOrNull() ?: when {
+            beggar != null -> beggar.takeIf { it.isUnlockable }
+            masterNode.detail.conditionText.any { it == '?' || it == '？' } -> null
+            else -> tree.unlockableNodes().minWithOrNull(
+                compareBy<CareerNode> { it.level }.thenBy { it.unlockCost }.thenBy { it.careerType },
+            )
+        }
         val reason = when {
             prereq != null -> {
                 val costText = if (prereq.unlockCost > 0L) "（需 ${prereq.unlockCost} 金币）" else ""
@@ -469,14 +537,14 @@ object CareerPlanner {
                 val names = missingHidden.joinToString("、") { it.displayName }
                 "三属性已满 $MASTER_ATTR_GOAL，缺少前置隐藏职业（$names），可切「一条龙」或先解锁前置"
             }
-            masterNode.canUnlock && (masterNode.canGoStudy || masterNode.canGoWork) ->
-                "三属性已满 $MASTER_ATTR_GOAL，服务端提示万象宗师仍需完成前置学习/打工条件，等待就绪或手动解锁"
-            masterNode.detail.conditionText.isNotBlank() ->
-                "三属性已满 $MASTER_ATTR_GOAL，万象宗师暂未开放解锁（${masterNode.detail.conditionText}），等待就绪或手动解锁"
+            masterNode.canGoStudy -> "三属性已达标，QQ 提示仍需学习，请查看职业树中的学习条件"
+            points != null && points.current >= points.goal ->
+                "三属性已达标，小乞丐工分已达到${if (points.estimated) "参考值" else "目标"}，等待 QQ 确认晋升资格"
+            masterNode.canGoWork -> "三属性已达标，QQ 提示仍需打工，请核对小乞丐的星级和工分"
             else ->
-                "三属性已满 $MASTER_ATTR_GOAL，等待万象宗师解锁条件就绪或手动解锁"
+                "三属性已达标，万象宗师暂不可解锁，请在「小乞丐」详情中核对星级和工分"
         }
-        return prereq to reason
+        return CareerDecision.WaitingManualUnlock(masterNode, reason, prerequisiteNode = prereq)
     }
 
     /** 根据当前树、属性、课程目录与疲劳状态，给出本轮开职业决策与进度快照。 */
@@ -522,16 +590,8 @@ object CareerPlanner {
                 )
             }
 
-        val masterProgress = MasterProgress(
-            name = masterNode?.displayName ?: CareerNode.defaultCareerName(CareerNode.MASTER_TYPE),
-            unlocked = masterNode?.isOwned == true,
-            canUnlock = masterNode?.isUnlockable == true,
-            price = masterNode?.unlockCost ?: 0L,
-            strength = attrs.strength,
-            intel = attrs.intel,
-            charm = attrs.charm,
-            goal = MASTER_ATTR_GOAL,
-        )
+        val points = beggarPoints(tree.beggarNode())
+        val masterProgress = masterProgress(masterNode, attrs, points)
 
         // —— 阶段 1：三隐藏（hidden / all_in_one）——
         if (input.target == CareerTarget.HIDDEN || input.target == CareerTarget.ALL_IN_ONE) {
@@ -747,7 +807,8 @@ object CareerPlanner {
             )
         }
 
-        val (prereqNode, waitReason) = analyzeMasterBlocked(tree, masterNode, hiddenResolved)
+        val wait = analyzeMasterBlocked(tree, masterNode, hiddenResolved, points)
+        val prereqNode = wait.prerequisiteNode
         // 即使只允许手动解锁，仍要先攒够前置职业费用，避免带着金币缺口无限等待。
         if (prereqNode != null && prereqNode.unlockCost > 0 &&
             input.gold.toLong() - prereqNode.unlockCost < input.goldReserve
@@ -760,14 +821,14 @@ object CareerPlanner {
             )
         }
         return PlanResult(
-            decision = CareerDecision.WaitingManualUnlock(masterNode, waitReason, prerequisiteNode = prereqNode),
+            decision = wait,
             snapshot = CareerProgressSnapshot(
                 at = input.nowMs,
                 target = input.target.key,
-                phase = "waiting_unlock",
+                phase = if (wait.work != null) "work" else "waiting_unlock",
                 activeAttr = "",
                 activeName = masterName,
-                reason = waitReason,
+                reason = wait.reason,
                 hidden = hiddenSnap,
                 master = masterProgress,
             ),
@@ -809,7 +870,7 @@ object CareerPlanner {
                 stage = stage,
                 targetAttr = targetAttr,
                 activeCareerName = activeName,
-                reason = "已达学习停课线（${input.studyBrake}），先赚钱",
+                reason = "已达到学习停课线，先赚钱",
             )
         }
         val careBlocked = studyableByBrake.filter { c ->
@@ -919,7 +980,7 @@ object CareerPlanner {
             stage = Stage.HIDDEN,
             targetAttr = targetAttr,
             activeCareerName = activeName,
-            reason = "已达学习停课线（${input.studyBrake}），先赚钱",
+            reason = "已达到学习停课线，先赚钱",
         )
     }
 
@@ -962,7 +1023,7 @@ object CareerPlanner {
                 stage = Stage.MASTER,
                 targetAttr = targetAttr,
                 activeCareerName = masterName,
-                reason = "已达学习停课线（${input.studyBrake}），先赚钱",
+                reason = "已达到学习停课线，先赚钱",
             )
         }
 
