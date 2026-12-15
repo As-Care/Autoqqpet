@@ -3,6 +3,7 @@ package io.github.juwanhwang.autoqqpet.optimizer
 import io.github.juwanhwang.autoqqpet.net.Proto
 import io.github.juwanhwang.autoqqpet.pet.Attr
 import io.github.juwanhwang.autoqqpet.pet.CareManager
+import io.github.juwanhwang.autoqqpet.pet.CareerNode
 import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.FriendManager
 import io.github.juwanhwang.autoqqpet.pet.FriendPolicy
@@ -306,9 +307,11 @@ class AutoRunner(
         onJobUnlocked = { report ->
             onStatusChanged("已解锁 ${report.unlocked.joinToString("、") { it.name }}")
         },
+        jobTreeGateway = jobTreeGateway,
     )
     private var lastCareerRetryMsg = ""
     private var lastCareerRetryLogAt = 0L
+    private var lastCareerPreviewFailAt = 0L
 
     private fun effectiveSchedule(snap: Snapshot? = null): Schedule = when {
         config.presetMode -> {
@@ -490,7 +493,7 @@ class AutoRunner(
                 if (o.ok) view.noteRecalled("🔄 被雇的活已召回，重新出发")
                 arm(6_000, "after-recall"); return "recalled:${o.storyId}"
             }
-            is RecallGuard.Outcome.WaitUntil -> { armAt(o.atMillis, "recallcheck"); bypassPk(); return "recall-wait:${o.storyId}" }
+            is RecallGuard.Outcome.WaitUntil -> { ensureCareerPreviewIfNeeded(); armAt(o.atMillis, "recallcheck"); bypassPk(); return "recall-wait:${o.storyId}" }
             RecallGuard.Outcome.None -> Unit
         }
 
@@ -510,6 +513,7 @@ class AutoRunner(
         var careTries = 0
         while (v.hunger < feedTarget && !care.feedBlocked() && careTries < CARE_MAX_ACTIONS) {
             if (!care.feed(v.hunger)) {
+                ensureCareerPreviewIfNeeded()
                 view.noteActivity("care", "喂食未生效"); arm(30_000, "care"); return "喂食未生效，30秒后重试"
             }
             careTries++
@@ -520,6 +524,7 @@ class AutoRunner(
         careTries = 0
         while (v.clean < config.cleanFloor && !care.bathBlocked() && careTries < CARE_MAX_ACTIONS) {
             if (!care.bath(v.clean)) {
+                ensureCareerPreviewIfNeeded()
                 view.noteActivity("care", "洗澡未生效"); arm(30_000, "care"); return "洗澡未生效，30秒后重试"
             }
             careTries++
@@ -541,6 +546,7 @@ class AutoRunner(
         // startMain 里留同一检查作兜底（口径一致，正常不会再触发）。
         val gapWait = taskGapWaitMs()
         if (gapWait > 0) {
+            ensureCareerPreviewIfNeeded()
             // 福袋或火花扫描点比间隔先到就先醒来跑一轮（CHORES 在间隔检查之前已跑过当轮的），跑完继续歇
             val bagWaitMs = chores.coinBagWaitMs()
             val sparkWaitMs = chores.sparkWaitMs()
@@ -559,6 +565,7 @@ class AutoRunner(
         // 旧行为是照常派冒险把体力耗到 0，排班与出发全被服务器挡下成死局。状态文案如实写冷却原因，
         // 唤醒排在冷却结束与 5 分钟复查的先到者，冷却一过就回上面的 CARE 把体力补回来。
         if (care.feedBanCooling() && (if (config.feedFullOn) v.hunger < feedTarget else v.hunger <= config.staminaFloor)) {
+            ensureCareerPreviewIfNeeded()
             val leftMs = care.feedBanRemainingMs()
             val why = "喂食被服务端临时禁止（还剩约 ${(leftMs + 59_999) / 60_000} 分钟冷却），体力 ${v.hunger.toInt()} 未达喂食目标 $feedTarget，先不派新活，等冷却结束重试喂食"
             log("⏸ $why")
@@ -618,6 +625,8 @@ class AutoRunner(
         if (recheck || chores.coinBagWaitMs(nowMs) <= 0L || chores.sparkWaitMs(nowMs) <= 0L) {
             chores.runDue().takeIf { it.isNotEmpty() }?.let { log("🧹 杂事：${it.joinToString("；")}") }
         }
+        // 长任务期间切入开职业或首次启动：若尚未建立当前目标的职业树预览快照，补读一次 0x9b62_1（60s 失败退避）
+        ensureCareerPreviewIfNeeded()
         val afterChoresMs = System.currentTimeMillis()
         val bagWaitMs = chores.coinBagWaitMs(afterChoresMs)
         val sparkWaitMs = chores.sparkWaitMs(afterChoresMs)
@@ -914,14 +923,93 @@ class AutoRunner(
         lastAt = daily.lastJobUnlockAt(),
     )
 
+    private fun currentOwnerKey(): String =
+        runCatching { service.petId.ifBlank { service.selfUin() } }.getOrDefault("")
+
+    /** 当前是否具备补体力能力（未封禁且有饼干库存或允许自动补货）。 */
+    internal fun canFeedNow(snap: Snapshot): Boolean =
+        !snap.feedBlocked && (snap.biscuits > 0 || config.autoBuySupplies)
+
+    /** 当前是否具备补清洁能力（未封禁且有香皂库存或允许自动补货）。 */
+    internal fun canBathNow(snap: Snapshot): Boolean =
+        !snap.bathBlocked && (snap.soap > 0 || config.autoBuySupplies)
+
     private fun refreshUnlockView(report: JobAutoUnlocker.RunReport) {
-        report.latestTree?.attrs?.let { a ->
-            view.attrs = a
-            view.attrsAt = System.currentTimeMillis()
-        }
         val summary = currentUnlockSummary()
         view.unlockSummary = summary
-        view.careerSnapshot?.let { cur -> view.careerSnapshot = cur.copy(unlock = summary) }
+        val latestTree = report.latestTree
+        if (latestTree != null) {
+            val now = System.currentTimeMillis()
+            view.noteJobTree(latestTree, now, owner = currentOwnerKey())
+            if (config.careerMode && latestTree.attrs != null) {
+                val cur = view.careerSnapshot
+                if (cur == null || report.anyUnlocked || cur.target != config.careerTarget.key || cur.phase == "error") {
+                    view.careerSnapshot = CareerPlanner.buildProgressSnapshot(
+                        tree = latestTree,
+                        target = config.careerTarget,
+                        unlock = summary,
+                        nowMs = now,
+                    )
+                } else {
+                    view.careerSnapshot = cur.copy(unlock = summary)
+                }
+            } else {
+                view.careerSnapshot?.let { cur -> view.careerSnapshot = cur.copy(unlock = summary) }
+            }
+        } else {
+            view.careerSnapshot?.let { cur -> view.careerSnapshot = cur.copy(unlock = summary) }
+        }
+    }
+
+    /**
+     * 在 `BUSY`/`CARE`/`RECALL`/`task-gap`/`care-ban` 等早退路径中补建开职业预览快照：
+     * - 切号时自动清理旧号缓存；已有同号缓存职业树时零发包即时重算；
+     * - 尚无职业树或处于错误态时按 60s 失败退避补读一次只读 `0x9b62_1`（绝不发写包）。
+     */
+    internal fun ensureCareerPreviewIfNeeded(
+        nowMs: Long = System.currentTimeMillis(),
+        ownerOverride: String = "",
+    ): Boolean {
+        if (!config.careerMode) return false
+        val owner = ownerOverride.ifBlank { currentOwnerKey() }
+        view.ensureJobTreeOwner(owner)
+        val cur = view.careerSnapshot
+        val cachedTree = view.jobTree
+        val needBuild = cur == null || cur.target != config.careerTarget.key || cur.phase == "error"
+        if (!needBuild) return false
+        if (cachedTree != null && cur?.phase != "error") {
+            updateCareerSnapshot(
+                CareerPlanner.buildProgressSnapshot(
+                    tree = cachedTree,
+                    target = config.careerTarget,
+                    unlock = currentUnlockSummary(),
+                    nowMs = view.jobTreeAt.takeIf { it > 0L } ?: nowMs,
+                ),
+            )
+            return true
+        }
+        if (nowMs - lastCareerPreviewFailAt < CareerPlanner.RETRY_WAIT_MS) return false
+        return when (val r = jobTreeGateway.fetchTree()) {
+            is PetResult.Ok -> {
+                val fetchedAt = System.currentTimeMillis()
+                view.noteJobTree(r.value, fetchedAt, owner = owner)
+                updateCareerSnapshot(
+                    CareerPlanner.buildProgressSnapshot(
+                        tree = r.value,
+                        target = config.careerTarget,
+                        unlock = currentUnlockSummary(),
+                        nowMs = fetchedAt,
+                    ),
+                )
+                lastCareerPreviewFailAt = 0L
+                true
+            }
+            else -> {
+                lastCareerPreviewFailAt = nowMs
+                logCareerRetryThrottled("⚠️ 开职业预览补读职业树失败：${r.describe()}")
+                false
+            }
+        }
     }
 
     private fun updateCareerSnapshot(snapshot: CareerPlanner.CareerProgressSnapshot) {
@@ -951,17 +1039,143 @@ class AutoRunner(
         }
     }
 
+    /**
+     * 开职业赚钱决策（含 3 级加固兜底链）：
+     * 1. 低心情恢复短冒险 / `OptimalPlanner(AutoGoal.GOLD)`；
+     * 2. 求解器返回 `IDLE`（如 10% 疲劳净亏且无冒险学习样本）且冒险池未封顶、次数未用完时，走冒险冷启动兜底；
+     * 3. 非午夜截断窗口内回退 `DayPlanner`（仅打工/冒险，不误派学习）；
+     * 4. 仍无可执行动作才返回 `IDLE`，并给出真实原因供同步写入 `careerSnapshot.reason`。
+     */
+    internal fun resolveCareerEarnGoldDecision(
+        snap: Snapshot,
+        careerReason: String,
+        minuteOfDayOverride: Int = -1,
+    ): Decision {
+        val moodAdv = pickMoodRecoveryAdventure(snap)
+        if (moodAdv != null) {
+            return moodAdv.copy(
+                reason = "开职业回退赚钱（$careerReason）→ ${moodAdv.reason}",
+                cause = "开职业·赚钱",
+            )
+        }
+        val solverDec = solverDecision(snap, goalOverride = AutoGoal.GOLD, minuteOfDayOverride = minuteOfDayOverride)
+        if (solverDec.kind != Kind.IDLE) {
+            return solverDec.copy(
+                reason = "开职业回退赚钱（$careerReason）→ ${solverDec.reason}",
+                cause = "开职业·赚钱",
+            )
+        }
+
+        val nowMin = if (minuteOfDayOverride >= 0) minuteOfDayOverride else {
+            val lt = java.time.LocalTime.now()
+            lt.hour * 60 + lt.minute
+        }
+        val remMin = remainingMinutesToMidnight(nowMin)
+        val canFeed = canFeedNow(snap)
+        val canBath = canBathNow(snap)
+
+        // 兜底 1：冒险未封顶且还有次数，冷启动直接跑最优可用冒险（过滤掉当前不可补给且耗超标的冒险）
+        if (!snap.advGoldCapped && snap.adventureLeft > 0 && remMin > 0) {
+            val fitAdvs = adventureNameScope(snap.adventures.filter { it.canDo }, config.autoAdvName).filter { a ->
+                val durSec = if (a.durationSec > 0L) a.durationSec else a.durationMin * 60L
+                val fitsTime = durSec in 1L..(remMin * 60L)
+                val fitsStamina = canFeed || a.staminaCost <= snap.stamina
+                val fitsClean = canBath || a.cleanCost <= snap.clean
+                fitsTime && fitsStamina && fitsClean
+            }
+            val bestAdv = fitAdvs.maxByOrNull { planner.adventureRate(it) }
+            if (bestAdv != null) {
+                if (canFeed && snap.stamina < bestAdv.staminaCost) {
+                    return Decision(
+                        Kind.FEED,
+                        "biscuit",
+                        "开职业回退赚钱（$careerReason）→ 冒险冷启动前先补体力（${snap.stamina} < ${bestAdv.staminaCost}）",
+                        cause = "开职业·赚钱",
+                    )
+                }
+                if (canBath && snap.clean < bestAdv.cleanCost) {
+                    return Decision(
+                        Kind.BATH,
+                        "soap",
+                        "开职业回退赚钱（$careerReason）→ 冒险冷启动前先补清洁（${snap.clean} < ${bestAdv.cleanCost}）",
+                        cause = "开职业·赚钱",
+                    )
+                }
+                return Decision(
+                    Kind.ADVENTURE,
+                    bestAdv.name,
+                    "开职业回退赚钱（$careerReason）→ 冒险冷启动兜底「${bestAdv.name}」（未封顶且无样本，先攒金币与样本）",
+                    sub = bestAdv.subEventType,
+                    cause = "开职业·赚钱",
+                )
+            }
+        }
+
+        // 兜底 2：非午夜截断窗口内回退 DayPlanner 打工/冒险兜底（不混入学习课程，同步过滤不可补给的高耗冒险）
+        if (remMin > 0) {
+            val fitJobs = snap.jobs.filter { it.canDo && it.durationMin in 1..remMin }
+            val fitAdvs = if (!snap.advGoldCapped && snap.adventureLeft > 0) {
+                snap.adventures.filter { a ->
+                    val durSec = if (a.durationSec > 0L) a.durationSec else a.durationMin * 60L
+                    a.canDo && durSec in 1L..(remMin * 60L) &&
+                        (canFeed || a.staminaCost <= snap.stamina) &&
+                        (canBath || a.cleanCost <= snap.clean)
+                }
+            } else {
+                emptyList()
+            }
+            if (fitJobs.isNotEmpty() || fitAdvs.isNotEmpty()) {
+                val earnPlanner = DayPlanner(
+                    targetAttr = config.targetAttr,
+                    goldReserve = config.goldReserve,
+                    staminaFloor = config.staminaFloor,
+                    cleanFloor = config.cleanFloor,
+                    pkEnabled = config.pkOn && friends != null &&
+                        io.github.juwanhwang.autoqqpet.pet.Caps.allows(policy?.dayCount("pk") ?: 0, config.pkMaxPerDay),
+                    adventureEnabled = !snap.advGoldCapped && snap.adventureLeft > 0,
+                    workFirst = true,
+                    goldPerAttr = config.goldPerAttr,
+                    learnedTripMinutes = daily.adventureTripMinutesByName(),
+                )
+                val fallbackDec = earnPlanner.decide(
+                    snap.copy(
+                        courses = emptyList(),
+                        jobs = fitJobs,
+                        adventures = fitAdvs,
+                        penalizedSubs = emptySet(),
+                        feedBlocked = !canFeed,
+                        bathBlocked = !canBath,
+                    ),
+                )
+                if (fallbackDec.kind != Kind.IDLE) {
+                    return fallbackDec.copy(
+                        reason = "开职业回退赚钱（$careerReason）→ 打工/冒险兜底：${fallbackDec.reason}",
+                        cause = "开职业·赚钱",
+                    )
+                }
+            }
+        }
+
+        val idleWhy = if (remMin <= 0) {
+            "临近零点（距跨天不足 5 分钟），暂停赚钱并等待跨天刷新"
+        } else {
+            "$careerReason；当前无可执行的赚钱动作（${solverDec.reason}）"
+        }
+        return Decision(Kind.IDLE, "", idleWhy, cause = "开职业·赚钱无安排")
+    }
+
     private fun earnGoldForCareer(
         snap: Snapshot,
         careerReason: String,
         executeDecision: (Decision, Snapshot) -> String,
+        minuteOfDayOverride: Int = -1,
     ): String {
-        val moodAdv = pickMoodRecoveryAdventure(snap)
-        val goldDec = moodAdv ?: solverDecision(snap, goalOverride = AutoGoal.GOLD)
-        val d = goldDec.copy(
-            reason = "开职业回退赚钱（$careerReason）→ ${goldDec.reason}",
-            cause = "开职业·赚钱",
-        )
+        val d = resolveCareerEarnGoldDecision(snap, careerReason, minuteOfDayOverride)
+        if (d.kind == Kind.IDLE) {
+            view.careerSnapshot?.let { cur ->
+                updateCareerSnapshot(cur.copy(reason = d.reason))
+            }
+        }
         daily.noteDecision(d.kind.name, d.cause)
         view.lastDecision = "${d.kind} ${d.detail}".trim()
         log("🧮 决策[开职业·赚钱]: ${d.kind} ${d.detail} —— ${d.reason}")
@@ -970,12 +1184,20 @@ class AutoRunner(
 
     /**
      * 「开职业」模式每轮决策与执行：
-     * 每轮必读最新 `0x9b62_1` 职业树，按 [CareerPlanner] 决策并处理解锁、回退赚钱、等待手动解锁与完成自动切挡。
+     * 每轮必读最新 `0x9b62_1` 职业树，按 [CareerPlanner] 决策并处理解锁、回退赚钱、课前预补给、等待手动解锁与完成自动切挡。
      */
     internal fun runCareerTick(
         snap: Snapshot,
         executeDecision: (Decision, Snapshot) -> String = ::execute,
+    ): String = runCareerTickAt(snap, minuteOfDayOverride = -1, executeDecision = executeDecision)
+
+    internal fun runCareerTickAt(
+        snap: Snapshot,
+        minuteOfDayOverride: Int,
+        executeDecision: (Decision, Snapshot) -> String = ::execute,
     ): String {
+        val owner = currentOwnerKey()
+        view.ensureJobTreeOwner(owner)
         var tree: JobTree? = when (val r = jobTreeGateway.fetchTree()) {
             is PetResult.Ok -> r.value
             else -> {
@@ -983,10 +1205,7 @@ class AutoRunner(
                 null
             }
         }
-        tree?.attrs?.let { a ->
-            view.attrs = a
-            view.attrsAt = System.currentTimeMillis()
-        }
+        tree?.let { view.noteJobTree(it, owner = owner) }
         var currentGold = snap.gold
 
         fun planNow(): CareerPlanner.PlanResult = CareerPlanner.decide(
@@ -999,6 +1218,10 @@ class AutoRunner(
                 fatigueMin = snap.fatigueMin,
                 studyBrake = config.studyBrake,
                 hiddenPushTired = config.careerHiddenPushTired,
+                stamina = snap.stamina,
+                clean = snap.clean,
+                feedBlocked = !canFeedNow(snap),
+                bathBlocked = !canBathNow(snap),
             ),
         )
 
@@ -1007,8 +1230,32 @@ class AutoRunner(
 
         var unlockLoops = 0
         while (unlockLoops < JobAutoUnlocker.MAX_UNLOCKS_PER_RUN) {
-            val need = plan.decision as? CareerPlanner.CareerDecision.NeedUnlock ?: break
-            val node = need.node
+            val unlockCandidate: Triple<CareerNode, CareerPlanner.Stage, Boolean>? = when (val d = plan.decision) {
+                is CareerPlanner.CareerDecision.NeedUnlock -> Triple(d.node, d.stage, false)
+                is CareerPlanner.CareerDecision.WaitingManualUnlock -> {
+                    val prereq = d.prerequisiteNode
+                    val canAdvancePrereq = prereq != null && config.jobAutoUnlockOn &&
+                        (config.jobAutoUnlockScope == JobAutoUnlocker.SCOPE_ALL || prereq.careerType in CareerNode.HIDDEN_TYPES)
+                    if (canAdvancePrereq) Triple(prereq, CareerPlanner.Stage.MASTER, true) else null
+                }
+                else -> null
+            }
+            if (unlockCandidate == null) break
+            val (node, stage, isPrereq) = unlockCandidate
+
+            // 金币检查前置：无论是否开启自动解锁，只要金币不足解锁费 + 预留金，先赚钱攒够再决定自动解锁或提醒手动解锁
+            if (node.unlockCost > 0L && currentGold.toLong() - node.unlockCost < config.goldReserve.toLong()) {
+                val deficit = (node.unlockCost + config.goldReserve.toLong() - currentGold.toLong()).coerceAtLeast(1L)
+                val earnReason = if (isPrereq) {
+                    "属性已达标，正在攒前置「${node.displayName}」解锁金币（还差 $deficit）"
+                } else {
+                    "属性已达标，正在攒解锁金币（还差 $deficit）"
+                }
+                val phase = if (stage == CareerPlanner.Stage.HIDDEN) "hidden" else "master"
+                updateCareerSnapshot(plan.snapshot.copy(phase = phase, reason = earnReason))
+                return earnGoldForCareer(snap.copy(gold = currentGold), earnReason, executeDecision, minuteOfDayOverride)
+            }
+
             if (!config.jobAutoUnlockOn) {
                 val msg = "条件已满足，等待手动解锁：${node.displayName}"
                 updateCareerSnapshot(plan.snapshot.copy(phase = "waiting_unlock", reason = msg))
@@ -1046,10 +1293,10 @@ class AutoRunner(
             return when (block?.reason) {
                 JobAutoUnlocker.SkipReason.INSUFFICIENT_COINS -> {
                     val deficit = (node.unlockCost + config.goldReserve.toLong() - currentGold.toLong()).coerceAtLeast(1L)
-                    val earnReason = "条件已达标，攒解锁金币（还差 $deficit）"
-                    val phase = if (need.stage == CareerPlanner.Stage.HIDDEN) "hidden" else "master"
+                    val earnReason = "属性已达标，正在攒解锁金币（还差 $deficit）"
+                    val phase = if (stage == CareerPlanner.Stage.HIDDEN) "hidden" else "master"
                     updateCareerSnapshot(plan.snapshot.copy(phase = phase, reason = earnReason))
-                    earnGoldForCareer(snap.copy(gold = currentGold), earnReason, executeDecision)
+                    earnGoldForCareer(snap.copy(gold = currentGold), earnReason, executeDecision, minuteOfDayOverride)
                 }
                 JobAutoUnlocker.SkipReason.EXCEEDS_SINGLE_CAP,
                 JobAutoUnlocker.SkipReason.EXCEEDS_DAILY_CAP,
@@ -1118,6 +1365,27 @@ class AutoRunner(
                 executeDecision(d, snap.copy(gold = currentGold))
             }
 
+            is CareerPlanner.CareerDecision.NeedPreCare -> {
+                val d = when {
+                    snap.stamina < dec.needStamina && canFeedNow(snap) ->
+                        Decision(Kind.FEED, "biscuit", dec.reason, cause = "开职业·课前补给")
+                    snap.clean < dec.needClean && canBathNow(snap) ->
+                        Decision(Kind.BATH, "soap", dec.reason, cause = "开职业·课前补给")
+                    else -> null
+                }
+                if (d != null) {
+                    daily.noteDecision(d.kind.name, d.cause)
+                    view.lastDecision = "${d.kind} ${d.detail}".trim()
+                    log("🧮 决策[开职业·课前补给]: ${d.kind} ${d.detail} —— ${d.reason}")
+                    executeDecision(d, snap.copy(gold = currentGold))
+                } else {
+                    logCareerRetryThrottled("⚠️ 开职业课前补给受限：${dec.reason}")
+                    view.noteActivity("waiting", dec.reason.take(40))
+                    armCareerWait(CareerPlanner.RETRY_WAIT_MS, "career-precare-wait")
+                    "career-retry:${dec.reason}"
+                }
+            }
+
             is CareerPlanner.CareerDecision.NeedUnlock -> {
                 val msg = "单轮连续解锁已达上限，60秒后继续处理：${dec.node.displayName}"
                 updateCareerSnapshot(plan.snapshot.copy(phase = "waiting_unlock", reason = msg))
@@ -1127,16 +1395,27 @@ class AutoRunner(
             }
 
             is CareerPlanner.CareerDecision.FallbackEarnGold -> {
-                earnGoldForCareer(snap.copy(gold = currentGold), dec.reason, executeDecision)
+                earnGoldForCareer(snap.copy(gold = currentGold), dec.reason, executeDecision, minuteOfDayOverride)
             }
 
             is CareerPlanner.CareerDecision.WaitingManualUnlock -> {
-                alerts.set(Alerts.CAREER_DONE, dec.reason, Alerts.Level.INFO, incident = "manual_unlock_${dec.node.nodeKey}")
-                log("🔔 ${dec.reason}")
-                view.noteActivity("idle", "等待解锁：${dec.node.displayName}")
-                onStatusChanged("等待手动解锁：${dec.node.displayName}")
-                armCareerWait(CareerPlanner.WAITING_MANUAL_RECHECK_MS, "career-waiting-unlock")
-                "career-waiting-manual:${dec.node.nodeKey}"
+                val prereq = dec.prerequisiteNode
+                val canContinuePrereq = prereq != null && config.jobAutoUnlockOn &&
+                    (config.jobAutoUnlockScope == JobAutoUnlocker.SCOPE_ALL || prereq.careerType in CareerNode.HIDDEN_TYPES)
+                if (canContinuePrereq) {
+                    val msg = "单轮连续解锁已达上限，60秒后继续解锁前置：${prereq.displayName}"
+                    updateCareerSnapshot(plan.snapshot.copy(phase = "waiting_unlock", reason = msg))
+                    view.noteActivity("waiting", msg.take(40))
+                    armCareerWait(CareerPlanner.RETRY_WAIT_MS, "career-unlock-next")
+                    "career-unlock-cap-loop:${prereq.nodeKey}"
+                } else {
+                    alerts.set(Alerts.CAREER_DONE, dec.reason, Alerts.Level.INFO, incident = "manual_unlock_${dec.node.nodeKey}")
+                    log("🔔 ${dec.reason}")
+                    view.noteActivity("idle", dec.reason.take(40))
+                    onStatusChanged("等待手动解锁：${dec.node.displayName}")
+                    armCareerWait(CareerPlanner.WAITING_MANUAL_RECHECK_MS, "career-waiting-unlock")
+                    "career-waiting-manual:${dec.node.nodeKey}"
+                }
             }
 
             is CareerPlanner.CareerDecision.RetryRead -> {
@@ -1165,8 +1444,8 @@ class AutoRunner(
                         arm(12_000L, "career-switched")
                         "career-done:switched:$targetMode"
                     } else {
-                        log("ℹ️ 开职业完成自动切挡已跳过（模式可能已由用户手动变更）")
-                        armed = true
+                        log("ℹ️ 开职业完成自动切挡已跳过（模式可能已由用户手动变更），60秒后复查")
+                        arm(60_000L, "career-done-skip")
                         "career-done:skipped"
                     }
                 }
@@ -1270,9 +1549,9 @@ class AutoRunner(
         else config.targetAttr
 
     /** 最优调度（adv_mode=auto）：把实时快照喂给求解器，所有目标（含金币优先）均统一按扣除补给后的净收益比价求解；求解异常时退回旧逻辑。 */
-    private fun solverDecision(snap: Snapshot, goalOverride: AutoGoal? = null): Decision {
+    private fun solverDecision(snap: Snapshot, goalOverride: AutoGoal? = null, minuteOfDayOverride: Int = -1): Decision {
         val goal = goalOverride ?: config.autoGoal
-        val input = solverInput(snap, goal)
+        val input = solverInput(snap, goal, minuteOfDayOverride)
         val plan = runCatching { OptimalPlanner.solve(input) }
             .onFailure { log("🧮 最优调度求解失败，退回旧逻辑：${it.message}") }
             .getOrNull()
@@ -1307,7 +1586,7 @@ class AutoRunner(
      * 池深：最近一次到顶观测（advCapObserved），没观测过用 2026-10-16 实测 5375 作先验，触发一次就换真值；
      * 估算只用来收敛规划，未触发到顶判定前剩余池留试探余量、不归零停派（见下方 poolLeft）。
      */
-    private fun solverInput(snap: Snapshot, goal: AutoGoal = config.autoGoal): OptimalPlanner.Input {
+    private fun solverInput(snap: Snapshot, goal: AutoGoal = config.autoGoal, minuteOfDayOverride: Int = -1): OptimalPlanner.Input {
         val lt = java.time.LocalTime.now()
         val capEst = daily.advCapObserved().takeIf { it > 0 } ?: 5375
         val scopedAdvs = if (snap.adventureLeft <= 0) emptyList()
@@ -1347,7 +1626,7 @@ class AutoRunner(
         // （见下方 hireGold）；次数到上限后恢复自做价。雇人不花钱，不看金币留底。
         val hirePriced = config.autoHireFriend &&
             (config.hireMaxPerDay < 0 || daily.count("hire") < config.hireMaxPerDay)
-        val nowMin = lt.hour * 60 + lt.minute
+        val nowMin = if (minuteOfDayOverride >= 0) minuteOfDayOverride else lt.hour * 60 + lt.minute
         val minTaskMin = buildList {
             if (goal == AutoGoal.ATTR) snap.courses.filter { it.canDo && it.durationMin > 0 }.forEach { add(it.durationMin) }
             snap.jobs.filter { it.canDo && it.durationMin > 0 }.forEach { add(it.durationMin) }
@@ -1521,10 +1800,42 @@ class AutoRunner(
         return d
     }
 
+    /**
+     * 执行洗澡并校验清洁度确实上涨：
+     * `CareManager.bath()` 在无香皂且购买未成功时会返回 `true`（防卡常规流程），
+     * 若不复检清洁度是否上涨，`NeedPreCare` / 冒险冷启动 `Kind.BATH` 会陷入 5 秒无限死循环；
+     * 未上涨时改为 60 秒退避并写入明确原因。
+     */
+    internal fun executeBathAction(
+        snap: Snapshot,
+        bathFn: (Double) -> Boolean = care::bath,
+        readCleanAfter: () -> Double? = {
+            PetResult.read { service.readValues() }.getOrNull()?.also { view.noteValues(it) }?.clean
+        },
+    ): String {
+        if (!bathFn(snap.clean.toDouble())) {
+            arm(30_000, "care")
+            return "洗澡未生效，30秒后重试"
+        }
+        val afterClean = readCleanAfter()
+        if (afterClean != null && afterClean <= snap.clean.toDouble()) {
+            val msg = "无香皂或清洁未上涨（${snap.clean}→${afterClean.toInt()}），60秒后复查"
+            log("🛁 $msg")
+            view.noteActivity("waiting", msg.take(40))
+            if (config.careerMode) {
+                view.careerSnapshot?.let { cur -> updateCareerSnapshot(cur.copy(reason = msg)) }
+            }
+            armCareerWait(CareerPlanner.RETRY_WAIT_MS, "career-precare-wait")
+            return "care-bath-no-rise"
+        }
+        arm(5_000, "after-bath")
+        return "care-bath"
+    }
+
     private fun execute(d: Decision, snap: Snapshot): String = when (d.kind) {
         Kind.STUDY, Kind.WORK, Kind.ADVENTURE -> startMain(d, snap)
         Kind.FEED -> if (care.feed(snap.stamina.toDouble())) { arm(5_000, "after-feed"); "care-feed" } else { arm(30_000, "care"); "喂食未生效，30秒后重试" }
-        Kind.BATH -> if (care.bath(snap.clean.toDouble())) { arm(5_000, "after-bath"); "care-bath" } else { arm(30_000, "care"); "洗澡未生效，30秒后重试" }
+        Kind.BATH -> executeBathAction(snap)
         Kind.PK -> { view.noteActivity("pk", "PK 中"); friends?.pkOnce(config.pkMaxPerDay, config.pkMarginPct); arm(20_000, "bypass"); "pk" }
         Kind.IDLE -> {
             val why = idleWhy(d, snap)
@@ -2227,7 +2538,10 @@ class AutoRunner(
     }
 
     private fun dryRunCareer(snap: Snapshot): Decision {
+        val owner = currentOwnerKey()
+        view.ensureJobTreeOwner(owner)
         val tree = jobTreeGateway.fetchTree().getOrNull()
+        tree?.let { view.noteJobTree(it, owner = owner) }
         val plan = CareerPlanner.decide(
             CareerPlanner.Input(
                 target = config.careerTarget,
@@ -2238,13 +2552,25 @@ class AutoRunner(
                 fatigueMin = snap.fatigueMin,
                 studyBrake = config.studyBrake,
                 hiddenPushTired = config.careerHiddenPushTired,
+                stamina = snap.stamina,
+                clean = snap.clean,
+                feedBlocked = !canFeedNow(snap),
+                bathBlocked = !canBathNow(snap),
             ),
         )
         return when (val dec = plan.decision) {
             is CareerPlanner.CareerDecision.Study ->
                 Decision(Kind.STUDY, dec.course.name, dec.reason, sub = dec.course.subEventType, cause = "开职业")
+            is CareerPlanner.CareerDecision.NeedPreCare -> when {
+                snap.stamina < dec.needStamina && canFeedNow(snap) ->
+                    Decision(Kind.FEED, "biscuit", dec.reason, cause = "开职业·课前补给")
+                snap.clean < dec.needClean && canBathNow(snap) ->
+                    Decision(Kind.BATH, "soap", dec.reason, cause = "开职业·课前补给")
+                else ->
+                    Decision(Kind.IDLE, "", dec.reason, cause = "开职业·课前补给受限")
+            }
             is CareerPlanner.CareerDecision.FallbackEarnGold ->
-                solverDecision(snap, AutoGoal.GOLD).let { it.copy(reason = "开职业赚钱（${dec.reason}）→ ${it.reason}") }
+                resolveCareerEarnGoldDecision(snap, dec.reason)
             is CareerPlanner.CareerDecision.NeedUnlock ->
                 Decision(Kind.IDLE, dec.node.displayName, "待解锁：${dec.reason}", cause = "开职业·待解锁")
             is CareerPlanner.CareerDecision.WaitingManualUnlock ->

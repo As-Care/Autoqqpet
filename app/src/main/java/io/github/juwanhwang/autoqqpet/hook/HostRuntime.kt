@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import io.github.juwanhwang.autoqqpet.BuildConfig
+import io.github.juwanhwang.autoqqpet.hook.cmd.Workers
 import io.github.juwanhwang.autoqqpet.log.PLog
 import io.github.juwanhwang.autoqqpet.optimizer.Alerts
 import io.github.juwanhwang.autoqqpet.optimizer.AutoRunner
+import io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner
 import io.github.juwanhwang.autoqqpet.optimizer.CatalogReader
 import io.github.juwanhwang.autoqqpet.optimizer.RunnerConfig
 import io.github.juwanhwang.autoqqpet.optimizer.RunnerView
@@ -16,9 +18,11 @@ import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.FriendManager
 import io.github.juwanhwang.autoqqpet.pet.FriendPolicy
 import io.github.juwanhwang.autoqqpet.pet.JobCatalog
+import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.QQPetService
 import io.github.juwanhwang.autoqqpet.pet.Schedule
 import io.github.juwanhwang.autoqqpet.pet.SideStore
+import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
 
 /**
@@ -70,8 +74,126 @@ object HostRuntime {
     /** QQ 侧设置读写与广播串行锁（[persist] 与 [SideStore.applySettings] 共用；严格作为 [modeSwitchLock] 内层锁防死锁）。 */
     val settingsLock = Any()
     @Volatile private var lastObservedMode: String? = null
+    /** 职业树预览只读拉取节流（防连续点击狂发 0x9b62_1；按账号隔离防切号被旧号节流拦住）。 */
+    private const val CAREER_PREVIEW_THROTTLE_MS = 15_000L
+    private const val CAREER_PREVIEW_STALE_MS = 60_000L
+    private val careerPreviewLock = Any()
+    @Volatile private var lastCareerPreviewFetchAt = 0L
+    @Volatile private var lastCareerPreviewFetchOwner = ""
     /** 仅单测注入 Context 使用；生产环境恒为 null。 */
     @Volatile internal var testContextOverride: Context? = null
+
+    internal fun resetCareerPreviewThrottleForTest() {
+        synchronized(careerPreviewLock) {
+            lastCareerPreviewFetchAt = 0L
+            lastCareerPreviewFetchOwner = ""
+        }
+    }
+
+    /** 当前活跃宠物/账号标识（零网络读内存，用于隔离多号职业树缓存）。 */
+    internal fun currentCareerOwner(): String =
+        runCatching { service?.petId?.takeIf { it.isNotBlank() } ?: service?.selfUin()?.takeIf { it.isNotBlank() } }
+            .getOrNull()
+            ?: selfUin?.takeIf { it.isNotBlank() }
+            ?: ""
+
+    private fun currentCareerTargetIfActive(): CareerPlanner.CareerTarget? {
+        val cfg = runner?.config
+        if (cfg != null) return if (cfg.careerMode) cfg.careerTarget else null
+        val sp = settings() ?: return null
+        if (SettingKeys.string(sp, SettingKeys.ADV_MODE) != "career") return null
+        return CareerPlanner.CareerTarget.of(SettingKeys.string(sp, SettingKeys.CAREER_TARGET))
+    }
+
+    /** 使用已缓存的 `view.jobTree` 零发包即时重算 `view.careerSnapshot`（切目标/切入开职业立即可见；切号自动失效旧缓存）。 */
+    fun rebuildCareerPreviewFromCache(reasonOverride: String? = null): Boolean {
+        val owner = currentCareerOwner()
+        view.ensureJobTreeOwner(owner)
+        val target = currentCareerTargetIfActive() ?: return false
+        val tree = view.jobTree ?: return false
+        val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
+        view.unlockSummary = unlock
+        val at = view.jobTreeAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+        view.careerSnapshot = CareerPlanner.buildProgressSnapshot(
+            tree = tree,
+            target = target,
+            unlock = unlock,
+            reasonOverride = reasonOverride,
+            nowMs = at,
+        )
+        return true
+    }
+
+    /**
+     * 轻量只读刷新开职业进度预览（仅走只读 `0x9b62_1`，绝不触发任何写包）：
+     * - 切号自动清理旧号缓存；已有同号缓存先立刻按当前 `careerTarget` 重算快照；
+     * - 无缓存、`forceFetch=true` 或缓存超过 60s 时拉取一次职业树（非强刷受同号 15s 节流保护）；
+     * - 异步拉树返回时若用户已切出开职业模式，仅缓存职业树，不覆写快照也不误推状态。
+     */
+    fun refreshCareerPreview(
+        forceFetch: Boolean = false,
+        sync: Boolean = false,
+        pushStatus: Boolean = !sync,
+        gatewayOverride: JobTreeGateway? = null,
+    ): Boolean {
+        val owner = currentCareerOwner()
+        view.ensureJobTreeOwner(owner)
+        if (currentCareerTargetIfActive() == null) return false
+        val cachedRebuilt = rebuildCareerPreviewFromCache()
+        val now = System.currentTimeMillis()
+        val stale = view.jobTree == null || (now - view.jobTreeAt >= CAREER_PREVIEW_STALE_MS)
+        if (!forceFetch && !stale) return cachedRebuilt
+        val throttledSameOwner = (owner.isEmpty() || owner == lastCareerPreviewFetchOwner) &&
+            (now - lastCareerPreviewFetchAt < CAREER_PREVIEW_THROTTLE_MS)
+        if (!forceFetch && throttledSameOwner) return cachedRebuilt
+
+        val doFetch: () -> Boolean = {
+            val gw = gatewayOverride ?: service?.jobTree
+            val fetchOwner = currentCareerOwner()
+            val shouldFetch = gw != null && synchronized(careerPreviewLock) {
+                val fetchStart = System.currentTimeMillis()
+                val sameOwner = fetchOwner.isEmpty() || fetchOwner == lastCareerPreviewFetchOwner
+                if (!forceFetch && sameOwner && fetchStart - lastCareerPreviewFetchAt < CAREER_PREVIEW_THROTTLE_MS) {
+                    false
+                } else {
+                    lastCareerPreviewFetchAt = fetchStart
+                    lastCareerPreviewFetchOwner = fetchOwner
+                    true
+                }
+            }
+            if (!shouldFetch) {
+                cachedRebuilt
+            } else {
+                val res = runCatching { gw.fetchTree() }.getOrNull()
+                if (res is PetResult.Ok) {
+                    val fetchedAt = System.currentTimeMillis()
+                    val latestOwner = currentCareerOwner().ifBlank { fetchOwner }
+                    view.noteJobTree(res.value, fetchedAt, owner = latestOwner)
+                    val curTarget = currentCareerTargetIfActive()
+                    if (curTarget == null) {
+                        false
+                    } else {
+                        val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
+                        view.unlockSummary = unlock
+                        view.careerSnapshot = CareerPlanner.buildProgressSnapshot(
+                            tree = res.value,
+                            target = curTarget,
+                            unlock = unlock,
+                            nowMs = fetchedAt,
+                        )
+                        if (pushStatus) sendStatus(lastState)
+                        true
+                    }
+                } else {
+                    cachedRebuilt
+                }
+            }
+        }
+
+        if (sync) return doFetch()
+        Workers.cmd.execute { runCatching { doFetch() } }
+        return cachedRebuilt
+    }
 
     /** 读取当前登录 QQ 号、SVIP 状态与好友列表快照（给 UI 勾选好友用）。 */
     fun fetchProfileLikeFriendSnapshot(): io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot? {

@@ -26,11 +26,12 @@ object JobTreeParser {
         num(100, Proto.OUTDOOR_V)
     }
 
-    /** 构造 `0x9c1d_0` (`UnlockCareerReq`)：`{1: petId, 2: careerType, 3: careerLevel}`。 */
+    /** 构造 `0x9c1d_0` (`UnlockCareerReq`)：`{1: petId, 2: careerType, 3: careerLevel, 100: 2}`。 */
     fun encodeUnlockReq(petId: String, careerType: Int, careerLevel: Int): ByteArray = pb {
         str(1, petId)
         num(2, careerType)
         num(3, careerLevel)
+        num(100, Proto.OUTDOOR_V)
     }
 
     /**

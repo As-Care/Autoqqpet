@@ -3,6 +3,7 @@ package io.github.juwanhwang.autoqqpet.optimizer
 import io.github.juwanhwang.autoqqpet.pet.Attributes
 import io.github.juwanhwang.autoqqpet.pet.DailyExp
 import io.github.juwanhwang.autoqqpet.pet.HiredNotice
+import io.github.juwanhwang.autoqqpet.pet.JobTree
 import io.github.juwanhwang.autoqqpet.pet.PetValues
 import io.github.juwanhwang.autoqqpet.pet.StoryStatus
 
@@ -40,6 +41,11 @@ class RunnerView {
     /** 0x9b62 三属性总量（每小时读一次）。 */
     @Volatile var attrs: Attributes? = null
     @Volatile var attrsAt: Long = 0
+    /** 0x9b62_1 最近一次完整职业树快照（供开职业预览与切目标即时重算，零课程目录依赖）。 */
+    @Volatile var jobTree: JobTree? = null
+    @Volatile var jobTreeAt: Long = 0L
+    /** 最近一次职业树与三属性所属账号/宠物标识（多号切换隔离，防跨号残留旧职业树）。 */
+    @Volatile var jobTreeOwner: String = ""
     /** 0x9abe 今日经验。 */
     @Volatile var exp: DailyExp? = null
     @Volatile var expAt: Long = 0
@@ -53,6 +59,37 @@ class RunnerView {
     /** 最近一次职业树自动解锁汇总（供全模式快照上报）。 */
     @Volatile var unlockSummary: CareerPlanner.UnlockSummary? = null
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
+
+    /** 切换账号/宠物时清理旧号残留的职业树、三属性与开职业进度快照（同号或未知不清空）。 */
+    fun ensureJobTreeOwner(owner: String) {
+        val clean = owner.trim()
+        if (clean.isEmpty()) return
+        val prev = jobTreeOwner
+        if (prev.isNotEmpty() && prev != clean) {
+            jobTree = null
+            jobTreeAt = 0L
+            careerSnapshot = null
+            attrs = null
+            attrsAt = 0L
+        }
+    }
+
+    /** 统一记录最新职业树并同步刷新三属性、所属账号与时间戳。 */
+    fun noteJobTree(tree: JobTree, atMs: Long = System.currentTimeMillis(), owner: String = "") {
+        val clean = owner.trim()
+        if (clean.isNotEmpty()) {
+            if (jobTreeOwner.isNotEmpty() && jobTreeOwner != clean) {
+                careerSnapshot = null
+            }
+            jobTreeOwner = clean
+        }
+        jobTree = tree
+        jobTreeAt = atMs
+        tree.attrs?.let { a ->
+            attrs = a
+            attrsAt = atMs
+        }
+    }
 
     fun noteStory(st: StoryStatus?, mine: Boolean?) {
         story = st; storyMine = mine; storyAt = System.currentTimeMillis()

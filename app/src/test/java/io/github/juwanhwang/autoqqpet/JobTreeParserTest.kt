@@ -72,6 +72,7 @@ class JobTreeParserTest {
         assertEquals("pet_abc", ProtoBuf.firstString(unlockReq, 1))
         assertEquals(8L, ProtoBuf.firstVarint(unlockReq, 2))
         assertEquals(400L, ProtoBuf.firstVarint(unlockReq, 3))
+        assertEquals(Proto.OUTDOOR_V, ProtoBuf.firstVarint(unlockReq, 100))
     }
 
     @Test
