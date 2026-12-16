@@ -180,6 +180,7 @@ object Parsers {
         val nick: String,
         val bagId: String = "",
         val isStranger: Boolean = false,
+        val petName: String = "",
     )
 
     /**
@@ -216,6 +217,7 @@ object Parsers {
                 else ProtoBuf.firstString(profile, 1).ifBlank { ProtoBuf.firstString(user, 2) },
                 bagId = bagIdOf(ProtoBuf.firstBytes(it, 21)),
                 isStranger = isStranger,
+                petName = ProtoBuf.firstString(profile, 1).trim(),
             )
         }
         return PkPage(items, root[2]?.firstOrNull(), ProtoBuf.firstVarint(root, 3) > 0, filteredStrangers)

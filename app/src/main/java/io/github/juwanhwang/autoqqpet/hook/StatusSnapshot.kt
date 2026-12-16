@@ -135,7 +135,9 @@ object StatusSnapshot {
             } ?: JSONObject.NULL)
             .put("entry", rt.service?.entryName.orEmpty())
             .put("pet_ready", rt.service?.petId?.isNotEmpty() == true)
-            .put("loader", rt.loaderMode))
+            .put("loader", rt.loaderMode)
+            .put("mod_ver", io.github.juwanhwang.autoqqpet.BuildConfig.VERSION_NAME)
+            .put("mod_code", io.github.juwanhwang.autoqqpet.BuildConfig.VERSION_CODE))
         o.put("alerts", JSONArray().apply {
             rt.alerts.all().forEach { a ->
                 if (a.id == Alerts.CAREER_DONE &&

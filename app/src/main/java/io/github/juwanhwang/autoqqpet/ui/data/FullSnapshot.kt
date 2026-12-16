@@ -157,6 +157,9 @@ data class FullSnapshot(
         val lastTickAt: Long = 0,
         /** 注入模式：zygisk / xposed（旧版没报为 null）。 */
         val loader: String? = null,
+        /** QQ 进程内实际运行的模块版本（用于识别装了新版但未强制重启 QQ）。 */
+        val modVersion: String? = null,
+        val modCode: Int = 0,
     )
 
     /** 偏好立即生效，QQ 的新进度稍后才到。切换期间只保留与目标无关的解锁统计。 */
@@ -413,6 +416,8 @@ data class FullSnapshot(
             exactAlarmOk = if (o == null || !o.has("exact_alarm_ok") || o.isNull("exact_alarm_ok")) null else o.optBoolean("exact_alarm_ok"),
             lastTickAt = o?.optLong("last_tick_at", 0) ?: 0,
             loader = o?.str("loader"),
+            modVersion = o?.str("mod_ver"),
+            modCode = o?.optInt("mod_code", 0) ?: 0,
         )
 
         private fun rewards(o: JSONObject?): List<Pair<String, Long>> {

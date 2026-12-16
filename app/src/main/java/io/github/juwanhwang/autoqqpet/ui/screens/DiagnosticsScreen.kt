@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -109,6 +111,23 @@ fun DiagnosticsScreen(live: LiveState, onBack: () -> Unit) {
     var busy by remember { mutableStateOf<String?>(null) }
     var expanded by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<String?>(null) }
+    var pendingExportText by remember { mutableStateOf<String?>(null) }
+    val createDoc = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val text = pendingExportText
+        pendingExportText = null
+        if (uri == null || text == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                Diagnostics.writeToUri(context, uri, text)
+            }
+            if (ok) {
+                haptics.confirm()
+                toast.show("日志 TXT 已导出")
+            } else {
+                toast.show("写入 TXT 失败，请重试或改用复制全文")
+            }
+        }
+    }
 
     val checks = checks(
         context, snap, now,
@@ -132,6 +151,49 @@ fun DiagnosticsScreen(live: LiveState, onBack: () -> Unit) {
             }
             busy = null
             then(fresh)
+        }
+    }
+
+    fun exportTxtNow(text: String, hostFresh: Boolean) {
+        scope.launch {
+            val exported = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                Diagnostics.exportToDownloads(context, text)
+            }
+            if (exported != null) {
+                haptics.confirm()
+                val staleNote = if (!hostFresh) "\n\n（本次未等到 QQ 回应，导出的是本机已有快照）" else ""
+                dialog = DialogSpec(
+                    title = "日志已导出为 TXT",
+                    message = "文件已保存到系统下载目录：\n${exported.displayPath}\n\nQQ 号、宠物 ID、好友昵称已自动打码。$staleNote",
+                    confirm = "分享 / 发送文件",
+                    onConfirm = {
+                        if (exported.uri == null || !Diagnostics.shareTxt(context, exported.uri, exported.fileName)) {
+                            toast.show("未找到可分享的应用，请到系统下载目录查看")
+                        }
+                    },
+                    dismiss = "知道了",
+                )
+            } else {
+                // Android 9 或个别 ROM 写入下载目录受限时，走系统文件选择器零权限保存；若仍不可用则退回应用私有目录
+                pendingExportText = text
+                val launched = runCatching { createDoc.launch(Diagnostics.exportFileName()); true }.getOrDefault(false)
+                if (!launched) {
+                    pendingExportText = null
+                    val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        Diagnostics.write(context, text)
+                    }
+                    if (file != null) {
+                        haptics.confirm()
+                        dialog = DialogSpec(
+                            title = "日志已导出为 TXT",
+                            message = "文件已保存到：\n${file.absolutePath}\n\nQQ 号、宠物 ID、好友昵称已自动打码。",
+                            confirm = "知道了",
+                        )
+                    } else {
+                        toast.show("导出 TXT 失败，请改用「复制全文」")
+                    }
+                }
+            }
         }
     }
 
@@ -215,6 +277,21 @@ fun DiagnosticsScreen(live: LiveState, onBack: () -> Unit) {
                                 "没等到 QQ 的回应",
                                 "QQ 里的模块没有回话（可能刚被关掉或正在重启）。下面显示的是本机已有的信息。", "好",
                             )
+                        }
+                    })
+                    Spacer(Modifier.height(Space.sm))
+                    AevumButton("一键导出 TXT", glyph = Glyphs.Download, tone = ButtonTone.SECONDARY, onClick = {
+                        val freshAge = Diagnostics.snapshotAge(context)
+                        if (freshAge in 0L..60_000L && report != null) {
+                            val text = Diagnostics.collect(context)
+                            report = text
+                            exportTxtNow(text, hostFresh = true)
+                        } else {
+                            collect { fresh ->
+                                val text = Diagnostics.collect(context)
+                                report = text
+                                exportTxtNow(text, hostFresh = fresh)
+                            }
                         }
                     })
                     Spacer(Modifier.height(Space.sm))

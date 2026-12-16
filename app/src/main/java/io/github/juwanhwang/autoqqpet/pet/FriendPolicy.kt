@@ -270,36 +270,65 @@ class FriendPolicy(context: Context) {
     private fun scopedKey(base: String, accountUin: String): String =
         accountUin.trim().takeIf { it.isNotEmpty() }?.let { "${base}_$it" } ?: base
 
-    private fun decodeRoster(raw: String): List<Pair<String, String>> =
+    /** 名册条目：兼容旧 2 段 `uin⋄昵称` 与新 3 段 `uin⋄昵称⋄宠物名`。 */
+    data class RosterItem(val uin: String, val nick: String, val petName: String = "")
+
+    private fun decodeRosterItems(raw: String): List<RosterItem> =
         raw.split("~").mapNotNull {
             val kv = it.split("⋄")
-            if (kv.size < 2 || kv[0].isEmpty()) null else kv[0] to kv[1]
+            if (kv.size < 2 || kv[0].isEmpty()) null
+            else RosterItem(kv[0], kv[1], kv.getOrNull(2).orEmpty())
         }
 
+    private fun decodeRoster(raw: String): List<Pair<String, String>> =
+        decodeRosterItems(raw).map { it.uin to it.nick }
+
     /**
-     * 存一份服务器好友池的 `uin⋄昵称` 清单（条目之间用 ~，字段之间用 ⋄；同一个字符分隔两级会把解析搞乱）。
+     * 存一份服务器好友池的 `uin⋄昵称[⋄宠物名]` 清单（条目之间用 ~，字段之间用 ⋄；同一个字符分隔两级会把解析搞乱）。
      * [full]=true 表示来自全量翻页（火花/主动刷新），允许直接覆盖并刷新 [KEY_ROSTER_FULL_AT]；
-     * [full]=false 表示来自 PK/福袋/代照顾的 20 页短池（最多 200 人）：若本地已有更全的名册，只合并更新昵称与新好友，
+     * [full]=false 表示来自 PK/福袋/代照顾的 20 页短池（最多 200 人）：若本地已有更全的名册，只合并更新昵称/宠物名与新好友，
      * 绝不把 500+ 人的全量名册截回 200 人，也不刷新 [KEY_ROSTER_FULL_AT]（否则火花会一直以为全量缓存没过期、卡死在 200 人）。
      * [accountUin] 非空时按 QQ 号分键落盘，防止多号切换串名册，同时镜像写入当前活跃裸键兼容旧 UI 读取。
      */
     fun rememberRoster(items: List<Pair<String, String>>, full: Boolean = false, accountUin: String = "") {
+        rememberRosterItems(items.map { RosterItem(it.first, it.second) }, full = full, accountUin = accountUin)
+    }
+
+    fun rememberRosterItems(items: List<RosterItem>, full: Boolean = false, accountUin: String = "") {
         if (items.isEmpty()) return       // 空回包不清掉已有的名册
         val acc = accountUin.trim()
-        val merged: List<Pair<String, String>> = if (full) {
-            items
-        } else {
-            val existing = roster(acc)
-            if (existing.size <= items.size) {
-                items
-            } else {
-                val map = LinkedHashMap<String, String>(existing.size + items.size)
-                existing.forEach { (u, n) -> map[u] = n }
-                items.forEach { (u, n) -> map[u] = n.ifBlank { map[u].orEmpty() } }
-                map.entries.map { it.key to it.value }
+        val existing = rosterItems(acc)
+        val existingByUin = existing.associateBy { it.uin }
+        val merged: List<RosterItem> = if (full) {
+            items.map { inc ->
+                val prev = existingByUin[inc.uin]
+                RosterItem(
+                    uin = inc.uin,
+                    nick = inc.nick.ifBlank { prev?.nick.orEmpty() },
+                    petName = inc.petName.ifBlank { prev?.petName.orEmpty() },
+                )
             }
+        } else {
+            val map = LinkedHashMap<String, RosterItem>(existing.size + items.size)
+            if (existing.size > items.size) {
+                existing.forEach { map[it.uin] = it }
+            }
+            items.forEach { inc ->
+                val prev = map[inc.uin] ?: existingByUin[inc.uin]
+                map[inc.uin] = RosterItem(
+                    uin = inc.uin,
+                    nick = inc.nick.ifBlank { prev?.nick.orEmpty() },
+                    petName = inc.petName.ifBlank { prev?.petName.orEmpty() },
+                )
+            }
+            map.values.toList()
         }
-        val text = merged.joinToString("~") { (uin, nick) -> "$uin⋄${nick.replace("⋄", "").replace("~", "").ifBlank { uin }}" }
+        val text = merged.joinToString("~") { item ->
+            val cleanNick = item.nick.replace("⋄", "").replace("~", "").ifBlank { item.uin }
+            val cleanPet = item.petName.replace("⋄", "").replace("~", "").trim()
+            if (cleanPet.isNotEmpty() && cleanPet != item.uin) "${item.uin}⋄$cleanNick⋄$cleanPet"
+            else "${item.uin}⋄$cleanNick"
+        }
         val nowStr = System.currentTimeMillis().toString()
         val ed = prefs.edit()
             .putString(scopedKey("roster", acc), text)
@@ -316,14 +345,18 @@ class FriendPolicy(context: Context) {
         syncUp()
     }
 
-    /** 名册：(uin, 显示名)。[accountUin] 非空时按账号隔离读取（尚无任何分号键时兼容旧裸键）。 */
-    fun roster(accountUin: String = ""): List<Pair<String, String>> {
+    /** 名册完整条目：(uin, QQ 昵称, 宠物名)。[accountUin] 非空时按账号隔离读取（尚无任何分号键时兼容旧裸键）。 */
+    fun rosterItems(accountUin: String = ""): List<RosterItem> {
         val acc = accountUin.trim()
-        if (acc.isEmpty()) return decodeRoster(prefs.getString("roster", "") ?: "")
+        if (acc.isEmpty()) return decodeRosterItems(prefs.getString("roster", "") ?: "")
         val key = scopedKey("roster", acc)
-        if (prefs.contains(key)) return decodeRoster(prefs.getString(key, "") ?: "")
-        return if (!hasScopedKey("roster_")) decodeRoster(prefs.getString("roster", "") ?: "") else emptyList()
+        if (prefs.contains(key)) return decodeRosterItems(prefs.getString(key, "") ?: "")
+        return if (!hasScopedKey("roster_")) decodeRosterItems(prefs.getString("roster", "") ?: "") else emptyList()
     }
+
+    /** 名册：(uin, 显示名)。[accountUin] 非空时按账号隔离读取（尚无任何分号键时兼容旧裸键）。 */
+    fun roster(accountUin: String = ""): List<Pair<String, String>> =
+        rosterItems(accountUin).map { it.uin to it.nick }
 
     /** 是否允许对该好友互动：自动拉黑恒排除，其余按互动名单的模式判定。 */
     fun isEligible(uin: String, selfUin: String?): Boolean {

@@ -17,7 +17,15 @@ import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 class FriendApi(private val s: PetSession) {
 
     /** PK 好友池一项（也是雇佣/互动候选）。 */
-    data class Friend(val uin: String, val petId: String, val powerF3: Long, val powerF4: Long, val nick: String = "", val bagId: String = "") {
+    data class Friend(
+        val uin: String,
+        val petId: String,
+        val powerF3: Long,
+        val powerF4: Long,
+        val nick: String = "",
+        val bagId: String = "",
+        val petName: String = "",
+    ) {
         /** 取非零的那个；两个都有值时信 f4（与自身 PK_POWER 一致）。 */
         val power: Long get() = if (powerF4 > 0) powerF4 else powerF3
         val displayName: String get() = nick.ifBlank { uin }
@@ -122,6 +130,7 @@ class FriendApi(private val s: PetSession) {
             powerF4 = if (old.powerF4 > 0) old.powerF4 else incoming.powerF4,
             nick = old.nick.ifBlank { incoming.nick },
             bagId = old.bagId.ifEmpty { incoming.bagId },
+            petName = old.petName.ifBlank { incoming.petName },
         )
 
         /**
@@ -220,7 +229,7 @@ class FriendApi(private val s: PetSession) {
                 ) ?: break
                 val before = out.size
                 p.items.forEach { item ->
-                    val f = Friend(item.uin, item.petId, item.powerF3, item.powerF4, item.nick, item.bagId)
+                    val f = Friend(item.uin, item.petId, item.powerF3, item.powerF4, item.nick, item.bagId, item.petName)
                     val prev = out[item.uin]
                     out[item.uin] = if (prev == null) f else mergeFriend(prev, f)
                 }

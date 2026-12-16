@@ -585,7 +585,7 @@ private fun NumberSheet(s: NumberSetting, initial: Int, onDismiss: () -> Unit, o
 private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Unit, onSave: (List<String>, String) -> Unit) {
     val c = Aevum.colors
     val haptics = rememberHaptics()
-    val roster = remember { SettingsRegistry.roster(env) }
+    val roster = remember { SettingsRegistry.rosterFriends(env) }
     val friendsJson = remember { SettingsRegistry.friends(env) }
     val current = remember {
         SettingsRegistry.csv(friendsJson.optString(when (which) { "hire" -> "hire_list"; else -> "friend_list" })).toSet()
@@ -597,7 +597,7 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
     var chosen by remember { mutableStateOf(current) }
     var query by remember { mutableStateOf("") }
     val shown = remember(query, roster) {
-        if (query.isBlank()) roster else roster.filter { it.second.contains(query, true) || it.first.contains(query) }
+        if (query.isBlank()) roster else roster.filter { it.matchesQuery(query) }
     }
     AevumSheet(
         onDismiss = onDismiss,
@@ -636,7 +636,7 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
             Icon(Glyphs.Search, null, tint = c.inkMuted, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(Space.sm))
             Box(Modifier.weight(1f)) {
-                if (query.isEmpty()) Text("搜昵称或 QQ 号", style = AevumType.body, color = c.inkMuted)
+                if (query.isEmpty()) Text("搜昵称、宠物名或 QQ 号", style = AevumType.body, color = c.inkMuted)
                 BasicTextField(
                     value = query,
                     onValueChange = { query = it },
@@ -654,7 +654,8 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
         // 列表高度钉死：条数多到会滚动时用固定 380dp，不用“最高 380”让高度随内容测量漂移
         // （高度一漂，半屏面板的停靠锚点就跟着重算，大力上滑到顶后会持续抽搐）。
         LazyColumn(Modifier.fillMaxWidth().then(if (shown.size >= 6) Modifier.height(380.dp) else Modifier.heightIn(max = 380.dp))) {
-            items(shown, key = { it.first }) { (uin, name) ->
+            items(shown, key = { it.uin }) { item ->
+                val uin = item.uin
                 val on = uin in chosen
                 Row(
                     Modifier
@@ -670,8 +671,9 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(name.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
-                        Text(uin, style = AevumType.caption, color = c.inkMuted)
+                        Text(item.displayName.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
+                        val sub = if (item.displayPetName.isNotEmpty()) "宠物：${item.displayPetName} · $uin" else uin
+                        Text(sub, style = AevumType.caption, color = c.inkMuted)
                     }
                     CheckBoxDot(on)
                 }

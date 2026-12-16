@@ -1075,18 +1075,68 @@ object SettingsRegistry {
         return false
     }
 
-    /** 名册：`uin⋄昵称` 以 ~ 分隔。 */
-    fun roster(env: SettingsEnv): List<Pair<String, String>> = roster(env.context)
-
-    fun roster(context: Context): List<Pair<String, String>> {
-        val json = runCatching {
-            JSONObject(Store.prefs(context).getString(Store.EXTRACT_FRIENDS, "{}") ?: "{}")
-        }.getOrDefault(JSONObject())
-        return csv(json.optString("roster"), "~").mapNotNull {
-            val kv = it.split("⋄")
-            if (kv.size < 2 || kv[0].isEmpty()) null else kv[0] to kv[1]
-        }.distinctBy { it.first }
+    /** 好友列表项（用于互动名单 / 雇佣名单展示与搜索）：保留 QQ 昵称与宠物名。 */
+    data class RosterFriend(val uin: String, val nick: String, val petName: String = "") {
+        val displayName: String get() = nick.trim().takeIf { it.isNotEmpty() && it != uin }
+            ?: petName.trim().takeIf { it.isNotEmpty() && it != uin }
+            ?: uin
+        val displayPetName: String get() = petName.trim().takeIf { it.isNotEmpty() && it != uin }.orEmpty()
+        fun matchesQuery(q: String): Boolean =
+            q.isBlank() || nick.contains(q, true) || petName.contains(q, true) || uin.contains(q)
     }
+
+    /** 名册：`uin⋄昵称[⋄宠物名]` 以 ~ 分隔；同时并入当前账号火花列表里的宠物名与好友。 */
+    fun rosterFriends(env: SettingsEnv): List<RosterFriend> =
+        rosterFriends(env.context, fallbackSelfUin = env.string("profile_like_last_uin", ""))
+
+    fun rosterFriends(context: Context, fallbackSelfUin: String = ""): List<RosterFriend> {
+        val raw = Store.prefs(context).getString(Store.EXTRACT_FRIENDS, "{}") ?: "{}"
+        return parseRosterFriends(raw, fallbackSelfUin)
+    }
+
+    internal fun parseRosterFriends(friendsJsonRaw: String?, fallbackSelfUin: String = ""): List<RosterFriend> {
+        val json = runCatching { JSONObject(friendsJsonRaw ?: "{}") }.getOrDefault(JSONObject())
+        val selfUin = json.optString(io.github.juwanhwang.autoqqpet.pet.FriendPolicy.KEY_SPARK_SELF_UIN).trim()
+            .ifEmpty { json.optString("self_uin").trim() }
+            .ifEmpty { fallbackSelfUin.trim() }
+        val rosterRaw = when {
+            selfUin.isNotEmpty() && json.has("roster_$selfUin") -> json.optString("roster_$selfUin")
+            else -> json.optString("roster")
+        }
+        val sparksPrefix = "${io.github.juwanhwang.autoqqpet.pet.FriendPolicy.KEY_SPARKS}_"
+        val sparksRaw = when {
+            selfUin.isNotEmpty() && json.has("$sparksPrefix$selfUin") -> json.optString("$sparksPrefix$selfUin")
+            else -> json.optString(io.github.juwanhwang.autoqqpet.pet.FriendPolicy.KEY_SPARKS)
+        }
+        val sparksByUin = io.github.juwanhwang.autoqqpet.pet.FriendPolicy.decodeSparks(sparksRaw).associateBy { it.uin }
+        val map = LinkedHashMap<String, RosterFriend>()
+        csv(rosterRaw, "~").forEach { entry ->
+            val kv = entry.split("⋄")
+            val uin = kv.getOrNull(0)?.trim().orEmpty()
+            if (kv.size >= 2 && uin.isNotEmpty() && uin !in map) {
+                val nick = kv[1].trim()
+                val rosterPet = kv.getOrNull(2)?.trim().orEmpty()
+                val sparkPet = sparksByUin[uin]?.nick?.trim().orEmpty()
+                map[uin] = RosterFriend(
+                    uin = uin,
+                    nick = nick,
+                    petName = rosterPet.ifEmpty { sparkPet },
+                )
+            }
+        }
+        sparksByUin.values.forEach { s ->
+            if (s.uin.isNotEmpty() && s.uin !in map) {
+                val pet = s.nick.trim()
+                map[s.uin] = RosterFriend(uin = s.uin, nick = pet.ifEmpty { s.uin }, petName = pet)
+            }
+        }
+        return map.values.toList()
+    }
+
+    /** 名册：`uin⋄昵称` 以 ~ 分隔。 */
+    fun roster(env: SettingsEnv): List<Pair<String, String>> = rosterFriends(env).map { it.uin to it.displayName }
+
+    fun roster(context: Context): List<Pair<String, String>> = rosterFriends(context).map { it.uin to it.displayName }
 
     /** 火花页入口的摘要：火花名单人数 + 最近一次读到的火花人数。 */
     fun sparkSummary(env: SettingsEnv): String {

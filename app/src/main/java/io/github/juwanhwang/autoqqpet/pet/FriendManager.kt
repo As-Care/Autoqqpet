@@ -139,7 +139,7 @@ class FriendManager(
         val p = PetResult.read { service.friend.pool() }.getOrNull().orEmpty()
         if (p.isNotEmpty()) {
             shortPoolCache = now to p
-            policy.rememberRoster(p.map { it.uin to it.displayName }, full = false, accountUin = self)
+            policy.rememberRosterItems(p.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) }, full = false, accountUin = self)
         }
         return p
     }
@@ -153,7 +153,7 @@ class FriendManager(
         if (res != null && res.friends.isNotEmpty()) {
             val withPetId = res.friends.filter { it.petId.isNotEmpty() }
             if (withPetId.isNotEmpty()) shortPoolCache = System.currentTimeMillis() to withPetId
-            policy.rememberRoster(res.friends.map { it.uin to it.displayName }, full = res.complete, accountUin = self)
+            policy.rememberRosterItems(res.friends.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) }, full = res.complete, accountUin = self)
             return policy.roster(self).size
         }
         return policy.roster(self).size
@@ -438,15 +438,15 @@ class FriendManager(
             when {
                 res == null || res.friends.isEmpty() -> cached
                 res.complete -> {
-                    val pairs = res.friends.map { it.uin to it.displayName }
-                    policy.rememberRoster(pairs, full = true, accountUin = self)
-                    pairs.map { it.first }
+                    val items = res.friends.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) }
+                    policy.rememberRosterItems(items, full = true, accountUin = self)
+                    items.map { it.uin }
                 }
                 else -> {
-                    val pairs = res.friends.map { it.uin to it.displayName }
-                    policy.rememberRoster(pairs, full = false, accountUin = self)
+                    val items = res.friends.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) }
+                    policy.rememberRosterItems(items, full = false, accountUin = self)
                     val merged = policy.roster(self).map { it.first }
-                    log("⚠️ 好友列表翻页未读完整（本次 ${pairs.size} 人，缓存合并后 ${merged.size} 人），保留完整缓存，下轮自动补读")
+                    log("⚠️ 好友列表翻页未读完整（本次 ${items.size} 人，缓存合并后 ${merged.size} 人），保留完整缓存，下轮自动补读")
                     merged
                 }
             }
@@ -530,15 +530,15 @@ class FriendManager(
         val poolRes = PetResult.read { service.friend.rosterWithStatus(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull()
         val rosterUins = when {
             poolRes != null && poolRes.friends.isNotEmpty() && poolRes.complete -> {
-                val pairs = poolRes.friends.map { it.uin to it.displayName }
-                policy.rememberRoster(pairs, full = true, accountUin = self)
-                pairs.map { it.first }
+                val items = poolRes.friends.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) }
+                policy.rememberRosterItems(items, full = true, accountUin = self)
+                items.map { it.uin }
             }
             poolRes != null && poolRes.friends.isNotEmpty() -> {
-                val pairs = poolRes.friends.map { it.uin to it.displayName }
-                policy.rememberRoster(pairs, full = false, accountUin = self)
+                val items = poolRes.friends.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) }
+                policy.rememberRosterItems(items, full = false, accountUin = self)
                 val merged = policy.roster(self).map { it.first }
-                log("⚠️ 手动踩踩：好友列表未读完整（本次 ${pairs.size} 人），已合并本地缓存（共 ${merged.size} 人）继续踩")
+                log("⚠️ 手动踩踩：好友列表未读完整（本次 ${items.size} 人），已合并本地缓存（共 ${merged.size} 人）继续踩")
                 merged
             }
             else -> {

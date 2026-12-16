@@ -1,7 +1,14 @@
 package io.github.juwanhwang.autoqqpet.diag
 
+import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import io.github.juwanhwang.autoqqpet.BuildConfig
 import io.github.juwanhwang.autoqqpet.store.Store
 import java.io.File
@@ -65,9 +72,63 @@ object Diagnostics {
         val f = File(dir, "autoqqpet-diag-${SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())}.txt")
         f.writeText(text)
         // 只留最近 10 份，免得越反馈越多
-        dir.listFiles()?.sortedBy { it.lastModified() }?.drop(10)?.forEach { it.delete() }
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(10)?.forEach { it.delete() }
         f
     }.getOrNull()
+
+    data class ExportedTxt(val fileName: String, val displayPath: String, val uri: Uri?)
+
+    /** 生成导出日志文件名（精确到秒，连续导出不重名）。 */
+    fun exportFileName(nowMs: Long = System.currentTimeMillis()): String =
+        "autoqqpet-log-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(nowMs))}.txt"
+
+    /**
+     * 一键导出到系统「下载」目录（Android 10+ 走 MediaStore.Downloads，无需任何存储权限）。
+     * 低版本或系统拒绝时返回 null，由界面自动回退到系统文件选择器（SAF CreateDocument）。
+     */
+    fun exportToDownloads(context: Context, text: String, nowMs: Long = System.currentTimeMillis()): ExportedTxt? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val fileName = exportFileName(nowMs)
+        val relative = "${Environment.DIRECTORY_DOWNLOADS}/Autoqqpet"
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+            put(MediaStore.Downloads.RELATIVE_PATH, relative)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = runCatching { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }.getOrNull() ?: return null
+        return try {
+            val stream = resolver.openOutputStream(uri) ?: error("无法打开输出流")
+            stream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+            ExportedTxt(fileName = fileName, displayPath = "$relative/$fileName", uri = uri)
+        } catch (_: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
+    }
+
+    /** 将日志正文写入 SAF 返回的文档 Uri（Android 9 或 MediaStore 不可用时的零权限兜底）。 */
+    fun writeToUri(context: Context, uri: Uri, text: String): Boolean = runCatching {
+        val stream = context.contentResolver.openOutputStream(uri) ?: return false
+        stream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+        true
+    }.getOrDefault(false)
+
+    /** 调起系统分享面板发送已导出的 TXT 文件。 */
+    fun shareTxt(context: Context, uri: Uri, fileName: String): Boolean = runCatching {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, fileName)
+            putExtra(Intent.EXTRA_SUBJECT, fileName)
+            clipData = ClipData.newUri(context.contentResolver, fileName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(send, "分享日志文件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
 
     /**
      * issue 正文：固定头部 + **最近的尽可能多的日志行**。

@@ -303,4 +303,12 @@ object Glyphs {
             moveTo(6.5f, 10.5f); lineTo(12f, 5f); lineTo(17.5f, 10.5f)
         }
     }
+    val Download by lazy {
+        glyph("download") {
+            moveTo(12f, 4.5f); verticalLineTo(15f)
+            moveTo(7.5f, 10.5f); lineTo(12f, 15f); lineTo(16.5f, 10.5f)
+            moveTo(4.5f, 16.5f); verticalLineTo(18.5f); arcToRelative(1f, 1f, 0f, false, false, 1f, 1f)
+            horizontalLineTo(18.5f); arcToRelative(1f, 1f, 0f, false, false, 1f, -1f); verticalLineTo(16.5f)
+        }
+    }
 }

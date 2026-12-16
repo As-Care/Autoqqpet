@@ -72,9 +72,10 @@ data class SparkModel(
                     }
                 }
             }
-            fun decodeRoster(raw: String): List<Pair<String, String>> = raw.split("~").mapNotNull {
-                val kv = it.split("⋄"); if (kv.size < 2 || kv[0].isEmpty()) null else kv[0] to kv[1]
-            }.distinctBy { it.first }
+            fun decodeRoster(raw: String): List<FriendPolicy.RosterItem> = raw.split("~").mapNotNull {
+                val kv = it.split("⋄")
+                if (kv.size < 2 || kv[0].isEmpty()) null else FriendPolicy.RosterItem(kv[0], kv[1], kv.getOrNull(2).orEmpty())
+            }.distinctBy { it.uin }
             val bl = f.optString("spark_bl").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             val listMode = f.optString("spark_list_mode").takeIf { it == "wl" || it == "bl" } ?: "bl"
             fun parseDaySet(raw: String): Set<String> {
@@ -113,7 +114,7 @@ data class SparkModel(
                     when {
                         scopedToday.size == 1 -> scopedToday[0]
                         scopedToday.size > 1 -> {
-                            val rosterSet = legacyRoster.mapTo(HashSet()) { it.first }
+                            val rosterSet = legacyRoster.mapTo(HashSet()) { it.uin }
                             scopedToday.maxByOrNull { (_, s) -> s.count { it in rosterSet } }
                                 ?: ("" to if (!hasAnyScopedPoked) legacyPoked else emptySet())
                         }
@@ -152,14 +153,17 @@ data class SparkModel(
                 else -> emptySet()
             }
             val bySpark = sparks.associateBy { it.uin }
-            val uins = LinkedHashSet<String>().apply { roster.forEach { add(it.first) }; sparks.forEach { add(it.uin) } }
-            val names = roster.toMap()
+            val byRoster = roster.associateBy { it.uin }
+            val uins = LinkedHashSet<String>().apply { roster.forEach { add(it.uin) }; sparks.forEach { add(it.uin) } }
             val rows = uins.map { u ->
                 val s = bySpark[u]
-                val qqNick = names[u]?.trim().takeIf { !it.isNullOrBlank() && it != u }.orEmpty()
+                val r = byRoster[u]
+                val qqNick = r?.nick?.trim().takeIf { !it.isNullOrBlank() && it != u }.orEmpty()
+                val rosterPetNick = r?.petName?.trim().takeIf { !it.isNullOrBlank() && it != u }.orEmpty()
                 val sparkPetNick = s?.nick?.trim().takeIf { !it.isNullOrBlank() && it != u }.orEmpty()
-                val primaryNick = qqNick.ifEmpty { sparkPetNick }.ifEmpty { u }
-                val secondaryPetNick = sparkPetNick.takeIf { it.isNotEmpty() && it != primaryNick }.orEmpty()
+                val petNick = sparkPetNick.ifEmpty { rosterPetNick }
+                val primaryNick = qqNick.ifEmpty { petNick }.ifEmpty { u }
+                val secondaryPetNick = petNick.takeIf { it.isNotEmpty() && it != primaryNick }.orEmpty()
                 SparkRow(
                     u,
                     primaryNick,

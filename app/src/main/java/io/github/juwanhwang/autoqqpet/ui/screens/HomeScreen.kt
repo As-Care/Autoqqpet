@@ -96,6 +96,7 @@ import io.github.juwanhwang.autoqqpet.ui.components.SkeletonLine
 import io.github.juwanhwang.autoqqpet.ui.components.ToastHost
 import io.github.juwanhwang.autoqqpet.ui.components.rememberToast
 import io.github.juwanhwang.autoqqpet.ui.components.shimmer
+import io.github.juwanhwang.autoqqpet.ui.data.Backend
 import io.github.juwanhwang.autoqqpet.ui.data.HeartbeatFields
 import io.github.juwanhwang.autoqqpet.ui.data.LedgerEntry
 import io.github.juwanhwang.autoqqpet.ui.data.LiveState
@@ -126,6 +127,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
     val list = rememberLazyListState()
     var dialog by remember { mutableStateOf<DialogSpec?>(null) }
     var dismissBump by remember { mutableIntStateOf(0) }
+    var restartingQQ by remember { mutableStateOf(false) }
     var availableUpdate by remember { mutableStateOf(UpdateChecker.cachedUpdate(context)) }
     val toast = rememberToast()
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -196,10 +198,57 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                     }
                 })
             }
+            item(key = "restart_qq") {
+                val mismatchHint = hostVersionMismatchHint(snap, now)
+                Staggered(2) {
+                    Column {
+                        Spacer(Modifier.height(Space.md))
+                        ForceRestartQQBar(
+                            busy = restartingQQ,
+                            mismatchHint = mismatchHint,
+                            onClick = {
+                                if (restartingQQ) return@ForceRestartQQBar
+                                dialog = DialogSpec(
+                                    title = "强制重启 QQ",
+                                    message = if (mismatchHint != null) {
+                                        "$mismatchHint。\n\n将强行停止 QQ 并重新打开（已授予 Root 权限时自动完成；未授予时将打开 QQ 应用详情页供你手动点击「强行停止」）。"
+                                    } else {
+                                        "将强行停止 QQ 并重新打开，用于让新版本模块生效或恢复卡住状态。\n\n已授予 Root 权限时自动完成；未授予时将打开 QQ 应用详情页供你手动点击「强行停止」。"
+                                    },
+                                    confirm = "强制重启",
+                                    dismiss = "取消",
+                                    onConfirm = {
+                                        restartingQQ = true
+                                        backend.forceRestartQQ { outcome ->
+                                            restartingQQ = false
+                                            when (outcome) {
+                                                Backend.RestartQQOutcome.RESTARTED -> {
+                                                    live.refresh()
+                                                    toast.show("已强制重启 QQ，约 10 秒后自动重连")
+                                                }
+                                                Backend.RestartQQOutcome.STOPPED_ONLY -> {
+                                                    live.refresh()
+                                                    toast.show("已强行停止 QQ，请手动打开一次 QQ")
+                                                }
+                                                Backend.RestartQQOutcome.OPENED_APP_INFO -> {
+                                                    toast.show("未获取 Root 权限，请在打开的页面点「强行停止」后重开 QQ")
+                                                }
+                                                Backend.RestartQQOutcome.FAILED -> {
+                                                    toast.show("无法重启 QQ，请到系统设置 → 应用管理手动强行停止")
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            },
+                        )
+                    }
+                }
+            }
             item(key = "toggle") {
                 Staggered(2) {
                     Column {
-                        Spacer(Modifier.height(Space.lg))
+                        Spacer(Modifier.height(Space.md))
                         BigToggle(
                             checked = snap.autoOn,
                             onCheckedChange = { on -> if (on) backend.startAuto() else backend.stopAuto(); live.refresh() },
@@ -1268,5 +1317,77 @@ private fun TimelineRow(g: io.github.juwanhwang.autoqqpet.ui.data.TimelineGroup,
             )
         }
         if (live) Pill("进行中", tint, dot = true)
+    }
+}
+
+/**
+ * 识别「App 已装新版，但 QQ 进程里仍在跑旧版模块」：
+ * 仅在收到新鲜快照且 QQ 进程有效（pid > 0）时判定，避免未连接或测试夹具误报。
+ */
+internal fun hostVersionMismatchHint(
+    snap: PetSnapshot,
+    now: Long,
+    appVersionName: String = BuildConfig.VERSION_NAME,
+    appVersionCode: Int = BuildConfig.VERSION_CODE,
+): String? {
+    val full = snap.full ?: return null
+    if (full.at <= 0L || now - full.at > PetSnapshot.STALE_MS) return null
+    val h = full.health
+    if (h.pid <= 0) return null
+    return when {
+        h.modCode > 0 && h.modCode != appVersionCode -> {
+            val oldVer = h.modVersion?.takeIf { it.isNotBlank() }?.let { " v$it" } ?: ""
+            "QQ 仍在运行旧版$oldVer，点此重启使 v$appVersionName 生效"
+        }
+        h.modCode == 0 -> "QQ 仍在运行旧版模块，点此重启使 v$appVersionName 生效"
+        else -> null
+    }
+}
+
+/** 首页「强制重启 QQ」快捷条：位于顶部状态卡片下方、「托管中」开关正上方。 */
+@Composable
+private fun ForceRestartQQBar(
+    busy: Boolean,
+    mismatchHint: String?,
+    onClick: () -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val warn = mismatchHint != null
+    val tint = if (warn) c.warning else c.accent
+    val bg = if (warn) c.warning.copy(alpha = if (c.isDark) 0.16f else 0.10f) else c.surface
+    val borderColor = if (warn) c.warning.copy(alpha = 0.35f) else c.line
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("home_force_restart_qq")
+            .clip(RoundedCornerShape(Radius.lg))
+            .background(bg)
+            .border(1.dp, borderColor, RoundedCornerShape(Radius.lg))
+            .clickable(
+                enabled = !busy,
+                role = Role.Button,
+                onClickLabel = "强制重启 QQ",
+                onClick = { haptics.tick(); onClick() },
+            )
+            .padding(horizontal = Space.lg, vertical = Space.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GlyphBadge(Glyphs.Refresh, tint, size = 34.dp)
+        Spacer(Modifier.width(Space.md))
+        Column(Modifier.weight(1f)) {
+            Text(
+                if (busy) "正在强制重启 QQ…" else "强制重启 QQ",
+                style = AevumType.bodyStrong,
+                color = c.ink,
+            )
+            Text(
+                mismatchHint ?: "更新模块或状态异常时一键强停并重开 QQ",
+                style = AevumType.caption,
+                color = if (warn) c.warning else c.inkMuted,
+            )
+        }
+        Spacer(Modifier.width(Space.sm))
+        Pill(if (busy) "处理中" else "重启", tint)
     }
 }

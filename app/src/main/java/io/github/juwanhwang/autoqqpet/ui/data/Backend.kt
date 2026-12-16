@@ -637,6 +637,68 @@ class Backend(context: Context) {
         true
     }.getOrDefault(false)
 
+    /** 打开 QQ 的系统应用详情页（无 Root 时引导用户点「强行停止」）。 */
+    fun openQQAppInfo(): Boolean = runCatching {
+        ctx.startActivity(
+            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$QQ"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        true
+    }.getOrDefault(false)
+
+    enum class RestartQQOutcome {
+        /** Root 强停并已重新拉起 QQ。 */
+        RESTARTED,
+        /** Root 强停成功，但自动拉起失败（需手动点开 QQ）。 */
+        STOPPED_ONLY,
+        /** 未获得 Root 权限，已自动打开 QQ 应用详情页供手动点「强行停止」。 */
+        OPENED_APP_INFO,
+        /** Root 与应用详情页均失败。 */
+        FAILED,
+    }
+
+    private val qqRestartRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * 强制重启 QQ（后台线程执行，防重入）：
+     * 1. 优先尝试 Root `su -c "am force-stop com.tencent.mobileqq"` 彻底杀掉主进程及所有子进程，
+     *    等待 500ms 释放单实例锁后再拉起 QQ（优先原生 Launcher Intent，失败则走 `su -c monkey` 兜底）；
+     * 2. 若无 Root 权限或拒绝授权，自动跳到系统「QQ 应用详情页」让用户一键点「强行停止」。
+     */
+    fun forceRestartQQ(onResult: (RestartQQOutcome) -> Unit) {
+        if (!qqRestartRunning.compareAndSet(false, true)) return
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        Thread({
+            val outcome = try {
+                restartQQBlocking(
+                    runRootCommand = ::runRootShell,
+                    sleepMs = { ms -> runCatching { Thread.sleep(ms) } },
+                    launchQQ = ::openQQ,
+                    openAppInfo = ::openQQAppInfo,
+                )
+            } catch (_: Throwable) {
+                if (openQQAppInfo()) RestartQQOutcome.OPENED_APP_INFO else RestartQQOutcome.FAILED
+            } finally {
+                qqRestartRunning.set(false)
+            }
+            main.post { onResult(outcome) }
+        }, "Autoqqpet-RestartQQ").start()
+    }
+
+    private fun runRootShell(cmd: String, timeoutMs: Long): Boolean = runCatching {
+        val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+        val drain = Thread({ runCatching { proc.inputStream.use { it.readBytes() } } }, "Autoqqpet-SuDrain")
+        drain.isDaemon = true
+        drain.start()
+        val finished = proc.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            false
+        } else {
+            proc.exitValue() == 0
+        }
+    }.getOrDefault(false)
+
     /** 配置自检（R10）：QQ 现跑一次 cfgcheck，runner 落后就重建；结果随下一帧快照回来。 */
     fun cfgCheck() = send("cfgcheck") { putExtra("op", "heal") }
 
@@ -739,6 +801,27 @@ class Backend(context: Context) {
     companion object {
         const val ACTION_CMD = "io.github.juwanhwang.autoqqpet.CMD"
         const val QQ = "com.tencent.mobileqq"
+        internal const val CMD_FORCE_STOP_QQ = "am force-stop $QQ"
+        internal const val CMD_LAUNCH_QQ_FALLBACK = "monkey -p $QQ -c android.intent.category.LAUNCHER 1"
+        private const val FORCE_STOP_TIMEOUT_MS = 8_000L
+        private const val LAUNCH_TIMEOUT_MS = 6_000L
+        private const val RESTART_SETTLE_MS = 500L
+
+        /** 纯逻辑强制重启 QQ 编排（可单测）：Root 强停 → 等待释放 → 拉起（原生优先，Root 兜底）；无 Root 则开系统应用详情页。 */
+        internal fun restartQQBlocking(
+            runRootCommand: (cmd: String, timeoutMs: Long) -> Boolean,
+            sleepMs: (Long) -> Unit,
+            launchQQ: () -> Boolean,
+            openAppInfo: () -> Boolean,
+        ): RestartQQOutcome {
+            val stopped = runRootCommand(CMD_FORCE_STOP_QQ, FORCE_STOP_TIMEOUT_MS)
+            if (!stopped) {
+                return if (openAppInfo()) RestartQQOutcome.OPENED_APP_INFO else RestartQQOutcome.FAILED
+            }
+            sleepMs(RESTART_SETTLE_MS)
+            val relaunched = launchQQ() || runRootCommand(CMD_LAUNCH_QQ_FALLBACK, LAUNCH_TIMEOUT_MS)
+            return if (relaunched) RestartQQOutcome.RESTARTED else RestartQQOutcome.STOPPED_ONLY
+        }
         const val KEY_MODE = "adv_mode"
         const val KEY_ADV_ONLY_NAME = "adv_only_name"
         const val KEY_AUTO_ADV_NAME = "auto_adv_name"
