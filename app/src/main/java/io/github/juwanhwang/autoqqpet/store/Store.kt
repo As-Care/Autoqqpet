@@ -266,11 +266,13 @@ object Store {
     /** 保护命中/拒收后回推主存的最小间隔，防止双端竞态触发广播风暴。 */
     const val REPUSH_MIN_INTERVAL_MS = 10_000L
 
-    /** QQ 侧会自主变更的键（掉线自动停、开职业完成自动切挡等）。 */
+    /** QQ 侧会自主变更的键（掉线自动停、开职业/冲榜完成自动切挡等）。 */
     val HOST_AUTONOMOUS_KEYS: Set<String> = setOf(
         SettingKeys.AUTO_ON.key,
         SettingKeys.ADV_MODE.key,
         SettingKeys.CAREER_PREV_MODE.key,
+        SettingKeys.RANK_PREV_MODE.key,
+        SettingKeys.RANK_TARGET_WEEK.key,
     )
 
     /** 仅由 UI 侧编辑、QQ 从不自主改动的权威键（旧版全量上交绝不覆盖本地非空值）。 */

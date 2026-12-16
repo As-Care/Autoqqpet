@@ -65,7 +65,12 @@ internal enum class EarningsHero { GOLD, POINTS, ATTR }
  * 模式 → 主数字口径：最优排班按所选预设方案（金币/工分/属性）；最优调度按自动目标（金币/工分/属性）；
  * 开职业按属性冲刺；老逻辑工作优先按工分、学习优先按属性；只冒险、排班等没有单一目标的模式保持金币。
  */
-internal fun earningsHero(mode: String, autoGoal: String, presetSchedule: String = "gold_safe"): EarningsHero = when {
+internal fun earningsHero(
+    mode: String,
+    autoGoal: String,
+    presetSchedule: String = "gold_safe",
+    rankTrack: String = "work",
+): EarningsHero = when {
     mode == "preset" -> when (presetSchedule) {
         "points_safe" -> EarningsHero.POINTS
         "attr_fast", "attr_self" -> EarningsHero.ATTR
@@ -73,6 +78,7 @@ internal fun earningsHero(mode: String, autoGoal: String, presetSchedule: String
     }
     mode == "auto" -> when (autoGoal) { "points" -> EarningsHero.POINTS; "gold" -> EarningsHero.GOLD; else -> EarningsHero.ATTR }
     mode == "career" -> EarningsHero.ATTR
+    mode == "rank" -> if (rankTrack == "study") EarningsHero.ATTR else EarningsHero.POINTS
     mode == "work" -> EarningsHero.POINTS
     mode == "mix" -> EarningsHero.ATTR
     else -> EarningsHero.GOLD

@@ -141,9 +141,10 @@ class RecallGuard(
         val isHired = source != null
         view.hiredNow = isHired
         remind(story, source)
-        if (story == null || !isHired || !config.recallEnabled) return Outcome.None
+        if (story == null || !isHired || !config.effectiveRecallEnabled) return Outcome.None
         val label = if (source == Source.EXTERNAL) "外部打工" else "被雇打工"
-        if (TaskManager.shouldRecall(story, config.recallMode)) {
+        val mode = config.effectiveRecallMode
+        if (TaskManager.shouldRecall(story, mode)) {
             val r = PetResult.write { service.story.recall(story.storyId) }
             val o = r.getOrNull()
             val ok = if (o != null && (o.recallGold > 0 || o.partial || !o.empty)) true else {
@@ -155,7 +156,7 @@ class RecallGuard(
                 daily.clearPending(); daily.increment("recall"); alerts.clear(Alerts.RECALL)
                 if ((o?.gold ?: 0) > 0) daily.setCount("recall_gold", daily.count("recall_gold") + (o?.gold ?: 0).toInt())
             }
-            log(if (ok) "🔄 $label 召回 ${story.storyId}（策略=${config.recallMode} 进度=${pct(story)}%）→ 到账 ${o?.gold ?: "?"} 金币${if (o?.partial == true) "（${o.notice}）" else ""}"
+            log(if (ok) "🔄 $label 召回 ${story.storyId}（策略=$mode 进度=${pct(story)}%）→ 到账 ${o?.gold ?: "?"} 金币${if (o?.partial == true) "（${o.notice}）" else ""}"
             else "⚠️ 召回未确认生效：${r.describe()}，不再重试该 storyId")
             return Outcome.Recalled(story.storyId, ok)
         }
@@ -167,7 +168,7 @@ class RecallGuard(
 
     /** 提醒（开关 hire_alert_on）：已确认（被雇，或外部打工开关下的外部工）、自动召回没开、进度到 71% 时提醒去 QQ 点召回。 */
     private fun remind(story: StoryStatus?, source: Source?) {
-        val want = story != null && source != null && config.hireReminder && !config.recallEnabled
+        val want = story != null && source != null && config.hireReminder && !config.effectiveRecallEnabled
         if (!want || story == null) {
             if (daily.recallNotifiedFor().isNotEmpty()) daily.markRecallNotified("")
             alerts.clear(Alerts.RECALL)

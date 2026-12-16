@@ -137,6 +137,11 @@ object HostEntry {
                     HostRuntime.sendStatus(HostRuntime.lastState)
                     CoreCommands.maybeFetchCareerPreviewAfterSetOpt(key, rebuilt)
                 }
+                if (SideStore.lastChangedKeys.any { it in HostRuntime.rankPreviewKeys }) {
+                    HostRuntime.alerts.clear(Alerts.RANK_DONE)
+                    HostRuntime.rebuildRankPreview()
+                    HostRuntime.sendStatus(HostRuntime.lastState)
+                }
             }
             DailyShareScheduler.sync(ctx)
             ProfileLikeScheduler.sync(ctx)

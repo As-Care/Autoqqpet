@@ -27,6 +27,8 @@ data class FullSnapshot(
     val config: SnapConfig? = null,
     /** 「开职业」实时进度与自动解锁统计（可选，兼容旧快照）。 */
     val career: CareerSnap? = null,
+    /** 「一键冲榜」实时进度快照（可选，兼容旧快照）。 */
+    val rank: RankSnap? = null,
 ) {
     @Immutable
     data class PetValues(
@@ -170,6 +172,16 @@ data class FullSnapshot(
         )
     }
 
+    /** 切冲榜赛道后立即隔离旧赛道快照，防工分/学分切换闪烁旧状态。 */
+    fun forRankTrack(track: String): FullSnapshot {
+        val previous = rank ?: return this
+        if (previous.track == track) return this
+        return copy(
+            rank = null,
+            alerts = alerts.filterNot { it.id == "rank_done" },
+        )
+    }
+
     companion object {
         /** 解析失败返回 null（交给旧数据源兜底），绝不抛。 */
         fun parse(raw: String?): FullSnapshot? {
@@ -192,8 +204,28 @@ data class FullSnapshot(
                 decision = act?.str("decision"),
                 config = o.optJSONObject("config")?.let(::config),
                 career = o.optJSONObject("career")?.let(::career),
+                rank = o.optJSONObject("rank")?.let(::rank),
             )
         }
+
+        private fun rank(o: JSONObject): RankSnap? = runCatching {
+            val track = o.strOrEmpty("track")
+            val phase = o.strOrEmpty("phase")
+            if (track.isEmpty() && phase.isEmpty()) return@runCatching null
+            RankSnap(
+                at = o.optLong("at", 0L),
+                track = track.ifEmpty { "work" },
+                phase = phase.ifEmpty { "rushing" },
+                targetWeekMonday = o.optInt("target_week", 0),
+                dayIndex = o.optInt("day_index", 1),
+                nextMilestoneText = o.strOrEmpty("next_milestone_text"),
+                nextMilestoneAt = o.optLong("next_milestone_at", 0L),
+                reason = o.strOrEmpty("reason"),
+                goldWarning = o.optBoolean("gold_warning", false),
+                currentGold = o.optInt("current_gold", 0),
+                todayRounds = o.optInt("today_rounds", 0),
+            )
+        }.getOrNull()
 
         private fun career(o: JSONObject): CareerSnap? = runCatching {
             val at = o.optLong("at", 0L)

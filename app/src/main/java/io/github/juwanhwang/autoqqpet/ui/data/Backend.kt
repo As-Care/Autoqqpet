@@ -332,6 +332,7 @@ class Backend(context: Context) {
     fun setMode(key: String) = guard {
         if (key !in SettingKeys.ADV_MODE.choices) return@guard
         recordPrevModeIfEnteringCareer(key)
+        recordPrevModeIfEnteringRank(key)
         // 先记录点击次序再发命令。偏好监听器随后看到相同的值，不会重复盖戳。
         Store.mergeSettingsLocal(ctx, mapOf(KEY_MODE to key), forceTouch = true)
         val stamp = Store.settingsJson(ctx).getLong(SettingsStamp.MODE)
@@ -341,6 +342,32 @@ class Backend(context: Context) {
             putExtra("op", key)
             putExtra("stamp", stamp)
             if (key == "career") putExtra("previous_mode", careerPrevMode)
+            if (key == "rank") putExtra("previous_mode", rankPrevMode)
+        }
+    }
+
+    /** 切入「冲榜」前记录原干活模式并刷新目标冲榜周，供定榜后「切回原模式」及界面即时预览使用。 */
+    private fun recordPrevModeIfEnteringRank(nextMode: String) {
+        if (nextMode != "rank") return
+        val prev = mode
+        val nowMs = System.currentTimeMillis()
+        val week = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.defaultTargetWeekMonday(nowMs)
+        val ed = prefs.edit()
+        val merged = LinkedHashMap<String, Any>()
+        if (prev != "rank" && prev in SettingKeys.RANK_PREV_MODE.choices) {
+            ed.putString(SettingKeys.RANK_PREV_MODE.key, prev)
+            merged[SettingKeys.RANK_PREV_MODE.key] = prev
+        }
+        val curWeek = SettingKeys.int(prefs, SettingKeys.RANK_TARGET_WEEK)
+        val todayDay = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay().toInt()
+        if (prev != "rank" || curWeek <= 0 || todayDay - curWeek > 6) {
+            ed.putInt(SettingKeys.RANK_TARGET_WEEK.key, week)
+            merged[SettingKeys.RANK_TARGET_WEEK.key] = week
+        }
+        ed.apply()
+        if (merged.isNotEmpty()) {
+            Store.mergeSettingsLocal(ctx, merged)
+            merged[SettingKeys.RANK_PREV_MODE.key]?.let { setOpt(SettingKeys.RANK_PREV_MODE.key, it) }
         }
     }
 
@@ -431,6 +458,45 @@ class Backend(context: Context) {
         touched()
         Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_UNLOCK_MAX_DAILY.key to v))
         setOpt(SettingKeys.JOB_UNLOCK_MAX_DAILY.key, v)
+    }
+
+    /** 「一键冲榜」设置读写（同步本地 prefs + 主存 + QQ setopt）。 */
+    val rankTrack: String
+        get() = SettingKeys.string(prefs, SettingKeys.RANK_TRACK)
+
+    val rankAfterDone: String
+        get() = SettingKeys.string(prefs, SettingKeys.RANK_AFTER_DONE)
+
+    val rankPrevMode: String
+        get() = SettingKeys.string(prefs, SettingKeys.RANK_PREV_MODE)
+
+    val rankPkOn: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.RANK_PK_ON)
+
+    val rankTargetWeek: Int
+        get() = SettingKeys.int(prefs, SettingKeys.RANK_TARGET_WEEK)
+
+    fun setRankTrack(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.RANK_TRACK, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.RANK_TRACK.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RANK_TRACK.key to v))
+        setOpt(SettingKeys.RANK_TRACK.key, v)
+    }
+
+    fun setRankAfterDone(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.RANK_AFTER_DONE, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.RANK_AFTER_DONE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RANK_AFTER_DONE.key to v))
+        setOpt(SettingKeys.RANK_AFTER_DONE.key, v)
+    }
+
+    fun setRankPkOn(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.RANK_PK_ON.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RANK_PK_ON.key to value))
+        setOpt(SettingKeys.RANK_PK_ON.key, value)
     }
 
     /** 只冒险模式固定刷的冒险名（空=自动）：写 UI 存 + 走通用 setopt 通道让 QQ 侧立即生效。 */

@@ -211,9 +211,35 @@ class FriendPolicy(context: Context) {
             ed.putString("roster", prefs.getString("roster", "") ?: "").putString(KEY_ROSTER_AT, rosterAt().toString())
             if (fullRosterAt() > 0L) ed.putString(KEY_ROSTER_FULL_AT, fullRosterAt().toString())
         }
-        if (obj.has("sparks_at") && (prefs.getString("sparks_at", "")?.toLongOrNull() ?: 0L) >
-            (obj.optString("sparks_at", "").toLongOrNull() ?: 0L)) {
-            ed.putString("sparks", prefs.getString("sparks", "") ?: "").putString("sparks_at", prefs.getString("sparks_at", "") ?: "")
+        val rosterAtPrefix = "${KEY_ROSTER_AT}_"
+        obj.keys().forEach { k ->
+            if (k.startsWith(rosterAtPrefix) && k.length > rosterAtPrefix.length) {
+                val uin = k.removePrefix(rosterAtPrefix)
+                val localAt = prefs.getString(k, "")?.toLongOrNull() ?: 0L
+                val backupAt = obj.optString(k, "").toLongOrNull() ?: 0L
+                if (localAt > backupAt) {
+                    ed.putString("roster_$uin", prefs.getString("roster_$uin", "") ?: "")
+                        .putString(k, localAt.toString())
+                    val localFullAt = prefs.getString("${KEY_ROSTER_FULL_AT}_$uin", "")?.toLongOrNull() ?: 0L
+                    if (localFullAt > 0L) ed.putString("${KEY_ROSTER_FULL_AT}_$uin", localFullAt.toString())
+                }
+            }
+        }
+        if (obj.has(KEY_SPARKS_AT) && (prefs.getString(KEY_SPARKS_AT, "")?.toLongOrNull() ?: 0L) >
+            (obj.optString(KEY_SPARKS_AT, "").toLongOrNull() ?: 0L)) {
+            ed.putString(KEY_SPARKS, prefs.getString(KEY_SPARKS, "") ?: "").putString(KEY_SPARKS_AT, prefs.getString(KEY_SPARKS_AT, "") ?: "")
+        }
+        val sparksAtPrefix = "${KEY_SPARKS_AT}_"
+        obj.keys().forEach { k ->
+            if (k.startsWith(sparksAtPrefix) && k.length > sparksAtPrefix.length) {
+                val uin = k.removePrefix(sparksAtPrefix)
+                val localAt = prefs.getString(k, "")?.toLongOrNull() ?: 0L
+                val backupAt = obj.optString(k, "").toLongOrNull() ?: 0L
+                if (localAt > backupAt) {
+                    ed.putString("${KEY_SPARKS}_$uin", prefs.getString("${KEY_SPARKS}_$uin", "") ?: "")
+                        .putString(k, localAt.toString())
+                }
+            }
         }
         ed.apply()
         if (n > 0) PLog.i(TAG, "🗂 名单已从主存恢复（互动名单=${friendList().size} 人/${friendListMode()} 雇佣名单=${hireList().size} 人/${hireListMode()}）")
@@ -235,18 +261,35 @@ class FriendPolicy(context: Context) {
 
     // ---- 好友名册（界面“随时拉黑任何人”靠它，不需要先打过一次）----
 
+    /** 仅匹配按数字 QQ 号隔离的分号键（避免把 `roster_at` / `roster_full_at` / `sparks_at` 误判为分号键）。 */
+    private fun hasScopedKey(prefix: String): Boolean =
+        prefs.all.keys.any { k ->
+            k.startsWith(prefix) && k.length > prefix.length && k.substring(prefix.length).all(Char::isDigit)
+        }
+
+    private fun scopedKey(base: String, accountUin: String): String =
+        accountUin.trim().takeIf { it.isNotEmpty() }?.let { "${base}_$it" } ?: base
+
+    private fun decodeRoster(raw: String): List<Pair<String, String>> =
+        raw.split("~").mapNotNull {
+            val kv = it.split("⋄")
+            if (kv.size < 2 || kv[0].isEmpty()) null else kv[0] to kv[1]
+        }
+
     /**
      * 存一份服务器好友池的 `uin⋄昵称` 清单（条目之间用 ~，字段之间用 ⋄；同一个字符分隔两级会把解析搞乱）。
      * [full]=true 表示来自全量翻页（火花/主动刷新），允许直接覆盖并刷新 [KEY_ROSTER_FULL_AT]；
      * [full]=false 表示来自 PK/福袋/代照顾的 20 页短池（最多 200 人）：若本地已有更全的名册，只合并更新昵称与新好友，
      * 绝不把 500+ 人的全量名册截回 200 人，也不刷新 [KEY_ROSTER_FULL_AT]（否则火花会一直以为全量缓存没过期、卡死在 200 人）。
+     * [accountUin] 非空时按 QQ 号分键落盘，防止多号切换串名册，同时镜像写入当前活跃裸键兼容旧 UI 读取。
      */
-    fun rememberRoster(items: List<Pair<String, String>>, full: Boolean = false) {
+    fun rememberRoster(items: List<Pair<String, String>>, full: Boolean = false, accountUin: String = "") {
         if (items.isEmpty()) return       // 空回包不清掉已有的名册
+        val acc = accountUin.trim()
         val merged: List<Pair<String, String>> = if (full) {
             items
         } else {
-            val existing = roster()
+            val existing = roster(acc)
             if (existing.size <= items.size) {
                 items
             } else {
@@ -258,18 +301,29 @@ class FriendPolicy(context: Context) {
         }
         val text = merged.joinToString("~") { (uin, nick) -> "$uin⋄${nick.replace("⋄", "").replace("~", "").ifBlank { uin }}" }
         val nowStr = System.currentTimeMillis().toString()
-        val ed = prefs.edit().putString("roster", text).putString(KEY_ROSTER_AT, nowStr)
-        if (full) ed.putString(KEY_ROSTER_FULL_AT, nowStr)
+        val ed = prefs.edit()
+            .putString(scopedKey("roster", acc), text)
+            .putString(scopedKey(KEY_ROSTER_AT, acc), nowStr)
+        if (full) ed.putString(scopedKey(KEY_ROSTER_FULL_AT, acc), nowStr)
+        if (acc.isNotEmpty()) {
+            // 镜像到当前活跃裸键，兼容 SettingsRegistry.roster() 等旧读取方
+            ed.putString("roster", text)
+                .putString(KEY_ROSTER_AT, nowStr)
+                .putString(KEY_SPARK_SELF_UIN, acc)
+            if (full) ed.putString(KEY_ROSTER_FULL_AT, nowStr)
+        }
         ed.apply()
         syncUp()
     }
 
-    /** 名册：(uin, 显示名)。 */
-    fun roster(): List<Pair<String, String>> =
-        (prefs.getString("roster", "") ?: "").split("~").mapNotNull {
-            val kv = it.split("⋄")
-            if (kv.size < 2 || kv[0].isEmpty()) null else kv[0] to kv[1]
-        }
+    /** 名册：(uin, 显示名)。[accountUin] 非空时按账号隔离读取（尚无任何分号键时兼容旧裸键）。 */
+    fun roster(accountUin: String = ""): List<Pair<String, String>> {
+        val acc = accountUin.trim()
+        if (acc.isEmpty()) return decodeRoster(prefs.getString("roster", "") ?: "")
+        val key = scopedKey("roster", acc)
+        if (prefs.contains(key)) return decodeRoster(prefs.getString(key, "") ?: "")
+        return if (!hasScopedKey("roster_")) decodeRoster(prefs.getString("roster", "") ?: "") else emptyList()
+    }
 
     /** 是否允许对该好友互动：自动拉黑恒排除，其余按互动名单的模式判定。 */
     fun isEligible(uin: String, selfUin: String?): Boolean {
@@ -366,14 +420,61 @@ class FriendPolicy(context: Context) {
         return changes.size
     }
 
-    private fun pokedKey(accountUin: String): String =
-        accountUin.trim().takeIf { it.isNotEmpty() }?.let { "${KEY_SPARK_POKED}_$it" } ?: KEY_SPARK_POKED
+    private fun pokedKey(accountUin: String): String = scopedKey(KEY_SPARK_POKED, accountUin)
 
-    private fun skipKey(accountUin: String): String =
-        accountUin.trim().takeIf { it.isNotEmpty() }?.let { "${KEY_SPARK_SKIP}_$it" } ?: KEY_SPARK_SKIP
+    private fun skipKey(accountUin: String): String = scopedKey(KEY_SPARK_SKIP, accountUin)
+
+    private fun backoffKey(accountUin: String): String = scopedKey(KEY_SPARK_BACKOFF, accountUin)
+
+    private fun sparkCapKey(accountUin: String): String = scopedKey("spark", accountUin)
+
+    fun sparkDayCount(accountUin: String = ""): Int {
+        val acc = accountUin.trim()
+        if (acc.isEmpty()) return dayCount("spark")
+        val k = sparkCapKey(acc)
+        if (prefs.contains("cap:$k")) return dayCount(k)
+        return if (!hasScopedKey("cap:spark_")) dayCount("spark") else 0
+    }
+
+    fun canAcquireSpark(cap: Int, accountUin: String = ""): Boolean =
+        Caps.allows(sparkDayCount(accountUin), cap)
+
+    fun recordSparkCap(cap: Int, accountUin: String = ""): Boolean {
+        val acc = accountUin.trim()
+        val k = sparkCapKey(acc)
+        val cur = sparkDayCount(acc)
+        if (!Caps.allows(cur, cap)) {
+            PLog.i(TAG, "🈵 $k 今日已达上限 $cap，跳过")
+            return false
+        }
+        prefs.edit().putString("cap:$k", "${today()};${cur + 1}").apply()
+        return true
+    }
 
     fun sparkSkipToday(accountUin: String = ""): Set<String> = daySet(skipKey(accountUin))
-    fun markSparkSkip(uin: String, accountUin: String = "") = putDaySet(skipKey(accountUin), sparkSkipToday(accountUin) + uin)
+
+    fun markSparkSkip(uin: String, accountUin: String = "") {
+        val cleanAcc = accountUin.trim()
+        val ed = prefs.edit().putString(
+            skipKey(cleanAcc),
+            (listOf(today().toString()) + (sparkSkipToday(cleanAcc) + uin).toList()).joinToString(";"),
+        )
+        if (cleanAcc.isNotEmpty()) ed.putString(KEY_SPARK_SELF_UIN, cleanAcc)
+        ed.apply()
+        syncUp()
+    }
+
+    fun clearSparkSkip(uin: String, accountUin: String = "") {
+        val cleanAcc = accountUin.trim()
+        val cur = sparkSkipToday(cleanAcc)
+        if (uin !in cur) return
+        val next = cur - uin
+        val ed = prefs.edit()
+        if (next.isEmpty()) ed.remove(skipKey(cleanAcc))
+        else ed.putString(skipKey(cleanAcc), (listOf(today().toString()) + next.toList()).joinToString(";"))
+        ed.apply()
+        syncUp()
+    }
 
     /** 今天已摸过的好友（0x96a6，每人每天一次）。 */
     fun patToday(): Set<String> = daySet(KEY_PAT_DONE)
@@ -383,18 +484,52 @@ class FriendPolicy(context: Context) {
         val kv = it.split(":"); if (kv.size == 2) kv[0] to (kv[1].toIntOrNull() ?: return@mapNotNull null) else null
     }.toMap()
 
-    /** 退避：返回下次允许的毫秒（0=不退避）。 */
-    fun sparkBackoffUntil(): Long = (prefs.getString(KEY_SPARK_BACKOFF, "") ?: "").split(";").firstOrNull()?.toLongOrNull() ?: 0L
-    fun noteSparkFailure(now: Long = System.currentTimeMillis()): Long {
-        val fails = ((prefs.getString(KEY_SPARK_BACKOFF, "") ?: "").split(";").getOrNull(1)?.toIntOrNull() ?: 0) + 1
+    /** 退避：返回下次允许的毫秒（0=不退避），按 QQ 号隔离防止 A 号退避误挡 B 号。 */
+    fun sparkBackoffUntil(accountUin: String = ""): Long {
+        val acc = accountUin.trim()
+        val raw = when {
+            acc.isEmpty() -> prefs.getString(KEY_SPARK_BACKOFF, "")
+            prefs.contains(backoffKey(acc)) -> prefs.getString(backoffKey(acc), "")
+            !hasScopedKey("${KEY_SPARK_BACKOFF}_") -> prefs.getString(KEY_SPARK_BACKOFF, "")
+            else -> ""
+        } ?: ""
+        return raw.split(";").firstOrNull()?.toLongOrNull() ?: 0L
+    }
+
+    fun noteSparkFailure(now: Long = System.currentTimeMillis(), accountUin: String = ""): Long {
+        val acc = accountUin.trim()
+        val key = backoffKey(acc)
+        val raw = prefs.getString(key, "") ?: ""
+        val fails = (raw.split(";").getOrNull(1)?.toIntOrNull() ?: 0) + 1
         val wait = (5 * 60_000L shl (fails - 1).coerceAtMost(4)).coerceAtMost(60 * 60_000L)   // 5→10→20→40→60 分钟
-        prefs.edit().putString(KEY_SPARK_BACKOFF, "${now + wait};$fails").apply()
+        prefs.edit().putString(key, "${now + wait};$fails").apply()
         return wait
     }
-    fun clearSparkBackoff() { if (prefs.contains(KEY_SPARK_BACKOFF)) prefs.edit().remove(KEY_SPARK_BACKOFF).apply() }
 
-    fun rosterAt(): Long = prefs.getString(KEY_ROSTER_AT, "")?.toLongOrNull() ?: 0L
-    fun fullRosterAt(): Long = prefs.getString(KEY_ROSTER_FULL_AT, "")?.toLongOrNull() ?: 0L
+    fun clearSparkBackoff(accountUin: String = "") {
+        val key = backoffKey(accountUin)
+        val ed = prefs.edit()
+        var dirty = false
+        if (prefs.contains(key)) { ed.remove(key); dirty = true }
+        if (accountUin.isNotBlank() && prefs.contains(KEY_SPARK_BACKOFF)) { ed.remove(KEY_SPARK_BACKOFF); dirty = true }
+        if (dirty) ed.apply()
+    }
+
+    fun rosterAt(accountUin: String = ""): Long {
+        val acc = accountUin.trim()
+        if (acc.isEmpty()) return prefs.getString(KEY_ROSTER_AT, "")?.toLongOrNull() ?: 0L
+        val key = scopedKey(KEY_ROSTER_AT, acc)
+        if (prefs.contains(key)) return prefs.getString(key, "")?.toLongOrNull() ?: 0L
+        return if (!hasScopedKey("${KEY_ROSTER_AT}_")) prefs.getString(KEY_ROSTER_AT, "")?.toLongOrNull() ?: 0L else 0L
+    }
+
+    fun fullRosterAt(accountUin: String = ""): Long {
+        val acc = accountUin.trim()
+        if (acc.isEmpty()) return prefs.getString(KEY_ROSTER_FULL_AT, "")?.toLongOrNull() ?: 0L
+        val key = scopedKey(KEY_ROSTER_FULL_AT, acc)
+        if (prefs.contains(key)) return prefs.getString(key, "")?.toLongOrNull() ?: 0L
+        return if (!hasScopedKey("${KEY_ROSTER_FULL_AT}_")) prefs.getString(KEY_ROSTER_FULL_AT, "")?.toLongOrNull() ?: 0L else 0L
+    }
 
     private fun daySet(key: String): Set<String> {
         val parts = (prefs.getString(key, "") ?: "").split(";")
@@ -410,7 +545,7 @@ class FriendPolicy(context: Context) {
         return if (parts.firstOrNull() == today().toString()) parts.drop(1).filter { it.isNotEmpty() }.toSet() else emptySet()
     }
 
-    /** 记“今天踩过”（不再截 300：好友可能上千，重启也不能重踩；按 QQ 号隔离，避免 A/B 切号互挡）+ 上次互动日。 */
+    /** 记“今天踩过”（不再截 300：好友可能上千，重启也不能重踩；按 QQ 号隔离，避免 A/B 切号互挡）+ 上次互动日，并清除同日跳过标记。 */
     fun markPoked(uin: String, accountUin: String = "") {
         val cleanAcc = accountUin.trim()
         val key = pokedKey(cleanAcc)
@@ -419,22 +554,45 @@ class FriendPolicy(context: Context) {
         val lastText = last.entries.toList().takeLast(3000).joinToString(",") { "${it.key}:${it.value}" }
         val ed = prefs.edit().putString(key, (listOf(today().toString()) + cur.toList()).joinToString(";"))
             .putString(KEY_SPARK_LAST, lastText)
+        val skipped = sparkSkipToday(cleanAcc)
+        if (uin in skipped) {
+            val rem = skipped - uin
+            if (rem.isEmpty()) ed.remove(skipKey(cleanAcc))
+            else ed.putString(skipKey(cleanAcc), (listOf(today().toString()) + rem.toList()).joinToString(";"))
+        }
         if (cleanAcc.isNotEmpty()) ed.putString(KEY_SPARK_SELF_UIN, cleanAcc)
         ed.apply()
         syncUp()
     }
 
-    /** 火花列表快照交主存给界面看：`uin⋄昵名⋄阶段⋄天数⋄断天数⋄今日已踩`，条目以 ~ 分隔。 */
-    fun rememberSparks(items: List<SparkEntry>, at: Long = System.currentTimeMillis()) {
+    /** 火花列表快照交主存给界面看：`uin⋄昵名⋄阶段⋄天数⋄断天数⋄今日已踩`，条目以 ~ 分隔；按 QQ 号隔离并镜像当前活跃裸键。 */
+    fun rememberSparks(items: List<SparkEntry>, at: Long = System.currentTimeMillis(), accountUin: String = "") {
+        val acc = accountUin.trim()
         val text = encodeSparks(items)
-        prefs.edit().putString(KEY_SPARKS, text).putString(KEY_SPARKS_AT, at.toString()).apply()   // 存串：主存回灌时 JSON 不分 Int/Long
+        val ed = prefs.edit()
+            .putString(scopedKey(KEY_SPARKS, acc), text)
+            .putString(scopedKey(KEY_SPARKS_AT, acc), at.toString())   // 存串：主存回灌时 JSON 不分 Int/Long
+        if (acc.isNotEmpty()) {
+            ed.putString(KEY_SPARKS, text)
+                .putString(KEY_SPARKS_AT, at.toString())
+                .putString(KEY_SPARK_SELF_UIN, acc)
+        }
+        ed.apply()
         syncUp()
     }
 
-    fun sparks(): List<SparkEntry> {
-        val raw = decodeSparks(prefs.getString(KEY_SPARKS, "") ?: "")
+    fun sparks(accountUin: String = ""): List<SparkEntry> {
+        val acc = accountUin.trim()
+        val (rawText, at) = when {
+            acc.isEmpty() -> (prefs.getString(KEY_SPARKS, "") ?: "") to (prefs.getString(KEY_SPARKS_AT, "")?.toLongOrNull() ?: 0L)
+            prefs.contains(scopedKey(KEY_SPARKS, acc)) ->
+                (prefs.getString(scopedKey(KEY_SPARKS, acc), "") ?: "") to (prefs.getString(scopedKey(KEY_SPARKS_AT, acc), "")?.toLongOrNull() ?: 0L)
+            !hasScopedKey("${KEY_SPARKS}_") ->
+                (prefs.getString(KEY_SPARKS, "") ?: "") to (prefs.getString(KEY_SPARKS_AT, "")?.toLongOrNull() ?: 0L)
+            else -> "" to 0L
+        }
+        val raw = decodeSparks(rawText)
         if (raw.isEmpty()) return raw
-        val at = prefs.getString(KEY_SPARKS_AT, "")?.toLongOrNull() ?: 0L
         // 跨天后昨天的快照里 pokedToday=true 已过期：保留火花阶段/天数用于优先级排序，但必须把 pokedToday 归零，
         // 否则在 3 小时刷新火花列表之前（或刷新失败时）会把昨天已互踩的好友误跳过！
         val isToday = at > 0L && Day.of(at) == today()

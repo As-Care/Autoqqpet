@@ -232,7 +232,7 @@ class CareerUiTest {
     @Test
     fun copyExposesCareerModeAndLabels() {
         assertEquals(
-            listOf("preset", "auto", "career", "only", "custom"),
+            listOf("preset", "auto", "career", "rank", "only", "custom"),
             Copy.homeModes.map { it.key },
         )
         val careerMode = Copy.homeModes.first { it.key == "career" }

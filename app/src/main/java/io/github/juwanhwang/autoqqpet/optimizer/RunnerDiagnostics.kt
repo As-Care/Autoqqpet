@@ -16,6 +16,7 @@ object RunnerDiagnostics {
         snapshot: Snapshot?, stage: Long?,
         careerSnapshot: CareerPlanner.CareerProgressSnapshot? = null,
         unlockSummary: CareerPlanner.UnlockSummary? = null,
+        rankSnapshot: RankPlanner.RankProgressSnapshot? = null,
     ): String = buildString {
         appendLine("【设置】${config.summary()}")
         if (snapshot == null) appendLine("【读数】快照读失败（下面只有当日计数）")
@@ -24,7 +25,27 @@ object RunnerDiagnostics {
             appendLine("【读数】金币=${s.gold} 体力=${s.stamina} 清洁=${s.clean} 饼干=${s.biscuits} 香皂=${s.soap}")
             appendLine("        目录：课程 ${s.courses.size} / 岗位 ${s.jobs.size} / 冒险 ${s.adventures.size}（可做 ${s.adventures.count { it.canDo }}）被削档=${s.penalizedSubs.size}")
             runCatching {
-                if (scheduleActive) {
+                if (config.rankMode) {
+                    val p = RankPlanner.decide(
+                        RankPlanner.Input(
+                            track = config.rankTrack,
+                            nowMs = System.currentTimeMillis(),
+                            targetWeekMonday = config.rankTargetWeekMonday,
+                            gold = s.gold,
+                            stamina = s.stamina,
+                            clean = s.clean,
+                            canFeed = !s.feedBlocked,
+                            canBath = !s.bathBlocked,
+                            targetAttr = config.targetAttr,
+                            balancedStudy = config.balancedStudy,
+                            courses = s.courses,
+                            jobs = s.jobs,
+                            preferredCareerType = config.activeWorkCareer,
+                            todayRounds = if (config.rankTrack == RankPlanner.Track.WORK) daily.count("work") else daily.count("study"),
+                        ),
+                    )
+                    appendLine("【此刻会怎么选】冲榜(${config.rankTrack.label}) ${p.snapshot.phase} —— ${p.snapshot.reason}")
+                } else if (scheduleActive) {
                     val r = SchedulePlanner(planner).decide(schedule, daily.scheduleCursor(), { st -> daily.stepProgress(st.id) }, s)
                     appendLine("【此刻会怎么选】${r.decision.kind} ${r.decision.detail} —— ${r.decision.reason}")
                     appendLine("【依据】排班第 ${r.cursor + 1}/${schedule.steps.size} 步（第 ${daily.scheduleRound() + 1} 轮）；阻塞=${r.blocked}；跑完一轮=${if (schedule.wrap == Wrap.LOOP) "回到第一步" else "停下"}")
@@ -69,6 +90,12 @@ object RunnerDiagnostics {
                     if (m.pointsText.isNotBlank()) appendLine("        ${m.pointsText}")
                     appendLine("        万象宗师：${if (m.unlocked) "已解锁" else if (m.canUnlock) "可解锁(${m.price}金)" else "未解锁"} 力量${m.strength}/智力${m.intel}/魅力${m.charm} (目标${m.goal})")
                 }
+            }
+        }
+        if (config.rankMode || rankSnapshot != null) {
+            appendLine("【一键冲榜】赛道=${config.rankTrack.label} 定榜后=${config.rankAfterDone}(原=${config.rankPrevMode}) 目标周=${config.rankTargetWeekMonday} 冲榜PK=${config.rankPkOn}")
+            rankSnapshot?.let { rs ->
+                appendLine("        冲榜进度：阶段=${rs.phase} 第${rs.dayIndex}天 今日${rs.todayRounds}轮 里程碑=${rs.nextMilestoneText} 原因=${rs.reason}")
             }
         }
         appendLine("【当日计数】${daily.snapshot()}")

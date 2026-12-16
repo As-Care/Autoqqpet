@@ -86,6 +86,8 @@ class Alerts {
         const val HIRED = "hired"
         /** 开职业完成 / 自动切挡 / 等待手动解锁 / 上限阻断提醒。 */
         const val CAREER_DONE = "career_done"
+        /** 一键冲榜定榜完成 / 自动切挡 / 缺金币或补给阻断提醒。 */
+        const val RANK_DONE = "rank_done"
         const val SRC_MAIL_CLAIM = "mailclaim" // 信箱一键领取的来源标记（不是命令号）
 
         fun key(id: String, incident: String) = "$id|$incident"

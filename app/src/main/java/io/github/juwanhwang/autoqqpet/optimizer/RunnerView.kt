@@ -69,6 +69,8 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     @Volatile var hiredNow: Boolean = false
     /** 开职业实时进度快照（career 模式决策或自动解锁后刷新）。 */
     @Volatile var careerSnapshot: CareerPlanner.CareerProgressSnapshot? = null
+    /** 一键冲榜实时进度快照（rank 模式决策或预览时刷新）。 */
+    @Volatile var rankSnapshot: RankPlanner.RankProgressSnapshot? = null
     /** 本账号上一次为小乞丐成功开工前的进度。结算后没有上涨就先停下来复查。 */
     @Volatile var lastBeggarWork: CareerPlanner.BeggarPoints? = null
     /** 最近一次职业树自动解锁汇总（供全模式快照上报）。 */
@@ -84,6 +86,7 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         jobTree = null
         jobTreeAt = 0L
         careerSnapshot = null
+        rankSnapshot = null
         lastBeggarWork = null
         unlockSummary = null
         attrs = null

@@ -167,7 +167,14 @@ class LiveState(context: Context) {
         val daily = daily()
         val mode = backend.mode
         val careerTarget = backend.careerTarget
-        val full = fullSnapshot()?.let { if (mode == "career") it.forCareerTarget(careerTarget) else it }
+        val rankTrack = backend.rankTrack
+        val full = fullSnapshot()?.let {
+            when (mode) {
+                "career" -> it.forCareerTarget(careerTarget)
+                "rank" -> it.forRankTrack(rankTrack)
+                else -> it
+            }
+        }
         val enabled: Boolean? = resolveModuleEnabled(
             xposedBound = EnabledState.enabled,
             lastHeartbeatAt = hbAt,
@@ -219,6 +226,39 @@ class LiveState(context: Context) {
             jobAutoUnlockScope = backend.jobAutoUnlockScope,
             jobUnlockMaxSingle = backend.jobUnlockMaxSingle,
             jobUnlockMaxDaily = backend.jobUnlockMaxDaily,
+            rank = if (mode == "rank") {
+                full?.rank ?: run {
+                    val todayObj = fullToday(full) ?: daily.today
+                    val rounds = if (rankTrack == "study") todayObj?.study ?: 0 else todayObj?.work ?: 0
+                    val gold = full?.pet?.gold?.toInt() ?: (hb.first["gold"] as? Number)?.toInt() ?: 0
+                    val p = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.buildPreviewSnapshot(
+                        track = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.Track.of(rankTrack),
+                        nowMs = now,
+                        targetWeekMonday = backend.rankTargetWeek,
+                        gold = gold,
+                        todayRounds = rounds,
+                        busyLabel = task?.name.orEmpty(),
+                    )
+                    RankSnap(
+                        at = p.at,
+                        track = p.track,
+                        phase = p.phase,
+                        targetWeekMonday = p.targetWeekMonday,
+                        dayIndex = p.dayIndex,
+                        nextMilestoneText = p.nextMilestoneText,
+                        nextMilestoneAt = p.nextMilestoneAt,
+                        reason = p.reason,
+                        goldWarning = p.goldWarning,
+                        currentGold = p.currentGold,
+                        todayRounds = p.todayRounds,
+                    )
+                }
+            } else null,
+            rankTrack = rankTrack,
+            rankAfterDone = backend.rankAfterDone,
+            rankPrevMode = backend.rankPrevMode,
+            rankPkOn = backend.rankPkOn,
+            rankTargetWeek = backend.rankTargetWeek,
             status = status,
             lastHeartbeatAt = hbAt,
             nextWakeAt = StatusStore.nextWakeAt,

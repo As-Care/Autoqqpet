@@ -421,6 +421,19 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                             )
                         }
                         AnimatedVisibility(
+                            visible = snap.mode == "rank",
+                            enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                            exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+                        ) {
+                            RankModePanel(
+                                snap = snap,
+                                now = now,
+                                dataVersion = live.dataVersion,
+                                backend = backend,
+                                onRefresh = { live.refresh() },
+                            )
+                        }
+                        AnimatedVisibility(
                             visible = snap.mode == "only",
                             enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                             exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
@@ -455,7 +468,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
             snap.full?.today?.let { e ->
                 item(key = "earnings") {
                     val focusAttr = if (snap.mode == "career") snap.career?.activeAttr?.ifBlank { "均衡" } ?: "均衡" else snap.attr
-                    Staggered(6) { Column { Spacer(Modifier.height(Space.sm)); EarningsCard(e, earningsHero(snap.mode, snap.autoGoal, snap.presetSchedule), focusAttr) } }
+                    Staggered(6) { Column { Spacer(Modifier.height(Space.sm)); EarningsCard(e, earningsHero(snap.mode, snap.autoGoal, snap.presetSchedule, snap.rankTrack), focusAttr) } }
                 }
             }
             item(key = "today") {
@@ -593,7 +606,11 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
 
 /** 状态解析器会把含“喂食/洗澡”的重试文案也判成正在照顾。实际已进入退避时显示原因和倒计时。 */
 internal fun stagePhase(s: PetSnapshot): Phase =
-    if (s.phase == Phase.CARE && s.mode == "career" && s.career?.reason?.endsWith("后复查") == true) {
+    if (s.phase == Phase.CARE && (
+            (s.mode == "career" && s.career?.reason?.endsWith("后复查") == true) ||
+            (s.mode == "rank" && s.rank?.reason?.endsWith("后复查") == true)
+        )
+    ) {
         Phase.IDLE
     } else s.phase
 
@@ -622,6 +639,22 @@ internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String
             )
             "done" -> return Triple("开职业已达成", reason.ifEmpty { "开职业目标已全部达成" }, "success")
             else -> if (reason.isNotEmpty()) return Triple("稍作休息", reason, "accent")
+        }
+    }
+    if (s.mode == "rank") {
+        val rank = s.rank
+        val reason = rank?.reason?.trim().orEmpty()
+        when (rank?.phase) {
+            "prep_wait" -> return Triple("周日蓄力等卡分", reason.ifEmpty { defaultSub }, "accent")
+            "cross_midnight" -> return Triple("跨零点卡分", reason.ifEmpty { defaultSub }, "accent")
+            "wait_lock" -> return Triple("等待 21:59 定榜", reason.ifEmpty { "已停单留定榜延迟，22:01 自动切回" }, "accent")
+            "done" -> return Triple("本周已定榜", reason.ifEmpty { "本周冲榜已定榜完成" }, "success")
+            "blocked" -> return Triple(
+                if (reason.contains("金币不足")) "金币不足" else "冲榜暂缓",
+                reason.ifEmpty { defaultSub },
+                "warning",
+            )
+            else -> if (reason.isNotEmpty()) return Triple("冲榜准备中", reason, "accent")
         }
     }
     return Triple("稍作休息", defaultSub, "accent")
@@ -825,7 +858,7 @@ private fun Modifier.linkClick(label: String, onClick: () -> Unit): Modifier {
 
 /** 内联职业选择：复用设置登记表的 careerOptions/careerSummary/careerNote；写入走 backend.setCareer（JobCatalog.KEY_CAREER）。 */
 @Composable
-private fun CareerPicker(backend: io.github.juwanhwang.autoqqpet.ui.data.Backend, version: Int, onChanged: () -> Unit) {
+internal fun CareerPicker(backend: io.github.juwanhwang.autoqqpet.ui.data.Backend, version: Int, onChanged: () -> Unit) {
     val c = Aevum.colors
     val haptics = io.github.juwanhwang.autoqqpet.ui.theme.rememberHaptics()
     var bump by remember { mutableIntStateOf(0) }
@@ -892,6 +925,11 @@ private fun alertTitle(id: String, text: String = ""): String = when (id) {
     "spark" -> "火花快清零了"
     "spark_tonight" -> "今晚火花会熄"
     "career_done" -> careerAlertTitle(text)
+    "rank_done" -> when {
+        text.contains("金币不足") -> "冲榜金币不足"
+        text.contains("自动切换") -> "冲榜已定榜 · 已自动切换"
+        else -> "本周冲榜已定榜"
+    }
     else -> "需要你看一眼"
 }
 
@@ -899,7 +937,7 @@ private fun alertGlyph(id: String): ImageVector = when (id) {
     "care_blocked", "fee", "idle" -> Glyphs.Warning
     "pay_tired" -> Glyphs.Moon
     "spark", "spark_tonight" -> Glyphs.Flame
-    "career_done" -> Glyphs.Sparkle
+    "career_done", "rank_done" -> Glyphs.Sparkle
     "recall" -> Glyphs.Users
     else -> Glyphs.Bell
 }

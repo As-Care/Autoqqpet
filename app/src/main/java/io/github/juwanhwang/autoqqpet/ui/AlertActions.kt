@@ -25,6 +25,7 @@ object AlertActions {
         "pay_tired" -> listOf(Btn("知道了", Act.DISMISS))
         "spark", "spark_tonight" -> listOf(Btn("去火花页", Act.SPARK))
         "career_done" -> listOf(Btn("去 QQ 查看", Act.OPEN_QQ), Btn("知道了", Act.DISMISS))
+        "rank_done" -> listOf(Btn("去 QQ 查看", Act.OPEN_QQ), Btn("知道了", Act.DISMISS))
         else -> listOf(Btn("去诊断", Act.DIAGNOSE))
     }
 

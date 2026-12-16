@@ -8,6 +8,8 @@ import io.github.juwanhwang.autoqqpet.pet.CoinBag
 import io.github.juwanhwang.autoqqpet.pet.FriendStatus
 import io.github.juwanhwang.autoqqpet.pet.HiredNotice
 import io.github.juwanhwang.autoqqpet.pet.LikeVisitor
+import io.github.juwanhwang.autoqqpet.pet.PetResult
+import io.github.juwanhwang.autoqqpet.pet.QQPetBridge
 import io.github.juwanhwang.autoqqpet.pet.SparkEntry
 import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 
@@ -25,10 +27,10 @@ class FriendApi(private val s: PetSession) {
     data class PoolResult(val friends: List<Friend>, val complete: Boolean)
 
     /**
-     * 好友池 PK_FRIEND_LIST(0x985d_0)：f2=source(6)，翻页带 f1=cursor（原样回传 varint/bytes）。
+     * 好友池 PK_FRIEND_LIST(0x985d_0)：f2=source（6=PK 池，3=底部好友栏并带 f6=0），翻页带 f1=cursor（原样回传 varint/bytes）。
      * 服务器一页只发 10 人：跟 cursor 翻到 hasMore=0（最多 [maxPages] 页，挡空页与 cursor 不前进）。
      */
-    fun pool(source: Int = 6, maxPages: Int = 20, requireComplete: Boolean = false): List<Friend> =
+    fun pool(source: Int = SOURCE_PK_POOL, maxPages: Int = 20, requireComplete: Boolean = false): List<Friend> =
         poolWithStatus(source = source, maxPages = maxPages, requireComplete = requireComplete).friends
 
     /**
@@ -38,11 +40,14 @@ class FriendApi(private val s: PetSession) {
      *  - 只有明确收到 `!hasMore` 才返回 `complete = true`，调用方据此决定能否安全覆盖全量名册缓存。
      */
     fun poolWithStatus(
-        source: Int = 6,
+        source: Int = SOURCE_PK_POOL,
         maxPages: Int = 20,
         requireComplete: Boolean = false,
         pageRetries: Int = 3,
         retryDelayMs: Long = 450L,
+        extraField6: Long? = null,
+        requirePetId: Boolean = true,
+        excludeStrangers: Boolean = true,
     ): PoolResult = paginatePool(
         readPage = { body -> s.read(Commands.PK_FRIEND_LIST, body) },
         source = source,
@@ -50,9 +55,129 @@ class FriendApi(private val s: PetSession) {
         requireComplete = requireComplete,
         pageRetries = pageRetries,
         retryDelayMs = retryDelayMs,
+        extraField6 = extraField6,
+        requirePetId = requirePetId,
+        excludeStrangers = excludeStrangers,
     )
 
+    /**
+     * 全量宠物好友名册（踩踩/刷新名册用）：同时拉取**主页底部好友栏**（`source=1`，反编译 `pet_home.apk` `Lq0/e0;.B` 定案，仅真实好友）
+     * 与 **PK 好友池**（`source=6`）做并集，且强制过滤 `f8(isStranger)=1` 陌生人、放开 `requirePetId = false`。
+     * （注意：`source=3` 是好友广场 Tab，会在真实好友末尾追加数百名 `isStranger=1` 推荐陌生人，不能当纯好友列表使用。）
+     */
+    fun rosterWithStatus(
+        maxPages: Int = 300,
+        pageRetries: Int = 3,
+        retryDelayMs: Long = 450L,
+    ): PoolResult {
+        val bar = PetResult.read {
+            poolWithStatus(
+                source = SOURCE_FRIEND_BAR,
+                maxPages = maxPages,
+                requireComplete = false,
+                pageRetries = pageRetries,
+                retryDelayMs = retryDelayMs,
+                extraField6 = null,
+                requirePetId = false,
+                excludeStrangers = true,
+            )
+        }
+        val pk = PetResult.read {
+            poolWithStatus(
+                source = SOURCE_PK_POOL,
+                maxPages = maxPages,
+                requireComplete = false,
+                pageRetries = pageRetries,
+                retryDelayMs = retryDelayMs,
+                extraField6 = null,
+                requirePetId = false,
+                excludeStrangers = true,
+            )
+        }
+        if (!bar.ok && !pk.ok) {
+            throw QQPetBridge.NotReady("好友名册两路均读取失败（好友栏：${bar.describe()}；PK池：${pk.describe()}）")
+        }
+        return mergeRosterPools(bar, pk)
+    }
+
     companion object {
+        /** 0x985d_0 主页底部好友栏数据源（反编译 `pet_home.apk` `FriendsSelectController` 定案：`f2=1`，仅真实好友）。 */
+        const val SOURCE_FRIEND_BAR = 1
+        /** 0x985d_0 好友广场数据源（`pet_friend.apk` `FriendTabViewModel`：`f2=3`，末尾带 `f8=1` 陌生人推荐）。 */
+        const val SOURCE_FRIEND_TAB = 3
+        /** 0x985d_0 PK 好友池数据源（实测 `{2:6}`）。 */
+        const val SOURCE_PK_POOL = 6
+
+        private val POKE_REPEAT_KEYWORDS = listOf("今天已", "今日已", "已踩过", "已经踩", "重复踩", "已赞过", "已经赞")
+        private val POKE_ERROR_KEYWORDS = listOf(
+            "失败", "频繁", "过快", "太快", "限流", "繁忙", "稍后", "上限", "非好友", "不是好友",
+            "不存在", "未开通", "无权限", "权限", "禁止", "不可", "拒绝", "黑名单", "拉黑", "异常", "错误",
+        )
+
+        /** 合并同一 uin 的两条好友记录，保留更丰富的 petId/nick/bagId/power。 */
+        internal fun mergeFriend(old: Friend, incoming: Friend): Friend = Friend(
+            uin = old.uin,
+            petId = old.petId.ifEmpty { incoming.petId },
+            powerF3 = if (old.powerF3 > 0) old.powerF3 else incoming.powerF3,
+            powerF4 = if (old.powerF4 > 0) old.powerF4 else incoming.powerF4,
+            nick = old.nick.ifBlank { incoming.nick },
+            bagId = old.bagId.ifEmpty { incoming.bagId },
+        )
+
+        /**
+         * 合并底部好友栏（source=3）与 PK 好友池（source=6）两路结果（纯函数，可单测）：
+         *  - 好友列表取并集（同 uin 合并补全字段）；
+         *  - 只有两路都翻完（或其中一路被服务端明确拒绝不支持且另一路完整翻完）才返回 `complete = true`；
+         *  - 只要任一路发生瞬态通信失败或半路截断，就返回 `complete = false`，确保外层只做并集合并、绝不缩小缓存名册。
+         */
+        internal fun mergeRosterPools(bar: PetResult<PoolResult>, pk: PetResult<PoolResult>): PoolResult {
+            val merged = LinkedHashMap<String, Friend>()
+            fun addAll(list: List<Friend>) {
+                for (f in list) {
+                    val prev = merged[f.uin]
+                    merged[f.uin] = if (prev == null) f else mergeFriend(prev, f)
+                }
+            }
+            bar.getOrNull()?.friends?.let(::addAll)
+            pk.getOrNull()?.friends?.let(::addAll)
+            val complete = when {
+                bar is PetResult.Ok && pk is PetResult.Ok -> bar.value.complete && pk.value.complete
+                bar is PetResult.Ok && pk is PetResult.Rejected -> bar.value.complete && bar.value.friends.isNotEmpty()
+                pk is PetResult.Ok && bar is PetResult.Rejected -> pk.value.complete && pk.value.friends.isNotEmpty()
+                else -> false
+            }
+            return PoolResult(merged.values.toList(), complete)
+        }
+
+        /**
+         * 核验 `0x985b_0` 踩踩回包内层结果（纯函数，可单测）：
+         *  - 空回包、或无明确错误码/错误文案的正向回包（含 count 类小正数）一律放行；
+         *  - 内层 `f1 == 136202` 或文案表明「今日已踩过」→ 抛出 `ServerError(136202)`（调用方按重复已踩处理）；
+         *  - 内层 `f1 < 0` → 抛出 `NotReady`（瞬态传输/服务异常，走退避重试，绝不误标已踩）；
+         *  - 内层 `f1 >= 100_000`（QQ 宠物业务错误码段）或 `f3` 含明确失败/频控/非好友文案 → 抛出 `ServerError`（避免假成功误标 `pokedToday`）。
+         */
+        internal fun verifyPokeResponse(body: ByteArray): String {
+            if (body.isEmpty()) return "(空回包)"
+            val root = runCatching { ProtoBuf.parseMessage(body) }.getOrNull() ?: return "(bytes=${body.size})"
+            val hasCode = root.containsKey(1)
+            val code = if (hasCode) ProtoBuf.firstVarint(root, 1) else 0L
+            val msg = ProtoBuf.firstString(root, 3).trim()
+            if (code == Proto.CODE_POKE_REPEAT.toLong() || (msg.isNotEmpty() && POKE_REPEAT_KEYWORDS.any { msg.contains(it) })) {
+                throw QQPetBridge.ServerError(Proto.CODE_POKE_REPEAT, msg.ifEmpty { "今天已踩过" })
+            }
+            if (hasCode && code < 0L) {
+                throw QQPetBridge.NotReady("poke inner code=$code $msg".trim())
+            }
+            if (hasCode && code >= 100_000L) {
+                throw QQPetBridge.ServerError(code.toInt(), msg)
+            }
+            if (msg.isNotEmpty() && POKE_ERROR_KEYWORDS.any { msg.contains(it) }) {
+                val errCode = if (hasCode && code > 0L && code <= Int.MAX_VALUE) code.toInt() else 1
+                throw QQPetBridge.ServerError(errCode, msg)
+            }
+            return Parsers.describe(body)
+        }
+
         /**
          * 纯分页状态机（可脱离宿主单测）：
          *  - 单页遇到瞬态失败自动重试 [pageRetries] 次；
@@ -61,11 +186,14 @@ class FriendApi(private val s: PetSession) {
          */
         internal fun paginatePool(
             readPage: (ByteArray) -> ByteArray,
-            source: Int = 6,
+            source: Int = SOURCE_PK_POOL,
             maxPages: Int = 20,
             requireComplete: Boolean = false,
             pageRetries: Int = 3,
             retryDelayMs: Long = 450L,
+            extraField6: Long? = null,
+            requirePetId: Boolean = true,
+            excludeStrangers: Boolean = true,
         ): PoolResult {
             val out = LinkedHashMap<String, Friend>()
             var cursor: ProtoBuf.WireValue? = null
@@ -76,16 +204,28 @@ class FriendApi(private val s: PetSession) {
                 val c = cursor
                 val body = pb {
                     num(2, source)
+                    if (extraField6 != null) num(6, extraField6)
                     when {
                         c == null -> Unit
                         c.wireType == ProtoBuf.WIRE_VARINT -> num(1, c.value as Long)
                         else -> bytes(1, c.value as ByteArray)
                     }
                 }
-                val p = readPoolPageWithRetry(readPage, body, pageRetries.coerceAtLeast(1), retryDelayMs, requireComplete) ?: break
+                val p = readPoolPageWithRetry(
+                    readPage, body, pageRetries.coerceAtLeast(1), retryDelayMs,
+                    rethrowOnFail = requireComplete,
+                    rethrowServerError = out.isEmpty(),
+                    requirePetId = requirePetId,
+                    excludeStrangers = excludeStrangers,
+                ) ?: break
                 val before = out.size
-                p.items.forEach { out.putIfAbsent(it.uin, Friend(it.uin, it.petId, it.powerF3, it.powerF4, it.nick, it.bagId)) }
-                if (!p.hasMore) {
+                p.items.forEach { item ->
+                    val f = Friend(item.uin, item.petId, item.powerF3, item.powerF4, item.nick, item.bagId)
+                    val prev = out[item.uin]
+                    out[item.uin] = if (prev == null) f else mergeFriend(prev, f)
+                }
+                // 服务端在真实好友段结束后开始发纯陌生人推荐页（整页全是 f8=1 陌生人）→ 真实好友已读完，立即收口
+                if (!p.hasMore || (excludeStrangers && p.items.isEmpty() && p.filteredStrangers > 0)) {
                     complete = true
                     break
                 }
@@ -108,17 +248,25 @@ class FriendApi(private val s: PetSession) {
             attempts: Int,
             retryDelayMs: Long,
             rethrowOnFail: Boolean,
+            rethrowServerError: Boolean,
+            requirePetId: Boolean,
+            excludeStrangers: Boolean,
         ): Parsers.PkPage? {
             var lastErr: Throwable? = null
             for (i in 0 until attempts) {
-                val r = runCatching { Parsers.pkPage(readPage(body)) }
+                val r = runCatching {
+                    Parsers.pkPage(readPage(body), requirePetId = requirePetId, excludeStrangers = excludeStrangers)
+                }
                 if (r.isSuccess) return r.getOrThrow()
                 lastErr = r.exceptionOrNull()
+                // 服务端明确拒绝（如不支持某个 source 或无权限）直接退出重试，不白白等待
+                if (lastErr is QQPetBridge.ServerError) break
                 if (i + 1 < attempts && retryDelayMs > 0L) {
                     runCatching { Thread.sleep(retryDelayMs * (i + 1)) }
                 }
             }
             if (rethrowOnFail && lastErr != null) throw lastErr
+            if (rethrowServerError && lastErr is QQPetBridge.ServerError) throw lastErr
             return null
         }
 
@@ -130,10 +278,74 @@ class FriendApi(private val s: PetSession) {
                 else -> a.value == b.value
             }
         }
+
+        /**
+         * `0x9b87_1` 火花列表全量翻页（纯函数，可单测；反编译 `pet_like_list.apk` `Lh4/c;.c` + `Ly3/d;`/`Ly3/e;` 定案）：
+         *  - 请求体 `{1: extra(非空时带), 2: 1}`；
+         *  - 按回包 `f3 (hasMore)` + `f2 (extra)` 持续翻页，解决火花好友超出一页时漏掉靠后「在燃/待重燃」好友的问题；
+         *  - 首页失败直接抛错由上层决定降级；后续页遇到瞬态失败自动重试，重试仍败则保留已拉到的记录安全结束。
+         */
+        internal fun paginateSparks(
+            readPage: (ByteArray) -> ByteArray,
+            maxPages: Int = 100,
+            pageRetries: Int = 2,
+            retryDelayMs: Long = 350L,
+        ): List<SparkEntry> {
+            val out = LinkedHashMap<String, SparkEntry>()
+            var extra = ""
+            var pageNo = 0
+            var stalePages = 0
+            while (pageNo++ < maxPages) {
+                val req = pb {
+                    if (extra.isNotEmpty()) str(1, extra)
+                    num(2, 1)
+                }
+                val parsed = readSparkPageWithRetry(
+                    readPage = readPage,
+                    body = req,
+                    attempts = pageRetries.coerceAtLeast(1),
+                    retryDelayMs = retryDelayMs,
+                    rethrowOnFail = pageNo == 1,
+                ) ?: break
+                val before = out.size
+                parsed.items.forEach { entry ->
+                    out.putIfAbsent(entry.uin, entry)
+                }
+                if (!parsed.hasMore) break
+                val nextExtra = parsed.extra
+                val grew = out.size > before
+                stalePages = if (grew) 0 else stalePages + 1
+                if (nextExtra.isEmpty() || nextExtra == extra || stalePages >= 3) break
+                extra = nextExtra
+            }
+            return out.values.toList()
+        }
+
+        private fun readSparkPageWithRetry(
+            readPage: (ByteArray) -> ByteArray,
+            body: ByteArray,
+            attempts: Int,
+            retryDelayMs: Long,
+            rethrowOnFail: Boolean,
+        ): Parsers.SparkPage? {
+            var lastErr: Throwable? = null
+            for (i in 0 until attempts) {
+                val r = runCatching { Parsers.sparksPage(readPage(body)) }
+                if (r.isSuccess) return r.getOrThrow()
+                lastErr = r.exceptionOrNull()
+                if (lastErr is QQPetBridge.ServerError) break
+                if (i + 1 < attempts && retryDelayMs > 0L) {
+                    runCatching { Thread.sleep(retryDelayMs * (i + 1)) }
+                }
+            }
+            if (rethrowOnFail && lastErr != null) throw lastErr
+            return null
+        }
     }
 
-    /** 踩踩 FRIEND_POKE(0x985b_0)：f1=好友uin(varint)。 */
-    fun poke(friendUin: String): String = Parsers.describe(s.write(Commands.FRIEND_POKE) { ProtoBuf.fieldVarint(1, friendUin.toLong()) })
+    /** 踩踩 FRIEND_POKE(0x985b_0)：f1=好友uin(varint)，并核验内层结果码/失败文案防假成功。 */
+    fun poke(friendUin: String): String =
+        verifyPokeResponse(s.write(Commands.FRIEND_POKE) { ProtoBuf.fieldVarint(1, friendUin.toLong()) })
 
     /** 访问好友家 = REPORT_EVENT：f1=好友petId,f2=好友uin,f3=path{1000,100,0}。 */
     fun visit(friendUin: String, friendPetId: String): String = Parsers.describe(s.write(Commands.REPORT_EVENT) { pb {
@@ -215,10 +427,12 @@ class FriendApi(private val s: PetSession) {
     fun cancelHire(friendPetId: String): String = Parsers.describe(s.write(Commands.HIRE_CANCEL) { pb { str(1, s.ensurePetId()); str(2, friendPetId) } })
 
     /**
-     * 火花列表 SPARK_LIST(0x9b87)：**请求体与 sub 都没抓到**（只有回包）→ 按清扫惯例 `{1:petId, 100:2}`、sub 0/1 试。实验。
+     * 火花列表 SPARK_LIST(0x9b87_1)：反编译 `pet_like_list.apk` 定案，请求 `{1:extra游标, 2:1}`，
+     * 按回包 `f3(hasMore)` + `f2(extra)` 自动翻页拉齐全部火花好友（不再截断在第一页）。
      */
-    fun sparks(): List<SparkEntry> =
-        Parsers.sparks(s.sendFlexible(Commands.SPARK_LIST, { pb { str(1, s.ensurePetId()); num(100, Proto.OUTDOOR_V) } }, write = false))
+    fun sparks(): List<SparkEntry> = paginateSparks(
+        readPage = { body -> s.sendFlexible(Commands.SPARK_LIST, { body }, write = false) },
+    )
 
     /**
      * 被踩明细 LIKE_LIST(0x985e_0)：列的是“来踩过我的人”，可能是陌生人。

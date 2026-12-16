@@ -139,6 +139,8 @@ internal object ManualCommands {
         onFinished: ((summary: String, outcome: ScheduledSparkOutcome, acctUin: String) -> Unit)? = null,
     ) {
         val isScheduled = onFinished != null
+        // 手动点「手动踩踩」允许重试当天被服务端拒单写进 spark_skip 的好友；后台定时则跳过它们避免反复撞墙
+        val includeSkipped = !isScheduled
         if (sparkRunning) {
             val msg = "已有一轮踩踩正在进行"
             report(msg, true)
@@ -153,7 +155,7 @@ internal object ManualCommands {
         // 拉名册/火花列表可能耗时数十秒，提前置位防 60s 心跳在准备期误判空闲而并发补排
         sparkRunning = true
         val plan = try {
-            friends.manualSparkPlan(quickJson)
+            friends.manualSparkPlan(quickJson, includeSkipped = includeSkipped)
         } catch (t: Throwable) {
             sparkRunning = false
             throw t
@@ -165,6 +167,7 @@ internal object ManualCommands {
             refreshSparkProgress(friends, plan, pushStatus = true)
             val msg = when {
                 plan.eligibleCount <= 0 -> "$acctTag 当前没有可踩的好友"
+                plan.skippedCount > 0 -> "$acctTag 今天其余好友已踩完（有 ${plan.skippedCount} 人被拒跳过，点手动踩踩可重试）"
                 plan.customMode -> "$acctTag 专属踩踩好友今天已全部踩完"
                 else -> "$acctTag 今天没有待踩的好友"
             }
@@ -184,6 +187,7 @@ internal object ManualCommands {
         }
         var offset = 0
         var done = 0
+        var skipped = 0
         var cooldownResumes = 0
 
         // 每批结束把执行权还给同一队列中等待的托管任务。
@@ -193,7 +197,7 @@ internal object ManualCommands {
                 val settings = HostRuntime.settings() ?: error("无法读取火花设置")
                 val cap = SettingKeys.int(settings, SettingKeys.SPARK_MAX)
                 val now = System.currentTimeMillis()
-                val backoffLeft = (policy.sparkBackoffUntil() - now).coerceAtLeast(0L)
+                val backoffLeft = (policy.sparkBackoffUntil(plan.selfUin) - now).coerceAtLeast(0L)
                 if (backoffLeft > 0L && offset < targets.size) {
                     // 定时任务交给 DailySparkScheduler 用抗 Doze 闹钟在冷却后补跑；手动触发则在退避后自动续踩
                     if (isScheduled || cooldownResumes >= MAX_MANUAL_COOLDOWN_RESUMES) {
@@ -215,14 +219,15 @@ internal object ManualCommands {
                 val stop = when {
                     Day.today() != day || HostRuntime.friends !== friends -> "日期或会话已切换"
                     offset >= targets.size -> null
-                    !plan.customMode && cap > 0 && policy.dayCount("spark") >= cap -> "已达每日上限"
+                    !plan.customMode && cap > 0 && policy.sparkDayCount(plan.selfUin) >= cap -> "已达每日上限"
                     else -> null
                 }
                 if (stop != null || offset >= targets.size) {
                     sparkRunning = false
                     refreshSparkProgress(friends, plan, pushStatus = true)
                     val completedAll = stop == null || stop == "已达每日上限"
-                    val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人" + (stop?.let { " · $it" } ?: "")
+                    val skipNote = if (skipped > 0) " · 被拒跳过 $skipped 人" else ""
+                    val msg = "$acctTag · 本次已踩 $done / ${targets.size} 人$skipNote" + (stop?.let { " · $it" } ?: "")
                     report(msg, true)
                     if (onFinished != null) {
                         if (completedAll && plan.selfUin.isNotBlank()) {
@@ -244,8 +249,10 @@ internal object ManualCommands {
                     day,
                     accountUin = plan.selfUin,
                     customMode = plan.customMode,
+                    includeSkipped = includeSkipped,
                 )
                 done += res.done
+                skipped += res.skipped
                 // 只按实际处理完的人数推进 offset，遇瞬态失败/离线时绝不跳过本批剩下的未踩好友
                 offset += res.processed
                 refreshSparkProgress(friends, plan, pushStatus = res.offline || res.hitCap)

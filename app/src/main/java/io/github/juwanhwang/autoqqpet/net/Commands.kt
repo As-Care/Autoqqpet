@@ -75,8 +75,8 @@ object Commands {
     val JOB_TREE = op("OidbSvcTrpcTcp.0x9b62_1")
     /** 每日经验/任务总览 `{1:petId, 2:1}`：body f1=倍率 float、f2=今日经验、f3=上限、f4=子任务。抓包实测 2026-10-15 00:27/00:31/00:34。 */
     val DAILY_EXP = op("OidbSvcTrpcTcp.0x9abe_0")
-    /** 火花列表 fetchSparkList：每条 `.1.5 uin / .1.1 昵名 / .10.1 阶段 / .10.2 天数`。抓包实测 2026-10-15 01:28；**sub 与请求体没抓到**（只看到回包）→ 按 sub 0/1 试。 */
-    val SPARK_LIST = op("OidbSvcTrpcTcp.0x9b87_0", subKnown = false)
+    /** 火花列表 fetchSparkList（反编译 pet_like_list.apk `Lh4/c;.c` + `Ly3/d;`/`Ly3/e;` 定案）：sub=1，请求 `{1:extra游标, 2:1}`，回包 `f1=items, f2=extra, f3=hasMore, f4=total`。 */
+    val SPARK_LIST = op("OidbSvcTrpcTcp.0x9b87_1", subKnown = false)
     /**
      * 被踩明细 fetchLikeList（来踩过我的人，**不一定是好友**）：`.3` 总数、`.4` 今日新增。抓包实测 2026-10-15 01:28。
      * **sub=0**：QQ 自己的请求三次独立抓包全是 _0；`_1` 是 10-14 落地时记错的（9f3637e），954b0a5（10-15）已改回 _0。

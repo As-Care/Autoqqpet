@@ -167,6 +167,22 @@ data class CareerSnap(
     val unlock: CareerUnlockSnap = CareerUnlockSnap(),
 )
 
+/** 「一键冲榜」实时进度快照（对齐 `StatusSnapshot.buildRankJson()`）。 */
+@Immutable
+data class RankSnap(
+    val at: Long = 0L,
+    val track: String = "work",
+    val phase: String = "rushing",
+    val targetWeekMonday: Int = 0,
+    val dayIndex: Int = 1,
+    val nextMilestoneText: String = "",
+    val nextMilestoneAt: Long = 0L,
+    val reason: String = "",
+    val goldWarning: Boolean = false,
+    val currentGold: Int = 0,
+    val todayRounds: Int = 0,
+)
+
 /**
  * 界面看到的一切（只读快照）。每个字段都可能缺：后端没发、还没到、或旧版本根本没有。
  * 缺的一律是 null / 空，由界面降级成骨架或“—”，绝不抛异常。
@@ -218,6 +234,18 @@ data class PetSnapshot(
     val jobUnlockMaxSingle: Int = 0,
     /** 职业树自动解锁每日金币上限（0=不限）。 */
     val jobUnlockMaxDaily: Int = 0,
+    /** 「一键冲榜」实时进度快照（来自 `full?.rank` 或本地即时预览）。 */
+    val rank: RankSnap? = null,
+    /** 「一键冲榜」赛道（work/study）。 */
+    val rankTrack: String = "work",
+    /** 「一键冲榜」定榜后动作（prev/preset/auto/only/custom/notify）。 */
+    val rankAfterDone: String = "prev",
+    /** 进入「一键冲榜」前的原模式。 */
+    val rankPrevMode: String = "auto",
+    /** 冲榜期间是否顺便打 PK（默认关）。 */
+    val rankPkOn: Boolean = false,
+    /** 锁定的冲榜目标周周一纪元日号（0=自动）。 */
+    val rankTargetWeek: Int = 0,
 ) {
     companion object {
         val EMPTY = PetSnapshot(

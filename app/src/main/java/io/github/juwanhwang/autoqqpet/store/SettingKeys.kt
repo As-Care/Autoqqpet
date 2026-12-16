@@ -41,8 +41,8 @@ object SettingKeys {
     val ATTR = Def("attr", Type.STRING, "力量", "目标属性", "属性优先时要练的属性，最优调度和旧学习优先都用它；选「均衡」时学习在力量、智力、魅力之间轮着来", choices = listOf("力量", "智力", "魅力", "均衡"))
     val ADV_MODE = Def(
         "adv_mode", Type.STRING, "auto", "怎么干活",
-        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；career=开职业，自动冲刺三隐藏与万象宗师；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
-        choices = listOf("preset", "auto", "career", "mix", "work", "only", "custom"),
+        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；career=开职业，自动冲刺三隐藏与万象宗师；rank=一键冲榜，全自动周日卡分+周一至周六24小时45分连轴+周日尾盘定榜；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
+        choices = listOf("preset", "auto", "career", "rank", "mix", "work", "only", "custom"),
     )
     val PRESET_SCHEDULE = Def(
         "preset_schedule", Type.STRING, "gold_safe", "最优排班方案",
@@ -195,6 +195,32 @@ object SettingKeys {
     val JOB_UNLOCK_MAX_SINGLE = i("job_unlock_max_single", 0, "单次解锁金币上限", "单次自动解锁允许消耗的最高金币数（0=不限，仍受金币预留保护）", 0L..1_000_000L)
     val JOB_UNLOCK_MAX_DAILY = i("job_unlock_max_daily", 0, "每日解锁金币上限", "每天自动解锁累计允许消耗的最高金币数（0=不限，跨天清零）", 0L..5_000_000L)
 
+    // —— 一键冲榜（周榜工分/学分冲刺）——
+    val RANK_TRACK = Def(
+        "rank_track", Type.STRING, "work", "冲榜赛道",
+        "一键冲榜的周榜赛道：work=工分榜（周日卡 4 小时跨零点 + 周一至周六 24 小时 45 分连轴 + 周日 21:45 补 10 分后 21:55 停工定榜）；study=学分榜（周日动态卡长课跨零点 + 周一至周六 24 小时 45 分连轴 + 周日 21:45 停课定榜）",
+        choices = listOf("work", "study"),
+    )
+    val RANK_AFTER_DONE = Def(
+        "rank_after_done", Type.STRING, "prev", "定榜后自动切换",
+        "周日 22:00 定榜后的动作：prev=切回进入冲榜前的模式；preset=切到最优排班；auto=切到最优调度；only=切到只冒险；custom=切到自定义排班；notify=仅通知并保持待机",
+        choices = listOf("prev", "preset", "auto", "only", "custom", "notify"),
+    )
+    val RANK_PREV_MODE = Def(
+        "rank_prev_mode", Type.STRING, "auto", "进入冲榜前的模式",
+        "内部记录：切入「冲榜」前所使用的干活模式，供周日定榜后「切回原模式」使用",
+        choices = listOf("preset", "auto", "only", "custom", "mix", "work"),
+    )
+    val RANK_PK_ON = b(
+        "rank_pk_on", false, "冲榜期间顺便打 PK",
+        "默认关闭（冲榜周专注刷分不干扰节奏）；开启后冲榜期间按常规 PK 设置照常顺带打 PK",
+    )
+    val RANK_TARGET_WEEK = i(
+        "rank_target_week", 0, "冲榜目标周周一",
+        "内部记录：本次冲榜锁定的目标周周一本地日号（0=按当前日期自动判定：周日切入自动卡分冲下周，周一至周六切入立即冲本周）",
+        0L..100_000L,
+    )
+
     val ALL: List<Def> = listOf(
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
         HIRE_FEED_MODE, HIRE_FEED_COUNT, HIRE_FEED_TARGET,
@@ -207,6 +233,7 @@ object SettingKeys {
         ALARM_CLOCK_ON, SCREEN_PAUSE_ON, NOTIFY_OPEN, NIGHT_PAUSE_ON, NIGHT_PAUSE_START, NIGHT_PAUSE_END, SHORT_ADV_GAP_S, SETTLE_BUFFER_S, LOG_KEEP_DAYS,
         CAREER_TARGET, CAREER_AFTER_DONE, CAREER_PREV_MODE, CAREER_HIDDEN_PUSH_TIRED,
         JOB_AUTO_UNLOCK_ON, JOB_AUTO_UNLOCK_SCOPE, JOB_UNLOCK_MAX_SINGLE, JOB_UNLOCK_MAX_DAILY,
+        RANK_TRACK, RANK_AFTER_DONE, RANK_PREV_MODE, RANK_PK_ON, RANK_TARGET_WEEK,
     )
 
     private val BY_KEY = ALL.associateBy { it.key }

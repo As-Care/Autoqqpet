@@ -142,7 +142,7 @@ class SideTasks(
         step((config.mailClaimOn || config.mailCheckOn) && due("mail", MAIL_EVERY_MS) && mailDue()) { mail() }
         step(config.attrReadOn && due("attrs:${currentOwnerKey()}", READ_EVERY_MS)) { readAttrs() }
         step(config.expReadOn && due("exp", READ_EVERY_MS)) { readExp() }
-        step(config.hiredPollOn && due("notice", NOTICE_EVERY_MS)) { pollHired() }
+        step(config.effectiveHiredPollOn && due("notice", NOTICE_EVERY_MS)) { pollHired() }
         step(config.shouldRunPeriodicJobUnlock() && due(unlockDueKey(), JOB_UNLOCK_EVERY_MS)) { runJobUnlock() }
         val f = friends
         if (f != null) {

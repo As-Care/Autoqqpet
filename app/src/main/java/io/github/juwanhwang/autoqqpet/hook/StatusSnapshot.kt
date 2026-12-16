@@ -141,18 +141,22 @@ object StatusSnapshot {
                 if (a.id == Alerts.CAREER_DONE &&
                     (!sameOwner || (cfg?.careerMode == false && !a.incident.startsWith("switched_")))
                 ) return@forEach
+                if (a.id == Alerts.RANK_DONE &&
+                    (!sameOwner || (cfg?.rankMode == false && !a.incident.startsWith("switched_")))
+                ) return@forEach
                 put(JSONObject().put("id", a.id).put("level", a.level.name.lowercase()).put("text", a.text).put("at", a.at)
                     .put("incident", a.incident).put("src", a.src))
             }
         })
         if (cfg != null) o.put("config", JSONObject()
             .put("mode", cfg.mode).put("attr", if (cfg.balancedStudy) "均衡" else cfg.targetAttr.name).put("work_career", cfg.workCareerType)
-            .put("recall_on", cfg.recallEnabled)
-            .put("recall_mode", cfg.recallMode)
+            .put("recall_on", cfg.effectiveRecallEnabled)
+            .put("recall_mode", cfg.effectiveRecallMode)
             .put("hire_alert_on", cfg.hireReminder)
             .put("summary", cfg.summary())
             .put("settings_at", rt.settings()?.getLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, 0L) ?: 0L))
         buildCareerJson(cfg, v, d, now, currentOwner = owner)?.let { o.put("career", it) }
+        buildRankJson(cfg, v, d, now)?.let { o.put("rank", it) }
         return o.toString()
     }
 
@@ -234,6 +238,46 @@ object StatusSnapshot {
             )
         }
         return snap.toJson(unlockOverride = unlock)
+    }
+
+    /** 拼装可选顶层 `"rank"` JSON（仅在 `mode == "rank"` 时输出；无缓存时按当前时间实时合成预览，永不空白）。 */
+    internal fun buildRankJson(
+        cfg: RunnerConfig?,
+        v: RunnerView,
+        d: DailyStore?,
+        now: Long = System.currentTimeMillis(),
+    ): JSONObject? {
+        if (cfg?.rankMode != true) return null
+        val track = cfg.rankTrack
+        val rounds = if (track == io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.Track.WORK) {
+            d?.count("work") ?: 0
+        } else {
+            d?.count("study") ?: 0
+        }
+        val cached = v.rankSnapshot?.takeIf { it.track == track.key }
+        val snap = cached?.copy(
+            currentGold = v.values?.gold?.toInt() ?: cached.currentGold,
+            goldWarning = (v.values?.gold?.toInt() ?: cached.currentGold) in 0 until io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.RECOMMENDED_GOLD,
+            todayRounds = maxOf(cached.todayRounds, rounds),
+        ) ?: io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.buildPreviewSnapshot(
+            track = track,
+            nowMs = now,
+            targetWeekMonday = cfg.rankTargetWeekMonday,
+            gold = v.values?.gold?.toInt() ?: 0,
+            todayRounds = rounds,
+        )
+        return JSONObject()
+            .put("at", snap.at)
+            .put("track", snap.track)
+            .put("phase", snap.phase)
+            .put("target_week", snap.targetWeekMonday)
+            .put("day_index", snap.dayIndex)
+            .put("next_milestone_text", snap.nextMilestoneText)
+            .put("next_milestone_at", snap.nextMilestoneAt)
+            .put("reason", snap.reason)
+            .put("gold_warning", snap.goldWarning)
+            .put("current_gold", snap.currentGold)
+            .put("today_rounds", snap.todayRounds)
     }
 
     /**

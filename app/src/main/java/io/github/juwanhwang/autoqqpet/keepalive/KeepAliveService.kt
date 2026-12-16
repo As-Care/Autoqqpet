@@ -103,22 +103,27 @@ class KeepAliveService : Service() {
             )
         }
 
-        /** 从快照 JSON 中提取开职业提醒（`career_done`）的 `(at, text)`；没有返回 null。纯函数，单测覆盖。 */
+        /** 从快照 JSON 中提取开职业或冲榜提醒（`career_done` / `rank_done`）的 `(at, text)`；没有返回 null。纯函数，单测覆盖。 */
         internal fun extractCareerAlert(snapshotJson: String): Pair<Long, String>? {
             if (snapshotJson.isBlank()) return null
             val alerts = runCatching { org.json.JSONObject(snapshotJson).optJSONArray("alerts") }.getOrNull() ?: return null
             for (i in 0 until alerts.length()) {
                 val o = alerts.optJSONObject(i) ?: continue
-                if (o.optString("id") == Alerts.CAREER_DONE) {
-                    val text = RichText.careerMessage(o.optString("text"))
+                val id = o.optString("id")
+                if (id == Alerts.CAREER_DONE || id == Alerts.RANK_DONE) {
+                    val raw = o.optString("text")
+                    val text = if (id == Alerts.CAREER_DONE) RichText.careerMessage(raw) else raw.trim()
                     if (text.isNotBlank()) return o.optLong("at", 0L) to text
                 }
             }
             return null
         }
 
-        /** 根据开职业提醒文案选择合适的系统通知标题。 */
+        /** 根据开职业或冲榜提醒文案选择合适的系统通知标题。 */
         internal fun careerNotificationTitle(text: String): String = when {
+            text.contains("定榜") && text.contains("自动切换") -> "冲榜已定榜 · 已自动切换模式"
+            text.contains("定榜") -> "本周冲榜已定榜"
+            text.contains("冲榜") && text.contains("金币不足") -> "冲榜金币不足，请补充"
             text.contains("自动切换") -> "开职业完成 · 已自动切换模式"
             text.contains("被拒") || text.contains("拒绝") -> "职业自动解锁受阻"
             text.contains("仅提醒") || text.contains("已全部解锁") || text.contains("万象宗师已解锁") -> "开职业目标已达成"

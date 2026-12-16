@@ -56,9 +56,9 @@ object CoreCommands {
 
     internal fun handleAdv(c: CmdContext, syncPreview: Boolean = false, gatewayOverride: JobTreeGateway? = null) {
         when (c.op) {
-            // 七挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
+            // 八挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
             // 界面显示最优调度、实际跑学习优先，还连带后面切只冒险/排班滑回）
-            "preset", "auto", "career", "mix", "only", "work", "custom" -> {
+            "preset", "auto", "career", "rank", "mix", "only", "work", "custom" -> {
                 if (!HostRuntime.setManualAdvMode(c.op, c.long("stamp"), c.str("previous_mode"))) return
             }
             "limit" -> HostRuntime.setOption(SettingKeys.ADV_MAX.key, c.n.coerceAtLeast(0).toString())
@@ -67,6 +67,9 @@ object CoreCommands {
         HostRuntime.rebuildRunner()
         if (c.op == "career") {
             HostRuntime.rebuildCareerPreviewFromCache()
+        }
+        if (c.op == "rank") {
+            HostRuntime.rebuildRankPreview()
         }
         HostRuntime.rearmSoon("任务模式")
         HostRuntime.sendStatus(HostRuntime.lastState)
@@ -305,7 +308,7 @@ object CoreCommands {
             if (!HostRuntime.setOption(SettingKeys.ATTR.key, v)) { c.log("⚠️ 属性值不合法：$v"); return@CommandSpec }
             HostRuntime.rebuildRunner(); c.log("🎯 目标属性已改为 $v"); HostRuntime.rearmSoon("目标属性")
         },
-        CommandSpec("adv", Lane.CMD, "任务模式 op=preset|auto|career|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
+        CommandSpec("adv", Lane.CMD, "任务模式 op=preset|auto|career|rank|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
             handleAdv(c)
         },
         CommandSpec("setwork", Lane.CMD, "打工方向 --el career <type>（0=自动）") { c ->
@@ -324,6 +327,7 @@ object CoreCommands {
             if (key == SettingKeys.PRESET_SCHEDULE.key) HostRuntime.daily?.setSchedule(0, 0)
             HostRuntime.rebuildRunner()
             val previewRebuilt = refreshCareerPreviewAfterSetOpt(key)
+            if (key in HostRuntime.rankPreviewKeys) HostRuntime.rebuildRankPreview()
             c.log("⚙️ $key=$value 已生效"); HostRuntime.rearmSoon(key)
             if (key == SettingKeys.DAILY_SHARE_ON.key || key == SettingKeys.DAILY_SHARE_TARGET_UIN.key || key == SettingKeys.ALARM_CLOCK_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.DailyShareScheduler.sync()

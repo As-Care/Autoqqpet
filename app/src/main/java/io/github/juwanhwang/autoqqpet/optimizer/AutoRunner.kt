@@ -119,6 +119,8 @@ class AutoRunner(
     private val modeEpoch: Long = 0L,
     /** 开职业达成目标后的自动切挡回调：(targetMode, expectedEpoch, reason) -> 是否成功切换。 */
     private val onCareerDone: (String, Long, String) -> Boolean = { _, _, _ -> false },
+    /** 一键冲榜定榜完成后的自动切挡回调：(targetMode, expectedEpoch, reason) -> 是否成功切换。 */
+    private val onRankDone: (String, Long, String) -> Boolean = { _, _, _ -> false },
     /** 关键状态更新时立即推快照（解锁成功、等待手动解锁等）。 */
     private val onStatusChanged: (String) -> Unit = {},
     /** 可选金币读取覆盖（默认读 service.readValues；单测可注入）。 */
@@ -280,7 +282,7 @@ class AutoRunner(
         config.targetAttr,
         studyAttrOrder = if (config.balancedStudy) StudyRotation.orderFrom(daily.studyRotationNext()) else emptyList(),
         config.goldReserve, config.staminaFloor, config.cleanFloor,
-        pkEnabled = config.pkOn && friends != null && io.github.juwanhwang.autoqqpet.pet.Caps.allows(policy?.dayCount("pk") ?: 0, config.pkMaxPerDay),
+        pkEnabled = config.effectivePkOn && friends != null && io.github.juwanhwang.autoqqpet.pet.Caps.allows(policy?.dayCount("pk") ?: 0, config.pkMaxPerDay),
         goldPerAttr = config.goldPerAttr, workFirst = config.workFirst,
         // 冒险时速的分母用最近几天实测的每趟真实耗时（每次现建正好每轮刷新，样本攒够自动生效）
         learnedTripMinutes = daily.adventureTripMinutesByName(),
@@ -314,6 +316,16 @@ class AutoRunner(
     private var lastCareerRetryLogAt = 0L
     private var lastCareerPreviewFailAt = 0L
     private var lastCareerPreviewFailOwner = ""
+    /** 周日蓄力期已读目录算出的精确卡分起跑缓存（避免 10 小时每 5 分钟重复刷学工目录包）。 */
+    private data class RankPrepCache(
+        val owner: String,
+        val track: RankPlanner.Track,
+        val epochDay: Int,
+        val launchMin: Int,
+        val taskName: String,
+        val durationMin: Int,
+    )
+    private var rankPrepCache: RankPrepCache? = null
 
     private fun effectiveSchedule(snap: Snapshot? = null): Schedule = when {
         config.presetMode -> {
@@ -341,7 +353,15 @@ class AutoRunner(
         armed = true
         val now = System.currentTimeMillis()
         val baseDelay = (wallMs - now).coerceAtLeast(0L)
-        val jitter = HumanJitter.forWake(tag, baseDelay)
+        val jitter = if (config.rankMode) {
+            when (tag) {
+                "rank-exact" -> 0L
+                "settle" -> HumanJitter.forWake(tag, baseDelay).coerceAtMost(1_000L)
+                else -> HumanJitter.forWake(tag, baseDelay)
+            }
+        } else {
+            HumanJitter.forWake(tag, baseDelay)
+        }
         val targetMs = (wallMs + jitter).coerceAtMost(maxWallMs)
         // 火花“今晚熄灭”检查的时刻比这次唤醒早 → 唤醒对齐到那个时刻（并进现有调度，不新增驱动源）
         val hint = runCatching { chores.wakeHint() }.getOrDefault(0L)
@@ -356,7 +376,7 @@ class AutoRunner(
      * 没设间隔 / 还没有结案时刻 → 不排，返回 false，调用方走原有兜底。
      */
     private fun armTaskGapWake(): Boolean {
-        val at = TaskGapWake.atMillis(daily.lastTaskEnd(), config.taskGapSec) ?: return false
+        val at = TaskGapWake.atMillis(daily.lastTaskEnd(), config.effectiveTaskGapSec) ?: return false
         armAt(at, "task-gap")
         return true
     }
@@ -462,7 +482,7 @@ class AutoRunner(
         // PAUSE（#11）：息屏/夜间暂停命中时本轮不发任何包——连 READY 的读也不发，只在本地排下一次唤醒。
         // 暂停不丢活：到期结算与断点恢复本来就能吃数小时延迟（到期不领也到账、明细与流水事后可对），
         // 恢复后的第一轮就按 SETTLE/认领路径把暂停期间到期的任务续上。
-        val pause = PauseGate.check(config.screenPauseOn, config.nightPauseOn, config.nightPauseStartMin, config.nightPauseEndMin, screenInteractive(), java.time.LocalDateTime.now())
+        val pause = PauseGate.check(config.effectiveScreenPauseOn, config.effectiveNightPauseOn, config.nightPauseStartMin, config.nightPauseEndMin, screenInteractive(), java.time.LocalDateTime.now())
         if (pause != null) {
             view.noteActivity("paused", pause.text)
             if (lastPauseText != pause.text) { log("⏸ ${pause.text}"); lastPauseText = pause.text }
@@ -495,7 +515,7 @@ class AutoRunner(
                 if (o.ok) view.noteRecalled("🔄 被雇的活已召回，重新出发")
                 arm(6_000, "after-recall"); return "recalled:${o.storyId}"
             }
-            is RecallGuard.Outcome.WaitUntil -> { ensureCareerPreviewIfNeeded(); armAt(o.atMillis, "recallcheck"); bypassPk(); return "recall-wait:${o.storyId}" }
+            is RecallGuard.Outcome.WaitUntil -> { ensureCareerPreviewIfNeeded(); ensureRankPreviewIfNeeded(); armAt(o.atMillis, "recallcheck"); bypassPk(); return "recall-wait:${o.storyId}" }
             RecallGuard.Outcome.None -> Unit
         }
 
@@ -510,13 +530,14 @@ class AutoRunner(
         // 单次未生效沿用原路径：30 秒后重试；连续补满 CARE_MAX_ACTIONS 次仍没达线就如实
         // 记一笔、继续干活，不死等（下轮还会再补）。
         var v = service.readValues().also { view.noteValues(it); noteGoldObserved(it.gold.toInt()) }
-        // 喂食目标：「饱食不足马上喂」开着时是喂满（100），关着时是体力地板（#23）。洗澡不跟这个开关走。
-        val feedTarget = if (config.feedFullOn) 100 else config.staminaFloor
+        // 喂食目标：「饱食不足马上喂」开着时是喂满（100），关着时是有效体力地板（冲榜模式保底 ≥60，保证 4h 跨零点档可做）。
+        val feedTarget = if (config.feedFullOn) 100 else config.effectiveStaminaFloor
         var careTries = 0
         while (v.hunger < feedTarget && !care.feedBlocked() && careTries < CARE_MAX_ACTIONS) {
             if (!care.feed(v.hunger)) {
                 if (care.noFood()) break
                 ensureCareerPreviewIfNeeded()
+                ensureRankPreviewIfNeeded()
                 view.noteActivity("care", "喂食未生效"); arm(30_000, "care"); return "喂食未生效，30秒后重试"
             }
             careTries++
@@ -525,9 +546,11 @@ class AutoRunner(
         if (v.hunger < feedTarget && careTries >= CARE_MAX_ACTIONS && !care.feedBlocked())
             log("🍖 连续喂食 $careTries 次后体力仍未达目标（${v.hunger.toInt()} < $feedTarget），先继续干活，下轮再补")
         careTries = 0
-        while (v.clean < config.cleanFloor && !care.bathBlocked() && careTries < CARE_MAX_ACTIONS) {
+        val cleanTarget = config.effectiveCleanFloor
+        while (v.clean < cleanTarget && !care.bathBlocked() && careTries < CARE_MAX_ACTIONS) {
             if (!care.bath(v.clean)) {
                 ensureCareerPreviewIfNeeded()
+                ensureRankPreviewIfNeeded()
                 view.noteActivity("care", "洗澡未生效"); arm(30_000, "care"); return "洗澡未生效，30秒后重试"
             }
             careTries++
@@ -536,8 +559,8 @@ class AutoRunner(
             v = after
             if (!rose) break // 没涨（多半没香皂可用）：不再空转，与 careUntil 同口径
         }
-        if (v.clean < config.cleanFloor && careTries >= CARE_MAX_ACTIONS && !care.bathBlocked())
-            log("🛁 连续洗澡 $careTries 次后清洁仍未达设定线（${v.clean.toInt()} < ${config.cleanFloor}），先继续干活，下轮再补")
+        if (v.clean < cleanTarget && careTries >= CARE_MAX_ACTIONS && !care.bathBlocked())
+            log("🛁 连续洗澡 $careTries 次后清洁仍未达设定线（${v.clean.toInt()} < $cleanTarget），先继续干活，下轮再补")
         if (!care.feedBlocked() && !care.bathBlocked()) alerts.clear(Alerts.CARE_BLOCKED)
 
         // CHORES
@@ -550,6 +573,7 @@ class AutoRunner(
         val gapWait = taskGapWaitMs()
         if (gapWait > 0) {
             ensureCareerPreviewIfNeeded()
+            ensureRankPreviewIfNeeded()
             // 福袋或火花扫描点比间隔先到就先醒来跑一轮（CHORES 在间隔检查之前已跑过当轮的），跑完继续歇
             val bagWaitMs = chores.coinBagWaitMs()
             val sparkWaitMs = chores.sparkWaitMs()
@@ -567,8 +591,9 @@ class AutoRunner(
         // 喂食 Ban 冷却闸（#15）：冷却没结束、体力又已不高于下限时，不再派耗体力的新活——
         // 旧行为是照常派冒险把体力耗到 0，排班与出发全被服务器挡下成死局。状态文案如实写冷却原因，
         // 唤醒排在冷却结束与 5 分钟复查的先到者，冷却一过就回上面的 CARE 把体力补回来。
-        if (care.feedBanCooling() && (if (config.feedFullOn) v.hunger < feedTarget else v.hunger <= config.staminaFloor)) {
+        if (care.feedBanCooling() && (if (config.feedFullOn) v.hunger < feedTarget else v.hunger <= config.effectiveStaminaFloor)) {
             ensureCareerPreviewIfNeeded()
+            ensureRankPreviewIfNeeded()
             val leftMs = care.feedBanRemainingMs()
             val why = "喂食被服务端临时禁止（还剩约 ${(leftMs + 59_999) / 60_000} 分钟冷却），体力 ${v.hunger.toInt()} 未达喂食目标 $feedTarget，先不派新活，等冷却结束重试喂食"
             log("⏸ $why")
@@ -581,8 +606,12 @@ class AutoRunner(
         pullSettingsIfStale()
         val owner = currentOwnerKey()
         v = service.readValues().also { view.noteValues(it) }
+        if (config.rankMode) {
+            tryFastRankWait(v, owner)?.let { return it }
+        }
         val snap = buildSnapshot(v, owner)
         if (config.careerMode) return runCareerTick(snap)
+        if (config.rankMode) return runRankTick(snap)
         val d = decide(snap)
         return execute(d, snap)
     }
@@ -606,7 +635,7 @@ class AutoRunner(
             daily.markSettled(prevId)
             daily.clearPending()
         }
-        val waitMs = story.remainingSeconds * 1000L + config.settleBufferMs
+        val waitMs = story.remainingSeconds * 1000L + config.effectiveSettleBufferMs
         if (daily.pendingId().isEmpty()) daily.setPending(story.storyId, kindTag(story),
             TaskClock.endAt(story.startedAt, story.durationSeconds, now0, story.remainingSeconds), (story.remainingSeconds / 60).toInt(),
             durationSec = story.durationSeconds, name = externalInfo[story.storyId]?.first.orEmpty(),
@@ -631,10 +660,16 @@ class AutoRunner(
         }
         // 长任务期间切入开职业或首次启动：若尚未建立当前目标的职业树预览快照，补读一次 0x9b62_1（60s 失败退避）
         ensureCareerPreviewIfNeeded()
+        ensureRankPreviewIfNeeded(busyLabel = label)
         val afterChoresMs = System.currentTimeMillis()
         val bagWaitMs = chores.coinBagWaitMs(afterChoresMs)
         val sparkWaitMs = chores.sparkWaitMs(afterChoresMs)
-        val armInMs = minOf(if (recheck) RECHECK_MS else waitMs, encWaitMs, weatherWaitMs, bagWaitMs, sparkWaitMs)
+        val rankUnconfirmedHireWaitMs = if (config.rankMode && !recall.isMine(story) && story.workingState && story.elapsedSeconds in 0..30 * 60L) {
+            60_000L
+        } else {
+            Long.MAX_VALUE
+        }
+        val armInMs = minOf(if (recheck) RECHECK_MS else waitMs, encWaitMs, weatherWaitMs, bagWaitMs, sparkWaitMs, rankUnconfirmedHireWaitMs)
         val wakeTag = when {
             weatherWaitMs != Long.MAX_VALUE && armInMs == weatherWaitMs -> "weather-check"
             encWaitMs != Long.MAX_VALUE && armInMs == encWaitMs -> "encourage"
@@ -1110,7 +1145,7 @@ class AutoRunner(
                     goldReserve = config.goldReserve,
                     staminaFloor = config.staminaFloor,
                     cleanFloor = config.cleanFloor,
-                    pkEnabled = config.pkOn && friends != null &&
+                    pkEnabled = config.effectivePkOn && friends != null &&
                         io.github.juwanhwang.autoqqpet.pet.Caps.allows(policy?.dayCount("pk") ?: 0, config.pkMaxPerDay),
                     adventureEnabled = !snap.advGoldCapped && snap.adventureLeft > 0,
                     workFirst = true,
@@ -1516,6 +1551,306 @@ class AutoRunner(
         }
     }
 
+    // ———————————————— 【一键冲榜】主循环调度 ————————————————
+
+    private fun rankTodayRounds(): Int =
+        if (config.rankTrack == RankPlanner.Track.WORK) daily.count("work") else daily.count("study")
+
+    /** 更新冲榜实时预览快照（无网络包开销，供进行中/照顾中/提醒等待期保持 UI 鲜活）。 */
+    internal fun ensureRankPreviewIfNeeded(
+        busyLabel: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+        zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    ) {
+        if (!config.rankMode) return
+        val gold = view.values?.gold?.toInt() ?: 0
+        view.rankSnapshot = RankPlanner.buildPreviewSnapshot(
+            track = config.rankTrack,
+            nowMs = nowMs,
+            targetWeekMonday = config.rankTargetWeekMonday,
+            gold = gold,
+            todayRounds = rankTodayRounds(),
+            busyLabel = busyLabel,
+            zone = zone,
+        )
+    }
+
+    /**
+     * 冲榜周日蓄力/定榜等待期的零目录读快速通道：
+     *  - 已过冲榜周日 22:01 → 无需刷目录，直接定榜结案并切回日常模式；
+     *  - 决战周日已过尾盘停单线（21:55 工 / 21:48 学）→ 无需刷目录，直接每 5 分钟防被雇巡检等 22:01；
+     *  - 开榜前周日若已缓存过当日卡分起跑时刻且距离起跑仍 > 6 分钟 → 无需重复拉学工目录，省包防风控，
+     *    但每 5 分钟仍完整走完 `story.status()` + `RecallGuard` + `CARE` + `CHORES`，被雇照样秒召回。
+     */
+    private fun tryFastRankWait(
+        v: io.github.juwanhwang.autoqqpet.pet.PetValues,
+        owner: String,
+        nowMs: Long = System.currentTimeMillis(),
+        zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    ): String? {
+        val zdt = java.time.Instant.ofEpochMilli(nowMs).atZone(zone)
+        val date = zdt.toLocalDate()
+        val todayDay = date.toEpochDay().toInt()
+        val nowMin = zdt.hour * 60 + zdt.minute
+        val weekMonday = RankPlanner.resolveTargetWeekMonday(config.rankTargetWeekMonday, nowMs, zone)
+        val diff = todayDay - weekMonday
+        val gold = v.gold.toInt()
+        val rounds = rankTodayRounds()
+
+        if (diff > 6 || (diff == 6 && nowMin >= RankPlanner.RANK_LOCK_DONE_MIN)) {
+            val reason = if (diff > 6) "目标冲榜周已定榜结束" else "本周${config.rankTrack.label}已在周日 22:00 定榜结算"
+            val snap = RankPlanner.buildPreviewSnapshot(config.rankTrack, nowMs, weekMonday, gold, rounds, reasonOverride = reason, zone = zone)
+            view.rankSnapshot = snap
+            return handleRankDone(reason, snap)
+        }
+
+        if (diff == 6) {
+            val pastCutoff = (config.rankTrack == RankPlanner.Track.WORK && nowMin >= RankPlanner.WORK_TAIL_END_CUTOFF_MIN) ||
+                (config.rankTrack == RankPlanner.Track.STUDY && nowMin >= RankPlanner.STUDY_FINAL_END_CUTOFF_MIN)
+            if (pastCutoff) {
+                val lockAt = date.atTime(RankPlanner.RANK_LOCK_DONE_MIN / 60, RankPlanner.RANK_LOCK_DONE_MIN % 60)
+                    .atZone(zone).toInstant().toEpochMilli()
+                val reason = if (config.rankTrack == RankPlanner.Track.WORK) {
+                    "已停工留足延迟等 21:59 定榜，22:01 自动切回日常模式"
+                } else {
+                    "已停课留足延迟等 21:59 定榜，22:01 自动切回日常模式"
+                }
+                view.rankSnapshot = RankPlanner.RankProgressSnapshot(
+                    at = nowMs,
+                    track = config.rankTrack.key,
+                    phase = RankPlanner.Phase.WAIT_LOCK.key,
+                    targetWeekMonday = weekMonday,
+                    dayIndex = 7,
+                    nextMilestoneText = "等待 21:59 锁榜 · 22:01 自动切回",
+                    nextMilestoneAt = lockAt,
+                    reason = reason,
+                    goldWarning = gold in 0 until RankPlanner.RECOMMENDED_GOLD,
+                    currentGold = gold,
+                    todayRounds = rounds,
+                )
+                view.noteActivity("waiting", reason.take(40))
+                armRankWait(lockAt, RankPlanner.PREP_POLL_MS, nowMs)
+                return "rank-wait-lock"
+            }
+        }
+
+        if (diff < 0) {
+            val cached = rankPrepCache
+            if (cached != null && cached.owner == owner && cached.track == config.rankTrack &&
+                cached.epochDay == todayDay && nowMin < cached.launchMin - 6
+            ) {
+                val launchAt = date.atTime(cached.launchMin / 60, cached.launchMin % 60)
+                    .atZone(zone).toInstant().toEpochMilli()
+                val reason = "周日蓄力不出门保留满状态，${RankPlanner.formatHm(cached.launchMin)} 自动派「${cached.taskName}（${cached.durationMin}分）」跨零点卡分"
+                view.rankSnapshot = RankPlanner.RankProgressSnapshot(
+                    at = nowMs,
+                    track = config.rankTrack.key,
+                    phase = RankPlanner.Phase.PREP_WAIT.key,
+                    targetWeekMonday = weekMonday,
+                    dayIndex = 0,
+                    nextMilestoneText = "今晚 ${RankPlanner.formatHm(cached.launchMin)} 跨零点卡分（${cached.durationMin}分）",
+                    nextMilestoneAt = launchAt,
+                    reason = reason,
+                    goldWarning = gold in 0 until RankPlanner.RECOMMENDED_GOLD,
+                    currentGold = gold,
+                    todayRounds = rounds,
+                )
+                view.noteActivity("waiting", "周日蓄力等 ${RankPlanner.formatHm(cached.launchMin)} 卡分")
+                armRankWait(launchAt, RankPlanner.PREP_POLL_MS, nowMs)
+                return "rank-prep-wait"
+            }
+        }
+        return null
+    }
+
+    /** 安排冲榜精准等待：临近目标时刻直连 `rank-exact`（零抖动），远期按 5 分钟防被雇巡检并兼顾福袋/火花。 */
+    private fun armRankWait(untilMs: Long, checkEveryMs: Long, nowMs: Long = System.currentTimeMillis()) {
+        val remainMs = (untilMs - nowMs).coerceAtLeast(1_000L)
+        val pollMs = checkEveryMs.coerceAtLeast(5_000L)
+        val bagWaitMs = chores.coinBagWaitMs(nowMs)
+        val sparkWaitMs = chores.sparkWaitMs(nowMs)
+        val choreWaitMs = minOf(bagWaitMs, sparkWaitMs)
+        if (remainMs <= pollMs && remainMs <= choreWaitMs) {
+            armAt(untilMs, "rank-exact", maxWallMs = untilMs)
+            return
+        }
+        val stepMs = minOf(remainMs, pollMs, choreWaitMs)
+        val tag = when {
+            bagWaitMs < pollMs && bagWaitMs <= sparkWaitMs && bagWaitMs < remainMs -> "coinbag"
+            sparkWaitMs < pollMs && sparkWaitMs < remainMs -> "spark"
+            else -> "rank-wait"
+        }
+        armAt(nowMs + stepMs, tag, maxWallMs = untilMs)
+    }
+
+    private fun handleRankDone(reason: String, snap: RankPlanner.RankProgressSnapshot): String {
+        if (config.rankAfterDone == "notify") {
+            val msg = "$reason（仅提醒未切模式）"
+            view.rankSnapshot = snap.copy(phase = RankPlanner.Phase.DONE.key, reason = msg)
+            alerts.set(Alerts.RANK_DONE, msg, Alerts.Level.INFO, incident = "done_${config.rankTrack.key}_${snap.targetWeekMonday}")
+            log("🏆 $msg")
+            view.noteActivity("idle", "本周冲榜已定榜（仅提醒）")
+            onStatusChanged("本周冲榜已定榜")
+            armCareerWait(30 * 60_000L, "rank-done-notify")
+            return "rank-done:notify"
+        }
+        val targetMode = resolveAfterDoneMode(config.rankAfterDone, config.rankPrevMode)
+        val switched = onRankDone(targetMode, modeEpoch, reason)
+        return if (switched) {
+            log("🏆 $reason → 已触发自动切换至 $targetMode")
+            view.noteActivity("idle", "冲榜已定榜，已切回日常模式")
+            arm(12_000L, "rank-switched")
+            "rank-done:switched:$targetMode"
+        } else {
+            log("ℹ️ 冲榜定榜自动切挡已跳过（模式可能已由用户手动变更），60秒后复查")
+            arm(60_000L, "rank-done-skip")
+            "rank-done:skipped"
+        }
+    }
+
+    /** 一键冲榜主决策与执行入口（可被单测直接注入时钟与执行器验证全周期状态机）。 */
+    internal fun runRankTick(
+        snap: Snapshot,
+        nowMs: Long = System.currentTimeMillis(),
+        zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+        executeDecision: (Decision, Snapshot) -> String = ::execute,
+    ): String {
+        activeStep = null
+        val owner = currentOwnerKey()
+        val studyAttr = if (config.balancedStudy) {
+            StudyRotation.orderFrom(daily.studyRotationNext()).firstOrNull() ?: config.targetAttr
+        } else {
+            config.targetAttr
+        }
+        val plan = RankPlanner.decide(
+            RankPlanner.Input(
+                track = config.rankTrack,
+                nowMs = nowMs,
+                zone = zone,
+                targetWeekMonday = config.rankTargetWeekMonday,
+                gold = snap.gold,
+                stamina = snap.stamina,
+                clean = snap.clean,
+                canFeed = canFeedNow(snap),
+                canBath = canBathNow(snap),
+                targetAttr = studyAttr,
+                balancedStudy = false,
+                courses = snap.courses,
+                jobs = snap.jobs,
+                preferredCareerType = config.activeWorkCareer,
+                todayRounds = rankTodayRounds(),
+            ),
+        )
+        view.rankSnapshot = plan.snapshot
+
+        // 周日蓄力期缓存目录算出的精确起跑时刻，后续 5 分钟巡检免重复拉目录
+        if (plan.snapshot.phase == RankPlanner.Phase.PREP_WAIT.key && plan.snapshot.dayIndex == 0) {
+            val zdt = java.time.Instant.ofEpochMilli(nowMs).atZone(zone)
+            val nowMin = zdt.hour * 60 + zdt.minute
+            val todayDay = zdt.toLocalDate().toEpochDay().toInt()
+            val chosen = if (config.rankTrack == RankPlanner.Track.WORK) {
+                RankPlanner.pickCrossMidnightWork(snap.jobs, config.activeWorkCareer, nowMin)?.let { it.name to it.durationMin }
+            } else {
+                RankPlanner.pickCrossMidnightStudy(snap.courses, studyAttr, false, nowMin)?.let { it.name to it.durationMin }
+            }
+            if (chosen != null) {
+                rankPrepCache = RankPrepCache(
+                    owner = owner,
+                    track = config.rankTrack,
+                    epochDay = todayDay,
+                    launchMin = RankPlanner.crossMidnightLaunchMin(chosen.second),
+                    taskName = chosen.first,
+                    durationMin = chosen.second,
+                )
+            }
+        } else {
+            rankPrepCache = null
+        }
+
+        return when (val dec = plan.decision) {
+            is RankPlanner.RankDecision.DispatchWork -> {
+                alerts.clear(Alerts.RANK_DONE)
+                val cause = when {
+                    dec.isCrossMidnight -> "冲榜·跨零点卡分"
+                    dec.isTailFinisher -> "冲榜·尾盘10分钟"
+                    else -> "冲榜·工分连轴"
+                }
+                val d = Decision(
+                    kind = Kind.WORK,
+                    detail = dec.job.name,
+                    reason = dec.reason,
+                    sub = dec.job.subEventType,
+                    cause = cause,
+                )
+                daily.noteDecision(d.kind.name, d.cause)
+                view.lastDecision = "${d.kind} ${d.detail}".trim()
+                log("🏆 决策[冲榜·工分]: ${d.kind} ${d.detail} —— ${d.reason}")
+                executeDecision(d, snap)
+            }
+
+            is RankPlanner.RankDecision.DispatchStudy -> {
+                alerts.clear(Alerts.RANK_DONE)
+                val cause = when {
+                    dec.isCrossMidnight -> "冲榜·跨零点卡分"
+                    dec.isTailFinisher -> "冲榜·尾盘短课"
+                    else -> "冲榜·学分连轴"
+                }
+                val d = Decision(
+                    kind = Kind.STUDY,
+                    detail = dec.course.name,
+                    reason = dec.reason,
+                    sub = dec.course.subEventType,
+                    cause = cause,
+                )
+                daily.noteDecision(d.kind.name, d.cause)
+                view.lastDecision = "${d.kind} ${d.detail}".trim()
+                log("🏆 决策[冲榜·学分]: ${d.kind} ${d.detail} —— ${d.reason}")
+                executeDecision(d, snap)
+            }
+
+            is RankPlanner.RankDecision.NeedPreCare -> {
+                val d = when {
+                    snap.stamina < dec.needStamina && canFeedNow(snap) ->
+                        Decision(Kind.FEED, "biscuit", dec.reason, cause = "冲榜·开工补给")
+                    snap.clean < dec.needClean && canBathNow(snap) ->
+                        Decision(Kind.BATH, "soap", dec.reason, cause = "冲榜·开工补给")
+                    else -> null
+                }
+                if (d != null) {
+                    daily.noteDecision(d.kind.name, d.cause)
+                    view.lastDecision = "${d.kind} ${d.detail}".trim()
+                    log("🏆 决策[冲榜·补给]: ${d.kind} ${d.detail} —— ${d.reason}")
+                    executeDecision(d, snap)
+                } else {
+                    log("⚠️ 冲榜开工补给受限：${dec.reason}")
+                    view.noteActivity("waiting", dec.reason.take(40))
+                    armCareerWait(RankPlanner.BLOCKED_WAIT_MS, "rank-precare-wait")
+                    "rank-precare-blocked"
+                }
+            }
+
+            is RankPlanner.RankDecision.WaitUntil -> {
+                alerts.clear(Alerts.RANK_DONE)
+                log("⏳ 冲榜等待：${dec.reason}")
+                view.noteActivity("waiting", dec.reason.take(40))
+                armRankWait(dec.untilMs, dec.checkEveryMs, nowMs)
+                "rank-wait:${plan.snapshot.phase}"
+            }
+
+            is RankPlanner.RankDecision.Blocked -> {
+                if (dec.reason.contains("金币不足")) {
+                    alerts.set(Alerts.RANK_DONE, dec.reason, Alerts.Level.ACTION, incident = "gold_low_${config.rankTrack.key}")
+                }
+                log("⚠️ 冲榜暂缓：${dec.reason}")
+                view.noteActivity("idle", dec.reason.take(40))
+                armCareerWait(dec.waitMs, "rank-blocked")
+                "rank-blocked:${dec.reason}"
+            }
+
+            is RankPlanner.RankDecision.Done -> handleRankDone(dec.reason, plan.snapshot)
+        }
+    }
+
     /** 结算明细（1000 回包优先，没有再读 0x9874）→ 今日实收、按档位学习实收金币、实收低于预期判降效。 */
     private fun readSettlement(storyId: String, pre: io.github.juwanhwang.autoqqpet.pet.StoryOutcome? = null, kindHint: String = "") {
         val kind = kindHint.ifEmpty { if (storyId == daily.pendingId()) daily.pendingKind() else "" }
@@ -1886,6 +2221,9 @@ class AutoRunner(
             if (config.careerMode) {
                 view.careerSnapshot?.let { cur -> updateCareerSnapshot(cur.copy(reason = msg)) }
             }
+            if (config.rankMode) {
+                view.rankSnapshot?.let { cur -> view.rankSnapshot = cur.copy(phase = RankPlanner.Phase.BLOCKED.key, reason = msg) }
+            }
             armCareerWait(CareerPlanner.RETRY_WAIT_MS, "career-precare-wait")
             return "care-bath-no-rise"
         }
@@ -1896,6 +2234,7 @@ class AutoRunner(
     private fun retryCare(reason: String): String {
         val msg = "$reason，60秒后复查"
         if (config.careerMode) view.careerSnapshot?.let { updateCareerSnapshot(it.copy(reason = msg)) }
+        if (config.rankMode) view.rankSnapshot?.let { view.rankSnapshot = it.copy(phase = RankPlanner.Phase.BLOCKED.key, reason = msg) }
         view.noteActivity("waiting", msg)
         armCareerWait(CareerPlanner.RETRY_WAIT_MS, "care")
         return msg
@@ -1941,8 +2280,8 @@ class AutoRunner(
     /** 任务间隔还剩多少毫秒（<= 0 = 已歇够或没设间隔）。起算点是上一件任务的结算时刻。 */
     private fun taskGapWaitMs(): Long {
         val lastEnd = daily.lastTaskEnd()
-        return if (lastEnd > 0 && config.taskGapSec > 0)
-            lastEnd + config.taskGapSec * 1000L - System.currentTimeMillis()
+        return if (lastEnd > 0 && config.effectiveTaskGapSec > 0)
+            lastEnd + config.effectiveTaskGapSec * 1000L - System.currentTimeMillis()
         else 0L
     }
 
@@ -1956,7 +2295,7 @@ class AutoRunner(
     private fun ensurePreTaskCare(taskName: String, snap: Snapshot, estStaminaCost: Int, estCleanCost: Int): String? {
         if (estStaminaCost <= 0 && estCleanCost <= 0) return null
         val (needFeed, needClean) = preTaskCareTargets(
-            config.staminaFloor, config.cleanFloor, config.feedFullOn, estStaminaCost, estCleanCost,
+            config.effectiveStaminaFloor, config.effectiveCleanFloor, config.feedFullOn, estStaminaCost, estCleanCost,
         )
         if (snap.stamina >= needFeed && snap.clean >= needClean) return null
         var v = service.readValues().also { view.noteValues(it) }
@@ -2186,7 +2525,7 @@ class AutoRunner(
         // 挂记号，并把第一次唤醒提前到检查点——不然短冒险要到到期结算才有 tick，检查窗口早就过了
         val weatherArmed = !finishedAlready && effKind == Kind.ADVENTURE && config.weatherRecallOn
         if (weatherArmed) daily.armWeatherCheck(sid, System.currentTimeMillis() + WEATHER_CHECK_AFTER_MS)
-        val endDelay = (endAt - System.currentTimeMillis()).coerceAtLeast(0) + if (effKind == Kind.ADVENTURE) config.adventureSettleBufferMs else config.settleBufferMs
+        val endDelay = (endAt - System.currentTimeMillis()).coerceAtLeast(0) + if (effKind == Kind.ADVENTURE) config.adventureSettleBufferMs else config.effectiveSettleBufferMs
         if (finishedAlready) log("ℹ️ 这一趟在核对时已经结束（出门记录里已有），马上结算")
         val wakeDelay = if (weatherArmed) minOf(endDelay, WEATHER_CHECK_AFTER_MS) else endDelay
         armAt(System.currentTimeMillis() + if (finishedAlready) 3_000L else wakeDelay, if (weatherArmed && wakeDelay < endDelay) "weather-check" else "settle")
@@ -2351,7 +2690,7 @@ class AutoRunner(
      */
     private fun maybeUseTaskItem(sid: String, kind: Kind, inferred: Boolean) {
         val family = when (kind) { Kind.STUDY -> ItemFamily.STUDY; Kind.WORK -> ItemFamily.WORK; else -> return }
-        val on = if (kind == Kind.STUDY) config.studyItemOn else config.workItemOn
+        val on = if (kind == Kind.STUDY) config.effectiveStudyItemOn else config.effectiveWorkItemOn
         if (!on || sid.isEmpty() || inferred) return
         val label = if (kind == Kind.STUDY) "学习" else "打工"
         val rejectKey = "item_reject_$family"
@@ -2398,21 +2737,21 @@ class AutoRunner(
      */
     private fun hirePlan(target: io.github.juwanhwang.autoqqpet.pet.JobInfo?): HirePlan? {
         val active = policy?.activeHire()
-        val v = HirePolicy.judge(config.autoHireFriend, daily.count("hire"), config.hireMaxPerDay,
+        val v = HirePolicy.judge(config.effectiveAutoHireFriend, daily.count("hire"), config.hireMaxPerDay,
             reusable = active != null)
-        if (!v.hire) { if (config.autoHireFriend) log("🤝 本轮不雇佣：${v.reason}"); return null }
+        if (!v.hire) { if (config.effectiveAutoHireFriend) log("🤝 本轮不雇佣：${v.reason}"); return null }
         if (v.reuse && active != null) {
             // 先按当前名单复检：人是早些时候挑的，名单可能已经变了（拉黑、移出白名单）——名单说不行就不再复用（2026-11-10 群友实报）
             if (policy?.hireReuseAllowed(active.first, service.selfUin()) == false) {
                 log("🤝 已建立的雇佣对象已被名单排除，不复用，重新挑人")
                 policy.clearActiveHire()
-                val v2 = HirePolicy.judge(config.autoHireFriend, daily.count("hire"), config.hireMaxPerDay)
+                val v2 = HirePolicy.judge(config.effectiveAutoHireFriend, daily.count("hire"), config.hireMaxPerDay)
                 if (!v2.hire) { log("🤝 本轮不雇佣：${v2.reason}"); return null }
             } else {
                 val st = PetResult.read { service.friend.status(active.first, active.second) }.getOrNull()
                 if (st == null || st.hireable) { log("🤝 ${v.reason}"); return HirePlan(listOf(HirePolicy.HireCandidate(active.first, active.second)), active) }
                 log("🤝 已建立的雇佣对象现在不可雇（${st.reason}），不复用"); policy.clearActiveHire()
-                val v2 = HirePolicy.judge(config.autoHireFriend, daily.count("hire"), config.hireMaxPerDay)
+                val v2 = HirePolicy.judge(config.effectiveAutoHireFriend, daily.count("hire"), config.hireMaxPerDay)
                 if (!v2.hire) { log("🤝 本轮不雇佣：${v2.reason}"); return null }
             }
         }
@@ -2500,7 +2839,7 @@ class AutoRunner(
     /** 主任务进行中顺带 PK（三分之一概率，受开关与每日上限约束）。 */
     private fun bypassPk() {
         val f = friends ?: return
-        if (!config.pkOn || java.util.Random().nextInt(3) != 0) return
+        if (!config.effectivePkOn || java.util.Random().nextInt(3) != 0) return
         runCatching { f.pkOnce(config.pkMaxPerDay, config.pkMarginPct) }
     }
 
@@ -2542,7 +2881,7 @@ class AutoRunner(
         lastPayNotes = pay.notes
         if (pay.notes.isEmpty()) { alerts.clear(Alerts.PAY_TIRED); return }
         log("💤 目录报酬比今日首读低（展示统计，决策已按当前报酬排序）：${pay.notes.joinToString("；")}")
-        if (pay.allDropped && daily.count(KEY_PAY_TIRED_NOTICE) == 0) {
+        if (pay.allDropped && !config.rankMode && daily.count(KEY_PAY_TIRED_NOTICE) == 0) {
             daily.increment(KEY_PAY_TIRED_NOTICE)
             alerts.set(Alerts.PAY_TIRED, "今日学工报酬都比早上低了（宠物疲劳），会按当前报酬自动在学工与冒险之间取舍；明天自动恢复。", Alerts.Level.INFO)
         }
@@ -2610,6 +2949,7 @@ class AutoRunner(
         stage = runCatching { service.story.schoolStage() }.getOrNull(),
         careerSnapshot = view.careerSnapshot,
         unlockSummary = currentUnlockSummary(),
+        rankSnapshot = view.rankSnapshot,
     )
 
     /** 给 dry-run `plan` 用：用循环同一套快照与规划器口径算一次（不落盘、不执行）。 */
@@ -2617,6 +2957,7 @@ class AutoRunner(
         val snap = buildSnapshot(service.readValues())
         val d = when {
             config.careerMode -> dryRunCareer(snap)
+            config.rankMode -> dryRunRank(snap)
             config.adventureOnly -> decideAdventureOnly(snap)
             config.solverMode -> solverDecision(feasibleTasks(snap))
             scheduleActive -> SchedulePlanner(planner).decide(schedule, daily.scheduleCursor(), { st -> daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag) }, snap).decision
@@ -2673,6 +3014,52 @@ class AutoRunner(
                 Decision(Kind.IDLE, "", dec.reason, cause = "开职业·待重读")
             is CareerPlanner.CareerDecision.Completed ->
                 Decision(Kind.IDLE, "", "已完成：${dec.reason}", cause = "开职业·已完成")
+        }
+    }
+
+    private fun dryRunRank(snap: Snapshot): Decision {
+        val studyAttr = if (config.balancedStudy) {
+            StudyRotation.orderFrom(daily.studyRotationNext()).firstOrNull() ?: config.targetAttr
+        } else {
+            config.targetAttr
+        }
+        val plan = RankPlanner.decide(
+            RankPlanner.Input(
+                track = config.rankTrack,
+                nowMs = System.currentTimeMillis(),
+                targetWeekMonday = config.rankTargetWeekMonday,
+                gold = snap.gold,
+                stamina = snap.stamina,
+                clean = snap.clean,
+                canFeed = canFeedNow(snap),
+                canBath = canBathNow(snap),
+                targetAttr = studyAttr,
+                balancedStudy = false,
+                courses = snap.courses,
+                jobs = snap.jobs,
+                preferredCareerType = config.activeWorkCareer,
+                todayRounds = rankTodayRounds(),
+            ),
+        )
+        return when (val dec = plan.decision) {
+            is RankPlanner.RankDecision.DispatchWork ->
+                Decision(Kind.WORK, dec.job.name, dec.reason, sub = dec.job.subEventType, cause = "冲榜")
+            is RankPlanner.RankDecision.DispatchStudy ->
+                Decision(Kind.STUDY, dec.course.name, dec.reason, sub = dec.course.subEventType, cause = "冲榜")
+            is RankPlanner.RankDecision.NeedPreCare -> when {
+                snap.stamina < dec.needStamina && canFeedNow(snap) ->
+                    Decision(Kind.FEED, "biscuit", dec.reason, cause = "冲榜·补给")
+                snap.clean < dec.needClean && canBathNow(snap) ->
+                    Decision(Kind.BATH, "soap", dec.reason, cause = "冲榜·补给")
+                else ->
+                    Decision(Kind.IDLE, "", dec.reason, cause = "冲榜·补给受限")
+            }
+            is RankPlanner.RankDecision.WaitUntil ->
+                Decision(Kind.IDLE, "", dec.reason, cause = "冲榜·等待")
+            is RankPlanner.RankDecision.Blocked ->
+                Decision(Kind.IDLE, "", dec.reason, cause = "冲榜·暂缓")
+            is RankPlanner.RankDecision.Done ->
+                Decision(Kind.IDLE, "", "已定榜：${dec.reason}", cause = "冲榜·已定榜")
         }
     }
 }

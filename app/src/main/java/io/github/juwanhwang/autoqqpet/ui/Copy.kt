@@ -12,9 +12,10 @@ object Copy {
 
     /** 干活方式：key 是写进 adv_mode 的值（不能改），label/detail 只是呈现。 */
     val modes = listOf(
-        Mode("preset", "最优排班", "内置 5 套低风控排班：前 8 小时吃满收益，疲劳后转 4 小时慢工。"),
+        Mode("preset", "最优排班", "内置 5 套低风控排班：前 8 小时吃满收益，疲劳后转 45 分钟打工（不跨 0 点）。"),
         Mode("auto", "最优调度", "按下面选的目标算出今天的最优安排，每做完一趟重新算。"),
         Mode("career", "开职业", "自动冲刺三隐藏与万象宗师，达成后按设定切回日常模式。"),
+        Mode("rank", "冲榜", "一键全自动冲周榜：周日卡跨零点长单，周一至周六 24h×45m 连轴，周日尾盘精准停单定榜。"),
         Mode("mix", "学习优先", "旧逻辑，疲惫后转冒险。"),
         Mode("work", "打工优先", "旧逻辑，疲惫后转冒险。"),
         Mode("only", "只冒险", "不学习、不打工，只刷冒险；刷哪个在下面选。"),
@@ -65,8 +66,34 @@ object Copy {
 
     fun careerUnlockScopeLabel(key: String): String = careerUnlockScopes.firstOrNull { it.key == key }?.label ?: "仅冲刺目标"
 
-    /** 主页「怎么干活」摆五挡：最优排班、最优调度、开职业、只冒险、排班；学习优先/打工优先收在设置里。 */
-    val homeModes = listOf("preset", "auto", "career", "only", "custom").mapNotNull { k -> modes.firstOrNull { it.key == k } }
+    /** 一键冲榜赛道：key 写进 rank_track。 */
+    val rankTracks = listOf(
+        Mode("work", "工分榜", "周日 20:02 卡 4h 跨零点，周一～周六 24h×45m 连轴，决战周日 21:45 补 10 分钟后 21:55 停工定榜。"),
+        Mode("study", "学分榜", "周日自动按目录最长课卡跨零点，周一～周六 24h×45m 连轴，决战周日 21:45 停课等待 21:59 定榜。"),
+    )
+
+    fun rankTrackLabel(key: String): String = rankTracks.firstOrNull { it.key == key }?.label ?: "工分榜"
+
+    /** 一键冲榜定榜后动作：key 写进 rank_after_done。 */
+    val rankAfterDoneOptions = listOf(
+        Mode("prev", "切回原模式", "周日 22:01 定榜后自动切回切入「冲榜」前的日常模式。"),
+        Mode("preset", "最优排班", "定榜后切到最优排班继续日常托管。"),
+        Mode("auto", "最优调度", "定榜后切到最优调度继续日常托管。"),
+        Mode("only", "只冒险", "定榜后切到只冒险。"),
+        Mode("custom", "排班", "定榜后切到自定义排班。"),
+        Mode("notify", "仅提醒", "发通知提醒并待机，不自动切换模式。"),
+    )
+
+    fun rankAfterDoneLabel(key: String, prevMode: String? = null): String = when (key) {
+        "prev" -> {
+            val prev = prevMode?.takeIf { it.isNotBlank() && it != "rank" && it != "career" }
+            if (prev != null) "切回原模式（${modeLabel(prev)}）" else "切回原模式"
+        }
+        else -> rankAfterDoneOptions.firstOrNull { it.key == key }?.label ?: "切回原模式"
+    }
+
+    /** 主页「怎么干活」摆六挡：最优排班、最优调度、开职业、冲榜、只冒险、排班；学习优先/打工优先收在设置里。 */
+    val homeModes = listOf("preset", "auto", "career", "rank", "only", "custom").mapNotNull { k -> modes.firstOrNull { it.key == k } }
 
     fun modeLabel(key: String): String = modes.firstOrNull { it.key == key }?.label ?: modes.first().label
 

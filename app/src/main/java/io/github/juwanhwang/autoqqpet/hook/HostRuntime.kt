@@ -64,7 +64,10 @@ object HostRuntime {
 
     /** 跨 runner 重建保留的提醒与视图（重建只换配置，不该把提醒与最近读数清掉）。 */
     val alerts = Alerts()
-    val view = RunnerView { alerts.clear(Alerts.CAREER_DONE) }
+    val view = RunnerView {
+        alerts.clear(Alerts.CAREER_DONE)
+        alerts.clear(Alerts.RANK_DONE)
+    }
     /** 每日分享全局防并发锁（手动操作与定时检查共用，避免并发双发）。 */
     val dailyShareLock = java.util.concurrent.atomic.AtomicBoolean(false)
     /** 好友名片赞全局防并发锁（手动与定时共用）。 */
@@ -84,6 +87,11 @@ object HostRuntime {
         SettingKeys.JOB_AUTO_UNLOCK_ON.key, SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key,
         SettingKeys.JOB_UNLOCK_MAX_SINGLE.key, SettingKeys.JOB_UNLOCK_MAX_DAILY.key,
         SettingKeys.GOLD_RESERVE.key,
+    )
+    internal val rankPreviewKeys = setOf(
+        SettingKeys.ADV_MODE.key, SettingKeys.RANK_TRACK.key,
+        SettingKeys.RANK_AFTER_DONE.key, SettingKeys.RANK_PK_ON.key,
+        SettingKeys.RANK_TARGET_WEEK.key,
     )
     private val careerPreviewLock = Any()
     @Volatile private var lastCareerPreviewFetchAt = 0L
@@ -341,11 +349,20 @@ object HostRuntime {
         val sched = scheduler ?: return
         val sp = settings() ?: return
         (sched as? AlarmScheduler)?.alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
-        val cfg = RunnerConfig.fromPrefs(sp)
+        var cfg = RunnerConfig.fromPrefs(sp)
+        // 兜底锁定目标冲榜周：即使通过外部恢复/手动改配置进入 rank 且 rank_target_week=0，也立刻锁定本周/下周，防决战周日误判为蓄力周日
+        if (cfg.rankMode && cfg.rankTargetWeekMonday <= 0) {
+            val lockedWeek = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.defaultTargetWeekMonday(System.currentTimeMillis())
+            persist(setOf(SettingKeys.RANK_TARGET_WEEK.key)) { ed ->
+                SettingKeys.put(ed, SettingKeys.RANK_TARGET_WEEK, lockedWeek)
+            }
+            cfg = cfg.copy(rankTargetWeekMonday = lockedWeek)
+        }
         val epoch = synchronized(modeSwitchLock) {
             val prev = lastObservedMode
             val targetChanged = cfg.careerMode && runner?.config?.let { it.careerMode && it.careerTarget != cfg.careerTarget } == true
-            if ((prev != null && prev != cfg.mode) || targetChanged) {
+            val rankTrackChanged = cfg.rankMode && runner?.config?.let { it.rankMode && it.rankTrack != cfg.rankTrack } == true
+            if ((prev != null && prev != cfg.mode) || targetChanged || rankTrackChanged) {
                 modeEpoch.incrementAndGet()
             }
             lastObservedMode = cfg.mode
@@ -366,8 +383,12 @@ object HostRuntime {
             onCareerDone = { targetMode, expectedEpoch, reason ->
                 autoSwitchFromCareer(targetMode, expectedEpoch, reason)
             },
+            onRankDone = { targetMode, expectedEpoch, reason ->
+                autoSwitchFromRank(targetMode, expectedEpoch, reason)
+            },
             onStatusChanged = { st -> sendStatus(st) },
         )
+        if (cfg.rankMode) rebuildRankPreview()
         PLog.i(TAG, "🎯 当前配置：${cfg.summary()}")
     }
 
@@ -428,15 +449,27 @@ object HostRuntime {
             val prevKey = SettingKeys.CAREER_PREV_MODE
             val prev = previousMode.takeIf { stamp > 0L && it in prevKey.choices } ?: old
             val savePrev = coerced == "career" && prev in prevKey.choices
+            val rankPrevKey = SettingKeys.RANK_PREV_MODE
+            val rankPrev = previousMode.takeIf { stamp > 0L && it in rankPrevKey.choices } ?: old
+            val saveRankPrev = coerced == "rank" && rankPrev in rankPrevKey.choices
+            val nowMs = System.currentTimeMillis()
+            val storedWeek = SettingKeys.int(sp, SettingKeys.RANK_TARGET_WEEK)
+            val todayDay = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay().toInt()
+            val needRankWeek = coerced == "rank" && (old != "rank" || storedWeek <= 0 || todayDay - storedWeek > 6)
+            val newRankWeek = if (needRankWeek) io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.defaultTargetWeekMonday(nowMs) else storedWeek
             val changed = buildSet {
                 // 连点后可能刚好又选回 QQ 当前模式，仍要确认最新点击，防旧命令稍后生效。
                 if (stamp > 0L || !sp.contains(def.key) || old != coerced) add(def.key)
                 if (savePrev && (!sp.contains(prevKey.key) || SettingKeys.string(sp, prevKey) != prev)) add(prevKey.key)
+                if (saveRankPrev && (!sp.contains(rankPrevKey.key) || SettingKeys.string(sp, rankPrevKey) != rankPrev)) add(rankPrevKey.key)
+                if (needRankWeek && (!sp.contains(SettingKeys.RANK_TARGET_WEEK.key) || storedWeek != newRankWeek)) add(SettingKeys.RANK_TARGET_WEEK.key)
             }
             if (changed.isNotEmpty()) {
                 persist(changed) { ed ->
                     SettingKeys.put(ed, def, coerced)
                     if (savePrev) SettingKeys.put(ed, prevKey, prev)
+                    if (saveRankPrev) SettingKeys.put(ed, rankPrevKey, rankPrev)
+                    if (needRankWeek) SettingKeys.put(ed, SettingKeys.RANK_TARGET_WEEK, newRankWeek)
                     if (stamp > 0L) ed.putLong(SettingsStamp.MODE, stamp)
                     else if (last > 0L) ed.putLong(SettingsStamp.MODE, maxOf(last + 1, System.currentTimeMillis()))
                 }
@@ -450,7 +483,73 @@ object HostRuntime {
             alerts.clear(Alerts.CAREER_DONE)
             view.careerSnapshot = null
         }
+        if (coerced == "rank" || oldMode != coerced) {
+            alerts.clear(Alerts.RANK_DONE)
+            view.rankSnapshot = null
+        }
         true
+    }
+
+    /** 依据当前设置与缓存数值立即重建冲榜预览快照（零网络请求，切模式/切赛道即时可见）。 */
+    fun rebuildRankPreview(): Boolean {
+        val sp = settings() ?: return false
+        val cfg = runner?.config ?: RunnerConfig.fromPrefs(sp)
+        if (!cfg.rankMode) {
+            view.rankSnapshot = null
+            return false
+        }
+        val d = daily
+        val rounds = if (cfg.rankTrack == io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.Track.WORK) {
+            d?.count("work") ?: 0
+        } else {
+            d?.count("study") ?: 0
+        }
+        val busyLabel = view.story?.takeIf { it.remainingSeconds > 0 }?.let {
+            d?.pendingName()?.ifBlank { view.externalName.ifBlank { it.kindPrefix } } ?: it.kindPrefix
+        }.orEmpty()
+        view.rankSnapshot = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.buildPreviewSnapshot(
+            track = cfg.rankTrack,
+            nowMs = System.currentTimeMillis(),
+            targetWeekMonday = cfg.rankTargetWeekMonday,
+            gold = view.values?.gold?.toInt() ?: 0,
+            todayRounds = rounds,
+            busyLabel = busyLabel,
+        )
+        return true
+    }
+
+    /**
+     * 一键冲榜定榜完成后的自动切挡（严格防误覆盖）：
+     * 在锁内验证 `modeEpoch == expectedEpoch` 且当前持久化 `adv_mode == "rank"`；
+     * 清零 `rank_target_week` 避免下次手动开冲榜沿用旧周，并自动切回设定模式。
+     */
+    fun autoSwitchFromRank(targetMode: String, expectedEpoch: Long, reason: String): Boolean {
+        val sanitized = AutoRunner.resolveAfterDoneMode(targetMode, "auto")
+        val switched = synchronized(modeSwitchLock) {
+            val sp = settings() ?: return false
+            val curMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
+            if (modeEpoch.get() != expectedEpoch || curMode != "rank") {
+                logLine("🛡 用户已手动切换模式，跳过冲榜定榜自动切挡（当前=${advModeCn(curMode)}，期望代号=$expectedEpoch/当前=${modeEpoch.get()}）")
+                return false
+            }
+            persist(setOf(SettingKeys.ADV_MODE.key, SettingKeys.RANK_TARGET_WEEK.key)) { ed ->
+                SettingKeys.put(ed, SettingKeys.ADV_MODE, sanitized)
+                SettingKeys.put(ed, SettingKeys.RANK_TARGET_WEEK, 0)
+            }
+            modeEpoch.incrementAndGet()
+            lastObservedMode = sanitized
+            if (sanitized == "preset") daily?.setSchedule(0, 0)
+            true
+        }
+        if (!switched) return false
+        val alertMsg = "$reason，已自动切换为【${advModeCn(sanitized)}】"
+        alerts.set(Alerts.RANK_DONE, alertMsg, Alerts.Level.INFO, incident = "switched_${sanitized}_${expectedEpoch}")
+        view.rankSnapshot = null
+        logLine("🏆 $alertMsg")
+        rebuildRunner()
+        sendStatus("冲榜已定榜，已切换为${advModeCn(sanitized)}")
+        rearmSoon("冲榜定榜自动切挡")
+        return true
     }
 
     /**
@@ -497,6 +596,7 @@ object HostRuntime {
             var ok = false
             persist(setOf(key)) { ok = SettingKeys.put(it, def, coerced) }
             if (ok && key in careerPreviewKeys) alerts.clear(Alerts.CAREER_DONE)
+            if (ok && key in rankPreviewKeys) alerts.clear(Alerts.RANK_DONE)
             return ok
         }
     }
@@ -579,6 +679,7 @@ object HostRuntime {
         "preset" -> "最优排班"
         "auto" -> "最优调度"
         "career" -> "开职业"
+        "rank" -> "冲榜"
         "only" -> "只重复冒险"
         "work" -> "工作优先"
         "custom" -> "自定义排班"

@@ -141,11 +141,24 @@ data class RunnerConfig(
     val jobUnlockMaxSingle: Int = 0,
     /** 每日自动解锁累计允许消耗的最高金币数（0=不限，跨天清零）。 */
     val jobUnlockMaxDaily: Int = 0,
+    /** 一键冲榜模式（adv_mode=rank）：全自动周榜冲刺（周日卡分 + 周一~周六 24h×45m + 周日尾盘精准定榜）。 */
+    val rankMode: Boolean = false,
+    /** 一键冲榜赛道（work=工分榜 / study=学分榜）。 */
+    val rankTrack: RankPlanner.Track = RankPlanner.Track.WORK,
+    /** 本周定榜完成后的动作（prev / preset / auto / only / custom / notify）。 */
+    val rankAfterDone: String = "prev",
+    /** 进入冲榜模式前使用的模式（供 rankAfterDone=prev 切回）。 */
+    val rankPrevMode: String = "auto",
+    /** 冲榜期间是否顺便打 PK（默认关，避免分心或被反雇影响节奏）。 */
+    val rankPkOn: Boolean = false,
+    /** 本轮冲榜锁定的目标周周一（本地纪元日号；0=按当前日期自动判定）。 */
+    val rankTargetWeekMonday: Int = 0,
 ) {
-    /** 任务模式原文（preset/auto/career/mix/work/only/custom）。 */
+    /** 任务模式原文（preset/auto/career/rank/mix/work/only/custom）。 */
     val mode: String get() = when {
         presetMode -> "preset"
         careerMode -> "career"
+        rankMode -> "rank"
         adventureOnly -> "only"
         scheduleMode -> "custom"
         solverMode -> "auto"
@@ -158,8 +171,24 @@ data class RunnerConfig(
         "work" -> workCareerType
         "auto" -> if (autoGoal == AutoGoal.POINTS) workCareerType else 0L
         "preset" -> if (presetSchedule == io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_POINTS_SAFE) workCareerType else 0L
+        "rank" -> if (rankTrack == RankPlanner.Track.WORK) workCareerType else 0L
         else -> 0L
     }
+
+    // ———— 冲榜运行时有效护栏（绝不覆写用户持久化日常设置，退出冲榜立即无痕恢复） ————
+    val effectiveStaminaFloor: Int get() = if (rankMode) maxOf(staminaFloor, 60) else staminaFloor
+    val effectiveCleanFloor: Int get() = if (rankMode) maxOf(cleanFloor, 60) else cleanFloor
+    val effectiveScreenPauseOn: Boolean get() = !rankMode && screenPauseOn
+    val effectiveNightPauseOn: Boolean get() = !rankMode && nightPauseOn
+    val effectiveRecallEnabled: Boolean get() = rankMode || recallEnabled
+    val effectiveRecallMode: String get() = if (rankMode) "immediate" else recallMode
+    val effectiveAutoHireFriend: Boolean get() = !rankMode && autoHireFriend
+    val effectivePkOn: Boolean get() = if (rankMode) rankPkOn else pkOn
+    val effectiveSettleBufferMs: Long get() = if (rankMode) 2_000L else settleBufferMs
+    val effectiveTaskGapSec: Int get() = if (rankMode) 0 else taskGapSec
+    val effectiveWorkItemOn: Boolean get() = workItemOn || (rankMode && rankTrack == RankPlanner.Track.WORK)
+    val effectiveStudyItemOn: Boolean get() = studyItemOn || (rankMode && rankTrack == RankPlanner.Track.STUDY)
+    val effectiveHiredPollOn: Boolean get() = hiredPollOn || rankMode
 
     /** 是否应由结算后/定时杂事触发职业树自动解锁。 */
     fun shouldRunPeriodicJobUnlock(): Boolean =
@@ -266,6 +295,12 @@ data class RunnerConfig(
                 jobAutoUnlockScope = K.string(sp, K.JOB_AUTO_UNLOCK_SCOPE),
                 jobUnlockMaxSingle = K.int(sp, K.JOB_UNLOCK_MAX_SINGLE),
                 jobUnlockMaxDaily = K.int(sp, K.JOB_UNLOCK_MAX_DAILY),
+                rankMode = mode == "rank",
+                rankTrack = RankPlanner.Track.of(K.string(sp, K.RANK_TRACK)),
+                rankAfterDone = K.string(sp, K.RANK_AFTER_DONE),
+                rankPrevMode = K.string(sp, K.RANK_PREV_MODE),
+                rankPkOn = K.bool(sp, K.RANK_PK_ON),
+                rankTargetWeekMonday = K.int(sp, K.RANK_TARGET_WEEK),
             )
         }
     }
@@ -273,10 +308,11 @@ data class RunnerConfig(
     /** 一行人读摘要（启动日志/诊断）。 */
     fun summary(): String =
         "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode${if (solverMode && autoAdvName.isNotBlank()) " 最优冒险=$autoAdvName" else ""} 打工方向=${if (activeWorkCareer > 0) "type=$activeWorkCareer" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
-            "召回=${if (recallEnabled) recallMode else "关"}${if (recallExternalOn) "+外部" else ""} 雇佣=${if (!autoHireFriend) "关" else if (hireMaxPerDay < 0) "开·不限" else "开≤$hireMaxPerDay 次/天"} PK=${if (pkOn) "≤$pkMaxPerDay/天" else "关"} " +
-            "结算明细=$settleViewOn 实收校准=$learnRewardsOn 信箱=${if (mailClaimOn) "领" else if (mailCheckOn) "提醒" else "关"} 签到=$checkinFoodOn 福袋=$coinBagOn SVIP礼包=$svipGiftOn 日记点赞=$diaryLikeOn 每日道具=$dailyItemOn 广告福利=$adGiftOn 结算广告=$adCoinOn 打工道具=$workItemOn 学习道具=$studyItemOn 代照顾=$friendCareOn 一键照顾=$friendOneClickOn " +
-            "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$hiredPollOn 鼓励=${encourageTimes}次/趟 " +
+            "召回=${if (effectiveRecallEnabled) effectiveRecallMode else "关"}${if (recallExternalOn) "+外部" else ""} 雇佣=${if (!effectiveAutoHireFriend) "关" else if (hireMaxPerDay < 0) "开·不限" else "开≤$hireMaxPerDay 次/天"} PK=${if (effectivePkOn) "≤$pkMaxPerDay/天" else "关"} " +
+            "结算明细=$settleViewOn 实收校准=$learnRewardsOn 信箱=${if (mailClaimOn) "领" else if (mailCheckOn) "提醒" else "关"} 签到=$checkinFoodOn 福袋=$coinBagOn SVIP礼包=$svipGiftOn 日记点赞=$diaryLikeOn 每日道具=$dailyItemOn 广告福利=$adGiftOn 结算广告=$adCoinOn 打工道具=$effectiveWorkItemOn 学习道具=$effectiveStudyItemOn 代照顾=$friendCareOn 一键照顾=$friendOneClickOn " +
+            "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$effectiveHiredPollOn 鼓励=${encourageTimes}次/趟 " +
             "雇佣喂食=${hireFeed.summary()} " +
             "开职业=${careerTarget.key}/${careerAfterDone}/${careerPrevMode}${if (careerHiddenPushTired) "/疲惫强推" else ""} " +
+            "冲榜=${rankTrack.key}/${rankAfterDone}/${rankPrevMode}${if (rankPkOn) "/带PK" else ""}${if (rankTargetWeekMonday > 0) "/周=$rankTargetWeekMonday" else ""} " +
             "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"}"
 }

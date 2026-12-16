@@ -165,32 +165,60 @@ object Parsers {
     }
 
     /** PK 好友池一页。 */
-    data class PkPage(val items: List<PkItem>, val cursor: ProtoBuf.WireValue?, val hasMore: Boolean)
-    data class PkItem(val uin: String, val petId: String, val powerF3: Long, val powerF4: Long, val nick: String, val bagId: String = "")
+    data class PkPage(
+        val items: List<PkItem>,
+        val cursor: ProtoBuf.WireValue?,
+        val hasMore: Boolean,
+        /** 本页被过滤掉的陌生人数量（`f8 isStranger = 1`，见 `pet_friend.apk` `Lk4/d;.l`）。 */
+        val filteredStrangers: Int = 0,
+    )
+    data class PkItem(
+        val uin: String,
+        val petId: String,
+        val powerF3: Long,
+        val powerF4: Long,
+        val nick: String,
+        val bagId: String = "",
+        val isStranger: Boolean = false,
+    )
 
     /**
-     * 0x985d：f1 重复记录。两种形态都认：
-     *  - 旧（2026-09 实测 PK 池）：`{f1=profile{f1 宠物名,f8 petId}, f2=user{f1 uin varint,f2 昵称}, f14=power{f3,f4}}`；
-     *  - 新（2026-10-15 底部好友栏）：`{f1={1 昵名, 5 uin 串, 8 petId, 11 宠物名}, f2={2 …}, f7 状态文案, f21 福袋标记}`。
-     * f2=cursor，f3=hasMore。
+     * 0x985d：f1 重复记录（反编译 `pet_friend.apk` `Lk4/d;` 定案）：
+     *  - `f1` = Profile `{f1 宠物名, f5 uin 串, f8 petId, f11 品种名}`；
+     *  - `f2` = UserProfile `{f1 uin varint, f2 QQ 昵称}`；
+     *  - `f7` = 状态文案；`f8` = `isStranger`（1 = 广场推荐陌生人，0/缺省 = 真实好友）；
+     *  - `f14` = power `{f3, f4}`；`f21` = 福袋标记。
+     * 顶层 `f2` = cursor，`f3` = hasMore。
+     *
+     * [requirePetId]=true（默认，用于 PK/雇佣/代照顾/摸好友等需 petId 的场景）；
+     * [requirePetId]=false（用于踩踩名册：0x985b_0 只需要 uin，避免缺 petId 的好友被丢弃导致漏踩）；
+     * [excludeStrangers]=true（默认：过滤 `f8=1` 陌生人，绝不把推荐广场里的陌生人混进好友名册）。
      */
-    fun pkPage(body: ByteArray): PkPage {
+    fun pkPage(body: ByteArray, requirePetId: Boolean = true, excludeStrangers: Boolean = true): PkPage {
         val root = parse(body)
+        var filteredStrangers = 0
         val items = ProtoBuf.repeated(root, 1).mapNotNull {
+            val isStranger = ProtoBuf.firstVarint(it, 8) > 0L
+            if (excludeStrangers && isStranger) {
+                filteredStrangers++
+                return@mapNotNull null
+            }
             val profile = ProtoBuf.sub(it, 1)
             val user = ProtoBuf.sub(it, 2)
             val power = ProtoBuf.sub(it, 14)
-            val petId = ProtoBuf.firstString(profile, 8)
-            val oldUin = ProtoBuf.firstVarint(user, 1)
-            val uin = if (oldUin > 0) oldUin.toString() else uinOf(profile, 5)
-            if (petId.isEmpty() || uin.isEmpty() || uin == "0") null
+            val petId = ProtoBuf.firstString(profile, 8).trim()
+            val userUin = uinOf(user, 1)
+            val uin = userUin.ifEmpty { uinOf(profile, 5) }
+            if ((requirePetId && petId.isEmpty()) || uin.isEmpty() || uin == "0") null
             else PkItem(
                 uin, petId, ProtoBuf.firstVarint(power, 3), ProtoBuf.firstVarint(power, 4),
-                if (oldUin > 0) ProtoBuf.firstString(user, 2).ifBlank { ProtoBuf.firstString(profile, 1) } else ProtoBuf.firstString(profile, 1),
+                if (userUin.isNotEmpty()) ProtoBuf.firstString(user, 2).ifBlank { ProtoBuf.firstString(profile, 1) }
+                else ProtoBuf.firstString(profile, 1).ifBlank { ProtoBuf.firstString(user, 2) },
                 bagId = bagIdOf(ProtoBuf.firstBytes(it, 21)),
+                isStranger = isStranger,
             )
         }
-        return PkPage(items, root[2]?.firstOrNull(), ProtoBuf.firstVarint(root, 3) > 0)
+        return PkPage(items, root[2]?.firstOrNull(), ProtoBuf.firstVarint(root, 3) > 0, filteredStrangers)
     }
 
     /** uin 有时是串（新形态 `.1.5`）有时是 varint：两种都认，只收纯数字。 */
@@ -438,9 +466,17 @@ object Parsers {
 
     private val GAP_DAYS = Regex("(\\d+)\\s*天没互踩")
 
+    /** 0x9b87_1 火花列表一页（反编译 pet_like_list.apk `Ly3/e;` 定案）：f1=items, f2=extra 翻页游标串, f3=hasMore, f4=totalSparkCount。 */
+    data class SparkPage(
+        val items: List<SparkEntry>,
+        val extra: String,
+        val hasMore: Boolean,
+        val total: Long,
+    )
+
     /**
-     * 0x9b87 火花列表（交接 §9.9）：body.f1 = repeated 记录
-     * `{1:{1 对方昵名, 5 uin, 8 petId, 11 宠物名}, 7 状态文案, 10:{1 阶段 1/2/3, 2 连续天数}, 16 文案}`。
+     * 0x9b87 火花列表（交接 §9.9 + 反编译 `Ly3/e;`）：body.f1 = repeated 记录
+     * `{1:{1 宠物名, 5 uin, 8 petId, 11 品种名}, 7 状态文案, 10:{1 阶段 1/2/3, 2 连续天数}, 16 文案}`。
      * 文案“小火苗升腾中”= 今日已互踩；“N天没互踩，今日互踩即可重燃”给出断了几天。
      */
     fun sparks(body: ByteArray): List<SparkEntry> = ProtoBuf.repeated(parse(body), 1).mapNotNull { r ->
@@ -454,6 +490,17 @@ object Parsers {
             stage = SparkStage.of(ProtoBuf.firstVarint(st, 1)), days = ProtoBuf.firstVarint(st, 2).toInt(),
             gapDays = GAP_DAYS.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: -1,
             pokedToday = text.contains("升腾"), text = text.trim(),
+        )
+    }
+
+    /** 解析 0x9b87_1 单页火花回包（含 `f2=extra` 分页游标与 `f3=hasMore`）。 */
+    fun sparksPage(body: ByteArray): SparkPage {
+        val root = parse(body)
+        return SparkPage(
+            items = sparks(body),
+            extra = ProtoBuf.firstString(root, 2).trim(),
+            hasMore = ProtoBuf.firstVarint(root, 3) > 0L,
+            total = ProtoBuf.firstVarint(root, 4),
         )
     }
 

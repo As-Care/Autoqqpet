@@ -188,7 +188,7 @@ fun SparkScreen(live: LiveState, onBack: () -> Unit) {
                     item(key = "all_tools") {
                         Column {
                             Spacer(Modifier.height(Space.sm))
-                            SearchField(query, "搜昵称或 QQ 号") { query = it }
+                            SearchField(query, "搜昵称、宠物名或 QQ 号") { query = it }
                             Spacer(Modifier.height(Space.sm))
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
                                 listOf("lit" to "在燃", "rekindle" to "待重燃", "unlit" to "未点亮", "blocked" to "不踩").forEach { (k, label) ->
@@ -271,7 +271,7 @@ private fun SparkRowItem(r: SparkRow, listMode: String, onToggleBlock: () -> Uni
         }
         Spacer(Modifier.width(Space.md))
         Column(Modifier.weight(1f)) {
-            Text(r.nick, style = AevumType.bodyStrong, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(r.displayLabel, style = AevumType.bodyStrong, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(detail(r, listMode), style = AevumType.caption, color = c.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(Space.sm))
@@ -294,6 +294,7 @@ private fun badge(r: SparkRow, listMode: String): String = when {
 
 private fun detail(r: SparkRow, listMode: String): String = when {
     r.blocked -> if (listMode == "wl") "不在白名单里，不踩" else "不踩、不回踩、不提醒"
+    r.skippedToday -> "今天踩踩被拒跳过 · 手动踩踩可重试"
     r.stage == SparkStage.REKINDLE -> if (r.daysLeft >= 0) "再断 ${r.daysLeft} 天清零 · 今天互踩就能重燃" else "今天互踩就能重燃"
     r.stage == SparkStage.LIT -> if (r.mutualToday) "今天已互踩" else if (r.pokedToday) "你已踩 · 等对方踩你" else "今天还没互踩"
     else -> if (r.pokedToday) "今天已踩" else "连踩 3 天点亮"
@@ -355,7 +356,7 @@ private fun BlacklistSheet(model: SparkModel, onDismiss: () -> Unit, onApply: (L
             .map { SparkRow(it, it, SparkStage.UNKNOWN, 0, -1, false, false, !wl) }
         else model.rows.filter { !inList(it) }
         val q = query.trim()
-        if (q.isEmpty()) base else base.filter { it.nick.contains(q, true) || it.uin.contains(q) }
+        if (q.isEmpty()) base else base.filter { it.matchesQuery(q) }
     }
     AevumSheet(onDismiss = onDismiss, sheetGesturesEnabled = false, title = "火花名单", subtitle = if (wl) "白名单模式：只踩名单里的人；名单为空时踩所有好友。" else "黑名单模式：名单里的人永不踩、不回踩、不提醒。") {
         SegmentedPicker(
@@ -368,7 +369,7 @@ private fun BlacklistSheet(model: SparkModel, onDismiss: () -> Unit, onApply: (L
             selectedKey = view, onSelect = { view = it; chosen = emptySet() }, contentDescription = "名单视图",
         )
         Spacer(Modifier.height(Space.sm))
-        SearchField(query, "搜昵称或 QQ 号") { query = it }
+        SearchField(query, "搜昵称、宠物名或 QQ 号") { query = it }
         Spacer(Modifier.height(Space.xs))
         Text("已选 ${chosen.size} / ${pool.size}", style = AevumType.label, color = c.inkMuted, modifier = Modifier.padding(Space.xs))
         // 列表高度钉死：条数多到会滚动时用固定 380dp，不用“最高 380”让高度随内容测量漂移
@@ -383,7 +384,7 @@ private fun BlacklistSheet(model: SparkModel, onDismiss: () -> Unit, onApply: (L
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(r.nick, style = AevumType.bodyStrong, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(r.displayLabel, style = AevumType.bodyStrong, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(r.uin, style = AevumType.caption, color = c.inkMuted)
                     }
                     Box(

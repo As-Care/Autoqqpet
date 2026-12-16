@@ -7,17 +7,20 @@ import androidx.test.core.app.ApplicationProvider
 import io.github.juwanhwang.autoqqpet.hook.DailySparkScheduler
 import io.github.juwanhwang.autoqqpet.hook.HostRuntime
 import io.github.juwanhwang.autoqqpet.hook.cmd.ManualCommands
+import io.github.juwanhwang.autoqqpet.net.Proto
 import io.github.juwanhwang.autoqqpet.net.ProtoBuf
 import io.github.juwanhwang.autoqqpet.net.pb
 import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.Day
 import io.github.juwanhwang.autoqqpet.pet.FriendManager
 import io.github.juwanhwang.autoqqpet.pet.FriendPolicy
+import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.QQPetBridge
 import io.github.juwanhwang.autoqqpet.pet.QQPetService
 import io.github.juwanhwang.autoqqpet.pet.SparkEntry
 import io.github.juwanhwang.autoqqpet.pet.SparkPolicy
 import io.github.juwanhwang.autoqqpet.pet.SparkStage
+import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 import io.github.juwanhwang.autoqqpet.pet.service.FriendApi
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
 import io.github.juwanhwang.autoqqpet.ui.data.SparkModel
@@ -739,5 +742,346 @@ class SparkReliabilityTest {
         assertTrue("拉名册期间 sparkRunning 应已置位", ProbingDelegate.sawSparkRunningDuringPlan)
         assertTrue("拉名册期间心跳补触发必须被防重入拦截", ProbingDelegate.catchUpBlockedDuringPlan)
         assertFalse("异常退出后 sparkRunning 必须复位为 false", ManualCommands.isSparkRunning())
+    }
+
+    // ---------- 漏踩深度修复回归用例：底部好友栏∪PK池、无petId保留、poke内层校验、频控不永久跳过、手动重试、多号隔离 ----------
+
+    @Test fun pkPageKeepsEmptyPetIdWhenRequirePetIdIsFalseAndParsesFriendBarShape() {
+        val body = pb {
+            // 新形态底部好友栏记录：缺 petId（f8 为空），但有 uin（f5）与昵称（f1）
+            msg(1) {
+                msg(1) {
+                    str(1, "书瑶")
+                    str(5, "555001")
+                }
+            }
+            // 完整记录
+            msg(1) {
+                msg(1) {
+                    str(1, "月亮")
+                    str(5, "555002")
+                    str(8, "pet_555002")
+                }
+            }
+            num(3, 0)
+        }
+        val strict = Parsers.pkPage(body, requirePetId = true)
+        assertEquals(listOf("555002"), strict.items.map { it.uin })
+
+        val forSpark = Parsers.pkPage(body, requirePetId = false)
+        assertEquals(listOf("555001", "555002"), forSpark.items.map { it.uin })
+        assertEquals("书瑶", forSpark.items[0].nick)
+    }
+
+    @Test fun paginatePoolUsesSource1ForFriendBarAndFiltersOutStrangers() {
+        var sawSource = -1L
+        var calls = 0
+        val res = FriendApi.paginatePool(
+            readPage = { reqBody ->
+                calls++
+                val m = ProtoBuf.parseMessage(reqBody)
+                sawSource = ProtoBuf.firstVarint(m, 2)
+                when (calls) {
+                    1 -> pb {
+                        // 真实好友（f8=0/缺省）
+                        msg(1) {
+                            msg(1) { str(1, "小团"); str(8, "pet_1") }
+                            msg(2) { num(1, 888001L); str(2, "书瑶") }
+                        }
+                        // 同页混入一个推荐陌生人（f8=1）-> 必须过滤掉
+                        msg(1) {
+                            msg(1) { str(1, "路人宠"); str(8, "pet_stranger") }
+                            msg(2) { num(1, 999001L); str(2, "陌生人A") }
+                            num(8, 1)
+                        }
+                        num(2, 1L)
+                        num(3, 1)
+                    }
+                    // 第 2 页整页都是推荐陌生人（f8=1）-> 立即收口并标 complete=true，不白翻几十页
+                    else -> pb {
+                        msg(1) {
+                            msg(1) { str(1, "路人宠2"); str(8, "pet_stranger2") }
+                            msg(2) { num(1, 999002L); str(2, "陌生人B") }
+                            num(8, 1)
+                        }
+                        num(2, 2L)
+                        num(3, 1)
+                    }
+                }
+            },
+            source = FriendApi.SOURCE_FRIEND_BAR,
+            maxPages = 10,
+            pageRetries = 1,
+            retryDelayMs = 0L,
+            requirePetId = false,
+            excludeStrangers = true,
+        )
+        assertEquals(1L, sawSource)
+        assertEquals("遇到纯陌生人页必须立即停翻", 2, calls)
+        assertTrue(res.complete)
+        assertEquals(listOf("888001"), res.friends.map { it.uin })
+    }
+
+    @Test fun mergeRosterPoolsUnionsFriendBarAndPkPoolAndProtectsCompleteness() {
+        val fBarOnly = FriendApi.Friend("1001", "", 0, 0, "书瑶")
+        val fSharedBar = FriendApi.Friend("1002", "", 0, 0, "月亮", bagId = "6400-bag")
+        val fSharedPk = FriendApi.Friend("1002", "pet_1002", 500, 600, "")
+        val fPkOnly = FriendApi.Friend("1003", "pet_1003", 100, 200, "左耳")
+
+        // 1. 两路都完整 → 并集 3 人、保留更丰富字段、complete = true
+        val full = FriendApi.mergeRosterPools(
+            bar = PetResult.Ok(FriendApi.PoolResult(listOf(fBarOnly, fSharedBar), complete = true)),
+            pk = PetResult.Ok(FriendApi.PoolResult(listOf(fSharedPk, fPkOnly), complete = true)),
+        )
+        assertTrue(full.complete)
+        assertEquals(listOf("1001", "1002", "1003"), full.friends.map { it.uin })
+        val merged1002 = full.friends.first { it.uin == "1002" }
+        assertEquals("pet_1002", merged1002.petId)
+        assertEquals("月亮", merged1002.nick)
+        assertEquals("6400-bag", merged1002.bagId)
+        assertEquals(600L, merged1002.power)
+
+        // 2. 任一路瞬态通信失败 → 仍返回已读到的另一路好友，但 complete = false（绝不缩小全量缓存）
+        val partialTransport = FriendApi.mergeRosterPools(
+            bar = PetResult.Transport("timeout"),
+            pk = PetResult.Ok(FriendApi.PoolResult(listOf(fPkOnly), complete = true)),
+        )
+        assertFalse(partialTransport.complete)
+        assertEquals(listOf("1003"), partialTransport.friends.map { it.uin })
+
+        // 3. 若某旧版 QQ 服务端明确拒绝 source=3，而 PK 池完整返回 → complete = true 避免每 5 分钟空刷 300 页
+        val unsupportedBar = FriendApi.mergeRosterPools(
+            bar = PetResult.Rejected(150, "no privilege"),
+            pk = PetResult.Ok(FriendApi.PoolResult(listOf(fPkOnly), complete = true)),
+        )
+        assertTrue(unsupportedBar.complete)
+        assertEquals(listOf("1003"), unsupportedBar.friends.map { it.uin })
+    }
+
+    @Test fun verifyPokeResponseCatchesInnerErrorAndRepeatWithoutBreakingSuccess() {
+        // 空回包、code=0、或小正数 count 均放行
+        assertEquals("(空回包)", FriendApi.verifyPokeResponse(ByteArray(0)))
+        assertTrue(FriendApi.verifyPokeResponse(pb { num(1, 0) }).contains("result=0"))
+        assertTrue(FriendApi.verifyPokeResponse(pb { num(1, 312) }).contains("result=312"))
+
+        // 内层 136202 或「今天已踩过」→ ServerError(136202)
+        val rep1 = runCatching { FriendApi.verifyPokeResponse(pb { num(1, Proto.CODE_POKE_REPEAT.toLong()) }) }.exceptionOrNull()
+        assertTrue(rep1 is QQPetBridge.ServerError && rep1.code == Proto.CODE_POKE_REPEAT)
+
+        val rep2 = runCatching { FriendApi.verifyPokeResponse(pb { num(1, 0); str(3, "今天已经踩过啦") }) }.exceptionOrNull()
+        assertTrue(rep2 is QQPetBridge.ServerError && rep2.code == Proto.CODE_POKE_REPEAT)
+
+        // 内层 QQ 宠物错误码段（>=100000）→ ServerError（不得假成功标已踩）
+        val innerBiz = runCatching { FriendApi.verifyPokeResponse(pb { num(1, 136205); str(3, "操作太频繁") }) }.exceptionOrNull()
+        assertTrue(innerBiz is QQPetBridge.ServerError && innerBiz.code == 136205)
+
+        // 内层明确失败文案（即便 f1=1 或 f1=0）→ ServerError
+        val innerMsg = runCatching { FriendApi.verifyPokeResponse(pb { num(1, 1); str(3, "非好友无法踩踩") }) }.exceptionOrNull()
+        assertTrue(innerMsg is QQPetBridge.ServerError)
+
+        // 内层负码 → NotReady（瞬态，可重试）
+        val innerNeg = runCatching { FriendApi.verifyPokeResponse(pb { num(1, -1001L); str(3, "timeout") }) }.exceptionOrNull()
+        assertTrue(innerNeg is QQPetBridge.NotReady)
+    }
+
+    @Test fun classifyPokeRejectionSeparatesRepeatRateLimitAndPermanentSkip() {
+        assertEquals(FriendManager.PokeRejectKind.REPEAT, FriendManager.classifyPokeRejection(Proto.CODE_POKE_REPEAT, ""))
+        assertEquals(FriendManager.PokeRejectKind.REPEAT, FriendManager.classifyPokeRejection(1, "今天已踩过该好友"))
+        assertEquals(FriendManager.PokeRejectKind.TRANSIENT_RATE_LIMIT, FriendManager.classifyPokeRejection(136205, "操作太频繁，请稍后再试"))
+        assertEquals(FriendManager.PokeRejectKind.TRANSIENT_RATE_LIMIT, FriendManager.classifyPokeRejection(100001, "系统繁忙"))
+        assertEquals(FriendManager.PokeRejectKind.PERMANENT_SKIP, FriendManager.classifyPokeRejection(136201, "非好友无法踩踩"))
+        assertEquals(FriendManager.PokeRejectKind.PERMANENT_SKIP, FriendManager.classifyPokeRejection(136209, "今日踩踩次数已达上限"))
+    }
+
+    @Test fun manualSparkRetriesSkippedFriendsAndMarkPokedClearsSkip() {
+        val acct = "772567663"
+        val policy = FriendPolicy(ctx)
+        val daily = DailyStore(ctx)
+        policy.rememberRoster(listOf("10001" to "书瑶", "10002" to "月亮", "10003" to "左耳"), full = true, accountUin = acct)
+        policy.markPoked("10003", acct)
+        policy.markSparkSkip("10001", acct)
+        policy.markSparkSkip("10002", acct)
+
+        val svc = testService()
+        val friends = FriendManager(svc, policy, acct, daily)
+
+        // 1. 后台定时计划（includeSkipped=false）：跳过被拒好友，并如实报告 skippedCount = 2
+        val scheduledPlan = friends.manualSparkPlan(includeSkipped = false)
+        assertTrue(scheduledPlan.targets.isEmpty())
+        assertEquals(3, scheduledPlan.eligibleCount)
+        assertEquals(2, scheduledPlan.skippedCount)
+
+        // 2. 手动点击「手动踩踩」（includeSkipped=true）：必须把被拒跳过的书瑶、月亮重新拉出来补踩
+        val manualPlan = friends.manualSparkPlan(includeSkipped = true)
+        assertEquals(listOf("10001", "10002"), manualPlan.targets)
+        assertEquals(0, manualPlan.skippedCount)
+
+        // 3. 补踩成功后 markPoked 自动清掉 spark_skip 标记
+        policy.markPoked("10001", acct)
+        assertFalse("10001" in policy.sparkSkipToday(acct))
+        assertTrue("10002" in policy.sparkSkipToday(acct))
+    }
+
+    @Test fun friendPolicyAndSparkModelIsolateRosterSparksBackoffAndSkipPerAccount() {
+        val today = Day.today()
+        val policy = FriendPolicy(ctx)
+
+        // 账号 A 落盘自己的名册、火花、已踩、跳过、退避与上限计数
+        policy.rememberRoster(listOf("10001" to "A友1", "10002" to "A友2"), full = true, accountUin = "111111")
+        policy.rememberSparks(listOf(SparkEntry("10001", "A友1", "p1", SparkStage.REKINDLE, 12, gapDays = 2)), accountUin = "111111")
+        policy.markPoked("10001", "111111")
+        policy.markSparkSkip("10002", "111111")
+        policy.noteSparkFailure(now = 10_000L, accountUin = "111111")
+        assertTrue(policy.recordSparkCap(1, "111111"))
+        assertFalse(policy.canAcquireSpark(1, "111111"))
+
+        // 切到账号 B：名册、fullRosterAt、火花、退避、每日上限全部隔离，绝不沿用 A 的缓存
+        assertTrue(policy.roster("222222").isEmpty())
+        assertEquals(0L, policy.fullRosterAt("222222"))
+        assertTrue(policy.sparks("222222").isEmpty())
+        assertEquals(0L, policy.sparkBackoffUntil("222222"))
+        assertTrue(policy.canAcquireSpark(1, "222222"))
+
+        // 账号 B 写入自己的名册后，两号互不干扰
+        policy.rememberRoster(listOf("20001" to "B友1"), full = true, accountUin = "222222")
+        assertEquals(listOf("10001", "10002"), policy.roster("111111").map { it.first })
+        assertEquals(listOf("20001"), policy.roster("222222").map { it.first })
+
+        // SparkModel 按账号读取各自的名册与跳过状态
+        val sp = ctx.getSharedPreferences("autoqqpet_friends", Context.MODE_PRIVATE)
+        val json = JSONObject().apply { sp.all.forEach { (k, v) -> if (v != null) put(k, v) } }.toString()
+
+        val modelA = SparkModel.parse(json, today = today, selfUin = "111111")
+        assertEquals(listOf("10001", "10002"), modelA.rows.map { it.uin })
+        assertEquals(1, modelA.pokedToday)
+        assertEquals(2, modelA.target)
+        assertEquals(1, modelA.skippedToday)
+        assertTrue(modelA.rows.first { it.uin == "10002" }.skippedToday)
+        assertFalse(modelA.rows.first { it.uin == "10001" }.skippedToday)
+
+        val modelB = SparkModel.parse(json, today = today, selfUin = "222222")
+        assertEquals(listOf("20001"), modelB.rows.map { it.uin })
+        assertEquals(0, modelB.pokedToday)
+        assertEquals(1, modelB.target)
+        assertEquals(0, modelB.skippedToday)
+    }
+
+    class RateLimitPokeDelegate {
+        @Suppress("unused")
+        fun c(body: ByteArray, oidbName: String, cmd: Int, sub: Int, cb: DummyCb) {
+            // 0x985b 踩踩返回频控正码：外层 code=0，内层 f1=136205 f3="操作太频繁，请稍后再试"
+            val rsp = pb { num(1, 136205); str(3, "操作太频繁，请稍后再试") }
+            cb.onResult(0, rsp, null)
+        }
+    }
+
+    @Test fun rateLimitedPokeTriggersBackoffWithoutAddingToSparkSkip() {
+        val acct = "772567663"
+        val policy = FriendPolicy(ctx)
+        val daily = DailyStore(ctx)
+        val cl = object : ClassLoader(SparkReliabilityTest::class.java.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean): Class<*> =
+                if (name == "com.tencent.mobileqq.qqpet.delegate.m") RateLimitPokeDelegate::class.java
+                else super.loadClass(name, resolve)
+        }
+        val svc = QQPetService(QQPetBridge(cl))
+        val friends = FriendManager(svc, policy, acct, daily)
+
+        val res = friends.manualSparkBatchDetailed(
+            batch = listOf("10001", "10002"),
+            cap = 10,
+            day = Day.today(),
+            accountUin = acct,
+            customMode = false,
+            includeSkipped = false,
+        )
+        assertEquals(0, res.done)
+        assertEquals(0, res.processed)
+        assertEquals(0, res.skipped)
+        assertTrue("频控拒单必须走瞬态失败退避", res.transientFailed)
+        assertTrue("频控退避时长必须大于 0", res.backoffMs > 0L)
+        assertTrue("频控拒单绝不能记入今日跳过", policy.sparkSkipToday(acct).isEmpty())
+        assertTrue("频控拒单绝不能误标已踩", policy.pokedToday(acct).isEmpty())
+        assertEquals("频控拒单绝不能消耗每日上限额度", 0, policy.sparkDayCount(acct))
+        assertTrue(policy.sparkBackoffUntil(acct) > System.currentTimeMillis())
+    }
+
+    @Test fun paginateSparksFollowsExtraCursorAcrossMultiplePages() {
+        val seenReqs = mutableListOf<Pair<String, Long>>()
+        fun sparkItem(uin: String, petNick: String, stage: Int, days: Int) = pb {
+            msg(1) {
+                str(1, petNick)
+                str(5, uin)
+                str(8, "pet_$uin")
+            }
+            msg(10) {
+                num(1, stage)
+                num(2, days)
+            }
+        }
+        val items = FriendApi.paginateSparks(
+            readPage = { reqBody ->
+                val m = ProtoBuf.parseMessage(reqBody)
+                val extra = ProtoBuf.firstString(m, 1)
+                val type = ProtoBuf.firstVarint(m, 2)
+                seenReqs += extra to type
+                when (extra) {
+                    "" -> pb {
+                        bytes(1, sparkItem("10001", "煤球大王", 1, 20))
+                        bytes(1, sparkItem("10002", "旺财", 1, 18))
+                        str(2, """{"remain":["10003"],"total":3,"version":1}""")
+                        num(3, 1)
+                        num(4, 3)
+                    }
+                    """{"remain":["10003"],"total":3,"version":1}""" -> pb {
+                        bytes(1, sparkItem("10002", "旺财", 1, 18)) // 重复项应自动去重
+                        bytes(1, sparkItem("10003", "糯米团", 2, 12))
+                        str(2, "")
+                        num(3, 0)
+                        num(4, 3)
+                    }
+                    else -> error("unexpected extra=$extra")
+                }
+            },
+            pageRetries = 1,
+            retryDelayMs = 0L,
+        )
+        assertEquals(listOf("" to 1L, """{"remain":["10003"],"total":3,"version":1}""" to 1L), seenReqs)
+        assertEquals(listOf("10001", "10002", "10003"), items.map { it.uin })
+        assertEquals(SparkStage.REKINDLE, items[2].stage)
+        assertEquals(12, items[2].days)
+    }
+
+    @Test fun sparkModelPreservesQqNickAndSearchesBothQqNickAndPetNick() {
+        val today = Day.today()
+        val policy = FriendPolicy(ctx)
+        policy.rememberRoster(listOf("555001" to "书瑶", "555002" to "月亮"), full = true, accountUin = "772567663")
+        policy.rememberSparks(
+            listOf(
+                SparkEntry("555002", "旺财", "pet_555002", SparkStage.REKINDLE, 20, gapDays = 2),
+                SparkEntry("555003", "小鱼儿", "pet_555003", SparkStage.LIT, 15),
+            ),
+            at = System.currentTimeMillis(),
+            accountUin = "772567663",
+        )
+        val sp = ctx.getSharedPreferences("autoqqpet_friends", Context.MODE_PRIVATE)
+        val json = JSONObject().apply { sp.all.forEach { (k, v) -> if (v != null) put(k, v) } }.toString()
+
+        val model = SparkModel.parse(json, today = today, selfUin = "772567663")
+        val moon = model.rows.first { it.uin == "555002" }
+        assertEquals("月亮", moon.nick)
+        assertEquals("旺财", moon.petNick)
+        assertEquals("月亮（旺财）", moon.displayLabel)
+
+        // 按 QQ 昵称、宠物名、QQ 号都能搜到
+        assertEquals(listOf("555002"), SparkModel.filter(model.rows, "月", null, "days").map { it.uin })
+        assertEquals(listOf("555002"), SparkModel.filter(model.rows, "旺财", null, "days").map { it.uin })
+        assertEquals(listOf("555002"), SparkModel.filter(model.rows, "555002", null, "days").map { it.uin })
+
+        // 仅在火花列表里的好友回退显示宠物名
+        val fish = model.rows.first { it.uin == "555003" }
+        assertEquals("小鱼儿", fish.nick)
+        assertEquals("", fish.petNick)
+        assertEquals("小鱼儿", fish.displayLabel)
     }
 }
