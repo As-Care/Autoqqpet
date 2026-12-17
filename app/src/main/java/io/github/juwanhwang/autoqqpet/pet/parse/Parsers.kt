@@ -664,9 +664,15 @@ object Parsers {
      */
     fun hiredNotices(body: ByteArray): List<HiredNotice> = ProtoBuf.repeated(parse(body), 1).mapNotNull { r ->
         val texts = textsOfMsg(r)
-        if (texts.none { it.contains("雇佣了") }) return@mapNotNull null
+        if (texts.none { it.contains("雇佣了") } && !texts.joinToString("").contains("雇佣了")) return@mapNotNull null
         val nick = ProtoBuf.firstString(r, 5).trim().ifEmpty { texts.firstOrNull { !it.contains("雇佣") && !it.contains("看看") && it.length in 1..24 }.orEmpty() }
-        HiredNotice(nick, ProtoBuf.firstVarint(r, 3), ProtoBuf.firstVarint(r, 6))
+        val rawTs = ProtoBuf.firstVarint(r, 3)
+        val atMs = when {
+            rawTs in SEC_RANGE -> rawTs * 1000L
+            rawTs > 0L -> rawTs
+            else -> timestampMs(r, skip = setOf(1, 6))
+        }
+        HiredNotice(nick, atMs, ProtoBuf.firstVarint(r, 6))
     }
 
     /** 0x9c6d 签到回包：f1 = 操作后的现有库存；**空回包 = 今天已领**（返回 null）。 */
@@ -717,8 +723,8 @@ object Parsers {
         return if (ProtoBuf.looksText(raw)) listOf(String(raw, Charsets.UTF_8)) else emptyList()
     }
 
-    private fun textsOfMsg(m: Msg): List<String> = m.values.flatten().filter { it.wireType == ProtoBuf.WIRE_LEN }
-        .flatMap { v -> val b = v.value as ByteArray; if (ProtoBuf.looksText(b)) listOf(String(b, Charsets.UTF_8)) + ProtoBuf.strings(b).map { it.second } else textsOf(b) }
+    private fun textsOfMsg(m: Msg): List<String> = m.toSortedMap().values.flatten().filter { it.wireType == ProtoBuf.WIRE_LEN }
+        .flatMap { v -> textsOf(v.value as ByteArray) }
 
     /** 写命令通用回包：{f1=result, f3=msg}。 */
     fun describe(body: ByteArray): String {

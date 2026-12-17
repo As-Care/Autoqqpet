@@ -65,6 +65,24 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     /** 0x994a 最近一次拉到的“雇佣了”通知（RecallGuard 用来确认被雇）。 */
     @Volatile var hiredNotices: List<HiredNotice> = emptyList()
     @Volatile var hiredNoticesAt: Long = 0
+
+    /**
+     * 合并新拉到的 0x994a “雇佣了”通知（按通知身份去重并保留近 24 小时内的记录）：
+     * 用户在 QQ 打开互动/消息页触发 0x994c 已读上报后，0x994a 会返回空列表；
+     * 合并保留可避免一次空回包把早先已拉到的有效雇佣通知直接抹掉。
+     */
+    @Synchronized
+    fun noteHiredNotices(incoming: List<HiredNotice>, nowMs: Long = System.currentTimeMillis()) {
+        hiredNoticesAt = nowMs
+        val cutoff = nowMs - 24L * 3600_000L
+        val merged = LinkedHashMap<String, HiredNotice>()
+        (incoming + hiredNotices).forEach { n ->
+            if (n.atMillis > 0L && n.atMillis < cutoff) return@forEach
+            val key = io.github.juwanhwang.autoqqpet.pet.HireDetect.noticeKey(n)
+            if (!merged.containsKey(key)) merged[key] = n
+        }
+        hiredNotices = merged.values.sortedByDescending { it.atMillis }.take(50)
+    }
     /** 当前任务已确认是被好友雇走的。 */
     @Volatile var hiredNow: Boolean = false
     /** 开职业实时进度快照（career 模式决策或自动解锁后刷新）。 */
@@ -75,9 +93,57 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     @Volatile var lastBeggarWork: CareerPlanner.BeggarPoints? = null
     /** 最近一次职业树自动解锁汇总（供全模式快照上报）。 */
     @Volatile var unlockSummary: CareerPlanner.UnlockSummary? = null
-    /** 最近一次学园课程目录缓存（供开职业预览计算每日属性产能与预计解锁天数，切号自动清空）。 */
+    /** 最近一次学园课程目录缓存（保留满额单课属性收益，供开职业预览计算每日产能与预计解锁天数，切号/升学自动清空）。 */
     @Volatile var cachedCourses: List<io.github.juwanhwang.autoqqpet.pet.CourseInfo> = emptyList()
+    @Volatile var cachedCourseStage: Long = -1L
+    @Volatile var cachedCoursesFullRate: Boolean = false
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
+
+    /**
+     * 更新学园课程目录缓存（专供开职业日均属性产能与预计天数估算）：
+     * - 满额期（`fatigueMin < 480`）直接记录精确满额读数并标记 [cachedCoursesFullRate] = true；
+     * - 疲劳期（`fatigueMin >= 480`）优先沿用本次会话已记录的满额读数，绝不用五折/一折折后值覆写；
+     * - 若刚重启尚未见过满额读数，则经 [CareerPlanner.restoreFullRateCourses] 按今日首读或疲劳档位还原。
+     */
+    @Synchronized
+    fun noteCourses(
+        courses: List<io.github.juwanhwang.autoqqpet.pet.CourseInfo>,
+        stage: Long = -1L,
+        fatigueMin: Int = 0,
+        firstPerHourX100: (String) -> Int = { 0 },
+    ) {
+        if (courses.isEmpty()) return
+        if (stage > 0L && cachedCourseStage > 0L && stage != cachedCourseStage) {
+            cachedCourses = emptyList()
+            cachedCoursesFullRate = false
+        }
+        if (stage > 0L) cachedCourseStage = stage
+        fun keyOf(c: io.github.juwanhwang.autoqqpet.pet.CourseInfo): String =
+            if (c.subEventType > 0L) "sub:${c.subEventType}" else "n:${c.name}:${c.durationMin}"
+        val prevByKey = cachedCourses.associateBy(::keyOf)
+        if (fatigueMin < 8 * 60) {
+            cachedCoursesFullRate = true
+            cachedCourses = courses.map { cur ->
+                val prev = prevByKey[keyOf(cur)]
+                if (prev != null && prev.attrGain > cur.attrGain) cur.copy(attrGain = prev.attrGain) else cur
+            }
+            return
+        }
+        val restored = CareerPlanner.restoreFullRateCourses(
+            courses = courses,
+            fatigueMin = fatigueMin,
+            alreadyFullRate = false,
+            firstPerHourX100 = firstPerHourX100,
+        )
+        cachedCourses = restored.map { cur ->
+            val prev = prevByKey[keyOf(cur)]
+            when {
+                prev != null && cachedCoursesFullRate && prev.attrGain > 0 -> cur.copy(attrGain = prev.attrGain)
+                prev != null && prev.attrGain > cur.attrGain -> cur.copy(attrGain = prev.attrGain)
+                else -> cur
+            }
+        }
+    }
 
     /** 切换账号/宠物时清理旧号残留的职业树、三属性与开职业进度快照（同号或未知不清空）。 */
     @Synchronized
@@ -94,6 +160,8 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         attrs = null
         attrsAt = 0L
         cachedCourses = emptyList()
+        cachedCourseStage = -1L
+        cachedCoursesFullRate = false
         jobTreeOwner = clean
     }
 
@@ -132,6 +200,8 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         attrs = null
         attrsAt = 0L
         cachedCourses = emptyList()
+        cachedCourseStage = -1L
+        cachedCoursesFullRate = false
         if (jobTreeOwner.isNotEmpty() && jobTreeOwner != newOwner.trim()) {
             onCareerOwnerChanged()
         }

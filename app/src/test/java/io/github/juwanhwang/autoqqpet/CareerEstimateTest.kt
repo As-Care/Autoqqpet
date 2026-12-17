@@ -200,4 +200,68 @@ class CareerEstimateTest {
         assertTrue(parsedH6.needText.isNotEmpty())
         assertEquals(200L, parsedH6.dailyGain)
     }
+
+    @Test
+    fun fatiguedCourseCatalogDoesNotCollapseDailyGainOrInflateEtaDays() {
+        val fullCourses = listOf(
+            // 45 分钟 +50 魅力 => 满额 1.111/分 => pushTired(636m) 日均 +707
+            CourseInfo("舞台表现", 6103, Attr.CHARM, 50, 100, 15, 10, 45, canDo = true),
+        )
+        val halfFatigued = listOf(
+            CourseInfo("舞台表现", 6103, Attr.CHARM, 25, 100, 15, 10, 45, canDo = true),
+        )
+        val tenthFatigued = listOf(
+            // 一折疲劳期服务端直接折成 +6（此前算出 6/45*636 = +85，天数放大 8 倍）
+            CourseInfo("舞台表现", 6103, Attr.CHARM, 6, 100, 15, 10, 45, canDo = true),
+        )
+
+        // 1) 白天满额先记录过，晚上进入五折/一折期时保留精确满额 +50，不被 +25 / +6 覆盖
+        val view = io.github.juwanhwang.autoqqpet.optimizer.RunnerView()
+        view.noteCourses(fullCourses, stage = 3L, fatigueMin = 120)
+        view.noteCourses(halfFatigued, stage = 3L, fatigueMin = 540)
+        view.noteCourses(tenthFatigued, stage = 3L, fatigueMin = 760)
+        assertEquals(50, view.cachedCourses.first().attrGain)
+        val dailyGain = CareerPlanner.estimateDailyAttrGain(view.cachedCourses, Attr.CHARM, studyBrake = "no10", pushTired = true)
+        assertEquals(707L, dailyGain)
+
+        // 复现用户截图属性（力量 7147、智力 21603、魅力 17069，差 40431~155431）：应为约 58~220 天，绝不是 476~1829 天
+        val h7 = makeNode(7, 100, "偶像练习生", owned = false)
+        val est = CareerPlanner.computeHiddenEstimate(h7, Attr.CHARM, Attributes(7147, 21603, 17069), unlockedHiddenCount = 2, dailyGain = dailyGain)
+        assertEquals(40431L, est.needMin)
+        assertEquals(155431L, est.needMax)
+        assertEquals(58, est.etaDaysMin)
+        assertEquals(220, est.etaDaysMax)
+        assertEquals("约 58~220 天", est.etaText)
+
+        // 2) 进程在一折期重启：未见过白天内存缓存，但今日首读 pay_first 保留了白天 50/45m => 6666/h×100，精确还原 50
+        val restartedView = io.github.juwanhwang.autoqqpet.optimizer.RunnerView()
+        val firstPerHourX100 = 50 * 60 * 100 / 45
+        restartedView.noteCourses(tenthFatigued, stage = 3L, fatigueMin = 760) { k -> if (k == "s6103") firstPerHourX100 else 0 }
+        assertEquals(50, restartedView.cachedCourses.first().attrGain)
+
+        // 3) 当日首次启动即已在一折期（连首读本身也是折后的 +6）：按一折档位 ×10 兜底还原为 +60，绝不输出 +85
+        val freshNightView = io.github.juwanhwang.autoqqpet.optimizer.RunnerView()
+        freshNightView.noteCourses(tenthFatigued, stage = 3L, fatigueMin = 760) { 6 * 60 * 100 / 45 }
+        assertEquals(60, freshNightView.cachedCourses.first().attrGain)
+
+        // 4) 升学切换阶段时清掉旧阶段缓存，以新阶段课程为准
+        view.noteCourses(listOf(CourseInfo("高阶表演", 6109, Attr.CHARM, 40, 120, 15, 10, 45, canDo = true)), stage = 4L, fatigueMin = 60)
+        assertEquals(40, view.cachedCourses.first().attrGain)
+        assertEquals(4L, view.cachedCourseStage)
+
+        // 5) 持久化课程目录合并：同阶段保留白天满额 +50，升学换阶段则替换
+        val oldTier = listOf(
+            io.github.juwanhwang.autoqqpet.pet.JobCatalog.CourseTier(6103, "舞台表现", "45分钟", 45, "魅力", 50, 100, 15, 10, true, stage = 3L),
+        )
+        val nightTier = listOf(
+            io.github.juwanhwang.autoqqpet.pet.JobCatalog.CourseTier(6103, "舞台表现", "45分钟", 45, "魅力", 6, 100, 15, 10, true, stage = 3L),
+        )
+        val mergedSameStage = io.github.juwanhwang.autoqqpet.pet.JobCatalog.mergeCourseTiersKeepingPeak(oldTier, nightTier)
+        assertEquals(50, mergedSameStage.first().attrGain)
+        val nextStageTier = listOf(
+            io.github.juwanhwang.autoqqpet.pet.JobCatalog.CourseTier(6109, "高阶表演", "45分钟", 45, "魅力", 40, 120, 15, 10, true, stage = 4L),
+        )
+        val mergedNewStage = io.github.juwanhwang.autoqqpet.pet.JobCatalog.mergeCourseTiersKeepingPeak(oldTier, nextStageTier)
+        assertEquals(40, mergedNewStage.first().attrGain)
+    }
 }

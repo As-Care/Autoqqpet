@@ -66,6 +66,8 @@ object CareerPlanner {
         val bathBlocked: Boolean = false,
         /** 同时有多项等待工分时，优先选择这轮能实际开工的职业。 */
         val readyWorkCareers: Set<Int> = emptySet(),
+        /** 用于估算「日均属性产能与预计天数」的满额课程参考表（默认同 [courses]；实时选课仍用 [courses]）。 */
+        val etaCourses: List<CourseInfo> = courses,
     )
 
     sealed interface CareerDecision {
@@ -236,6 +238,39 @@ object CareerPlanner {
         if (cn.isEmpty()) return null
         val match = EXPLICIT_ATTR_PAIR.findAll(conditionText).firstOrNull { it.groupValues[1] == cn } ?: return null
         return match.groupValues[2].toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    /**
+     * 将课程目录还原为「满额期单课属性收益」，供日均属性产能与预计解锁天数估算使用（绝不用于实时排课决策）：
+     * - 宠物进入 8~12h（五折）或 12h+（一折）疲劳期后，服务端下发的 `CourseInfo.attrGain` 已按当前疲劳折算；
+     * - 若今日首读（`DailyStore.pay_first`）记录过更高满额读数，优先按精确首读还原；
+     * - 若当日首次启动即处于疲劳期（首读本身已折算），按当前学工疲劳档位（8~12h ×2，12h+ ×10）兜底还原。
+     */
+    internal fun restoreFullRateCourses(
+        courses: List<CourseInfo>,
+        fatigueMin: Int,
+        alreadyFullRate: Boolean = false,
+        firstPerHourX100: (String) -> Int = { 0 },
+    ): List<CourseInfo> {
+        if (courses.isEmpty() || alreadyFullRate) return courses
+        val fallbackScale = when {
+            fatigueMin >= 12 * 60 -> 10
+            fatigueMin >= 8 * 60 -> 2
+            else -> 1
+        }
+        return courses.map { c ->
+            if (c.attrGain <= 0 || c.durationMin <= 0) return@map c
+            val firstX100 = if (c.subEventType > 0L) firstPerHourX100("s${c.subEventType}") else 0
+            val firstGain = if (firstX100 > 0) {
+                kotlin.math.round(firstX100.toDouble() * c.durationMin.toDouble() / 6000.0).toInt()
+            } else 0
+            val restored = when {
+                firstGain > c.attrGain -> firstGain
+                fallbackScale > 1 -> c.attrGain * fallbackScale
+                else -> c.attrGain
+            }
+            if (restored == c.attrGain) c else c.copy(attrGain = restored)
+        }
     }
 
     /**
@@ -794,15 +829,17 @@ object CareerPlanner {
 
         val unlockedHiddenCount = hiddenResolved.count { it.third?.isOwned == true }
 
+        val etaCourses = input.etaCourses.ifEmpty { input.courses }
+
         fun buildHiddenProgress(activeType: Int?): List<HiddenProgress> =
             hiddenResolved.mapNotNull { (type, attr, node) ->
                 if (node == null) return@mapNotNull null
-                val dailyGain = estimateDailyAttrGain(input.courses, attr, input.studyBrake, pushTired = input.hiddenPushTired)
+                val dailyGain = estimateDailyAttrGain(etaCourses, attr, input.studyBrake, pushTired = input.hiddenPushTired)
                 computeHiddenEstimate(node, attr, attrs, unlockedHiddenCount, dailyGain).copy(active = (type == activeType))
             }
 
         val points = beggarPoints(tree.beggarNode())
-        val masterProgress = masterProgress(masterNode, attrs, points, input.courses, input.studyBrake)
+        val masterProgress = masterProgress(masterNode, attrs, points, etaCourses, input.studyBrake)
 
         // —— 阶段 1：三隐藏（hidden / all_in_one）——
         if (input.target == CareerTarget.HIDDEN || input.target == CareerTarget.ALL_IN_ONE) {

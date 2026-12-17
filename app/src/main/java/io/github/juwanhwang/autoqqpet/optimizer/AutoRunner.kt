@@ -1302,6 +1302,12 @@ class AutoRunner(
         }
         var currentGold = snap.gold
 
+        val etaCourses = view.cachedCourses.ifEmpty {
+            CareerPlanner.restoreFullRateCourses(snap.courses, snap.fatigueMin) { k ->
+                runCatching { daily.payFirstOf(k) }.getOrDefault(0)
+            }
+        }
+
         fun planNow(): CareerPlanner.PlanResult = CareerPlanner.decide(
             CareerPlanner.Input(
                 target = config.careerTarget,
@@ -1317,6 +1323,7 @@ class AutoRunner(
                 feedBlocked = !canFeedNow(snap),
                 bathBlocked = !canBathNow(snap),
                 readyWorkCareers = pointsJobs(snap, minuteOfDayOverride).mapTo(HashSet()) { it.careerType.toInt() },
+                etaCourses = etaCourses,
             ),
         )
 
@@ -2949,24 +2956,33 @@ class AutoRunner(
         val biscuits = PetResult.read { service.inventory.biscuits().toInt() }.getOrNull() ?: 0
         val soap = PetResult.read { service.inventory.soap().toInt() }.getOrNull() ?: 0
         check(currentOwnerKey() == catalogOwner) { "读取冒险和补给期间账号或宠物已切换" }
+        val advLeft = if (config.adventureMaxPerDay > 0) (config.adventureMaxPerDay - daily.count("adventure")).coerceAtLeast(0) else Int.MAX_VALUE
+        (cat.rawCourses + cat.rawJobs).forEach { o -> io.github.juwanhwang.autoqqpet.pet.FatigueText.detect(o)?.let { noteTiredText(o.subEventType, it, "目录") } }
+        val pay = assessPay(cat.courses, cat.jobs)
+        applyPay(pay)
+        if (cat.courses.isNotEmpty()) {
+            view.noteCourses(cat.courses, cat.stage, daily.fatigueMinutes()) { k ->
+                runCatching { daily.payFirstOf(k) }.getOrDefault(0)
+            }
+        }
         val now = System.currentTimeMillis()
         if (cat.fullRefresh || now - lastCatalogPush >= 30 * 60_000L) {
             lastCatalogPush = now
             runCatching {
+                val restoredBySub = view.cachedCourses.associateBy { it.subEventType }
                 // 与界面共用一个数据源：岗位用 runner 维护的结构缓存（全部职业），时间戳随之更新
                 pushCatalog(
                     catalogReader.cachedTiers(catalogOwner),
-                    cat.rawCourses.map { JobCatalog.ofCourse(SceneEconomics.parseCourse(it), it.duration, cat.stage) },
+                    cat.rawCourses.map { raw ->
+                        val parsed = SceneEconomics.parseCourse(raw)
+                        val peakGain = restoredBySub[parsed.subEventType]?.attrGain ?: parsed.attrGain
+                        JobCatalog.ofCourse(parsed.copy(attrGain = maxOf(parsed.attrGain, peakGain)), raw.duration, cat.stage)
+                    },
                     rawAdv.map { JobCatalog.ofAdventure(SceneEconomics.parseAdventure(it), it.duration) },
                     catalogOwner,
                 )
             }
         }
-        val advLeft = if (config.adventureMaxPerDay > 0) (config.adventureMaxPerDay - daily.count("adventure")).coerceAtLeast(0) else Int.MAX_VALUE
-        (cat.rawCourses + cat.rawJobs).forEach { o -> io.github.juwanhwang.autoqqpet.pet.FatigueText.detect(o)?.let { noteTiredText(o.subEventType, it, "目录") } }
-        val pay = assessPay(cat.courses, cat.jobs)
-        applyPay(pay)
-        if (cat.courses.isNotEmpty()) view.cachedCourses = cat.courses
         val io = io.github.juwanhwang.autoqqpet.pet.IoStats.snap() - io0
         view.decisionPackets = io.readOk + io.readFail
         log("📦 本轮决策读包 ${io.readOk + io.readFail} 个（目录 ${cat.packets}${if (cat.fullRefresh) "，结构全量刷新" else "，结构走缓存"}）")
@@ -3016,6 +3032,11 @@ class AutoRunner(
             return Decision(Kind.IDLE, "", "读取职业树期间账号或宠物已切换", cause = "开职业·待重读")
         }
         tree?.let { view.noteJobTree(it, owner = currentOwnerKey()) }
+        val etaCourses = view.cachedCourses.ifEmpty {
+            CareerPlanner.restoreFullRateCourses(snap.courses, snap.fatigueMin) { k ->
+                runCatching { daily.payFirstOf(k) }.getOrDefault(0)
+            }
+        }
         val plan = CareerPlanner.decide(
             CareerPlanner.Input(
                 target = config.careerTarget,
@@ -3031,6 +3052,7 @@ class AutoRunner(
                 feedBlocked = !canFeedNow(snap),
                 bathBlocked = !canBathNow(snap),
                 readyWorkCareers = pointsJobs(snap, -1).mapTo(HashSet()) { it.careerType.toInt() },
+                etaCourses = etaCourses,
             ),
         )
         return when (val dec = plan.decision) {

@@ -77,13 +77,17 @@ class RecallGuard(
      */
     fun confirmSource(st: StoryStatus): Source? {
         if (isMine(st) || !st.workingState || st.remainingSeconds <= 0) return null
+        if (daily.isConfirmedHired(st.storyId)) return Source.NOTICE
         if (matchNotice(st) != null) return Source.NOTICE
         val now = System.currentTimeMillis()
         val freshMs = if (st.elapsedSeconds in 0..UNCONFIRMED_WINDOW_SEC) UNCONFIRMED_FRESH_MS else NOTICE_FRESH_MS
         if (now - view.hiredNoticesAt >= freshMs) {
             val r = PetResult.read { service.friend.hiredNotices() }
-            view.hiredNoticesAt = System.currentTimeMillis()
-            r.getOrNull()?.let { view.hiredNotices = it } ?: log("📬 读通知失败：${r.describe()}")
+            val fetchedAt = System.currentTimeMillis()
+            r.getOrNull()?.let { view.noteHiredNotices(it, fetchedAt) } ?: run {
+                view.hiredNoticesAt = fetchedAt
+                log("📬 读通知失败：${r.describe()}")
+            }
             if (matchNotice(st) != null) return Source.NOTICE
             logNoMatchOnce(st)
         }
@@ -116,6 +120,7 @@ class RecallGuard(
     private fun matchNotice(st: StoryStatus): HiredNotice? {
         val m = HireDetect.match(st, false, view.hiredNotices, daily.hireNoticeBinds(), System.currentTimeMillis()) ?: return null
         daily.bindHireNotice(HireDetect.noticeKey(m), st.storyId)
+        daily.markConfirmedHired(st.storyId)
         return m
     }
 

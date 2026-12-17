@@ -229,7 +229,7 @@ object TaskCommands {
         CommandSpec("notices", Lane.CMD, "拉通知，列“雇佣了”") { c ->
             val s = c.service() ?: return@CommandSpec
             val r = PetResult.read { s.friend.hiredNotices() }
-            r.getOrNull()?.let { HostRuntime.view.hiredNotices = it; HostRuntime.view.hiredNoticesAt = System.currentTimeMillis() }
+            r.getOrNull()?.let { HostRuntime.view.noteHiredNotices(it) }
             c.log("📬 被雇佣通知 → " + r.describe())
         },
     )

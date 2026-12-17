@@ -411,7 +411,7 @@ class SideTasks(
     fun pollHired(): String? {
         val r = PetResult.read { service.friend.hiredNotices() }
         val list = r.getOrNull() ?: return null
-        view.hiredNotices = list; view.hiredNoticesAt = System.currentTimeMillis()
+        view.noteHiredNotices(list)
         val newest = list.maxByOrNull { it.atMillis } ?: return null
         if (newest.atMillis <= lastNoticeAt) return null
         val first = lastNoticeAt == 0L

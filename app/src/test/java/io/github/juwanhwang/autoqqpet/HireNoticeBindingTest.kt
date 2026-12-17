@@ -81,4 +81,48 @@ class HireNoticeBindingTest {
         assertEquals(hiredJob.storyId, DailyStore(ctx).hireNoticeBinds()[key])
         assertTrue(DailyStore(ctx).hireNoticeBinds().isNotEmpty())
     }
+
+    @Test fun confirmedHiredPersistsAfterNoticeReadOrRestartAndEmptyFetchDoesNotWipeMemory() {
+        // 复现 2026-12-17 真机日志：20:06:19 确认 6400_7ec382c5 为被雇打工并排 71% 召回；
+        // 20:08:47 用户在 QQ 打开互动/消息页（触发 0x994c 已读上报）或重启后，0x994a 返回 0 条，
+        // 此前确认过的被雇打工绝不能退回成“未确认外部打工”。
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        ctx.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE).edit().clear().apply()
+        val store1 = DailyStore(ctx)
+        store1.markConfirmedHired("6400_7ec382c5")
+
+        // 模拟 QQ 重启重新读盘：已确认被雇状态仍在，其它手动工不受影响
+        val store2 = DailyStore(ctx)
+        assertTrue(store2.isConfirmedHired("6400_7ec382c5"))
+        assertTrue(!store2.isConfirmedHired("6400_manual_other"))
+
+        // 模拟 RunnerView 先拉到一条有效通知，后续 0x994a 返回空列表时不得抹掉 24h 内已见过的通知
+        val view = io.github.juwanhwang.autoqqpet.optimizer.RunnerView()
+        val now = notice.atMillis + 60_000L
+        view.noteHiredNotices(listOf(notice), nowMs = now)
+        assertEquals(1, view.hiredNotices.size)
+        view.noteHiredNotices(emptyList(), nowMs = now + 120_000L)
+        assertEquals(1, view.hiredNotices.size)
+        assertEquals(notice, view.hiredNotices.first())
+
+        // 超过 24 小时的过期通知会被自然清理
+        view.noteHiredNotices(emptyList(), nowMs = notice.atMillis + 25L * 3600_000L)
+        assertTrue(view.hiredNotices.isEmpty())
+
+        // 防御：0x994a 富文本拆段或时间戳为秒级（10 位）时仍能解析出毫秒时间戳
+        val splitBody = io.github.juwanhwang.autoqqpet.net.pb {
+            msg(1) {
+                str(1, "5001")
+                msg(2) { str(1, "20:06 雇佣") }
+                msg(2) { str(1, "了小东子，快去看看TA吧！") }
+                num(3, notice.atMillis / 1000L)
+                str(5, "小东子（卡卡东小助手）")
+                num(6, 6400)
+            }
+        }
+        val parsed = io.github.juwanhwang.autoqqpet.pet.parse.Parsers.hiredNotices(splitBody)
+        assertEquals(1, parsed.size)
+        assertEquals(notice.atMillis / 1000L * 1000L, parsed[0].atMillis)
+        assertEquals("小东子（卡卡东小助手）", parsed[0].employer)
+    }
 }

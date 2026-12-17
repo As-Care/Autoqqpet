@@ -119,6 +119,24 @@ object JobCatalog {
         fee = c.fee, stamina = c.staminaCost, clean = c.cleanCost, canDo = c.canDo, stage = stage,
     )
 
+    /**
+     * 合并新旧持久化课程目录：同阶段保留更高的单课满额属性收益（避免夜间疲劳期推送的折后读数覆盖白天满额值），
+     * 学园阶段变化时直接以新阶段目录为准。
+     */
+    fun mergeCourseTiersKeepingPeak(existing: List<CourseTier>, incoming: List<CourseTier>): List<CourseTier> {
+        if (existing.isEmpty()) return incoming
+        if (incoming.isEmpty()) return existing
+        val oldStage = existing.firstOrNull { it.stage >= 0L }?.stage ?: -1L
+        val newStage = incoming.firstOrNull { it.stage >= 0L }?.stage ?: -1L
+        if (oldStage >= 0L && newStage >= 0L && oldStage != newStage) return incoming
+        fun keyOf(t: CourseTier): String = if (t.subEventType > 0L) "sub:${t.subEventType}" else "n:${t.name}:${t.minutes}"
+        val oldByKey = existing.associateBy(::keyOf)
+        return incoming.map { cur ->
+            val prev = oldByKey[keyOf(cur)]
+            if (prev != null && prev.attrGain > cur.attrGain) cur.copy(attrGain = prev.attrGain) else cur
+        }
+    }
+
     /** 一个冒险选项（只到界面用来“按名字选人”，数字仍是本次读数）。 */
     data class AdventureTier(
         val subEventType: Long,

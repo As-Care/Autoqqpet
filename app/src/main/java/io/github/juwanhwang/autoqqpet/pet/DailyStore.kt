@@ -483,6 +483,12 @@ class DailyStore(
         return 0
     }
 
+    /** 只读查询今日该目录项的首读（每小时收益×100；未记录返回 0，不写入）。 */
+    fun payFirstOf(key: String): Int {
+        rollDayIfNeeded()
+        return parsePairs("pay_first")[key] ?: 0
+    }
+
     fun payPeak(key: String, valueX100: Int): Int {
         rollDayIfNeeded()
         val map = parsePairs("pay_peak")
@@ -1278,6 +1284,24 @@ class DailyStore(
     /** 通知身份里带雇主昵称，可能含分隔符，落盘前转义。 */
     private fun escBind(s: String): String = s.replace("%", "%25").replace(";", "%3B").replace("=", "%3D")
     private fun unescBind(s: String): String = s.replace("%3D", "=").replace("%3B", ";").replace("%25", "%")
+
+    /**
+     * 记下已通过 0x994a 通知确认为“被好友雇佣”的 storyId（不按天清零，保留最近 40 条）。
+     * QQ 的 0x994a 通知列表在用户打开互动/消息页（触发 0x994c 已读上报）或进程重启后会变空；
+     * 持久化已确认的 storyId 后，同一趟被雇打工不会在后续复查/刷新中被退回成“未确认外部打工”，
+     * 保证跨重启、跨午夜、已读通知后仍稳稳展示“被好友雇去打工了”并按时机自动召回。
+     */
+    fun markConfirmedHired(storyId: String) {
+        if (storyId.isEmpty()) return
+        val cur = (prefs.getString("confirmed_hired_ids", "") ?: "").split(',').filter { it.isNotEmpty() }
+        if (cur.contains(storyId)) return
+        val kept = (cur + storyId).takeLast(40)
+        prefs.edit().putString("confirmed_hired_ids", kept.joinToString(",")).apply()
+    }
+
+    /** 这条 storyId 是否已确认为被好友雇佣的打工。 */
+    fun isConfirmedHired(storyId: String): Boolean =
+        storyId.isNotEmpty() && (prefs.getString("confirmed_hired_ids", "") ?: "").split(',').contains(storyId)
 
     // ---- “这条任务是不是本模块开的” ----
     /**

@@ -37,13 +37,21 @@ class JobCatalogReceiver : BroadcastReceiver() {
             PLog.w(TAG, "📥 目录回包解不出内容（岗位 ${text.length}B / 课程 ${courseText.length}B / 冒险 ${advText.length}B），保持原样不动")
             return
         }
-        val ed = ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
+        val sp = ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        val ed = sp.edit()
+        val prevOwner = sp.getString(JobCatalog.KEY_CATALOG_OWNER, "").orEmpty()
+        val nextOwner = intent.getStringExtra(JobCatalog.KEY_CATALOG_OWNER).orEmpty()
         if (tiers.isNotEmpty()) {
             ed.putString(JobCatalog.KEY_CATALOG, text).putLong(JobCatalog.KEY_CATALOG_AT, at)
                 .putString(JobCatalog.KEY_CATALOG_OWNER, intent.getStringExtra(JobCatalog.KEY_CATALOG_OWNER))
         }
         if (courses.isNotEmpty()) {
-            ed.putString(JobCatalog.KEY_COURSES, courseText).putLong(JobCatalog.KEY_COURSES_AT, at)
+            val sameOwner = prevOwner.isEmpty() || nextOwner.isEmpty() || prevOwner == nextOwner
+            val merged = if (sameOwner) {
+                val existing = JobCatalog.decodeCourses(sp.getString(JobCatalog.KEY_COURSES, "").orEmpty())
+                JobCatalog.mergeCourseTiersKeepingPeak(existing, courses)
+            } else courses
+            ed.putString(JobCatalog.KEY_COURSES, JobCatalog.encodeCourses(merged)).putLong(JobCatalog.KEY_COURSES_AT, at)
         }
         if (adventures.isNotEmpty()) {
             ed.putString(JobCatalog.KEY_ADVENTURES, advText).putLong(JobCatalog.KEY_ADVENTURES_AT, at)
