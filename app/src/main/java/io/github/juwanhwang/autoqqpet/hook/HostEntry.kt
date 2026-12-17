@@ -148,7 +148,7 @@ object HostEntry {
             DailySparkScheduler.onSettingsRestored(SideStore.lastChangedKeys, ctx)
             QQQuickEntry.refreshAll()
         }
-        if (SideStore.requestRestore(ctx)) PLog.i(TAG, "🗂 已从主存恢复设置")
+        if (SideStore.requestRestore(ctx, HostRuntime.selfUin)) PLog.i(TAG, "🗂 已从主存恢复设置")
         SettingKeys.migrate(settings).takeIf { it > 0 }?.let {
             PLog.i(TAG, "🔧 设置迁移：改动 $it 项")
             HostRuntime.persist { }
@@ -158,8 +158,15 @@ object HostEntry {
             it.migrateSpark().takeIf { n -> n > 0 }?.let { n -> PLog.i(TAG, "🔥 火花名单迁移：改动 $n 项（白名单作废，默认踩所有好友）") }
             it.migrateFriendLists().takeIf { n -> n > 0 }?.let { n -> PLog.i(TAG, "👥 互动名单迁移：改动 $n 项（黑白双名单合并为一份名单 + 模式）") }
         }
-        HostRuntime.daily = DailyStore(ctx) { HostRuntime.service?.session?.boundCareerOwner().orEmpty() }
-            .also { it.adoptFromStore() }
+        HostRuntime.daily = DailyStore(
+            context = ctx,
+            unlockOwner = { HostRuntime.service?.session?.boundCareerOwner().orEmpty() },
+            accountUin = {
+                HostRuntime.service?.selfUin()?.takeIf { it.isNotBlank() && it != "0" }
+                    ?: HostRuntime.selfUin.orEmpty()
+            },
+        ).also { it.adoptFromStore() }
+        HostRuntime.onAccountSwitchedFriends = { rebuildFriends() }
         HostRuntime.installAlerts(ctx)
         rebuildFriends()
 
@@ -219,7 +226,10 @@ object HostEntry {
                         }
                         PLog.i(TAG, "✅ 冷启动登录态已恢复（第 ${idx + 1} 次复检），恢复探针并续跑托管")
                         val uin = runCatching { svc.selfUin() }.getOrDefault("")
-                        if (uin.isNotBlank()) HostRuntime.selfUin = uin
+                        if (uin.isNotBlank()) {
+                            HostRuntime.selfUin = uin
+                            HostRuntime.daily?.switchAccount(uin)
+                        }
                         runCatching { HostRuntime.friends?.refreshRosterIfStale() ?: 0 }
                             .onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
                         selfTest()
@@ -308,10 +318,21 @@ object HostEntry {
             addAction("mqq.intent.action.ACCOUNT_KICKED")
             addAction("mqq.intent.action.FORCE_LOGOUT")
             addAction("mqq.intent.action.ACCOUNT_EXPIRED")
+            addAction("mqq.intent.action.ACCOUNT_CHANGED")
+            addAction("mqq.intent.action.ACCOUNT_UPDATE")
         }
         val kickReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
+                if (action == "mqq.intent.action.ACCOUNT_CHANGED" || action == "mqq.intent.action.ACCOUNT_UPDATE") {
+                    io.github.juwanhwang.autoqqpet.hook.cmd.Workers.cmd.execute {
+                        // 等 QQ 内部 AppRuntime 切完 UIN（约 1~1.5s）再核验，避免读到切换前的旧 UIN
+                        runCatching { Thread.sleep(1_500L) }
+                        val liveUin = runCatching { HostRuntime.service?.selfUin() }.getOrNull().orEmpty()
+                        HostRuntime.handleAccountChanged(liveUin, "广播:$action")
+                    }
+                    return
+                }
                 val detail = formatKickIntent(context ?: ctx, intent)
                 HostRuntime.logLine("🚨 收到 QQ 账号下线广播（$action）：$detail")
             }
@@ -355,6 +376,12 @@ object HostEntry {
         Thread {
             while (true) {
                 try { Thread.sleep(HEARTBEAT_MS) } catch (_: InterruptedException) { break }
+                val liveUin = runCatching { HostRuntime.service?.selfUin() }.getOrNull().orEmpty()
+                if (liveUin.isNotBlank() && liveUin != "0" && liveUin != HostRuntime.selfUin) {
+                    io.github.juwanhwang.autoqqpet.hook.cmd.Workers.cmd.execute {
+                        HostRuntime.handleAccountChanged(liveUin, "心跳巡检")
+                    }
+                }
                 if (HostRuntime.autoEnabled) HostRuntime.sendStatus(HostRuntime.lastState, heartbeat = true)
                 healClassLoader(onBridgeReady)
                 runCatching { HostRuntime.maybeCfgCheck() }

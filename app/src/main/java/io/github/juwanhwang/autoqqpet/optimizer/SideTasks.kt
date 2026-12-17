@@ -167,7 +167,12 @@ class SideTasks(
                 if (n > 0) "代照顾好友 $n 次" else null
             }
             step(config.coinBagOn && due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L)) {
-                val n = f.coinBagRound(config.coinBagMaxPerDay, config.sparkPerRound)
+                val n = f.coinBagRound(
+                    cap = config.coinBagMaxPerDay,
+                    perRound = config.sparkPerRound,
+                    shareDoubleOn = config.coinBagShareDoubleOn,
+                    shareTargetUin = config.coinBagShareTargetUin,
+                )
                 if (n > 0) "领福袋 $n 个" else null
             }
         }
@@ -316,6 +321,9 @@ class SideTasks(
                     target = config.careerTarget,
                     unlock = summary,
                     nowMs = now,
+                    courses = view.cachedCourses,
+                    studyBrake = config.studyBrake,
+                    hiddenPushTired = config.careerHiddenPushTired,
                 )
             } else {
                 view.careerSnapshot = cur.copy(unlock = summary)

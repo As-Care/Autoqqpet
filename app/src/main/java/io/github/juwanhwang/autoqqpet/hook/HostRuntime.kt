@@ -94,8 +94,11 @@ object HostRuntime {
         SettingKeys.RANK_TARGET_WEEK.key,
     )
     private val careerPreviewLock = Any()
+    private val accountSwitchLock = Any()
     @Volatile private var lastCareerPreviewFetchAt = 0L
     @Volatile private var lastCareerPreviewFetchOwner = ""
+    /** 切号后重建 FriendManager 的回调（由 HostEntry 注入）。 */
+    @Volatile internal var onAccountSwitchedFriends: (() -> Unit)? = null
     /** 仅单测注入 Context 使用；生产环境恒为 null。 */
     @Volatile internal var testContextOverride: Context? = null
 
@@ -104,6 +107,57 @@ object HostRuntime {
             lastCareerPreviewFetchAt = 0L
             lastCareerPreviewFetchOwner = ""
         }
+    }
+
+    /**
+     * 实时切号感知入口（由 `mqq.intent.action.ACCOUNT_CHANGED` 广播或 60s 心跳巡检触发）：
+     *  - 同号不重复动作；
+     *  - 换号时先上交旧号日账本，再清空旧号 petId/内存视图/目录缓存，切入新号独立 `DailyStore` 并重建 runner；
+     *  - 托管开启时立即取消旧闹钟并触发新号 `tick`（不等旧号任务到期）；暂停时同步做只读资料与职业树刷新。
+     */
+    fun handleAccountChanged(detectedUin: String?, source: String): Boolean {
+        val newUin = DailyStore.normalizeUin(detectedUin)
+        if (newUin.isEmpty()) return false
+        val oldUin: String
+        synchronized(accountSwitchLock) {
+            val prev = DailyStore.normalizeUin(selfUin)
+            if (prev == newUin) return false
+            oldUin = prev
+            selfUin = newUin
+            service?.session?.clearBinding()
+            daily?.switchAccount(newUin)
+            view.resetForAccountSwitch(newUin)
+            CatalogReader.invalidate("account_switch")
+            resetCareerPreviewThrottleForTest()
+            runCatching { onAccountSwitchedFriends?.invoke() }
+            rebuildRunner()
+        }
+        logLine("🔄 检测到 QQ 切换账号（$source）：${oldUin.ifEmpty { "未知" }} → $newUin，已切换独立日账本并重置运行态")
+        runCatching { daily?.syncUpNow() }
+        runCatching { policy?.syncUp() }
+        val svc = service
+        val loggedIn = svc?.isLoggedIn() ?: true
+        if (!loggedIn) {
+            sendStatus("等待新账号登录态恢复…")
+            return true
+        }
+        runCatching { friends?.refreshRosterIfStale() }
+        if (autoEnabled) {
+            runCatching { scheduler?.cancel() }
+            sendStatus("已切号，正在评估新账号…")
+            TickDriver.request("account-switch") { r -> PLog.i(TAG, "🔄 切号后立即评估 → $r") }
+        } else {
+            runCatching {
+                svc?.readOwnProfile()?.let { p ->
+                    val v = svc.readValues()
+                    view.noteValues(v)
+                    PLog.i(TAG, "🔄 切号只读探针：宠物=${p.petName} | 体力=${v.hunger} 清洁=${v.clean} 金币=${v.gold}")
+                }
+            }
+            refreshCareerPreview(forceFetch = true)
+            sendStatus("待命")
+        }
+        return true
     }
 
     /** 当前活跃宠物/账号标识（零网络读内存，用于隔离多号职业树缓存）。 */
@@ -132,12 +186,16 @@ object HostRuntime {
         val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
         view.unlockSummary = unlock
         val at = view.jobTreeAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val cfg = runner?.config
         view.careerSnapshot = CareerPlanner.buildProgressSnapshot(
             tree = tree,
             target = target,
             unlock = unlock,
             reasonOverride = reasonOverride,
             nowMs = at,
+            courses = view.cachedCourses,
+            studyBrake = cfg?.studyBrake ?: "no10",
+            hiddenPushTired = cfg?.careerHiddenPushTired == true,
         )
         return true
     }

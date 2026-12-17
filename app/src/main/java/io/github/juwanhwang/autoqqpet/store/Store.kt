@@ -72,20 +72,34 @@ object Store {
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    /** 收到 QQ 进程送来的备份，落盘（模块自有目录）。 */
+    /** 收到 QQ 进程送来的备份，落盘（模块自有目录）。日账本同时按 `__uin` 独立留档，防多号切换互相覆盖。 */
     fun saveBackup(context: Context, slot: String, json: String?) {
         if (json.isNullOrEmpty()) return
         val sp = prefs(context)
-        val data = if (slot == EXTRACT_DAILY) mergeDailyBackup(json, sp.getString(slot, null)) else json
-        sp.edit().putString(slot, data).apply()
+        val ed = sp.edit()
+        val data = if (slot == EXTRACT_DAILY) {
+            val merged = mergeDailyBackup(json, sp.getString(slot, null))
+            val uin = runCatching { JSONObject(merged).optString("__uin", "").trim() }.getOrDefault("")
+            if (uin.isNotEmpty() && uin != "0") {
+                val scopedKey = "${EXTRACT_DAILY}_$uin"
+                ed.putString(scopedKey, mergeDailyBackup(json, sp.getString(scopedKey, null)))
+            }
+            merged
+        } else json
+        ed.putString(slot, data).apply()
         PLog.d(TAG, "已收下主存备份 $slot（${data.length} 字节）")
     }
 
-    /** 空台账不能清空已有统计，但其中的职业解锁请求仍须保存。广播乱序时也不能回滚限额。 */
+    /** 空台账不能清空已有统计，但其中的职业解锁请求仍须保存。广播乱序时也不能回滚限额；切号（`__uin` 变化）直接切换为新号账本。 */
     internal fun mergeDailyBackup(incomingJson: String, localJson: String?): String {
         if (localJson.isNullOrBlank()) return incomingJson
         val local = runCatching { JSONObject(localJson) }.getOrNull() ?: return incomingJson
         val inc = runCatching { JSONObject(incomingJson) }.getOrNull() ?: return localJson
+        val incUin = inc.optString("__uin", "").trim()
+        val oldUin = local.optString("__uin", "").trim()
+        if (incUin.isNotEmpty() && oldUin.isNotEmpty() && incUin != oldUin) {
+            return incomingJson
+        }
         val day = inc.optInt("day", -1)
         val oldDay = local.optInt("day", -1)
         val keepLocal = day < oldDay || dailyEmptyOverwriteBlocked(
@@ -120,6 +134,9 @@ object Store {
     internal fun dailyOverwriteBlocked(incomingJson: String, localJson: String?): Boolean {
         val inc = runCatching { JSONObject(incomingJson) }.getOrNull() ?: return false
         val local = runCatching { JSONObject(localJson ?: "") }.getOrNull() ?: return false
+        val incUin = inc.optString("__uin", "").trim()
+        val localUin = local.optString("__uin", "").trim()
+        if (incUin.isNotEmpty() && localUin.isNotEmpty() && incUin != localUin) return false
         return dailyEmptyOverwriteBlocked(
             inc.optInt("day", -1), inc.optString("counts", ""), inc.optString("ledger", ""),
             local.optInt("day", -1), local.optString("counts", ""), local.optString("ledger", ""),
@@ -366,11 +383,12 @@ object Store {
             val legacyCompletion = modeStamp == 0L && cur.optString(mode) == "career"
             val staleMode = inc.has(mode) && !legacyCompletion && SettingsStamp.staleMode(
                 modeStamp, currentStamp, cur.optString(mode), inc.optString(mode),
+                inc.optInt(SettingKeys.RANK_TARGET_WEEK.key, -1),
             )
 
             // 1) 同键同值即视为 QQ 已 ACK，清除 pending
             for (k in pendingMap.keys.toList()) {
-                if (k == mode && staleMode) continue
+                if (staleMode && SettingsStamp.isModeKey(k)) continue
                 if (inc.has(k) && cur.has(k) && sameValue(inc.opt(k), cur.opt(k))) {
                     pendingMap.remove(k)
                     pendingDirty = true
@@ -407,7 +425,7 @@ object Store {
                         continue
                     }
                     if (sameValue(inc.opt(k), cur.opt(k))) continue
-                    if (k == mode && staleMode) {
+                    if (staleMode && SettingsStamp.isModeKey(k)) {
                         protected += k
                         continue
                     }
@@ -532,7 +550,14 @@ object Store {
     const val FRIENDS_LOCAL_AT = "friends_local_at"
 
     /** 用户在界面里亲手定的名单键：新鲜度只认本地编辑，不许被旧回信盖掉。 */
-    private val FRIENDS_USER_KEYS = listOf("friend_list", "friend_list_mode", "hire_list", "hire_list_mode", "spark_bl", "spark_list_mode", "blacklist", "whitelist")
+    private val FRIENDS_USER_KEYS = listOf(
+        "friend_list", "friend_list_mode",
+        "pk_list", "pk_list_mode",
+        "care_list", "care_list_mode",
+        "hire_list", "hire_list_mode",
+        "spark_bl", "spark_list_mode",
+        "blacklist", "whitelist",
+    )
 
     fun mergeFriendsLocal(context: Context, delta: Map<String, Any?>) {
         val usable = delta.filterValues { it != null }
@@ -587,10 +612,11 @@ object Store {
     /** QQ 进程侧发送用的构造器（同一个 action，不指名包就没人收）。 */
     fun hostIntent(
         settingsJson: String? = null, dailyJson: String? = null, friendsJson: String? = null, ask: String? = null,
-        diag: String? = null,
+        diag: String? = null, askUin: String? = null,
     ): Intent = Intent(ACTION).setPackage(MODULE_PKG).apply {
         putExtra(EXTRA_FROM, QQ_PKG)
         ask?.let { putExtra(EXTRA_ASK, it) }
+        askUin?.trim()?.takeIf { it.isNotEmpty() && it != "0" }?.let { putExtra(EXTRA_ASK_UIN, it) }
         settingsJson?.let { putExtra(EXTRACT_SETTINGS, it) }
         dailyJson?.let { putExtra(EXTRACT_DAILY, it) }
         friendsJson?.let { putExtra(EXTRACT_FRIENDS, it) }
@@ -602,4 +628,5 @@ object Store {
 
     private const val QQ_PKG = "com.tencent.mobileqq"
     const val EXTRA_FROM = "from"
+    const val EXTRA_ASK_UIN = "ask_uin"
 }

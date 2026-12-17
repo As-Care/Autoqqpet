@@ -48,7 +48,12 @@ object RunnerDiagnostics {
                 } else if (scheduleActive) {
                     val r = SchedulePlanner(planner).decide(schedule, daily.scheduleCursor(), { st -> daily.stepProgress(st.id) }, s)
                     appendLine("【此刻会怎么选】${r.decision.kind} ${r.decision.detail} —— ${r.decision.reason}")
-                    appendLine("【依据】排班第 ${r.cursor + 1}/${schedule.steps.size} 步（第 ${daily.scheduleRound() + 1} 轮）；阻塞=${r.blocked}；跑完一轮=${if (schedule.wrap == Wrap.LOOP) "回到第一步" else "停下"}")
+                    val wrapDesc = when (schedule.wrap) {
+                        Wrap.LOOP -> "回到第一步"
+                        Wrap.STOP -> "停下"
+                        Wrap.NEXT_SCHEDULE -> "切到下一个排班(${schedule.nextScheduleId.ifBlank { "未指定" }})"
+                    }
+                    appendLine("【依据】排班第 ${r.cursor + 1}/${schedule.steps.size} 步（第 ${daily.scheduleRound() + 1} 轮）；阻塞=${r.blocked}；跑完一轮=$wrapDesc")
                     schedule.steps.forEachIndexed { i, st ->
                         val (c, mn) = daily.stepProgress(st.id)
                         appendLine("  步 ${i + 1} ${st.summary()} → 已 ${st.progressText(c, mn)}${if (!st.enabled) "（已禁用）" else ""}${if (i == r.cursor) " ← 当前" else ""}")

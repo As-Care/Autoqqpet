@@ -60,6 +60,11 @@ class PetSession(val bridge: QQPetBridge) {
 
     fun isLoggedIn(): Boolean = runCatching { bridge.isLoggedIn() }.getOrDefault(true)
 
+    /** 切换 QQ 账号时立即清空旧号宠物绑定（petId / petName），防止新号误带旧号 petId。 */
+    fun clearBinding() {
+        binding = null
+    }
+
     /** 读一次本人资料（拿 petId），并绑定所属 QQ 号，避免切号后拿着上一账号的 petId 发包。 */
     fun loadProfile(): io.github.juwanhwang.autoqqpet.pet.OwnPetProfile {
         val uin = selfUin()

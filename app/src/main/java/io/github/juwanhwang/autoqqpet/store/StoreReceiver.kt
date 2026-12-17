@@ -40,17 +40,23 @@ class StoreReceiver : BroadcastReceiver() {
 
         if (intent.getStringExtra(Store.EXTRA_ASK) != null) {
             val sp = Store.prefs(context)
+            val askUin = intent.getStringExtra(Store.EXTRA_ASK_UIN)?.trim().orEmpty()
+            val dailyForHost = if (askUin.isNotEmpty() && askUin != "0") {
+                sp.getString("${Store.EXTRACT_DAILY}_$askUin", null) ?: sp.getString(Store.EXTRACT_DAILY, null)
+            } else {
+                sp.getString(Store.EXTRACT_DAILY, null)
+            }
             val catalogPrefs = context.getSharedPreferences(io.github.juwanhwang.autoqqpet.ModulePrefs.NAME, Context.MODE_PRIVATE).all
             Store.sendToHost(
                 context,
                 sp.getString(Store.EXTRACT_SETTINGS, null),
-                sp.getString(Store.EXTRACT_DAILY, null),
+                dailyForHost,
                 sp.getString(Store.EXTRACT_FRIENDS, null),
                 catalog = catalogPrefs[JobCatalog.KEY_CATALOG] as? String,
                 catalogOwner = catalogPrefs[JobCatalog.KEY_CATALOG_OWNER] as? String,
             )
             PLog.i(TAG, "🗂 QQ 索要主存备份 → 已回送（设置 ${sp.getString(Store.EXTRACT_SETTINGS, "")?.length ?: 0}B、" +
-                "进度 ${sp.getString(Store.EXTRACT_DAILY, "")?.length ?: 0}B）")
+                "进度 ${dailyForHost?.length ?: 0}B）")
         }
     }
 

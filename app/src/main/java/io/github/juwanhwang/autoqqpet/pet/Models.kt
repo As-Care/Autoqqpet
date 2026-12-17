@@ -210,7 +210,15 @@ data class CoinBag(
     val total: Long,
     val remaining: Long,
     val summary: String,
-)
+    /** 0x9d70_0 回包 f3：2=支持分享翻倍。 */
+    val shareButtonStatus: Int = 0,
+    /** 0x9d70_0 回包 f1.f3.f4：是否可分享。 */
+    val canShare: Boolean = false,
+    /** 0x9d70_0 回包 f1.f1.f14：福袋剩余份数（>0 走模板 Ark，<=0 走随机 Ark；-1 未知）。 */
+    val leftTimes: Int = -1,
+) {
+    val canShareDouble: Boolean get() = shareButtonStatus == 2
+}
 
 /** 三属性总量（0x9b62 文案里分母为 0 的那组）。战力 = 三者之和（与 0x9ad4 自身战力逐位相等，交接 §1）。 */
 data class Attributes(val strength: Long, val intel: Long, val charm: Long) {

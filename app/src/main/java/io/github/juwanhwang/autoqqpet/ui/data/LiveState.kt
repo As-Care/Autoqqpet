@@ -168,10 +168,11 @@ class LiveState(context: Context) {
         val mode = backend.mode
         val careerTarget = backend.careerTarget
         val rankTrack = backend.rankTrack
+        val rankTargetWeek = backend.rankTargetWeek
         val full = fullSnapshot()?.let {
             when (mode) {
                 "career" -> it.forCareerTarget(careerTarget)
-                "rank" -> it.forRankTrack(rankTrack)
+                "rank" -> it.forRankTrack(rankTrack, rankTargetWeek, now)
                 else -> it
             }
         }
@@ -217,7 +218,12 @@ class LiveState(context: Context) {
             autoAdvName = backend.autoAdvName,
             autoGoal = backend.autoGoal,
             presetSchedule = backend.presetSchedule,
-            career = full?.career,
+            career = enrichCareerEta(
+                career = full?.career,
+                coursesRaw = backend.prefs.getString(io.github.juwanhwang.autoqqpet.pet.JobCatalog.KEY_COURSES, "").orEmpty(),
+                studyBrake = backend.string(io.github.juwanhwang.autoqqpet.store.SettingKeys.STUDY_BRAKE.key, "no10"),
+                pushTired = backend.careerHiddenPushTired,
+            ),
             careerTarget = careerTarget,
             careerAfterDone = backend.careerAfterDone,
             careerPrevMode = backend.careerPrevMode,
@@ -234,7 +240,7 @@ class LiveState(context: Context) {
                     val p = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.buildPreviewSnapshot(
                         track = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.Track.of(rankTrack),
                         nowMs = now,
-                        targetWeekMonday = backend.rankTargetWeek,
+                        targetWeekMonday = rankTargetWeek,
                         gold = gold,
                         todayRounds = rounds,
                         busyLabel = task?.name.orEmpty(),
@@ -258,7 +264,7 @@ class LiveState(context: Context) {
             rankAfterDone = backend.rankAfterDone,
             rankPrevMode = backend.rankPrevMode,
             rankPkOn = backend.rankPkOn,
-            rankTargetWeek = backend.rankTargetWeek,
+            rankTargetWeek = rankTargetWeek,
             status = status,
             lastHeartbeatAt = hbAt,
             nextWakeAt = StatusStore.nextWakeAt,
@@ -438,6 +444,96 @@ class LiveState(context: Context) {
         private const val KEY_HB = "heartbeat_json"
         private const val KEY_HB_AT = "heartbeat_at"
         private const val ZYGISK_RECENT_WINDOW_MS = 24L * 3600_000L
+
+        /**
+         * 兜底补算开职业预计天数：当 QQ 刚启动或正处于长任务中、尚未执行 `decideWithCatalog` 填充 `view.cachedCourses` 时，
+         * 快照里隐藏职业/宗师的 `dailyGain == 0`、`etaText` 为空；此时利用模块 App 已持久化的课程目录（`JobCatalog.KEY_COURSES`）
+         * 立即现算日均产能与预计天数，保证切入「开职业」首帧就能看到完整预估。
+         */
+        internal fun enrichCareerEta(
+            career: CareerSnap?,
+            coursesRaw: String,
+            studyBrake: String = "no10",
+            pushTired: Boolean = false,
+        ): CareerSnap? {
+            if (career == null || coursesRaw.isBlank()) return career
+            val needHidden = career.hidden.any { !it.unlocked && !it.canUnlock && it.dailyGain <= 0L && it.needMax > 0L }
+            val needMaster = career.master != null && !career.master.unlocked && !career.master.canUnlock &&
+                career.master.dailyGain <= 0L && career.master.totalNeed > 0L
+            if (!needHidden && !needMaster) return career
+            val tiers = io.github.juwanhwang.autoqqpet.pet.JobCatalog.decodeCourses(coursesRaw)
+            if (tiers.isEmpty()) return career
+            val courses = tiers.map { t ->
+                val attr = when (t.attrLabel) {
+                    "力量" -> io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH
+                    "智力" -> io.github.juwanhwang.autoqqpet.pet.Attr.INTEL
+                    "魅力" -> io.github.juwanhwang.autoqqpet.pet.Attr.CHARM
+                    "随机" -> io.github.juwanhwang.autoqqpet.pet.Attr.RANDOM
+                    else -> io.github.juwanhwang.autoqqpet.pet.Attr.NONE
+                }
+                io.github.juwanhwang.autoqqpet.pet.CourseInfo(
+                    name = t.name,
+                    subEventType = t.subEventType,
+                    attr = attr,
+                    attrGain = t.attrGain,
+                    fee = t.fee,
+                    staminaCost = t.stamina,
+                    cleanCost = t.clean,
+                    durationMin = t.minutes,
+                    canDo = t.canDo,
+                )
+            }
+            val newHidden = if (needHidden) {
+                career.hidden.map { h ->
+                    if (h.unlocked || h.canUnlock || h.dailyGain > 0L || h.needMax <= 0L) h
+                    else {
+                        val attr = when (h.attr) {
+                            "力量" -> io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH
+                            "智力" -> io.github.juwanhwang.autoqqpet.pet.Attr.INTEL
+                            "魅力" -> io.github.juwanhwang.autoqqpet.pet.Attr.CHARM
+                            else -> io.github.juwanhwang.autoqqpet.pet.Attr.NONE
+                        }
+                        val gain = io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner.estimateDailyAttrGain(
+                            courses, attr, studyBrake, pushTired,
+                        )
+                        if (gain <= 0L) h else {
+                            val dMin = if (h.needMin <= 0L) 0 else kotlin.math.ceil(h.needMin.toDouble() / gain.toDouble()).toInt().coerceAtLeast(1)
+                            val dMax = kotlin.math.ceil(h.needMax.toDouble() / gain.toDouble()).toInt().coerceAtLeast(1)
+                            val etaText = when {
+                                h.goalMin == h.goalMax -> if (dMax <= 1) "预计今日可达" else "约 $dMax 天"
+                                h.cur < h.goalMin -> when {
+                                    dMax <= 1 -> "预计今日可入区间"
+                                    dMin == dMax -> "约 $dMax 天"
+                                    else -> "约 ${dMin}~${dMax} 天"
+                                }
+                                else -> if (dMax <= 1) "随时可出 · 上限今日" else "随时可出 · 上限约 $dMax 天"
+                            }
+                            h.copy(dailyGain = gain, etaDaysMin = dMin, etaDaysMax = dMax, etaText = etaText)
+                        }
+                    }
+                }
+            } else career.hidden
+            val newMaster = if (needMaster && career.master != null) {
+                val m = career.master
+                val needStr = (m.goal - m.strength).coerceAtLeast(0L)
+                val needInt = (m.goal - m.intel).coerceAtLeast(0L)
+                val needCha = (m.goal - m.charm).coerceAtLeast(0L)
+                val gStr = io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner.estimateDailyAttrGain(courses, io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH, studyBrake, false)
+                val gInt = io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner.estimateDailyAttrGain(courses, io.github.juwanhwang.autoqqpet.pet.Attr.INTEL, studyBrake, false)
+                val gCha = io.github.juwanhwang.autoqqpet.optimizer.CareerPlanner.estimateDailyAttrGain(courses, io.github.juwanhwang.autoqqpet.pet.Attr.CHARM, studyBrake, false)
+                val valid = listOf(gStr, gInt, gCha).filter { it > 0L }
+                if (valid.isEmpty()) m else {
+                    val avg = valid.average().toLong().coerceAtLeast(1L)
+                    val dSum = (if (needStr > 0L && gStr > 0L) needStr.toDouble() / gStr else if (needStr > 0L) needStr.toDouble() / avg else 0.0) +
+                        (if (needInt > 0L && gInt > 0L) needInt.toDouble() / gInt else if (needInt > 0L) needInt.toDouble() / avg else 0.0) +
+                        (if (needCha > 0L && gCha > 0L) needCha.toDouble() / gCha else if (needCha > 0L) needCha.toDouble() / avg else 0.0)
+                    val days = kotlin.math.ceil(dSum).toInt().coerceAtLeast(1)
+                    val dayStr = if (days <= 1) "预计今日可达" else "约 $days 天"
+                    m.copy(etaDays = days, dailyGain = avg, etaText = "三属性共差 ${m.totalNeed} · $dayStr（日均 +$avg）")
+                }
+            } else career.master
+            return career.copy(hidden = newHidden, master = newMaster)
+        }
 
         /**
          * 综合判断模块是否已启用（兼容 Zygisk 与 LSPosed 双模式）：

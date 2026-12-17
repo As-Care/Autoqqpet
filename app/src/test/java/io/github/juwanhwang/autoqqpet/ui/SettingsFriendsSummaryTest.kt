@@ -64,15 +64,15 @@ class SettingsFriendsSummaryTest {
             }
         }
         compose.waitForIdle()
-        compose.onNode(hasScrollAction()).performScrollToNode(hasText("互动名单"))
-        compose.onNodeWithText("白名单 · 只和勾选的 2 位好友互动").assertExists()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("PK 名单"))
+        compose.onNodeWithText("白名单 · 只和勾选的 2 位好友 PK").assertExists()
     }
 
     @Test fun whitelistSummaryRefreshesAfterSave() {
         val live = LiveState(ctx)
         live.start()   // 与 MainActivity.onStart 一致：监听主存变化 → dataVersion
         content(live)
-        compose.onNodeWithText("互动名单").performClick()
+        compose.onNodeWithText("PK 名单").performClick()
         compose.waitForIdle()
         // 面板里把两人全部取消勾选并保存（面板加了模式切换行后变高，测试小屏里列表一次只容一行，第二行先滚出来再点）
         compose.onNodeWithText("小明").performClick()
@@ -85,12 +85,15 @@ class SettingsFriendsSummaryTest {
         compose.onNodeWithText("保存").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
         val saved = Store.prefs(ctx).getString(Store.EXTRACT_FRIENDS, "") ?: ""
-        assertTrue("名单没存进主存：$saved", saved.contains("\"friend_list\":\"\""))
+        assertTrue("PK 名单没存进主存：$saved", saved.contains("\"pk_list\":\"\""))
         ShadowLooper.shadowMainLooper().idleFor(600, TimeUnit.MILLISECONDS)
         compose.waitForIdle()
-        compose.onNode(hasScrollAction()).performScrollToNode(hasText("互动名单"))
-        compose.onNodeWithText("不限 · 和所有好友 PK，也帮他们照顾").assertExists()
-        compose.onNodeWithText("白名单 · 只和勾选的 2 位好友互动").assertDoesNotExist()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("PK 名单"))
+        compose.onNodeWithText("不限 · 所有好友都可作为 PK 对手").assertExists()
+        compose.onNodeWithText("白名单 · 只和勾选的 2 位好友 PK").assertDoesNotExist()
+        // 照顾名单与 PK 名单彻底独立：清空 PK 名单不影响照顾名单继承的 2 人白名单
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("照顾名单"))
+        compose.onNodeWithText("白名单 · 只帮勾选的 2 位好友照顾").assertExists()
     }
 
     /** 对照：不走面板直接改数据，副标题也要跟。 */
@@ -98,9 +101,9 @@ class SettingsFriendsSummaryTest {
         val live = LiveState(ctx)
         live.start()
         content(live)
-        live.backend.setList("friend", emptyList(), "wl")
+        live.backend.setList("pk", emptyList(), "wl")
         ShadowLooper.shadowMainLooper().idleFor(600, TimeUnit.MILLISECONDS)
         compose.waitForIdle()
-        compose.onNodeWithText("不限 · 和所有好友 PK，也帮他们照顾").assertExists()
+        compose.onNodeWithText("不限 · 所有好友都可作为 PK 对手").assertExists()
     }
 }

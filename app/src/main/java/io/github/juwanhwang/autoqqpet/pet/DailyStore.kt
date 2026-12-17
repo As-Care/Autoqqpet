@@ -11,6 +11,7 @@ import org.json.JSONObject
  */
 class DailyStore(
     context: Context,
+    private val accountUin: () -> String = { "" },
     private val unlockOwner: () -> String = { "local" },
 ) : JobUnlockStore {
 
@@ -21,23 +22,109 @@ class DailyStore(
      * 读改写入口（increment / setCount / noteDone / noteHire）统一锁在这把锁上。
      */
     private val countsLock = Any()
+    private val prefsLock = Any()
 
-    private val prefs = context.applicationContext.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE)
     private val appCtx = context.applicationContext
+    @Volatile private var activeAccountUin: String = normalizeUin(runCatching { accountUin() }.getOrDefault(""))
+    @Volatile private var activePrefs: SharedPreferences = openPrefsFor(activeAccountUin)
+    private val registeredPrefs = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<SharedPreferences, Boolean>())
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, _ ->
+        if (sp === activePrefs) {
+            runCatching { SideStore.backupDaily(sp, accountUin = activeAccountUin) }
+        }
+    }
+
+    private val prefs: SharedPreferences
+        get() {
+            val liveUin = normalizeUin(runCatching { accountUin() }.getOrDefault(""))
+            if (liveUin.isNotEmpty() && liveUin != activeAccountUin) {
+                switchAccount(liveUin)
+            }
+            return activePrefs
+        }
 
     init {
-        // 【任意一次写入都顺带交一份到主存】挂监听而不是逐个改写法：以后新增的计数字段不会漏掉同步。
-        // SideStore.backupDaily 内部有 50s 防抖，事件录/台账频繁写也不会一直发广播；
-        // 开工/结算/跨天这种不能丢的节点另走 [syncUpNow] 强制上交。
-        runCatching {
-            prefs.registerOnSharedPreferenceChangeListener { _, _ -> runCatching { SideStore.backupDaily(prefs) } }
+        registerListener(activePrefs)
+    }
+
+    /** 当前生效的日账本所属 QQ 号（空串表示未绑定特定账号，沿用默认账本）。 */
+    fun currentAccountUin(): String = activeAccountUin
+
+    /**
+     * 切换当日账本到新 QQ 账号（`autoqqpet_daily_<uin>`）：
+     *  - 同号不重复切换；
+     *  - 首次切换到任意有效账号且旧全局账本尚未迁移时，自动把旧 `autoqqpet_daily` 迁入该账号，避免老用户升级丢失当日进度；
+     *  - 切到第二个及以上账号时天然获得独立干净账本，8 小时疲劳、台账、排班进度、计数互不串号。
+     */
+    fun switchAccount(newUin: String): Boolean {
+        val clean = normalizeUin(newUin)
+        if (clean.isEmpty()) return false
+        val oldPrefs: SharedPreferences
+        val oldUin: String
+        synchronized(prefsLock) {
+            if (clean == activeAccountUin) return false
+            oldPrefs = activePrefs
+            oldUin = activeAccountUin
+            // 先把旧号最新进度强制上交（直接传 oldPrefs，避免触发 prefs getter 自动切号）
+            if (oldPrefs.all.isNotEmpty()) {
+                runCatching { SideStore.backupDaily(oldPrefs, force = true, accountUin = oldUin) }
+            }
+            val target = openPrefsFor(clean)
+            activeAccountUin = clean
+            activePrefs = target
+            registerListener(target)
+            PLog.i("DailyStore", "🗂 日账本已切换至账号 $clean（autoqqpet_daily_$clean）")
+            return true
         }
+    }
+
+    private fun registerListener(sp: SharedPreferences) {
+        synchronized(prefsLock) {
+            if (registeredPrefs.add(sp)) {
+                runCatching { sp.registerOnSharedPreferenceChangeListener(prefListener) }
+            }
+        }
+    }
+
+    private fun openPrefsFor(uin: String): SharedPreferences {
+        if (uin.isEmpty()) {
+            return appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+        }
+        val scoped = appCtx.getSharedPreferences("${LEGACY_PREFS_NAME}_$uin", Context.MODE_PRIVATE)
+        migrateLegacyIfNeeded(scoped, uin)
+        return scoped
+    }
+
+    private fun migrateLegacyIfNeeded(scoped: SharedPreferences, uin: String) {
+        if (scoped.contains("day") || scoped.all.isNotEmpty()) return
+        val legacy = appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+        if (legacy.getBoolean(KEY_LEGACY_MIGRATED, false)) return
+        val all = legacy.all
+        if (all.isEmpty()) return
+        val ed = scoped.edit()
+        all.forEach { (k, v) ->
+            if (k == KEY_LEGACY_MIGRATED || k == KEY_LEGACY_MIGRATED_UIN) return@forEach
+            when (v) {
+                is String -> ed.putString(k, v)
+                is Int -> ed.putInt(k, v)
+                is Long -> ed.putLong(k, v)
+                is Boolean -> ed.putBoolean(k, v)
+                is Float -> ed.putFloat(k, v)
+            }
+        }
+        ed.apply()
+        legacy.edit()
+            .putBoolean(KEY_LEGACY_MIGRATED, true)
+            .putString(KEY_LEGACY_MIGRATED_UIN, uin)
+            .apply()
+        PLog.i("DailyStore", "🗂 已将旧全局日账本平滑迁移至账号 $uin")
     }
 
     /** 上交当日进度到主存（模块自有目录）；关键节点用这个强制一发，不等防抖。上交前先把界面要读的每步进度现算回填（见 [refreshSchSteps]）。 */
     fun syncUpNow() {
+        val sp = prefs
         runCatching { refreshSchSteps() }
-        runCatching { SideStore.backupDaily(prefs, force = true) }
+        runCatching { SideStore.backupDaily(sp, force = true, accountUin = activeAccountUin) }
     }
 
     /**
@@ -51,6 +138,12 @@ class DailyStore(
     }
 
     internal fun adoptDaily(obj: JSONObject): Int = synchronized(jobUnlockLock) {
+        val incomingUin = normalizeUin(obj.optString(KEY_BACKUP_UIN, ""))
+        val currentUin = activeAccountUin
+        if (incomingUin.isNotEmpty() && currentUin.isNotEmpty() && incomingUin != currentUin) {
+            PLog.i("DailyStore", "🛡 跳过异号日账本恢复（备份属于 $incomingUin，当前账号 $currentUin）")
+            return 0
+        }
         val incomingDay = obj.optInt("day", -1)
         val localDay = prefs.getInt("day", -1)
         if (localDay >= 0 && incomingDay == today() && localDay < incomingDay) rollDayIfNeeded()
@@ -82,7 +175,7 @@ class DailyStore(
         val ed = prefs.edit()
         var n = 0
         obj.keys().forEach { k ->
-            if (k.startsWith(UNLOCK_PREFIX)) return@forEach
+            if (k.startsWith(UNLOCK_PREFIX) || k == KEY_BACKUP_UIN) return@forEach
             if (keepBalance && k.startsWith("gold.")) return@forEach
             val v = obj.get(k)
             when {
@@ -125,8 +218,15 @@ class DailyStore(
     }
 
     companion object {
+        const val LEGACY_PREFS_NAME = "autoqqpet_daily"
+        const val KEY_BACKUP_UIN = "__uin"
+        private const val KEY_LEGACY_MIGRATED = "__migrated_to_scoped"
+        private const val KEY_LEGACY_MIGRATED_UIN = "__migrated_uin"
         private const val UNLOCK_PREFIX = JobUnlockBackup.PREFIX
         private val jobUnlockLock = Any()
+
+        internal fun normalizeUin(raw: String?): String =
+            raw?.trim()?.takeIf { it.isNotEmpty() && it != "0" && it.all(Char::isDigit) }.orEmpty()
         /** 任务台账比日志长寿：每条任务一行，专治“汇总数对不上但现场日志已被冲掉”这类问题。
          * 上限要盖住一整天的行数：「今天」计数是从台账现算的，行被挤掉计数就跟着丢——
          * 最密口径（45 秒冒险 + 10 秒间隔）一天约 1600 趟，旧上限 300 在真机 2026-10-16
@@ -832,10 +932,32 @@ class DailyStore(
 
     fun scheduleCursor(): Int = schState()[2].toIntOrNull() ?: 0
 
+    /** 当日串联排班当前生效的方案 ID（空串 = 使用排班库设定的起始排班；跨天自动归空回到起始排班）。 */
+    fun schedulePlanId(): String = schState()[3]
+
+    /** 当日串联排班已自动切换次数（防死循环保护，跨天自动归零）。 */
+    fun scheduleHops(): Int = schState()[4].toIntOrNull() ?: 0
+
     /** 推进到某一步（可选同时换轮，换轮时各步进度自然作废，并同步刷新 sch_steps 防轮次漂移）。 */
-    fun setSchedule(cursor: Int, round: Int = scheduleRound()) {
+    fun setSchedule(
+        cursor: Int,
+        round: Int = scheduleRound(),
+        planId: String = schedulePlanId(),
+        hops: Int = scheduleHops(),
+    ) {
         rollDayIfNeeded()
-        prefs.edit().putString("sch_state", "${today()};$round;$cursor").apply()
+        val encoded = if (planId.isBlank() && hops == 0) "${today()};$round;$cursor"
+        else "${today()};$round;$cursor;$planId;$hops"
+        prefs.edit().putString("sch_state", encoded).apply()
+        runCatching { refreshSchSteps() }
+    }
+
+    /** 排班串联自动切到下一套排班：游标归零、轮次 +1（避免同 id 步骤串进度）、当日跳数 +1。 */
+    fun switchSchedulePlan(nextPlanId: String) {
+        rollDayIfNeeded()
+        val nextRound = scheduleRound() + 1
+        val nextHops = scheduleHops() + 1
+        prefs.edit().putString("sch_state", "${today()};$nextRound;0;$nextPlanId;$nextHops").apply()
         runCatching { refreshSchSteps() }
     }
 
@@ -1001,7 +1123,7 @@ class DailyStore(
 
     private fun schState(): List<String> {
         rollDayIfNeeded()
-        return (prefs.getString("sch_state", "") ?: "").split(';') + List(3) { "" }
+        return (prefs.getString("sch_state", "") ?: "").split(';') + List(5) { "" }
     }
 
     /** 任务台账：每条任务一行（时间|种类|时长|storyId，重复进账会被标出来）。 */

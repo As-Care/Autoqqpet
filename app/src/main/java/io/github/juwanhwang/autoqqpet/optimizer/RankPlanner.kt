@@ -6,7 +6,6 @@ import io.github.juwanhwang.autoqqpet.pet.JobInfo
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
-import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.temporal.TemporalAdjusters
 import kotlin.math.abs
@@ -14,15 +13,13 @@ import kotlin.math.abs
 /**
  * 【一键冲榜】纯函数周榜状态机（零 Android/网络依赖，100% 可单测）。
  *
- * 贴合 QQ 宠物周榜规则（周一 00:00 ～ 周日 22:00，周日 21:59 锁榜定分）：
+ * 贴合 QQ 宠物周榜规则（周一 00:00 ～ 周日 22:00）：
  *  1. **周日开启自动卡分冲下周**：周日白天保持满状态不出门（每 5 分钟巡检被雇秒召回），
  *     动态按目录最长可做长档反推开跑时刻（`24:00 - 时长 + 2 分钟余量`，如 4h 工 20:02、135m 课 21:47、120m 课 22:02），
  *     精准跨过周一 00:00 结算吃满卡分且不占周一疲劳；
  *  2. **周一 ～ 周六 24h × 45m 连轴**：无视学习停课线、无视亏本停工、无视夜间息屏暂停、不走午夜截断，全力 45 分钟档连轴刷满 32 轮/天；
- *  3. **冲榜周周日尾盘防定榜延迟**：
- *     - 工分榜：45m 跑至 21:46 前 → 21:45～21:55 补刷 1 次 10 分钟打工（+1 工分）→ 21:55 停工留定榜延迟；
- *     - 学分榜：45m 跑至 21:48 前（若目录有更短课可落在 21:48 前亦顺手补齐）→ 停课留定榜延迟；
- *  4. **周日 22:01 定榜完成**：自动切回日常模式（或按用户设定切换/仅提醒），绝不静默跨入下一周白烧金币。
+ *  3. **冲榜周周日**：每轮按实际剩余时间挑选可完成的任务，预留两分钟结算。
+ *  4. **周日 22:00 定榜**：22:01 按设置切换模式或仅提醒。
  */
 object RankPlanner {
 
@@ -32,14 +29,10 @@ object RankPlanner {
     const val CROSS_MIDNIGHT_BUFFER_MIN = 2
     /** 周日卡分最晚派单时刻（23:55）：已临近零点 5 分钟内则直接等周一 00:00:05 起跑。 */
     const val CROSS_MIDNIGHT_LATEST_LAUNCH_MIN = 23 * 60 + 55
-    /** 冲榜周周日工分 45m 档最晚结束时刻（21:46，留空间补 10m 尾单与 5 分钟定榜延迟）。 */
-    const val WORK_45_END_CUTOFF_MIN = 21 * 60 + 46
-    /** 冲榜周周日工分 10m 尾单最晚结束时刻（21:55，距 21:59 锁榜稳留 4~5 分钟）。 */
-    const val WORK_TAIL_END_CUTOFF_MIN = 21 * 60 + 55
-    /** 冲榜周周日学分最晚结束时刻（21:48，理想 21:45，距 21:59 锁榜稳留 ≥11 分钟）。 */
-    const val STUDY_FINAL_END_CUTOFF_MIN = 21 * 60 + 48
-    /** 周日定榜完成时刻（22:01，确保 21:59~22:00 结算已彻底落账再自动切回日常模式）。 */
-    const val RANK_LOCK_DONE_MIN = 22 * 60 + 1
+    const val RANK_LOCK_MIN = 22 * 60
+    const val FINAL_END_MIN = RANK_LOCK_MIN - 2
+    private const val AFTER_LOCK_ACTION_MIN = RANK_LOCK_MIN + 1
+    private const val FINALE_MILESTONE = "尾盘按剩余时间选单 · 22:00 定榜"
     /** 周日蓄力期每 5 分钟唤醒巡检一次被雇佣状态（发现即秒召回），临近卡分前自动对齐精确时刻。 */
     const val PREP_POLL_MS = 5 * 60_000L
     /** 异常/缺金币/缺补给重试间隔（60s）。 */
@@ -223,26 +216,13 @@ object RankPlanner {
                     else "第 $dayNum/7 天冲榜连轴中（今日已完成 $todayRounds 轮）",
                 )
             }
-            diff == 6 -> {
-                val lockAt = epochAt(date, RANK_LOCK_DONE_MIN, zone)
-                val stopLabel = if (track == Track.WORK) "21:45 补 10 分钟后 21:55 停工定榜" else "21:45 停课等待 21:59 定榜"
-                when {
-                    nowMin >= RANK_LOCK_DONE_MIN -> Quintuple(
-                        Phase.DONE, 8, "22:00 已定榜", 0L, "本周${track.label}已定榜",
-                    )
-                    (track == Track.WORK && nowMin >= WORK_TAIL_END_CUTOFF_MIN) ||
-                        (track == Track.STUDY && nowMin >= STUDY_FINAL_END_CUTOFF_MIN) -> Quintuple(
-                        Phase.WAIT_LOCK, 7, "等待 21:59 锁榜 · 22:01 自动切回", lockAt,
-                        "已停单等待 21:59 定榜结算，22:01 自动切回日常模式",
-                    )
-                    else -> Quintuple(
-                        Phase.RUSHING, 7, "决战周日 · $stopLabel", lockAt,
-                        if (busyLabel.isNotBlank()) "决战周日冲刺「$busyLabel」· $stopLabel"
-                        else "决战周日冲刺中（今日 $todayRounds 轮）· $stopLabel",
-                    )
-                }
-            }
-            else -> Quintuple(Phase.DONE, 8, "本周已定榜", 0L, "目标冲榜周已结束，准备切回日常模式")
+            diff == 6 && nowMin >= FINAL_END_MIN -> finaleWait(date, nowMs, zone, track)
+            diff == 6 -> Quintuple(
+                Phase.RUSHING, 7, FINALE_MILESTONE, epochAt(date, RANK_LOCK_MIN, zone),
+                if (busyLabel.isNotBlank()) "周日冲刺「$busyLabel」· 预留 2 分钟结算"
+                else "周日冲刺中（今日 $todayRounds 轮）· 预留 2 分钟结算",
+            )
+            else -> Quintuple(Phase.DONE, 8, "本周已定榜", 0L, "目标冲榜周已结束")
         }
         return RankProgressSnapshot(
             at = nowMs,
@@ -300,9 +280,9 @@ object RankPlanner {
             return decidePrepSunday(input, date, nowMin, weekMonday, ::snap)
         }
 
-        // 3. 冲榜周周日（diff == 6）：21:45/21:55 尾盘精准收尾 + 22:01 定榜完成
+        // 3. 冲榜周周日（diff == 6）：22:00 定榜，22:01 执行定榜后的操作
         if (diff == 6) {
-            return decideFinaleSunday(input, date, nowMin, ::snap)
+            return decideFinaleSunday(input, date, ::snap)
         }
 
         // 4. 冲榜周周一 ～ 周六（diff in 0..5）：24h × 45m 连轴冲刺
@@ -413,51 +393,75 @@ object RankPlanner {
         }
     }
 
+    /** 22:00 起已定榜，下一分钟才切换或提醒。进度卡和后台都按下一个时间点唤醒。 */
+    private fun finaleWait(date: LocalDate, nowMs: Long, zone: ZoneId, track: Track): Quintuple<Phase, Int, String, Long, String> {
+        val lockAt = epochAt(date, RANK_LOCK_MIN, zone)
+        val actionAt = epochAt(date, AFTER_LOCK_ACTION_MIN, zone)
+        return when {
+            nowMs < lockAt -> Quintuple(
+                Phase.WAIT_LOCK, 7, "等待 22:00 定榜", lockAt, "剩余时间不足以再完成一轮，已停止派单",
+            )
+            nowMs < actionAt -> Quintuple(
+                Phase.DONE, 8, "22:00 已定榜", actionAt, "22:01 按设置切换模式或提醒",
+            )
+            else -> Quintuple(Phase.DONE, 8, "22:00 已定榜", 0L, "本周${track.label}已在周日 22:00 定榜")
+        }
+    }
+
+    /** 目录有精确秒数时按秒计算，只有分钟数时保守折算，时长未知不派单。 */
+    private fun fitsFinale(remainingMs: Long, durationMin: Int, durationSec: Long): Boolean {
+        val seconds = if (durationSec > 0L) durationSec else durationMin * 60L
+        return seconds in 1L..(remainingMs / 1_000L)
+    }
+
+    /** 写前探活和补给可能耗掉余量，实际发送前按原目标周重新核对。 */
+    internal fun canStillStart(
+        nowMs: Long, targetWeekMonday: Int, durationMin: Int, durationSec: Long, zone: ZoneId = ZoneId.systemDefault(),
+    ): Boolean {
+        val monday = resolveTargetWeekMonday(targetWeekMonday, nowMs, zone)
+        val sunday = LocalDate.ofEpochDay(monday + 6L)
+        if (Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate() < sunday) return true
+        return fitsFinale(epochAt(sunday, FINAL_END_MIN, zone) - nowMs, durationMin, durationSec)
+    }
+
     private fun decideFinaleSunday(
         input: Input,
         date: LocalDate,
-        nowMin: Int,
         snap: (Phase, Int, String, Long, String) -> RankProgressSnapshot,
     ): PlanResult {
-        val lockDoneAt = epochAt(date, RANK_LOCK_DONE_MIN, input.zone)
-        if (nowMin >= RANK_LOCK_DONE_MIN) {
-            val reason = "本周${input.track.label}已在周日 22:00 定榜结算"
-            return PlanResult(RankDecision.Done(reason), snap(Phase.DONE, 8, "本周已定榜", 0L, reason))
+        val lockAt = epochAt(date, RANK_LOCK_MIN, input.zone)
+        val remainingMs = epochAt(date, FINAL_END_MIN, input.zone) - input.nowMs
+        fun waitForLock(): PlanResult {
+            val (phase, day, text, nextAt, reason) = finaleWait(date, input.nowMs, input.zone, input.track)
+            val decision = if (nextAt > 0L) RankDecision.WaitUntil(nextAt, reason = reason) else RankDecision.Done(reason)
+            return PlanResult(decision, snap(phase, day, text, nextAt, reason))
         }
+        if (remainingMs <= 0) return waitForLock()
+
+        // 先按时间筛选再选档。目录读取失败沿用 60 秒重试，避免把空目录当成今天已经跑完。
+        val shortWindow = remainingMs < 45 * 60_000L
         return when (input.track) {
             Track.WORK -> {
-                val job45 = pickWork45(input.jobs, input.preferredCareerType)
-                if (job45 != null && nowMin + job45.durationMin <= WORK_45_END_CUTOFF_MIN) {
-                    val milestone = "决战周日 · 21:45 补 10 分钟后 21:55 停工定榜"
-                    return dispatchOrBlockWork(input, job45, isCrossMidnight = false, isTailFinisher = false, dayIdx = 7, milestone = milestone, milestoneAt = lockDoneAt, snap = snap)
-                }
-                val job10 = pickWork10(input.jobs, input.preferredCareerType)
-                if (job10 != null && nowMin + job10.durationMin <= WORK_TAIL_END_CUTOFF_MIN) {
-                    val milestone = "尾盘补 10 分钟冲刺 · 21:55 停工留定榜延迟"
-                    return dispatchOrBlockWork(input, job10, isCrossMidnight = false, isTailFinisher = true, dayIdx = 7, milestone = milestone, milestoneAt = lockDoneAt, snap = snap)
-                }
-                val reason = "已停工留足延迟等 21:59 定榜，22:01 自动切回日常模式"
-                PlanResult(
-                    RankDecision.WaitUntil(lockDoneAt, checkEveryMs = PREP_POLL_MS, reason = reason),
-                    snap(Phase.WAIT_LOCK, 7, "等待 21:59 锁榜 · 22:01 自动切回", lockDoneAt, reason),
-                )
+                val fitting = scopedJobs(input.jobs, input.preferredCareerType)
+                    .filter { fitsFinale(remainingMs, it.durationMin, it.durationSec) }
+                if (fitting.isEmpty() && input.jobs.isNotEmpty()) return waitForLock()
+                val job = if (shortWindow) fitting.minWithOrNull(jobScoreComparator()) else pickWork45(fitting)
+                dispatchOrBlockWork(input, job, false, shortWindow, 7, FINALE_MILESTONE, lockAt, snap)
             }
             Track.STUDY -> {
-                val course45 = pickStudy45(input.courses, input.targetAttr, input.balancedStudy)
-                if (course45 != null && nowMin + course45.durationMin <= STUDY_FINAL_END_CUTOFF_MIN) {
-                    val milestone = "决战周日 · 21:45 停课等待 21:59 定榜"
-                    return dispatchOrBlockStudy(input, course45, isCrossMidnight = false, isTailFinisher = false, dayIdx = 7, milestone = milestone, milestoneAt = lockDoneAt, snap = snap)
+                val fitting = input.courses.filter { fitsFinale(remainingMs, it.durationMin, it.durationSec) }
+                if (fitting.isEmpty() && input.courses.isNotEmpty()) return waitForLock()
+                val affordable = fitting.filter { it.fee <= input.gold }.ifEmpty { fitting }
+                val course = if (shortWindow) {
+                    affordable.minWithOrNull(
+                        compareByDescending<CourseInfo> { it.canDo }
+                            .thenByDescending { it.durationMin }
+                            .then(coursePrefComparator(input.targetAttr, input.balancedStudy)),
+                    )
+                } else {
+                    pickStudy45(affordable, input.targetAttr, input.balancedStudy)
                 }
-                val shortCourse = pickStudyShorter(input.courses, input.targetAttr, input.balancedStudy, STUDY_FINAL_END_CUTOFF_MIN - nowMin)
-                if (shortCourse != null) {
-                    val milestone = "尾盘短课冲刺 · 21:48 前结算留定榜延迟"
-                    return dispatchOrBlockStudy(input, shortCourse, isCrossMidnight = false, isTailFinisher = true, dayIdx = 7, milestone = milestone, milestoneAt = lockDoneAt, snap = snap)
-                }
-                val reason = "已停课留足延迟等 21:59 定榜，22:01 自动切回日常模式"
-                PlanResult(
-                    RankDecision.WaitUntil(lockDoneAt, checkEveryMs = PREP_POLL_MS, reason = reason),
-                    snap(Phase.WAIT_LOCK, 7, "等待 21:59 锁榜 · 22:01 自动切回", lockDoneAt, reason),
-                )
+                dispatchOrBlockStudy(input, course, false, shortWindow, 7, FINALE_MILESTONE, lockAt, snap)
             }
         }
     }
@@ -596,17 +600,6 @@ object RankPlanner {
         return pool.sortedWith(jobScoreComparator()).first()
     }
 
-    internal fun pickWork10(jobs: List<JobInfo>, preferredCareer: Long = 0L): JobInfo? {
-        val pool = scopedJobs(jobs, preferredCareer).filter { it.durationMin in 5..15 }
-        if (pool.isEmpty()) return null
-        return pool.sortedWith(
-            compareByDescending<JobInfo> { it.canDo }
-                .thenBy { abs(it.durationMin - 10) }
-                .thenByDescending { maxOf(it.points, it.credit) }
-                .thenByDescending { it.income },
-        ).first()
-    }
-
     /**
      * 判断在 [nowMin] 时刻是否值得选用时长为 [durationMin] 的任务跨零点卡分：
      *  - 若当前早于该档位的理想卡分时刻（`24:00 - durationMin + 2`），直接锁定它并等到该时刻开跑（只溢出 2 分钟到周一）；
@@ -654,17 +647,6 @@ object RankPlanner {
         val mid = pool.filter { it.durationMin in 25..65 }
         if (mid.isNotEmpty()) return mid.sortedWith(compareBy<CourseInfo> { abs(it.durationMin - 45) }.then(coursePrefComparator(targetAttr, balanced))).first()
         return pool.sortedWith(coursePrefComparator(targetAttr, balanced)).first()
-    }
-
-    internal fun pickStudyShorter(courses: List<CourseInfo>, targetAttr: Attr, balanced: Boolean, maxMin: Int): CourseInfo? {
-        if (maxMin < 5) return null
-        val pool = courses.filter { it.durationMin in 5..minOf(44, maxMin) }
-        if (pool.isEmpty()) return null
-        return pool.sortedWith(
-            compareByDescending<CourseInfo> { it.canDo }
-                .thenByDescending { it.durationMin }
-                .then(coursePrefComparator(targetAttr, balanced)),
-        ).first()
     }
 
     internal fun pickCrossMidnightStudy(courses: List<CourseInfo>, targetAttr: Attr = Attr.STRENGTH, balanced: Boolean = false, nowMin: Int = 0): CourseInfo? {

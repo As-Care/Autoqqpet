@@ -75,6 +75,8 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     @Volatile var lastBeggarWork: CareerPlanner.BeggarPoints? = null
     /** 最近一次职业树自动解锁汇总（供全模式快照上报）。 */
     @Volatile var unlockSummary: CareerPlanner.UnlockSummary? = null
+    /** 最近一次学园课程目录缓存（供开职业预览计算每日属性产能与预计解锁天数，切号自动清空）。 */
+    @Volatile var cachedCourses: List<io.github.juwanhwang.autoqqpet.pet.CourseInfo> = emptyList()
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
 
     /** 切换账号/宠物时清理旧号残留的职业树、三属性与开职业进度快照（同号或未知不清空）。 */
@@ -91,7 +93,49 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         unlockSummary = null
         attrs = null
         attrsAt = 0L
+        cachedCourses = emptyList()
         jobTreeOwner = clean
+    }
+
+    /** 检测到 QQ 切换账号时彻底清空旧号内存视图（数值、当前任务、疲劳标记、职业树与课程缓存）。 */
+    @Synchronized
+    fun resetForAccountSwitch(newOwner: String = "") {
+        values = null
+        valuesAt = 0L
+        story = null
+        storyAt = 0L
+        storyMine = null
+        externalName = ""
+        narrative = ""
+        activity = "idle"
+        activityText = "切换账号中…"
+        lastDecision = ""
+        lastError = ""
+        lastErrorAt = 0L
+        lastTickAt = 0L
+        payTired = false
+        penalizedCount = 0
+        mailClaimable = -1L
+        sparkProgress = 0 to 0
+        stage = -1L
+        exp = null
+        expAt = 0L
+        hiredNotices = emptyList()
+        hiredNoticesAt = 0L
+        hiredNow = false
+        jobTree = null
+        jobTreeAt = 0L
+        careerSnapshot = null
+        rankSnapshot = null
+        lastBeggarWork = null
+        unlockSummary = null
+        attrs = null
+        attrsAt = 0L
+        cachedCourses = emptyList()
+        if (jobTreeOwner.isNotEmpty() && jobTreeOwner != newOwner.trim()) {
+            onCareerOwnerChanged()
+        }
+        jobTreeOwner = newOwner.trim()
     }
 
     /** 统一记录最新职业树并同步刷新三属性、所属账号与时间戳。 */

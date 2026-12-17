@@ -157,9 +157,11 @@ object CoreCommands {
         val json = c.str("json")
         val stamp = c.long("stamp", 0L)
         if (json.isNotBlank()) {
-            val parsed = parseValidScheduleJson(json)
-            if (parsed == null) { c.log("📋 排班 JSON 格式不合法（${json.length} 字节），不写入"); return }
-            val encoded = Schedule.encode(parsed)
+            val lib = io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary.parseValidOrNull(json)
+            if (lib == null) { c.log("📋 排班 JSON 格式不合法（${json.length} 字节），不写入"); return }
+            val hasMulti = runCatching { org.json.JSONObject(json).has("plans") }.getOrDefault(false)
+            val encoded = if (hasMulti) io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary.encode(lib) else Schedule.encode(lib.startPlan.schedule)
+            val parsed = lib.startPlan.schedule
             val written = synchronized(HostRuntime.settingsLock) {
                 if (stamp > 0L && stamp < lastScheduleStamp) {
                     false
@@ -174,12 +176,13 @@ object CoreCommands {
                 return
             }
             // 步 id 与指纹一并留档：步进度按 id 记在台账上，哪天进度归零要能对出是哪一步的 id 变了（2026-11-10 Hey 实报后加）
-            c.log("📋 排班已写入：${parsed.summary()}｜步id=${parsed.steps.joinToString(",") { it.id }}｜指纹=${Integer.toHexString(encoded.hashCode())}")
+            val multiTag = if (lib.plans.size > 1) "（共 ${lib.plans.size} 套，起始「${lib.startPlan.name}」）" else ""
+            c.log("📋 排班已写入$multiTag：${parsed.summary()}｜步id=${parsed.steps.joinToString(",") { it.id }}｜指纹=${Integer.toHexString(encoded.hashCode())}")
             HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("排班")
             return
         }
         when (c.op) {
-            "reset" -> { HostRuntime.daily?.setSchedule(0, 0); c.log("📋 排班游标回到第 1 步，轮次归零") }
+            "reset" -> { HostRuntime.daily?.setSchedule(0, 0, planId = "", hops = 0); c.log("📋 排班游标回到起始排班第 1 步，轮次归零") }
             "clear" -> {
                 val encoded = Schedule.encode(Schedule.OFF)
                 val written = synchronized(HostRuntime.settingsLock) {

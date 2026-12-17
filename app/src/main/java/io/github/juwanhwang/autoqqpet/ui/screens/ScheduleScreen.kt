@@ -25,7 +25,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -83,10 +86,12 @@ import androidx.compose.ui.zIndex
 import io.github.juwanhwang.autoqqpet.pet.DailyStore
 import io.github.juwanhwang.autoqqpet.pet.GoalType
 import io.github.juwanhwang.autoqqpet.pet.JobCatalog
+import io.github.juwanhwang.autoqqpet.pet.NamedSchedule
 import io.github.juwanhwang.autoqqpet.pet.Rule
 import io.github.juwanhwang.autoqqpet.pet.RuleThen
 import io.github.juwanhwang.autoqqpet.pet.RuleWhen
 import io.github.juwanhwang.autoqqpet.pet.Schedule
+import io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary
 import io.github.juwanhwang.autoqqpet.pet.Step
 import io.github.juwanhwang.autoqqpet.pet.StepKind
 import io.github.juwanhwang.autoqqpet.pet.TodayTally
@@ -149,13 +154,18 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
     val list = rememberLazyListState()
     @Suppress("UNUSED_VARIABLE") val v = live.dataVersion
 
-    var model by remember { mutableStateOf(backend.loadSchedule()) }
+    var lib by remember { mutableStateOf(backend.loadScheduleLibrary()) }
+    var selectedPlanId by remember { mutableStateOf(lib.startId) }
+    val selectedPlan = lib.planById(selectedPlanId) ?: lib.startPlan
+    val model = selectedPlan.schedule
     var note by remember { mutableStateOf("") }
     var dialog by remember { mutableStateOf<DialogSpec?>(null) }
     var wizard by remember { mutableStateOf<Int?>(null) }      // 正在编辑的步骤序号；-1 = 新增
     var stepMenu by remember { mutableStateOf<Int?>(null) }
     var ruleWizard by remember { mutableStateOf(false) }
     var templateSheet by remember { mutableStateOf(false) }
+    var nameSheetMode by remember { mutableStateOf<String?>(null) }  // "new" | "rename"
+    var nextPlanSheet by remember { mutableStateOf(false) }
 
     // 拖拽状态
     var dragId by remember { mutableStateOf<String?>(null) }
@@ -164,46 +174,63 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
     var dragDirty by remember { mutableStateOf(false) }
 
     val custom = live.snapshot.mode == "custom"
-    val (cursor, progress) = remember(live.dataVersion, live.now / 5000, model.steps) {
-        readProgress(live, model.steps, live.now)
+    val runtimePlanId = remember(live.dataVersion, live.now / 5000) {
+        readRuntimePlanId(live.dailyRaw(), LocalDate.now())
+    }
+    val runningPlanId = lib.resolveActivePlan(runtimePlanId).id
+    val (cursor, progress) = remember(live.dataVersion, live.now / 5000, model.steps, selectedPlan.id, runningPlanId) {
+        if (selectedPlan.id == runningPlanId) readProgress(live, model.steps, live.now) else 0 to emptyMap()
     }
     val finishedToday = remember(model, cursor, progress) {
         isScheduleFinishedForDay(model, cursor, progress)
     }
 
     // 外部（主存/QQ 同步）变更时刷新内存态：拖拽中或弹窗编辑中不覆盖，避免打断用户操作
-    val editing = dragId != null || dragDirty || wizard != null || stepMenu != null || ruleWizard || templateSheet || dialog != null
+    val editing = dragId != null || dragDirty || wizard != null || stepMenu != null ||
+        ruleWizard || templateSheet || dialog != null || nameSheetMode != null || nextPlanSheet
     LaunchedEffect(live.dataVersion, editing) {
         if (editing) return@LaunchedEffect
-        val disk = backend.loadSchedule()
-        if (disk != model) model = disk
+        val disk = backend.loadScheduleLibrary()
+        if (disk != lib) {
+            lib = disk
+            if (disk.planById(selectedPlanId) == null) selectedPlanId = disk.startId
+        }
     }
 
     // 拖拽重排尚未落盘时若页面离开/销毁，强制落盘避免静默丢改动
-    val latestModel by rememberUpdatedState(model)
+    val latestLib by rememberUpdatedState(lib)
     val latestDragDirty by rememberUpdatedState(dragDirty)
     DisposableEffect(Unit) {
         onDispose {
             if (latestDragDirty) {
-                backend.saveSchedule(backend.withUniqueIds(latestModel.sanitized()))
+                backend.saveScheduleLibrary(latestLib)
             }
         }
+    }
+
+    fun commitLib(nextLib: ScheduleLibrary, selectId: String = selectedPlan.id, toastText: String? = null) {
+        dragDirty = false
+        val clean = nextLib.sanitized()
+        lib = clean
+        selectedPlanId = clean.planById(selectId)?.id ?: clean.startId
+        backend.saveScheduleLibrary(clean)
+        if (toastText != null) toast.show(toastText)
     }
 
     fun commit(next: Schedule, toastText: String? = null) {
         dragDirty = false
         val lost = next.steps.filterIndexed { i, s -> s.goal == GoalType.FOREVER && i != next.steps.size - 1 }
         note = if (lost.isEmpty()) "" else "无限循环只能留在最后一步，已把离开末尾的那一步改成 1 次。想让它循环，拖回最后。"
-        model = backend.withUniqueIds(next.sanitized())
-        backend.saveSchedule(model)
-        if (toastText != null) toast.show(toastText)
+        val fixed = backend.withUniqueIds(next.sanitized())
+        val nextLib = lib.updatePlan(selectedPlan.id) { it.copy(schedule = fixed) }
+        commitLib(nextLib, selectedPlan.id, toastText)
     }
 
     fun move(from: Int, to: Int) {
         if (from == to || from !in model.steps.indices || to !in model.steps.indices) return
         val l = model.steps.toMutableList()
         l.add(to, l.removeAt(from))
-        model = model.copy(steps = l)
+        lib = lib.updatePlan(selectedPlan.id) { it.copy(schedule = it.schedule.copy(steps = l)) }
         dragDirty = true
     }
 
@@ -247,16 +274,191 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                     }
                 }
             }
+            // ── 多套排班方案切换 ──
+            item(key = "plans") {
+                Column {
+                    SectionLabel(
+                        "排班方案 · ${lib.plans.size}/${ScheduleLibrary.MAX_PLANS}",
+                        trailing = {
+                            if (selectedPlan.id == lib.startId) {
+                                Text("每日起始", style = AevumType.micro, color = c.accent)
+                            } else if (custom && selectedPlan.id == runningPlanId) {
+                                Text("当前运行", style = AevumType.micro, color = c.success)
+                            }
+                        },
+                    )
+                    AevumCard(contentPadding = PaddingValues(Space.md)) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            lib.plans.forEach { p ->
+                                val isSel = p.id == selectedPlan.id
+                                val isStart = p.id == lib.startId
+                                val isRunning = custom && p.id == runningPlanId
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(Radius.md))
+                                        .background(if (isSel) c.accentSoft else c.sunken)
+                                        .border(
+                                            if (isSel) 1.5.dp else 1.dp,
+                                            if (isSel) c.accent else c.line,
+                                            RoundedCornerShape(Radius.md),
+                                        )
+                                        .clickable {
+                                            if (!isSel) {
+                                                haptics.segment()
+                                                selectedPlanId = p.id
+                                            }
+                                        }
+                                        .padding(horizontal = Space.md, vertical = 8.dp),
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            (if (isStart) "★ " else "") + p.name,
+                                            style = if (isSel) AevumType.bodyStrong else AevumType.body,
+                                            color = if (isSel) c.accent else c.ink,
+                                            maxLines = 1,
+                                        )
+                                        if (isRunning && lib.plans.size > 1) {
+                                            Spacer(Modifier.width(4.dp))
+                                            Box(
+                                                Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(c.success),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (lib.plans.size < ScheduleLibrary.MAX_PLANS) {
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(Radius.md))
+                                        .background(c.sunken)
+                                        .border(1.dp, c.line, RoundedCornerShape(Radius.md))
+                                        .clickable {
+                                            haptics.tick()
+                                            nameSheetMode = "new"
+                                        }
+                                        .padding(horizontal = Space.md, vertical = 8.dp),
+                                ) {
+                                    Text("+ 新建", style = AevumType.label, color = c.accent)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(Space.sm))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                        ) {
+                            if (selectedPlan.id != lib.startId) {
+                                PlanActionChip("设为起始") {
+                                    haptics.confirm()
+                                    commitLib(lib.copy(startId = selectedPlan.id), selectedPlan.id, "已设「${selectedPlan.name}」为每日起始排班")
+                                }
+                            }
+                            PlanActionChip("重命名") {
+                                haptics.tick()
+                                nameSheetMode = "rename"
+                            }
+                            if (lib.plans.size < ScheduleLibrary.MAX_PLANS) {
+                                PlanActionChip("复制") {
+                                    haptics.tick()
+                                    val (nextLib, created) = lib.addPlan("${selectedPlan.name} 副本", selectedPlan.schedule)
+                                    commitLib(nextLib, created.id, "已复制为「${created.name}」")
+                                }
+                            }
+                            if (lib.plans.size > 1) {
+                                PlanActionChip("删除", danger = true) {
+                                    dialog = DialogSpec(
+                                        title = "删除「${selectedPlan.name}」？",
+                                        message = "删除后不可恢复；若有其他排班串联指向它，会自动解除串联。",
+                                        confirm = "删除",
+                                        dismiss = "取消",
+                                        danger = true,
+                                        onConfirm = {
+                                            val nextLib = lib.deletePlan(selectedPlan.id)
+                                            commitLib(nextLib, nextLib.startId, "已删除「${selectedPlan.name}」")
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // ── 跑完一轮后 ──
             item(key = "wrap") {
                 Column {
                     SectionLabel("跑完一轮后")
                     SegmentedPicker(
-                        options = Wrap.entries.map { SegmentOption(it.name, it.cn) },
+                        options = Wrap.entries.map { SegmentOption(it.name, it.shortCn) },
                         selectedKey = model.wrap.name,
-                        onSelect = { k -> commit(model.copy(wrap = Wrap.valueOf(k))) },
+                        onSelect = { k ->
+                            val nextWrap = Wrap.valueOf(k)
+                            val fallbackNextId = if (nextWrap == Wrap.NEXT_SCHEDULE && model.nextScheduleId.isBlank()) {
+                                lib.plans.firstOrNull { it.id != selectedPlan.id }?.id.orEmpty()
+                            } else model.nextScheduleId
+                            commit(model.copy(wrap = nextWrap, nextScheduleId = fallbackNextId))
+                        },
                         contentDescription = "跑完一轮后",
                     )
+                    AnimatedVisibility(visible = model.wrap == Wrap.NEXT_SCHEDULE) {
+                        val otherPlans = lib.plans.filter { it.id != selectedPlan.id }
+                        val targetPlan = lib.planById(model.nextScheduleId)
+                        Column {
+                            Spacer(Modifier.height(Space.sm))
+                            AevumCard(contentPadding = PaddingValues(Space.md)) {
+                                if (otherPlans.isEmpty()) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            "还没有第二套排班，先新建一套才能串联。",
+                                            style = AevumType.caption,
+                                            color = c.inkMuted,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Spacer(Modifier.width(Space.sm))
+                                        PlanActionChip("+ 新建") {
+                                            haptics.tick()
+                                            nameSheetMode = "new"
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                haptics.tick()
+                                                nextPlanSheet = true
+                                            },
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("下一套排班", style = AevumType.label, color = c.inkMuted)
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                targetPlan?.name ?: "未指定 · 点击选择下一套排班",
+                                                style = AevumType.bodyStrong,
+                                                color = if (targetPlan != null) c.accent else c.warning,
+                                            )
+                                        }
+                                        Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
+                                    }
+                                    Spacer(Modifier.height(Space.xs))
+                                    Text(
+                                        "本套跑完后自动切换执行；次日 00:00 自动回到起始排班「${lib.startPlan.name}」。",
+                                        style = AevumType.micro,
+                                        color = c.inkFaint,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // ── 步骤 ──
@@ -508,6 +710,138 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
             },
         )
     }
+    nameSheetMode?.let { mode ->
+        PlanNameSheet(
+            title = if (mode == "new") "新建排班方案" else "重命名排班",
+            initial = if (mode == "new") "排班 ${lib.plans.size + 1}" else selectedPlan.name,
+            onDismiss = { nameSheetMode = null },
+            onConfirm = { newName ->
+                nameSheetMode = null
+                if (mode == "new") {
+                    val (nextLib, created) = lib.addPlan(newName, Schedule())
+                    commitLib(nextLib, created.id, "已新建「${created.name}」")
+                } else {
+                    val nextLib = lib.updatePlan(selectedPlan.id) { it.copy(name = newName) }
+                    commitLib(nextLib, selectedPlan.id, "已重命名为「$newName」")
+                }
+            },
+        )
+    }
+    if (nextPlanSheet) {
+        NextSchedulePickerSheet(
+            plans = lib.plans.filter { it.id != selectedPlan.id },
+            currentId = model.nextScheduleId,
+            onDismiss = { nextPlanSheet = false },
+            onPick = { target ->
+                nextPlanSheet = false
+                commit(model.copy(wrap = Wrap.NEXT_SCHEDULE, nextScheduleId = target.id), "跑完后自动切换至「${target.name}」")
+            },
+        )
+    }
+}
+
+@Composable
+private fun PlanActionChip(label: String, danger: Boolean = false, onClick: () -> Unit) {
+    val c = Aevum.colors
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(Radius.sm))
+            .background(if (danger) c.danger.copy(alpha = 0.10f) else c.sunken)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    ) {
+        Text(label, style = AevumType.caption, color = if (danger) c.danger else c.inkMuted)
+    }
+}
+
+@Composable
+private fun PlanNameSheet(
+    title: String,
+    initial: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    var text by remember(initial) { mutableStateOf(initial) }
+    AevumSheet(onDismiss = onDismiss, title = title, subtitle = "最多 24 个字，便于在多套排班中区分用途。") {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(Radius.md))
+                .background(c.sunken)
+                .padding(horizontal = Space.md, vertical = Space.md),
+        ) {
+            if (text.isEmpty()) Text("输入排班名称，如：8小时冲属性", style = AevumType.body, color = c.inkMuted)
+            BasicTextField(
+                value = text,
+                onValueChange = { if (it.length <= 24) text = it },
+                singleLine = true,
+                textStyle = AevumType.body.copy(color = c.ink),
+                cursorBrush = SolidColor(c.accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Spacer(Modifier.height(Space.lg))
+        AevumButton(
+            "确定",
+            enabled = text.trim().isNotEmpty(),
+            onClick = {
+                haptics.confirm()
+                onConfirm(text.trim())
+            },
+        )
+    }
+}
+
+@Composable
+private fun NextSchedulePickerSheet(
+    plans: List<NamedSchedule>,
+    currentId: String,
+    onDismiss: () -> Unit,
+    onPick: (NamedSchedule) -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    AevumSheet(
+        onDismiss = onDismiss,
+        title = "选择下一套排班",
+        subtitle = "当前排班跑完一轮后，自动切换到所选排班继续执行。",
+    ) {
+        Column(Modifier.selectableGroup()) {
+            plans.forEach { p ->
+                val sel = p.id == currentId
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp)
+                        .clip(RoundedCornerShape(Radius.md))
+                        .background(if (sel) c.accentSoft else c.surfaceRaised)
+                        .selectable(selected = sel, role = Role.RadioButton, onClick = {
+                            haptics.confirm()
+                            onPick(p)
+                        })
+                        .padding(horizontal = Space.md, vertical = Space.md),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(p.name, style = AevumType.bodyStrong, color = if (sel) c.accent else c.ink)
+                        Spacer(Modifier.height(2.dp))
+                        Text(p.schedule.summary(), style = AevumType.caption, color = c.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (sel) Icon(Glyphs.Check, null, tint = c.accent, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+private fun readRuntimePlanId(raw: String?, today: LocalDate): String {
+    if (raw.isNullOrBlank()) return ""
+    val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return ""
+    if (obj.optLong("day", -1L) != today.toEpochDay()) return ""
+    val st = obj.optString("sch_state").split(';')
+    return st.getOrNull(3).orEmpty().trim()
 }
 
 /** 当日排班进度（主存里的当日快照）：游标 + 每步 次数/分钟。 */

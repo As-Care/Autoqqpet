@@ -144,7 +144,7 @@ class FriendManager(
         return p
     }
 
-    private fun eligible(): List<FriendApi.Friend> = pool().filter { it.petId.isNotEmpty() && policy.isEligible(it.uin, liveSelfUin()) }
+    private fun eligible(): List<FriendApi.Friend> = pool().filter { it.petId.isNotEmpty() && policy.isCareEligible(it.uin, liveSelfUin()) }
 
     /** 主动刷名册（界面“刷新好友列表”/冷启刷新）：拉取底部好友栏(source=1)∪PK池(source=6)全量并集（过滤 f8=1 陌生人），绝不把残缺翻页当全量覆盖缓存。 */
     fun refreshRoster(): Int {
@@ -168,7 +168,7 @@ class FriendManager(
     }
 
     internal fun pickOpponent(pool: List<FriendApi.Friend>, marginPct: Int = 90): FriendApi.Friend? {
-        val el = pool.filter { policy.isEligible(it.uin, selfUin) }.take(PK_PROBE)
+        val el = pool.filter { policy.isPkEligible(it.uin, liveSelfUin()) }.take(PK_PROBE)
         val mine = selfPower()
         val cands = el.map { it to friendPower(it) }
         val pick = choose(cands, mine, marginPct)
@@ -218,13 +218,13 @@ class FriendManager(
                 log("⚔️ PK「${o.title}」赢 ${opp.displayName}（战力 $power）$loot"); true
             }
             false -> {
-                policy.noteFailure(opp.uin); policy.rememberPk(opp.uin, false, power)
+                policy.rememberPk(opp.uin, false, power)
                 if (pkBlacklistOnLoss()) {
                     val how = policy.excludeForPkLoss(opp.uin)
                     val note = when (how) {
-                        "bl" -> "已加入互动名单（黑名单模式，不再互动，设置页可放出）"
-                        "wl" -> "已从互动名单移除（白名单模式，不再互动，设置页可加回）"
-                        else -> "对方本来就不在互动范围内"
+                        "bl" -> "已加入 PK 名单（黑名单模式，不再与其 PK，不影响照顾与雇佣）"
+                        "wl" -> "已从 PK 名单移除（白名单模式，不再与其 PK，不影响照顾与雇佣）"
+                        else -> "对方本来就不在 PK 范围内"
                     }
                     log("⚔️ PK「${o.title}」输给 ${opp.displayName}（战力 $power）$loot → $note")
                 } else {
@@ -371,11 +371,68 @@ class FriendManager(
      *    领取时 f2 传好友 petId。只看好友栏里的人（非好友客户端本地就拦，服务器不认）。
      * 到手 = 领前后金币差；文案 `.1.3.2` 记日志。
      */
-    fun coinBagRound(cap: Int, perRound: Int = 6): Int {
+    fun coinBagRound(
+        cap: Int,
+        perRound: Int = 6,
+        shareDoubleOn: Boolean = false,
+        shareTargetUin: String = "",
+    ): Int {
         service.ensurePetId()
         var opened = 0
         var gold: Long? = null   // 第一袋开领前才读（没袋就不读）
         val budget = perRound.coerceAtLeast(1)   // 每轮上限（与火花踩同一个“每轮最多几人”），剩下的下一轮再领
+        val cleanShareUin = shareTargetUin.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }.orEmpty()
+        var cachedPetName: String? = null
+
+        fun tryShareDouble(bag: String, bagInfo: CoinBag, label: String) {
+            if (!shareDoubleOn) return
+            if (cleanShareUin.isEmpty()) {
+                log("🧧 福袋分享翻倍已开启，但尚未指定分享对象好友，跳过翻倍")
+                return
+            }
+            if (!bagInfo.canShareDouble) return
+            if (policy.bagShared(bag)) return
+            val petName = cachedPetName ?: runCatching { service.readOwnProfile().petName }.getOrDefault("").also { cachedPetName = it }
+            val arkJson = if (bagInfo.leftTimes > 0) {
+                PetResult.read { service.friend.fetchCoinBagTemplateArk(bag, petName) }.getOrNull().orEmpty()
+                    .ifBlank { PetResult.read { service.friend.fetchCoinBagRandomArk() }.getOrNull().orEmpty() }
+            } else {
+                PetResult.read { service.friend.fetchCoinBagRandomArk() }.getOrNull().orEmpty()
+            }
+            if (arkJson.isBlank()) {
+                log("🧧 $label 福袋分享翻倍失败：未能拉取分享卡片")
+                return
+            }
+            // 先标记已尝试分享再发卡片，避免回调超时/异常时同袋重复骚扰好友
+            policy.markBagShared(bag)
+            when (val sent = service.dailyShare.sendArkToFriend(cleanShareUin, arkJson)) {
+                is io.github.juwanhwang.autoqqpet.pet.service.DailyShareSendResult.Failed -> {
+                    log("🧧 $label 福袋分享翻倍发送卡片失败（target=$cleanShareUin）：${sent.reason}")
+                    return
+                }
+                is io.github.juwanhwang.autoqqpet.pet.service.DailyShareSendResult.Uncertain -> {
+                    log("🧧 $label 福袋分享翻倍卡片发送状态待确认（${sent.reason}），仍尝试上报领取")
+                }
+                is io.github.juwanhwang.autoqqpet.pet.service.DailyShareSendResult.Sent -> Unit
+            }
+            sleepRandom(400, 800)
+            var rep = PetResult.write { service.friend.reportCoinBagShare(bag, cleanShareUin) }
+            if (!rep.ok) {
+                sleepRandom(500, 900)
+                rep = PetResult.write { service.friend.reportCoinBagShare(bag, cleanShareUin) }
+            }
+            val addCoin = rep.getOrNull() ?: 0L
+            if (addCoin > 0L) {
+                gold = gold?.plus(addCoin)
+                daily?.let { d ->
+                    d.increment("coinbag_double")
+                    d.setCount("coinbag_gold", d.count("coinbag_gold") + addCoin.toInt())
+                }
+                log("🧧 $label 福袋分享翻倍成功 → 额外 +$addCoin 金币（已发给 $cleanShareUin）")
+            } else {
+                log("🧧 $label 福袋分享翻倍上报 → ${rep.describe()}（addCoin=$addCoin）")
+            }
+        }
 
         // 领一袋。@return 还能不能继续（每轮上限或每日上限用完 → false，停下）
         fun claim(ownerPetId: String, label: String, bag: String): Boolean {
@@ -398,7 +455,13 @@ class FriendManager(
             val got = if (before != null && after != null) (after - before).coerceAtLeast(0) else 0
             if (after != null) gold = after
             log("🧧 领 $label 的福袋 → ${r.describe()}；${r.getOrNull()?.summary.orEmpty()} 到手 $got 金币（余额差）")
-            if (r.ok) { opened++; daily?.let { d -> d.increment("coinbag"); d.setCount("coinbag_gold", d.count("coinbag_gold") + got.toInt()) } }
+            if (r.ok) {
+                opened++
+                daily?.let { d -> d.increment("coinbag"); d.setCount("coinbag_gold", d.count("coinbag_gold") + got.toInt()) }
+                r.getOrNull()?.let { bagResp ->
+                    if (got > 0 || bagResp.canShareDouble) tryShareDouble(bag, bagResp, label)
+                }
+            }
             sleepRandom(1_000, 2_000)
             return true
         }

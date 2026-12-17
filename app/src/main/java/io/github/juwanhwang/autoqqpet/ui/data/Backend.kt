@@ -296,6 +296,26 @@ class Backend(context: Context) {
         setOpt(SettingKeys.DAILY_SHARE_TARGET_NAME.key, cleanName)
     }
 
+    /** 保存福袋分享翻倍目标好友（写界面 prefs + 合并主存 + 下发给在线的 QQ）。 */
+    fun setCoinBagShareTarget(uin: String, name: String) = guard {
+        val cleanUin = uin.trim()
+        val cleanName = name.trim()
+        prefs.edit()
+            .putString(SettingKeys.COINBAG_SHARE_TARGET_UIN.key, cleanUin)
+            .putString(SettingKeys.COINBAG_SHARE_TARGET_NAME.key, cleanName)
+            .apply()
+        touched()
+        Store.mergeSettingsLocal(
+            ctx,
+            mapOf(
+                SettingKeys.COINBAG_SHARE_TARGET_UIN.key to cleanUin,
+                SettingKeys.COINBAG_SHARE_TARGET_NAME.key to cleanName,
+            ),
+        )
+        setOpt(SettingKeys.COINBAG_SHARE_TARGET_UIN.key, cleanUin)
+        setOpt(SettingKeys.COINBAG_SHARE_TARGET_NAME.key, cleanName)
+    }
+
     // ── 主页 ─────────────────────────────────────────
 
     val autoOn: Boolean get() = prefs.getBoolean(ModulePrefs.KEY_AUTO_ON, false)
@@ -668,6 +688,7 @@ class Backend(context: Context) {
     fun forceRestartQQ(onResult: (RestartQQOutcome) -> Unit) {
         if (!qqRestartRunning.compareAndSet(false, true)) return
         val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val userId = io.github.juwanhwang.autoqqpet.store.UserSpace.currentUserId()
         Thread({
             val outcome = try {
                 restartQQBlocking(
@@ -675,6 +696,7 @@ class Backend(context: Context) {
                     sleepMs = { ms -> runCatching { Thread.sleep(ms) } },
                     launchQQ = ::openQQ,
                     openAppInfo = ::openQQAppInfo,
+                    userId = userId,
                 )
             } catch (_: Throwable) {
                 if (openQQAppInfo()) RestartQQOutcome.OPENED_APP_INFO else RestartQQOutcome.FAILED
@@ -699,6 +721,65 @@ class Backend(context: Context) {
         }
     }.getOrDefault(false)
 
+    private fun runRootShellOutput(cmd: String, timeoutMs: Long): String? = runCatching {
+        val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+        val outRef = java.util.concurrent.atomic.AtomicReference<String>("")
+        val reader = Thread({
+            outRef.set(runCatching { proc.inputStream.bufferedReader().use { it.readText() } }.getOrDefault(""))
+        }, "Autoqqpet-SuRead")
+        reader.isDaemon = true
+        reader.start()
+        val finished = proc.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            return@runCatching null
+        }
+        runCatching { reader.join(500L) }
+        if (proc.exitValue() == 0) outRef.get() else null
+    }.getOrNull()
+
+    /** 后台探测系统分身空间（仅主空间使用）：返回 `null` 表示无 Root，空列表表示未开系统分身。 */
+    fun inspectCloneSpaces(onResult: (List<io.github.juwanhwang.autoqqpet.store.UserSpace.CloneSpace>?) -> Unit) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val pkg = ctx.packageName
+        Thread({
+            val res = runCatching {
+                io.github.juwanhwang.autoqqpet.store.UserSpace.detectCloneSpaces(pkg, ::runRootShellOutput)
+            }.getOrNull()
+            main.post { onResult(res) }
+        }, "Autoqqpet-CloneProbe").start()
+    }
+
+    /** 后台将当前 Autoqqpet 安装到指定系统分身空间（复用本机 APK，不影响主空间）。 */
+    fun installIntoCloneSpace(userId: Int, onResult: (Boolean) -> Unit) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val cmd = io.github.juwanhwang.autoqqpet.store.UserSpace.installCloneCommand(userId, ctx.packageName)
+        Thread({
+            val ok = runRootShell(cmd, 12_000L)
+            main.post { onResult(ok) }
+        }, "Autoqqpet-CloneInstall").start()
+    }
+
+    /** 后台从指定系统分身空间卸载 Autoqqpet（不影响主空间安装与数据）。 */
+    fun uninstallFromCloneSpace(userId: Int, onResult: (Boolean) -> Unit) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val cmd = io.github.juwanhwang.autoqqpet.store.UserSpace.uninstallCloneCommand(userId, ctx.packageName)
+        Thread({
+            val ok = runRootShell(cmd, 12_000L)
+            main.post { onResult(ok) }
+        }, "Autoqqpet-CloneUninstall").start()
+    }
+
+    /** 后台拉起指定分身空间内的 Autoqqpet 主界面。 */
+    fun launchCloneApp(userId: Int, onResult: (Boolean) -> Unit) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val cmd = io.github.juwanhwang.autoqqpet.store.UserSpace.launchCloneAppCommand(userId, ctx.packageName)
+        Thread({
+            val ok = runRootShell(cmd, 6_000L)
+            main.post { onResult(ok) }
+        }, "Autoqqpet-CloneLaunch").start()
+    }
+
     /** 配置自检（R10）：QQ 现跑一次 cfgcheck，runner 落后就重建；结果随下一帧快照回来。 */
     fun cfgCheck() = send("cfgcheck") { putExtra("op", "heal") }
 
@@ -720,11 +801,15 @@ class Backend(context: Context) {
     /** 名单整份写回（op=set）：先把主存副本写对，界面当场就是新值。[mode] 非空时连模式一起存（wl=白名单/bl=黑名单）。 */
     fun setList(which: String, uins: Collection<String>, mode: String? = null) = guard {
         val csv = uins.joinToString(",")
-        val key = when (which) { "hire" -> "hire_list"; else -> "friend_list" }
-        val modeKey = when (which) { "hire" -> "hire_list_mode"; else -> "friend_list_mode" }
+        val (key, modeKey, cmd) = when (which) {
+            "hire" -> Triple("hire_list", "hire_list_mode", "hire")
+            "pk" -> Triple("pk_list", "pk_list_mode", "pklist")
+            "care" -> Triple("care_list", "care_list_mode", "carelist")
+            else -> Triple("friend_list", "friend_list_mode", which)
+        }
         val entries = if (mode != null) mapOf(key to csv, modeKey to mode) else mapOf(key to csv)
         Store.mergeFriendsLocal(ctx, entries)
-        send(which) {
+        send(cmd) {
             putExtra("op", "set").putExtra("uins", csv)
             if (mode != null) putExtra("mode", mode)
         }
@@ -768,12 +853,32 @@ class Backend(context: Context) {
         }
     }
 
+    /** 多套排班方案库：整库同步写入 `schedule_json`（与单排班同通道同防乱序戳）。 */
+    fun saveScheduleLibrary(library: io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary) = guard {
+        val clean = library.sanitized().let { lib ->
+            lib.copy(plans = lib.plans.map { p -> p.copy(schedule = withUniqueIds(p.schedule)) })
+        }
+        val text = io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary.encode(clean)
+        val stamp = nextScheduleStamp()
+        prefs.edit().putString(Schedule.PREF_KEY, text).commit()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(Schedule.PREF_KEY to text), forceTouch = true, now = stamp)
+        send("schedule") {
+            putExtra("json", text)
+            putExtra("stamp", stamp)
+        }
+    }
+
     /** 排班 JSON：本地副本优先，没存过再从主存的设置快照里找（QQ 重装后也能接回来）。 */
-    fun loadSchedule(): Schedule {
+    fun loadSchedule(): Schedule = loadScheduleLibrary().startPlan.schedule
+
+    /** 加载多套排班方案库（老单排班自动无缝迁为 1 套「默认排班」）。 */
+    fun loadScheduleLibrary(): io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary {
         val local = prefs.getString(Schedule.PREF_KEY, null)
-        val s = if (!local.isNullOrBlank()) Schedule.parse(local)
-        else Schedule.parse(runCatching { Store.settingsJson(ctx).optString(Schedule.PREF_KEY) }.getOrNull())
-        return withUniqueIds(s)
+        val raw = if (!local.isNullOrBlank()) local
+        else runCatching { Store.settingsJson(ctx).optString(Schedule.PREF_KEY) }.getOrNull()
+        val lib = io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary.parse(raw)
+        return lib.copy(plans = lib.plans.map { p -> p.copy(schedule = withUniqueIds(p.schedule)) })
     }
 
     /**
@@ -801,25 +906,28 @@ class Backend(context: Context) {
     companion object {
         const val ACTION_CMD = "io.github.juwanhwang.autoqqpet.CMD"
         const val QQ = "com.tencent.mobileqq"
-        internal const val CMD_FORCE_STOP_QQ = "am force-stop $QQ"
+        internal const val CMD_FORCE_STOP_QQ = "am force-stop --user 0 $QQ"
         internal const val CMD_LAUNCH_QQ_FALLBACK = "monkey -p $QQ -c android.intent.category.LAUNCHER 1"
         private const val FORCE_STOP_TIMEOUT_MS = 8_000L
         private const val LAUNCH_TIMEOUT_MS = 6_000L
         private const val RESTART_SETTLE_MS = 500L
 
-        /** 纯逻辑强制重启 QQ 编排（可单测）：Root 强停 → 等待释放 → 拉起（原生优先，Root 兜底）；无 Root 则开系统应用详情页。 */
+        /** 纯逻辑强制重启 QQ 编排（可单测）：按 [userId] 精准强停当前空间 QQ → 等待释放 → 拉起；无 Root 则开系统应用详情页。 */
         internal fun restartQQBlocking(
             runRootCommand: (cmd: String, timeoutMs: Long) -> Boolean,
             sleepMs: (Long) -> Unit,
             launchQQ: () -> Boolean,
             openAppInfo: () -> Boolean,
+            userId: Int = 0,
         ): RestartQQOutcome {
-            val stopped = runRootCommand(CMD_FORCE_STOP_QQ, FORCE_STOP_TIMEOUT_MS)
+            val stopCmd = io.github.juwanhwang.autoqqpet.store.UserSpace.forceStopQQCommand(userId)
+            val fallbackLaunchCmd = io.github.juwanhwang.autoqqpet.store.UserSpace.launchQQFallbackCommand(userId)
+            val stopped = runRootCommand(stopCmd, FORCE_STOP_TIMEOUT_MS)
             if (!stopped) {
                 return if (openAppInfo()) RestartQQOutcome.OPENED_APP_INFO else RestartQQOutcome.FAILED
             }
             sleepMs(RESTART_SETTLE_MS)
-            val relaunched = launchQQ() || runRootCommand(CMD_LAUNCH_QQ_FALLBACK, LAUNCH_TIMEOUT_MS)
+            val relaunched = launchQQ() || runRootCommand(fallbackLaunchCmd, LAUNCH_TIMEOUT_MS)
             return if (relaunched) RestartQQOutcome.RESTARTED else RestartQQOutcome.STOPPED_ONLY
         }
         const val KEY_MODE = "adv_mode"

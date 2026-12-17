@@ -125,6 +125,15 @@ data class CareerHiddenItem(
     val active: Boolean,
     val canUnlock: Boolean = false,
     val price: Long = 0L,
+    val goalMin: Long = 0L,
+    val goalMax: Long = 0L,
+    val needMin: Long = 0L,
+    val needMax: Long = 0L,
+    val etaDaysMin: Int = -1,
+    val etaDaysMax: Int = -1,
+    val dailyGain: Long = 0L,
+    val needText: String = "",
+    val etaText: String = "",
 )
 
 /** 万象宗师进度（对齐 `CareerPlanner.MasterProgress.toJson()`）。 */
@@ -139,6 +148,10 @@ data class CareerMasterSnap(
     val charm: Long,
     val goal: Long = 2500L,
     val pointsText: String = "",
+    val totalNeed: Long = 0L,
+    val etaDays: Int = -1,
+    val dailyGain: Long = 0L,
+    val etaText: String = "",
 )
 
 /** 职业树自动解锁汇总（对齐 `CareerPlanner.UnlockSummary.toJson()`）。 */

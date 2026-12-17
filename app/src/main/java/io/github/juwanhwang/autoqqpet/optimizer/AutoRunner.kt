@@ -327,6 +327,12 @@ class AutoRunner(
     )
     private var rankPrepCache: RankPrepCache? = null
 
+    private fun scheduleLibrary(): io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary =
+        io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary.parse(liveScheduleJson().ifBlank { config.scheduleJson })
+
+    private fun activeCustomPlan(): io.github.juwanhwang.autoqqpet.pet.NamedSchedule =
+        scheduleLibrary().resolveActivePlan(daily.schedulePlanId())
+
     private fun effectiveSchedule(snap: Snapshot? = null): Schedule = when {
         config.presetMode -> {
             val doableCareers = snap?.jobs?.filter { it.canDo && it.durationMin > 0 }?.map { it.careerType }?.toSet().orEmpty()
@@ -340,7 +346,7 @@ class AutoRunner(
                 workCareer = resolvedCareer,
             )
         }
-        else -> Schedule.parse(liveScheduleJson().ifBlank { config.scheduleJson })
+        else -> activeCustomPlan().schedule
     }
     private val schedule: Schedule get() = effectiveSchedule()
     private val scheduleActive: Boolean get() = (config.scheduleMode || config.presetMode) && schedule.usable
@@ -394,7 +400,13 @@ class AutoRunner(
     private var lastSettingsPull = 0L
     private var lastCatalogPush = 0L
 
-    fun scheduleStatus(): String = if (!scheduleActive) "" else daily.scheduleStatus(schedule.steps)
+    fun scheduleStatus(): String {
+        if (!scheduleActive) return ""
+        val base = daily.scheduleStatus(schedule.steps)
+        if (config.presetMode) return base
+        val lib = scheduleLibrary()
+        return if (lib.plans.size > 1) "【${lib.resolveActivePlan(daily.schedulePlanId()).name}】$base" else base
+    }
 
     /**
      * @return 本次 tick 简述（格式见 [TickStatus]）。整体兜底：任何分支都必定排下一次唤醒，绝不静默停摆。
@@ -427,6 +439,14 @@ class AutoRunner(
                 return TickStatus.OFFLINE_STOPPED
             }
             loginGuard.onCheck(loggedIn = true)
+            val tickUin = io.github.juwanhwang.autoqqpet.pet.DailyStore.normalizeUin(runCatching { service.selfUin() }.getOrDefault(""))
+            val prevDailyUin = daily.currentAccountUin()
+            if (tickUin.isNotEmpty() && daily.switchAccount(tickUin) && prevDailyUin.isNotEmpty()) {
+                service.session.clearBinding()
+                view.resetForAccountSwitch(tickUin)
+                CatalogReader.invalidate("tick_account_switch")
+                log("🔄 本轮 tick 检测到账号切换（$prevDailyUin → $tickUin），已切入独立日账本")
+            }
             val io0 = io.github.juwanhwang.autoqqpet.pet.IoStats.snap()
             var netish = false
             val r = try {
@@ -982,6 +1002,9 @@ class AutoRunner(
                     target = config.careerTarget,
                     unlock = currentUnlockSummary(),
                     nowMs = view.jobTreeAt.takeIf { it > 0L } ?: nowMs,
+                    courses = view.cachedCourses,
+                    studyBrake = config.studyBrake,
+                    hiddenPushTired = config.careerHiddenPushTired,
                 ),
             )
             return true
@@ -1000,6 +1023,9 @@ class AutoRunner(
                         target = config.careerTarget,
                         unlock = currentUnlockSummary(),
                         nowMs = fetchedAt,
+                        courses = view.cachedCourses,
+                        studyBrake = config.studyBrake,
+                        hiddenPushTired = config.careerHiddenPushTired,
                     ),
                 )
                 lastCareerPreviewFailAt = 0L
@@ -1577,8 +1603,8 @@ class AutoRunner(
 
     /**
      * 冲榜周日蓄力/定榜等待期的零目录读快速通道：
-     *  - 已过冲榜周日 22:01 → 无需刷目录，直接定榜结案并切回日常模式；
-     *  - 决战周日已过尾盘停单线（21:55 工 / 21:48 学）→ 无需刷目录，直接每 5 分钟防被雇巡检等 22:01；
+     *  - 冲榜周日 22:01 起 → 无需刷目录，按设置切换模式或提醒；
+     *  - 冲榜周日 21:58 起 → 无需刷目录，依次等待 22:00 定榜、22:01 后续操作；
      *  - 开榜前周日若已缓存过当日卡分起跑时刻且距离起跑仍 > 6 分钟 → 无需重复拉学工目录，省包防风控，
      *    但每 5 分钟仍完整走完 `story.status()` + `RecallGuard` + `CARE` + `CHORES`，被雇照样秒召回。
      */
@@ -1597,41 +1623,13 @@ class AutoRunner(
         val gold = v.gold.toInt()
         val rounds = rankTodayRounds()
 
-        if (diff > 6 || (diff == 6 && nowMin >= RankPlanner.RANK_LOCK_DONE_MIN)) {
-            val reason = if (diff > 6) "目标冲榜周已定榜结束" else "本周${config.rankTrack.label}已在周日 22:00 定榜结算"
-            val snap = RankPlanner.buildPreviewSnapshot(config.rankTrack, nowMs, weekMonday, gold, rounds, reasonOverride = reason, zone = zone)
+        if (diff > 6 || (diff == 6 && nowMin >= RankPlanner.FINAL_END_MIN)) {
+            val snap = RankPlanner.buildPreviewSnapshot(config.rankTrack, nowMs, weekMonday, gold, rounds, zone = zone)
             view.rankSnapshot = snap
-            return handleRankDone(reason, snap)
-        }
-
-        if (diff == 6) {
-            val pastCutoff = (config.rankTrack == RankPlanner.Track.WORK && nowMin >= RankPlanner.WORK_TAIL_END_CUTOFF_MIN) ||
-                (config.rankTrack == RankPlanner.Track.STUDY && nowMin >= RankPlanner.STUDY_FINAL_END_CUTOFF_MIN)
-            if (pastCutoff) {
-                val lockAt = date.atTime(RankPlanner.RANK_LOCK_DONE_MIN / 60, RankPlanner.RANK_LOCK_DONE_MIN % 60)
-                    .atZone(zone).toInstant().toEpochMilli()
-                val reason = if (config.rankTrack == RankPlanner.Track.WORK) {
-                    "已停工留足延迟等 21:59 定榜，22:01 自动切回日常模式"
-                } else {
-                    "已停课留足延迟等 21:59 定榜，22:01 自动切回日常模式"
-                }
-                view.rankSnapshot = RankPlanner.RankProgressSnapshot(
-                    at = nowMs,
-                    track = config.rankTrack.key,
-                    phase = RankPlanner.Phase.WAIT_LOCK.key,
-                    targetWeekMonday = weekMonday,
-                    dayIndex = 7,
-                    nextMilestoneText = "等待 21:59 锁榜 · 22:01 自动切回",
-                    nextMilestoneAt = lockAt,
-                    reason = reason,
-                    goldWarning = gold in 0 until RankPlanner.RECOMMENDED_GOLD,
-                    currentGold = gold,
-                    todayRounds = rounds,
-                )
-                view.noteActivity("waiting", reason.take(40))
-                armRankWait(lockAt, RankPlanner.PREP_POLL_MS, nowMs)
-                return "rank-wait-lock"
-            }
+            if (snap.nextMilestoneAt == 0L) return handleRankDone(snap.reason, snap)
+            view.noteActivity("waiting", snap.reason.take(40))
+            armRankWait(snap.nextMilestoneAt, RankPlanner.PREP_POLL_MS, nowMs)
+            return "rank-wait-lock"
         }
 
         if (diff < 0) {
@@ -1772,7 +1770,7 @@ class AutoRunner(
                 alerts.clear(Alerts.RANK_DONE)
                 val cause = when {
                     dec.isCrossMidnight -> "冲榜·跨零点卡分"
-                    dec.isTailFinisher -> "冲榜·尾盘10分钟"
+                    dec.isTailFinisher -> "冲榜·尾盘短工"
                     else -> "冲榜·工分连轴"
                 }
                 val d = Decision(
@@ -2119,16 +2117,8 @@ class AutoRunner(
             config.solverMode -> solverDecision(feasibleTasks(snap), minuteOfDayOverride = minuteOfDayOverride)
             !scheduleActive -> planner.decide(feasibleTasks(snap))
             else -> {
-                val schNow = effectiveSchedule(snap)
-                val storedCursor = daily.scheduleCursor()
-                // 最优排班内置方案永远从第 1 步重算，且前置步联动当日总学工疲劳（满 8h 自动转末尾 45m 步）：
-                // 已达标的前置步会按当日台账进度自动跳过，临时缺钱/目录抖动时不会把游标永久锁死在末尾步上。
-                val before = if (config.presetMode) 0 else storedCursor
-                val progressFn: (Step) -> Pair<Int, Int> = if (config.presetMode) {
-                    { st -> Schedule.presetProgress(st, daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag), snap.fatigueMin, FATIGUE_CAP_MIN) }
-                } else {
-                    { st -> daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag) }
-                }
+                val lib = if (config.presetMode) null else scheduleLibrary()
+                val visitedPlans = HashSet<String>()
                 // 午夜截断保护：最优排班下距 00:00 不足目标时长时自动降档（绝不在 21:00/22:00 再开 4h 跨零点浪费次日满档窗口）
                 val maxDurMin = if (config.presetMode) {
                     val minuteOfDay = if (minuteOfDayOverride >= 0) minuteOfDayOverride else {
@@ -2139,7 +2129,46 @@ class AutoRunner(
                 } else {
                     Int.MAX_VALUE
                 }
-                val r = SchedulePlanner(planner).decide(schNow, before, progressFn, snap, maxDurationMin = maxDurMin)
+                var r: SchedulePlanner.Result
+                var schNow: Schedule
+                var storedCursor: Int
+                while (true) {
+                    val curPlan = lib?.resolveActivePlan(daily.schedulePlanId())
+                    schNow = if (config.presetMode) effectiveSchedule(snap) else curPlan!!.schedule
+                    storedCursor = daily.scheduleCursor()
+                    // 最优排班内置方案永远从第 1 步重算，且前置步联动当日总学工疲劳（满 8h 自动转末尾 45m 步）：
+                    // 已达标的前置步会按当日台账进度自动跳过，临时缺钱/目录抖动时不会把游标永久锁死在末尾步上。
+                    val before = if (config.presetMode) 0 else storedCursor
+                    val progressFn: (Step) -> Pair<Int, Int> = if (config.presetMode) {
+                        { st -> Schedule.presetProgress(st, daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag), snap.fatigueMin, FATIGUE_CAP_MIN) }
+                    } else {
+                        { st -> daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag) }
+                    }
+                    r = SchedulePlanner(planner).decide(schNow, before, progressFn, snap, maxDurationMin = maxDurMin)
+                    if (!config.presetMode && lib != null && curPlan != null && r.chainNext) {
+                        visitedPlans += curPlan.id
+                        val nextId = curPlan.schedule.nextScheduleId.trim()
+                        val nextPlan = lib.planById(nextId)
+                        val canHop = nextPlan != null &&
+                            nextPlan.id != curPlan.id &&
+                            nextPlan.id !in visitedPlans &&
+                            nextPlan.schedule.usable &&
+                            daily.scheduleHops() < io.github.juwanhwang.autoqqpet.pet.ScheduleLibrary.MAX_CHAIN_HOPS_PER_DAY
+                        if (canHop) {
+                            daily.switchSchedulePlan(nextPlan.id)
+                            log("🔁 排班「${curPlan.name}」本轮完成，自动切换到「${nextPlan.name}」")
+                            continue
+                        }
+                        r = r.copy(
+                            decision = Decision(
+                                Kind.IDLE,
+                                "",
+                                "排班「${curPlan.name}」本轮已完成（下一排班未设置、不可用或已达今日切换上限）",
+                            ),
+                        )
+                    }
+                    break
+                }
                 if (r.wrapped) {
                     // 换轮：做完的步留在旧轮作废；没做完的步把台账归属改写到新一轮，别让它前面做的次数白费
                     val nextRound = daily.scheduleRound() + 1
@@ -2411,6 +2440,17 @@ class AutoRunner(
         }
 
         val sentAt = System.currentTimeMillis()
+        if (config.rankMode && (kind == Kind.STUDY || kind == Kind.WORK) &&
+            !RankPlanner.canStillStart(
+                sentAt, config.rankTargetWeekMonday,
+                SceneEconomics.durationMinutes(raw.duration), SceneEconomics.durationSecondsOf(raw.duration),
+            )
+        ) {
+            log("⏳ 冲榜任务「${raw.name}」已赶不上本周结算，重新选择剩余时间内可完成的任务")
+            view.noteActivity("waiting", "尾盘剩余时间变化，重新选单")
+            arm(1_000L, "rank-exact")
+            return "rank-replan"
+        }
         if (shortAdv) pace.noteSent(sentAt)
         // 开工先认领（2026-10-19 真机缺陷）：回包丢失 + 写后核对又没读到时，下面的登记会整段落空，
         // 下一轮就把自家任务误判成外人开的。先把种类/目录名/发出时刻记进 DailyStore（不依赖回包）；
@@ -2926,6 +2966,7 @@ class AutoRunner(
         (cat.rawCourses + cat.rawJobs).forEach { o -> io.github.juwanhwang.autoqqpet.pet.FatigueText.detect(o)?.let { noteTiredText(o.subEventType, it, "目录") } }
         val pay = assessPay(cat.courses, cat.jobs)
         applyPay(pay)
+        if (cat.courses.isNotEmpty()) view.cachedCourses = cat.courses
         val io = io.github.juwanhwang.autoqqpet.pet.IoStats.snap() - io0
         view.decisionPackets = io.readOk + io.readFail
         log("📦 本轮决策读包 ${io.readOk + io.readFail} 个（目录 ${cat.packets}${if (cat.fullRefresh) "，结构全量刷新" else "，结构走缓存"}）")

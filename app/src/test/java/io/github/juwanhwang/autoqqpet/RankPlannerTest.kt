@@ -283,110 +283,102 @@ class RankPlannerTest {
         assertEquals("魅力45分", (wedStudy.decision as RankPlanner.RankDecision.DispatchStudy).course.name)
     }
 
+    private fun finale(track: RankPlanner.Track, hour: Int, minute: Int) = RankPlanner.Input(
+        track = track,
+        nowMs = ms(targetSun, hour, minute),
+        zone = zone,
+        targetWeekMonday = targetWeekMonday,
+        gold = 60_000,
+        jobs = sampleJobs,
+        courses = sampleCourses,
+    )
+
     @Test
-    fun finaleSundayWorkRuns45mUntil2146Then10mTailUntil2155ThenWaitsLockAndFinishesAt2201() {
-        // 21:00 → 45m（21:45 <= 21:46）
-        val r1 = RankPlanner.decide(
-            RankPlanner.Input(
-                track = RankPlanner.Track.WORK,
-                nowMs = ms(targetSun, 21, 0),
-                zone = zone,
-                targetWeekMonday = targetWeekMonday,
-                gold = 60_000,
-                jobs = sampleJobs,
-            ),
-        )
-        val d1 = r1.decision as RankPlanner.RankDecision.DispatchWork
-        assertEquals(45, d1.job.durationMin)
-        assertFalse(d1.isTailFinisher)
+    fun finaleSundayUsesFull45MinutesWhenTheyStillFitThenRechecksShorterTasks() {
+        val work = finale(RankPlanner.Track.WORK, 21, 12)
+        val normal = RankPlanner.decide(work).decision as RankPlanner.RankDecision.DispatchWork
+        assertEquals(45, normal.job.durationMin)
+        assertFalse(normal.isTailFinisher)
+        val study = finale(RankPlanner.Track.STUDY, 21, 13)
+        assertEquals(45, (RankPlanner.decide(study).decision as RankPlanner.RankDecision.DispatchStudy).course.durationMin)
+        assertTrue(RankPlanner.decide(study.copy(nowMs = study.nowMs + 1)).decision is RankPlanner.RankDecision.WaitUntil)
 
-        // 21:45 → 45m 超线，自动补 10m 尾单（21:55 <= 21:55）
-        val r2 = RankPlanner.decide(
-            RankPlanner.Input(
-                track = RankPlanner.Track.WORK,
-                nowMs = ms(targetSun, 21, 45),
-                zone = zone,
-                targetWeekMonday = targetWeekMonday,
-                gold = 60_000,
-                jobs = sampleJobs,
-            ),
-        )
-        val d2 = r2.decision as RankPlanner.RankDecision.DispatchWork
-        assertEquals(10, d2.job.durationMin)
-        assertTrue(d2.isTailFinisher)
-        assertEquals(RankPlanner.Phase.TAIL_FINISHER.key, r2.snapshot.phase)
-
-        // 21:55 → 停工留定榜延迟等 22:01
-        val r3 = RankPlanner.decide(
-            RankPlanner.Input(
-                track = RankPlanner.Track.WORK,
-                nowMs = ms(targetSun, 21, 55),
-                zone = zone,
-                targetWeekMonday = targetWeekMonday,
-                gold = 60_000,
-                jobs = sampleJobs,
-            ),
-        )
-        val d3 = r3.decision as RankPlanner.RankDecision.WaitUntil
-        assertEquals(ms(targetSun, 22, 1), d3.untilMs)
-        assertEquals(RankPlanner.Phase.WAIT_LOCK.key, r3.snapshot.phase)
-
-        // 22:01 → 定榜完成
-        val r4 = RankPlanner.decide(
-            RankPlanner.Input(
-                track = RankPlanner.Track.WORK,
-                nowMs = ms(targetSun, 22, 1),
-                zone = zone,
-                targetWeekMonday = targetWeekMonday,
-                gold = 60_000,
-                jobs = sampleJobs,
-            ),
-        )
-        assertTrue(r4.decision is RankPlanner.RankDecision.Done)
-        assertEquals(RankPlanner.Phase.DONE.key, r4.snapshot.phase)
+        val ten = sampleJobs.first().copy(points = 3)
+        val five = ten.copy(name = "短工", subEventType = 105L, durationMin = 5, durationSec = 300, points = 1)
+        val twenty = ten.copy(name = "中档", subEventType = 120L, durationMin = 20, durationSec = 1200, points = 8)
+        val jobs = sampleJobs.drop(1) + ten + five + twenty + twenty.copy(points = 15, canDo = false)
+        fun pick(at: Long) = RankPlanner.decide(work.copy(nowMs = at, jobs = jobs))
+        val earlier = pick(ms(targetSun, 21, 35))
+        assertEquals(twenty, (earlier.decision as RankPlanner.RankDecision.DispatchWork).job)
+        assertEquals(RankPlanner.Phase.TAIL_FINISHER.key, earlier.snapshot.phase)
+        val latestTen = ms(targetSun, 21, 48)
+        val tail = pick(latestTen).decision as RankPlanner.RankDecision.DispatchWork
+        assertTrue(tail.isTailFinisher)
+        assertEquals(ten, tail.job)
+        // 同工分优先更短的任务，给下一轮留出时间。
+        val tied = work.copy(nowMs = latestTen, jobs = sampleJobs + five)
+        assertEquals(five, (RankPlanner.decide(tied).decision as RankPlanner.RankDecision.DispatchWork).job)
+        assertEquals(five, (pick(latestTen + 1).decision as RankPlanner.RankDecision.DispatchWork).job)
+        assertEquals(RankPlanner.Phase.WAIT_LOCK.key, pick(ms(targetSun, 21, 53) + 1).snapshot.phase)
+        val pinned = work.copy(nowMs = latestTen, jobs = jobs, preferredCareerType = 2L)
+        assertTrue(RankPlanner.decide(pinned).decision is RankPlanner.RankDecision.WaitUntil)
     }
 
     @Test
-    fun finaleSundayStudyStopsAfter2148AndOfflinePastTargetWeekEndsCleanly() {
-        val r1 = RankPlanner.decide(
-            RankPlanner.Input(
-                track = RankPlanner.Track.STUDY,
-                nowMs = ms(targetSun, 21, 0),
-                zone = zone,
-                targetWeekMonday = targetWeekMonday,
-                gold = 60_000,
-                targetAttr = Attr.STRENGTH,
-                courses = sampleCourses,
-            ),
+    fun finaleSundayShortCoursesUseExactSecondsAndRespectAvailabilityAndFees() {
+        val study = finale(RankPlanner.Track.STUDY, 21, 49)
+        val short = sampleCourses.first().copy(durationSec = 485, durationMin = 9, fee = 80)
+        val courses = sampleCourses + listOf(
+            short.copy(durationSec = 540, canDo = false),
+            short.copy(durationSec = 540, fee = 100),
+            short,
+            short.copy(durationMin = 5, durationSec = 0),
         )
-        assertEquals(45, (r1.decision as RankPlanner.RankDecision.DispatchStudy).course.durationMin)
+        fun pick(at: Long) = RankPlanner.decide(study.copy(nowMs = at, courses = courses, gold = 90))
+        val lastStart = ms(targetSun, 21, 49) + 55_000L
+        val tail = pick(lastStart).decision as RankPlanner.RankDecision.DispatchStudy
+        assertTrue(tail.isTailFinisher)
+        assertEquals(short, tail.course)
+        assertEquals(5, (pick(lastStart + 1).decision as RankPlanner.RankDecision.DispatchStudy).course.durationMin)
+        assertTrue(pick(ms(targetSun, 21, 53) + 1).decision is RankPlanner.RankDecision.WaitUntil)
+        assertTrue(RankPlanner.decide(study.copy(courses = emptyList())).decision is RankPlanner.RankDecision.Blocked)
+        assertTrue(RankPlanner.decide(study.copy(courses = listOf(short), gold = 0)).decision is RankPlanner.RankDecision.Blocked)
+    }
 
-        val r2 = RankPlanner.decide(
-            RankPlanner.Input(
-                track = RankPlanner.Track.STUDY,
-                nowMs = ms(targetSun, 21, 46),
-                zone = zone,
-                targetWeekMonday = targetWeekMonday,
-                gold = 60_000,
-                targetAttr = Attr.STRENGTH,
-                courses = sampleCourses,
-            ),
-        )
-        assertEquals(RankPlanner.Phase.WAIT_LOCK.key, r2.snapshot.phase)
-        assertEquals(ms(targetSun, 22, 1), (r2.decision as RankPlanner.RankDecision.WaitUntil).untilMs)
+    @Test
+    fun delayedWriteCannotOverrunFinaleOrBlockPreparationForNextWeek() {
+        val start = ms(targetSun, 21, 48)
+        assertTrue(RankPlanner.canStillStart(start, targetWeekMonday, 10, 600, zone))
+        assertFalse(RankPlanner.canStillStart(start + 1L, targetWeekMonday, 10, 600, zone))
+        assertFalse(RankPlanner.canStillStart(start + 1L, targetWeekMonday, 10, 0, zone))
+        assertFalse(RankPlanner.canStillStart(start, targetWeekMonday, 0, 0, zone))
+        assertTrue(RankPlanner.canStillStart(start, afterMon.toEpochDay().toInt(), 240, 14400, zone))
+        assertFalse(RankPlanner.canStillStart(ms(afterMon, 8, 0), targetWeekMonday, 10, 600, zone))
+    }
 
-        // 离线跨过周日 22:00 到下周一 → 直接 Done，绝不续烧第二周金币
-        val after = RankPlanner.decide(
-            RankPlanner.Input(
-                track = RankPlanner.Track.STUDY,
-                nowMs = ms(afterMon, 8, 0),
-                zone = zone,
-                targetWeekMonday = targetWeekMonday,
-                gold = 60_000,
-                courses = sampleCourses,
-            ),
-        )
-        assertTrue(after.decision is RankPlanner.RankDecision.Done)
+    @Test
+    fun bothTracksLockAt2200AndWaitUntil2201ToExecuteConfiguredAction() {
+        for (track in RankPlanner.Track.entries) {
+            val input = finale(track, 21, 55)
+            val wait = RankPlanner.decide(input)
+            assertEquals(ms(targetSun, 22, 0), (wait.decision as RankPlanner.RankDecision.WaitUntil).untilMs)
+            assertEquals(RankPlanner.Phase.WAIT_LOCK.key, wait.snapshot.phase)
+            assertTrue(wait.snapshot.nextMilestoneText.contains("22:00"))
+            for (at in listOf(ms(targetSun, 21, 58), ms(targetSun, 22, 0) - 1, ms(targetSun, 22, 0), ms(targetSun, 22, 1) - 1)) {
+                val result = RankPlanner.decide(input.copy(nowMs = at))
+                val preview = RankPlanner.buildPreviewSnapshot(track, at, targetWeekMonday, input.gold, zone = zone)
+                assertEquals(preview, result.snapshot)
+                val locked = at >= ms(targetSun, 22, 0)
+                assertEquals(if (locked) RankPlanner.Phase.DONE.key else RankPlanner.Phase.WAIT_LOCK.key, preview.phase)
+                assertEquals(ms(targetSun, 22, if (locked) 1 else 0), (result.decision as RankPlanner.RankDecision.WaitUntil).untilMs)
+                assertFalse(preview.reason.contains("自动切回"))
+            }
+            for (at in listOf(ms(targetSun, 22, 1), ms(afterMon, 8, 0))) {
+                val result = RankPlanner.decide(input.copy(nowMs = at))
+                assertTrue(result.decision is RankPlanner.RankDecision.Done)
+                assertEquals(RankPlanner.Phase.DONE.key, result.snapshot.phase)
+            }
+        }
     }
 
     @Test
@@ -546,6 +538,14 @@ class RankPlannerTest {
         val switchedTrack = parsed.forRankTrack("study")
         assertNull(switchedTrack.rank)
         assertTrue(switchedTrack.alerts.none { it.id == Alerts.RANK_DONE })
+
+        val lockAt = ms(targetSun, 22, 0)
+        val waiting = parsed.copy(rank = parsedRank.copy(dayIndex = 7, phase = "wait_lock", nextMilestoneAt = lockAt))
+        assertNotNull(waiting.forRankTrack("work", targetWeekMonday, lockAt - 1).rank)
+        assertNull(waiting.forRankTrack("work", targetWeekMonday, lockAt).rank)
+        val nextWeek = waiting.forRankTrack("work", targetWeekMonday + 7, lockAt - 1)
+        assertNull(nextWeek.rank)
+        assertTrue(nextWeek.alerts.none { it.id == Alerts.RANK_DONE })
 
         // KeepAliveService 能识别 rank_done 提醒
         val extracted = KeepAliveService.extractCareerAlert(rawSnap)

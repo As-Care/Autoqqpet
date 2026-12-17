@@ -10,12 +10,15 @@ object Copy {
 
     data class Mode(val key: String, val label: String, val detail: String)
 
+    const val rankWeekHint = "周日新开启冲榜（包括上午），默认准备下周。已开启的本周冲榜会持续到周日 22:00 定榜。"
+    const val rankLocationHint = "周一 12:00 至周日 22:00，请保持 QQ 宠物的地理位置设置开启。期间关闭将无法参与本期排名。"
+
     /** 干活方式：key 是写进 adv_mode 的值（不能改），label/detail 只是呈现。 */
     val modes = listOf(
         Mode("preset", "最优排班", "内置 5 套低风控排班：前 8 小时吃满收益，疲劳后转 45 分钟打工（不跨 0 点）。"),
         Mode("auto", "最优调度", "按下面选的目标算出今天的最优安排，每做完一趟重新算。"),
         Mode("career", "开职业", "自动冲刺三隐藏与万象宗师，达成后按设定切回日常模式。"),
-        Mode("rank", "冲榜", "一键全自动冲周榜：周日卡跨零点长单，周一至周六 24h×45m 连轴，周日尾盘精准停单定榜。"),
+        Mode("rank", "冲榜", rankWeekHint),
         Mode("mix", "学习优先", "旧逻辑，疲惫后转冒险。"),
         Mode("work", "打工优先", "旧逻辑，疲惫后转冒险。"),
         Mode("only", "只冒险", "不学习、不打工，只刷冒险；刷哪个在下面选。"),
@@ -68,15 +71,15 @@ object Copy {
 
     /** 一键冲榜赛道：key 写进 rank_track。 */
     val rankTracks = listOf(
-        Mode("work", "工分榜", "周日 20:02 卡 4h 跨零点，周一～周六 24h×45m 连轴，决战周日 21:45 补 10 分钟后 21:55 停工定榜。"),
-        Mode("study", "学分榜", "周日自动按目录最长课卡跨零点，周一～周六 24h×45m 连轴，决战周日 21:45 停课等待 21:59 定榜。"),
+        Mode("work", "工分榜", "开榜前安排跨零点长工，周一 00:00 起优先做 45 分钟的工作。周日尾盘按剩余时间补短工，预留 2 分钟结算。"),
+        Mode("study", "学分榜", "开榜前安排跨零点长课，周一 00:00 起优先上 45 分钟的课。周日尾盘有合适的短课就补上，预留 2 分钟结算。"),
     )
 
     fun rankTrackLabel(key: String): String = rankTracks.firstOrNull { it.key == key }?.label ?: "工分榜"
 
     /** 一键冲榜定榜后动作：key 写进 rank_after_done。 */
     val rankAfterDoneOptions = listOf(
-        Mode("prev", "切回原模式", "周日 22:01 定榜后自动切回切入「冲榜」前的日常模式。"),
+        Mode("prev", "切回原模式", "周日 22:00 定榜，22:01 自动切回冲榜前的日常模式。"),
         Mode("preset", "最优排班", "定榜后切到最优排班继续日常托管。"),
         Mode("auto", "最优调度", "定榜后切到最优调度继续日常托管。"),
         Mode("only", "只冒险", "定榜后切到只冒险。"),

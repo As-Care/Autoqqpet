@@ -52,6 +52,10 @@ class FriendPolicy(context: Context) {
         const val MODE_BL = "bl"
         const val KEY_FRIEND_LIST = "friend_list"
         const val KEY_FRIEND_LIST_MODE = "friend_list_mode"
+        const val KEY_PK_LIST = "pk_list"
+        const val KEY_PK_LIST_MODE = "pk_list_mode"
+        const val KEY_CARE_LIST = "care_list"
+        const val KEY_CARE_LIST_MODE = "care_list_mode"
         const val KEY_HIRE_LIST_MODE = "hire_list_mode"
         const val KEY_SPARK_LIST_MODE = "spark_list_mode"
 
@@ -76,6 +80,29 @@ class FriendPolicy(context: Context) {
                 KEY_FRIEND_LIST to bl.joinToString(","), KEY_FRIEND_LIST_MODE to MODE_BL,
                 "whitelist" to null, "blacklist" to null,
             )
+        }
+
+        /**
+         * 旧统一互动名单（friend_list / friend_list_mode）→ 拆分独立 PK 名单与照顾名单（纯函数、幂等）。
+         * 若两端都已初始化则跳过；未初始化的一端自动继承原互动名单，保证升级零丢失。
+         */
+        fun splitPkCareMigration(all: Map<String, *>): Map<String, String> {
+            val hasPk = all.containsKey(KEY_PK_LIST_MODE)
+            val hasCare = all.containsKey(KEY_CARE_LIST_MODE)
+            if (hasPk && hasCare) return emptyMap()
+            val legacyList = (all[KEY_FRIEND_LIST] as? String).orEmpty()
+            val legacyMode = (all[KEY_FRIEND_LIST_MODE] as? String)
+                ?.takeIf { it == MODE_WL || it == MODE_BL } ?: MODE_BL
+            val out = LinkedHashMap<String, String>()
+            if (!hasPk) {
+                out[KEY_PK_LIST] = legacyList
+                out[KEY_PK_LIST_MODE] = legacyMode
+            }
+            if (!hasCare) {
+                out[KEY_CARE_LIST] = legacyList
+                out[KEY_CARE_LIST_MODE] = legacyMode
+            }
+            return out
         }
 
         /** 与 [rememberSparks] 同一编码；界面进程也用它解主存副本。 */
@@ -107,7 +134,7 @@ class FriendPolicy(context: Context) {
     /** 与 DailyStore 同一口径的本地“今天”；旧数据存的是 UTC 日号，会自动被判为过期而归零。 */
     private fun today(): Int = Day.today()
 
-    // ---- 名单读写（互动名单：合并名单 + 模式） ----
+    // ---- 名单读写（旧互动名单保留兼容；PK 名单 / 照顾名单 / 雇佣名单各自完全独立） ----
     fun friendList(): Set<String> = csv(prefs.getString(KEY_FRIEND_LIST, "") ?: "")
     fun friendListMode(): String =
         prefs.getString(KEY_FRIEND_LIST_MODE, "")?.takeIf { it == MODE_WL || it == MODE_BL } ?: MODE_BL
@@ -117,31 +144,81 @@ class FriendPolicy(context: Context) {
         prefs.edit().putString(KEY_FRIEND_LIST_MODE, mode).apply(); syncUp()
     }
 
+    /** PK 名单（默认黑名单模式；未迁移前无缝回退旧 friend_list）。 */
+    fun pkList(): Set<String> =
+        if (prefs.contains(KEY_PK_LIST_MODE) || prefs.contains(KEY_PK_LIST)) csv(prefs.getString(KEY_PK_LIST, "") ?: "")
+        else friendList()
+    fun pkListMode(): String =
+        if (prefs.contains(KEY_PK_LIST_MODE)) {
+            prefs.getString(KEY_PK_LIST_MODE, "")?.takeIf { it == MODE_WL || it == MODE_BL } ?: MODE_BL
+        } else friendListMode()
+    fun setPkList(uins: Collection<String>) {
+        val ed = prefs.edit().putString(KEY_PK_LIST, uins.joinToString(","))
+        if (!prefs.contains(KEY_PK_LIST_MODE)) ed.putString(KEY_PK_LIST_MODE, pkListMode())
+        ed.apply(); syncUp()
+    }
+    fun setPkListMode(mode: String) {
+        if (mode != MODE_WL && mode != MODE_BL) return
+        val ed = prefs.edit().putString(KEY_PK_LIST_MODE, mode)
+        if (!prefs.contains(KEY_PK_LIST)) ed.putString(KEY_PK_LIST, pkList().joinToString(","))
+        ed.apply(); syncUp()
+    }
+
+    /** 照顾名单（默认黑名单模式；未迁移前无缝回退旧 friend_list）。 */
+    fun careList(): Set<String> =
+        if (prefs.contains(KEY_CARE_LIST_MODE) || prefs.contains(KEY_CARE_LIST)) csv(prefs.getString(KEY_CARE_LIST, "") ?: "")
+        else friendList()
+    fun careListMode(): String =
+        if (prefs.contains(KEY_CARE_LIST_MODE)) {
+            prefs.getString(KEY_CARE_LIST_MODE, "")?.takeIf { it == MODE_WL || it == MODE_BL } ?: MODE_BL
+        } else friendListMode()
+    fun setCareList(uins: Collection<String>) {
+        val ed = prefs.edit().putString(KEY_CARE_LIST, uins.joinToString(","))
+        if (!prefs.contains(KEY_CARE_LIST_MODE)) ed.putString(KEY_CARE_LIST_MODE, careListMode())
+        ed.apply(); syncUp()
+    }
+    fun setCareListMode(mode: String) {
+        if (mode != MODE_WL && mode != MODE_BL) return
+        val ed = prefs.edit().putString(KEY_CARE_LIST_MODE, mode)
+        if (!prefs.contains(KEY_CARE_LIST)) ed.putString(KEY_CARE_LIST, careList().joinToString(","))
+        ed.apply(); syncUp()
+    }
+
     /**
-     * PK 输了把对方排除出互动：黑名单模式加进名单，白名单模式从名单移除。
-     * @return "bl" 加进名单 / "wl" 移出名单 / "" 本来就不在互动范围内、没动。
+     * PK 输了把对方排除出 PK 名单（绝不连累照顾与雇佣）：黑名单模式加进 PK 名单，白名单模式从 PK 名单移除。
+     * @return "bl" 加进 PK 名单 / "wl" 移出 PK 名单 / "" 本来就不在 PK 范围内、没动。
      */
     fun excludeForPkLoss(uin: String): String {
         if (uin.isEmpty()) return ""
-        return if (friendListMode() == MODE_BL) {
-            if (uin in friendList()) "" else { setFriendList(friendList() + uin); "bl" }
+        return if (pkListMode() == MODE_BL) {
+            if (uin in pkList()) "" else { setPkList(pkList() + uin); "bl" }
         } else {
-            if (uin in friendList()) { setFriendList(friendList() - uin); "wl" } else ""
+            if (uin in pkList()) { setPkList(pkList() - uin); "wl" } else ""
         }
     }
 
-    /** 福袋排除口径（沿用旧行为）：自动拉黑恒排除；互动名单只在黑名单模式下排除名单内，白名单模式不限制福袋。 */
-    fun bagBlocked(uin: String): Boolean =
-        isAutoBlacklisted(uin) || (friendListMode() == MODE_BL && uin in friendList())
+    /** 福袋排除口径：保持独立，仅排除连续失败自动拉黑，不再受 PK/照顾名单牵连。 */
+    fun bagBlocked(uin: String): Boolean = isAutoBlacklisted(uin)
 
-    /** 互动名单迁移（幂等，见 [friendListMigration]）。@return 改动键数。 */
+    /** 互动名单迁移（幂等：先迁旧 wl/bl → friend_list，再拆分为独立 pk_list / care_list）。@return 改动键数。 */
     fun migrateFriendLists(): Int {
-        val changes = friendListMigration(prefs.all)
-        if (changes.isEmpty()) return 0
-        val ed = prefs.edit()
-        changes.forEach { (k, v) -> if (v == null) ed.remove(k) else ed.putString(k, v) }
-        ed.apply(); syncUp()
-        return changes.size
+        var total = 0
+        val legacy = friendListMigration(prefs.all)
+        if (legacy.isNotEmpty()) {
+            val ed = prefs.edit()
+            legacy.forEach { (k, v) -> if (v == null) ed.remove(k) else ed.putString(k, v) }
+            ed.apply()
+            total += legacy.size
+        }
+        val split = splitPkCareMigration(prefs.all)
+        if (split.isNotEmpty()) {
+            val ed = prefs.edit()
+            split.forEach { (k, v) -> ed.putString(k, v) }
+            ed.apply()
+            total += split.size
+        }
+        if (total > 0) syncUp()
+        return total
     }
 
     /** 雇佣名单：白名单模式（默认）非空时只在名单内挑，黑名单模式排除名单内（名单内仍按现有口径排序）；为空 = 不限制。 */
@@ -183,7 +260,7 @@ class FriendPolicy(context: Context) {
             return (lp.drop(1) + bp.drop(1)).filter { it.isNotEmpty() }.distinct()
                 .joinToString(";", prefix = (lp.firstOrNull() ?: "") + ";")
         }
-        for (k in listOf(KEY_SPARK_POKED, "bags")) {
+        for (k in listOf(KEY_SPARK_POKED, "bags", "bags_shared")) {
             if (obj.has(k)) ed.putString(k, dayList(k, obj.optString(k, "")))
         }
         obj.keys().forEach { k ->
@@ -242,7 +319,7 @@ class FriendPolicy(context: Context) {
             }
         }
         ed.apply()
-        if (n > 0) PLog.i(TAG, "🗂 名单已从主存恢复（互动名单=${friendList().size} 人/${friendListMode()} 雇佣名单=${hireList().size} 人/${hireListMode()}）")
+        if (n > 0) PLog.i(TAG, "🗂 名单已从主存恢复（PK=${pkList().size}/${pkListMode()} 照顾=${careList().size}/${careListMode()} 雇佣=${hireList().size}/${hireListMode()}）")
         return n
     }
 
@@ -358,12 +435,28 @@ class FriendPolicy(context: Context) {
     fun roster(accountUin: String = ""): List<Pair<String, String>> =
         rosterItems(accountUin).map { it.uin to it.nick }
 
-    /** 是否允许对该好友互动：自动拉黑恒排除，其余按互动名单的模式判定。 */
-    fun isEligible(uin: String, selfUin: String?): Boolean {
+    /** 是否允许对该好友 PK：自动拉黑恒排除，其余按 PK 名单判定。 */
+    fun isPkEligible(uin: String, selfUin: String?): Boolean {
         if (uin.isEmpty() || uin == selfUin) return false
         if (isAutoBlacklisted(uin)) return false
-        return listAllows(friendListMode(), friendList(), uin)
+        return listAllows(pkListMode(), pkList(), uin)
     }
+
+    /** 是否允许对该好友照顾（代喂/代洗/一键照顾/访问/踩踩）：自动拉黑恒排除，其余按照顾名单判定。 */
+    fun isCareEligible(uin: String, selfUin: String?): Boolean {
+        if (uin.isEmpty() || uin == selfUin) return false
+        if (isAutoBlacklisted(uin)) return false
+        return listAllows(careListMode(), careList(), uin)
+    }
+
+    /** 是否允许雇佣该好友：与 PK / 照顾名单及 PK 失败自动拉黑完全解耦，仅看非自己 + 雇佣名单。 */
+    fun isHireEligible(uin: String, selfUin: String?): Boolean {
+        if (uin.isEmpty() || uin == selfUin) return false
+        return HirePolicy.designatedAllows(uin, hireList(), hireListMode())
+    }
+
+    /** 兼容旧调用：等价于照顾名单判定。 */
+    fun isEligible(uin: String, selfUin: String?): Boolean = isCareEligible(uin, selfUin)
 
     // ---- 自动拉黑（连续失败达阈值）----
     /** value 格式: hits;lastDay;blackDay(0=未拉黑) 。 */
@@ -425,6 +518,18 @@ class FriendPolicy(context: Context) {
         val parts = (prefs.getString("bags", "") ?: "").split(";")
         val kept = if (parts.firstOrNull() == today().toString()) parts.drop(1).filter { it.isNotEmpty() } else emptyList()
         prefs.edit().putString("bags", (listOf(today().toString()) + (kept + bagId).takeLast(200)).joinToString(";")).apply()
+    }
+
+    // ---- 福袋分享翻倍去重：同一个袋 id 当天只发一次翻倍卡片，防重发骚扰 ----
+    fun bagShared(bagId: String): Boolean {
+        val parts = (prefs.getString("bags_shared", "") ?: "").split(";")
+        return parts.firstOrNull() == today().toString() && parts.drop(1).contains(bagId)
+    }
+
+    fun markBagShared(bagId: String) {
+        val parts = (prefs.getString("bags_shared", "") ?: "").split(";")
+        val kept = if (parts.firstOrNull() == today().toString()) parts.drop(1).filter { it.isNotEmpty() } else emptyList()
+        prefs.edit().putString("bags_shared", (listOf(today().toString()) + (kept + bagId).takeLast(200)).joinToString(";")).apply()
     }
 
     // ---- 火花名单（默认黑名单模式：名单里的人不踩；白名单模式：只踩名单里的人）----
@@ -643,11 +748,9 @@ class FriendPolicy(context: Context) {
     fun clearActiveHire() { prefs.edit().remove(KEY_HIRE_ACTIVE).apply() }
 
     /**
-     * 已建立的雇佣还能不能复用：按**当前**名单复检（与新挑人同一套：互动名单/自动拉黑 + 雇佣名单模式）。
-     * 以前复用只问服务器可不可雇、完全不看名单——早上建立雇佣、中午把人拉黑，模块照雇不误（2026-11-10 群友实报）。
+     * 已建立的雇佣还能不能复用：按当前雇佣名单复检（与 PK / 照顾名单彻底独立）。
      */
-    fun hireReuseAllowed(uin: String, selfUin: String?): Boolean =
-        isEligible(uin, selfUin) && HirePolicy.designatedAllows(uin, hireList(), hireListMode())
+    fun hireReuseAllowed(uin: String, selfUin: String?): Boolean = isHireEligible(uin, selfUin)
 
     private fun csv(s: String): Set<String> = s.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 }

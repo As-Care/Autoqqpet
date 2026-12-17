@@ -85,7 +85,7 @@ object HirePolicy {
         exclude: Set<String> = emptySet(),
     ): List<HireCandidate> {
         val pool = PetResult.read { service.friend.pool() }.getOrNull().orEmpty()
-            .filter { it.uin != selfUin && it.petId.isNotEmpty() && it.uin !in exclude && (policy?.isEligible(it.uin, selfUin) ?: true) }
+            .filter { it.uin != selfUin && it.petId.isNotEmpty() && it.uin !in exclude }
         val designated = policy?.hireList().orEmpty()
         val candidates = designatedFilter(pool.map { it.uin }, designated, policy?.hireListMode() ?: FriendPolicy.MODE_WL)
         if (designated.isNotEmpty() && candidates.isEmpty()) {

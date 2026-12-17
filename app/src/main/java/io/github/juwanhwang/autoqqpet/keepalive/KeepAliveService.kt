@@ -75,7 +75,7 @@ class KeepAliveService : Service() {
             val bigText: String,
         )
 
-        /** 常驻通知文案拼装（纯函数，单测直接验证）：掉线停机时标题与正文同步切换。 */
+        /** 常驻通知文案拼装（纯函数，单测直接验证）：掉线停机时标题与正文同步切换，屏蔽内部 storyId/UUID 原始串。 */
         internal fun formatNotification(
             autoOn: Boolean,
             offlineStopped: Boolean,
@@ -83,24 +83,142 @@ class KeepAliveService : Service() {
             healthy: Boolean,
             hbSec: Long,
             wakeSec: Long,
+            snapshotJson: String = "",
+            nowMs: Long = System.currentTimeMillis(),
+            isCloneSpace: Boolean = false,
         ): NotificationCopy {
+            val brand = if (isCloneSpace) "QQ 宠物托管(分身)" else "QQ 宠物托管"
             if (offlineStopped) {
                 return NotificationCopy(
-                    title = "QQ 宠物托管 · 已停止",
+                    title = "$brand · 已停止",
                     text = TickStatus.OFFLINE_STOP_TEXT,
                     statusLine = "已停止 · 请检查 QQ 在线状态",
                     bigText = TickStatus.OFFLINE_STOP_TEXT,
                 )
             }
-            val wakeText = if (wakeSec < 0) "无排程" else "${wakeSec}s 后排下次唤醒"
-            val hbText = if (hbSec < 0) "无心跳" else "心跳 ${hbSec}s 前 · $wakeText"
+            val parsedSnap = snapshotJson.takeIf { it.isNotBlank() }?.let {
+                runCatching { org.json.JSONObject(it) }.getOrNull()
+            }
+            val modeSuffix = if (autoOn) {
+                modeLabelFromSnapshot(parsedSnap)?.let { " · $it" }.orEmpty()
+            } else ""
+            val readableState = humanizeNotificationState(state, parsedSnap, nowMs)
+            val wakeText = if (wakeSec < 0) "无排程" else "下次唤醒 ${formatDurationShort(wakeSec)}后"
+            val hbText = if (hbSec < 0) "无心跳" else "心跳 ${formatDurationShort(hbSec)}前 · $wakeText"
             val statusLine = if (healthy) "正常 · $hbText" else "可能已停 · $hbText · 点按恢复"
             return NotificationCopy(
-                title = "QQ 宠物托管 · ${if (autoOn) "运行中" else "已暂停"}",
-                text = state,
+                title = "$brand · ${if (autoOn) "运行中" else "已暂停"}$modeSuffix",
+                text = readableState,
                 statusLine = statusLine,
-                bigText = "$state\n$statusLine",
+                bigText = "$readableState\n$statusLine",
             )
+        }
+
+        internal fun formatDurationShort(seconds: Long): String {
+            val s = seconds.coerceAtLeast(0L)
+            if (s < 60L) return "${s}秒"
+            val min = s / 60L
+            val remS = s % 60L
+            if (min < 60L) return if (remS == 0L) "${min}分" else "${min}分${remS}秒"
+            val hr = min / 60L
+            val remM = min % 60L
+            return if (remM == 0L) "${hr}小时" else "${hr}小时${remM}分"
+        }
+
+        private fun modeLabelFromSnapshot(snap: org.json.JSONObject?): String? {
+            val mode = snap?.optJSONObject("config")?.optString("mode").orEmpty()
+            return when (mode) {
+                "preset" -> "最优排班"
+                "auto" -> "最优调度"
+                "career" -> "开职业"
+                "rank" -> "冲榜"
+                "only" -> "只冒险"
+                "custom" -> "排班"
+                "mix" -> "学习优先"
+                "work" -> "打工优先"
+                else -> null
+            }
+        }
+
+        private fun doingLabelForKind(kind: String, storyId: String = ""): String = when {
+            kind == "study" || storyId.startsWith("6100_") -> "正在上课"
+            kind == "work" || storyId.startsWith("6400_") || storyId.startsWith("6500_") -> "正在打工"
+            kind == "adventure" || storyId.startsWith("6700_") -> "正在冒险"
+            kind == "pk" || storyId.startsWith("6900_") -> "正在 PK"
+            kind == "care" -> "正在照顾"
+            else -> "任务进行中"
+        }
+
+        private val BUSY_RE = Regex("""^busy:([^\s]+)(?:\s+剩\s*(\d+)s)?(?:\s*（([^）]+)）)?""")
+        private val STARTED_RE = Regex("""^started:([a-z]+):(.+)$""")
+
+        internal fun humanizeNotificationState(
+            rawState: String,
+            snap: org.json.JSONObject? = null,
+            nowMs: Long = System.currentTimeMillis(),
+        ): String {
+            val trimmed = rawState.trim()
+            val task = snap?.optJSONObject("task")
+            if (task != null) {
+                val storyId = task.optString("story_id")
+                val kind = task.optString("kind")
+                val name = task.optString("name").trim()
+                val endsAt = task.optLong("ends_at", 0L)
+                val remSec = if (endsAt > nowMs) ((endsAt - nowMs) / 1000L).coerceAtLeast(0L)
+                else task.optLong("remaining_sec", -1L)
+                if (remSec > 0L || (storyId.isNotEmpty() && trimmed.startsWith("busy:"))) {
+                    val parts = ArrayList<String>(3)
+                    parts += doingLabelForKind(kind, storyId)
+                    if (name.isNotEmpty()) parts += name
+                    if (remSec > 0L) parts += "剩 ${formatDurationShort(remSec)}"
+                    val hint = BUSY_RE.find(trimmed)?.groupValues?.getOrNull(3)?.trim().orEmpty()
+                    val cleanHint = hint.takeIf { it.isNotEmpty() && !it.contains("复查") }
+                    return parts.joinToString(" · ") + if (cleanHint != null) "（$cleanHint）" else ""
+                }
+            }
+
+            BUSY_RE.find(trimmed)?.let { m ->
+                val sid = m.groupValues[1]
+                val remSec = m.groupValues[2].toLongOrNull() ?: -1L
+                val hint = m.groupValues[3].trim().takeIf { it.isNotEmpty() && !it.contains("复查") }
+                val parts = ArrayList<String>(2)
+                parts += doingLabelForKind("", sid)
+                if (remSec > 0L) parts += "剩 ${formatDurationShort(remSec)}"
+                return parts.joinToString(" · ") + if (hint != null) "（$hint）" else ""
+            }
+
+            STARTED_RE.find(trimmed)?.let { m ->
+                val kind = m.groupValues[1]
+                val detail = m.groupValues[2].trim()
+                val verb = doingLabelForKind(kind)
+                return if (detail.isNotEmpty()) "$verb · $detail" else verb
+            }
+
+            val activityText = snap?.optJSONObject("activity")?.optString("text").orEmpty().trim()
+            val looksInternal = trimmed.isEmpty() ||
+                trimmed.startsWith("idle") ||
+                trimmed.startsWith("care:") ||
+                trimmed.startsWith("recalled:") ||
+                trimmed.startsWith("recall-wait:") ||
+                trimmed.startsWith("settled:") ||
+                trimmed.startsWith("career-") ||
+                trimmed.startsWith("rank-") ||
+                trimmed.contains("_")
+            if (looksInternal && activityText.isNotEmpty() && !activityText.startsWith("busy:")) {
+                return activityText
+            }
+            return when {
+                trimmed.isEmpty() -> "空闲待命"
+                trimmed.startsWith("idle") -> "空闲待命"
+                trimmed.startsWith("care:") -> "正在照顾宠物"
+                trimmed.startsWith("recalled:") || trimmed.startsWith("recall-wait:") -> "正在召回任务"
+                trimmed.startsWith("settled:") -> "任务已结算，准备下一轮"
+                trimmed.startsWith("career-waiting-manual:") -> "开职业 · 等待手动解锁"
+                trimmed.startsWith("career-unlock") -> "开职业 · 正在处理解锁"
+                trimmed.startsWith("career-") -> "开职业运行中"
+                trimmed.startsWith("rank-") -> "冲榜模式运行中"
+                else -> trimmed
+            }
         }
 
         /** 从快照 JSON 中提取开职业或冲榜提醒（`career_done` / `rank_done`）的 `(at, text)`；没有返回 null。纯函数，单测覆盖。 */
@@ -550,6 +668,8 @@ class KeepAliveService : Service() {
             healthy = healthy,
             hbSec = StatusStore.sinceHeartbeatSec(),
             wakeSec = StatusStore.untilWakeSec(),
+            snapshotJson = StatusStore.snapshotJson,
+            isCloneSpace = io.github.juwanhwang.autoqqpet.store.UserSpace.isCloneUser(),
         )
         val launch = tapLaunchIntent()
         val pi = if (launch != null)

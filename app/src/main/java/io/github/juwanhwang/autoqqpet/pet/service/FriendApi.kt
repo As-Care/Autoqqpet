@@ -432,6 +432,51 @@ class FriendApi(private val s: PetSession) {
         str(1, s.ensurePetId()); str(2, ownerPetId); str(3, bagId); num(11, 2)
     } })
 
+    /**
+     * 福袋分享翻倍：福袋还有剩余份数（`leftTimes > 0`）时拉取带签名模板 Ark（`0x9ae7_0`）。
+     * 请求 `{1:"com.tencent.tuwen.lua", 2:"ai_app_center.QQ_PET", 3:1, 11:{1:自己petId, 2:coinbagId, 3:宠物名}}`。
+     */
+    fun fetchCoinBagTemplateArk(bagId: String, petName: String): String =
+        Parsers.coinBagTemplateArk(s.read(Commands.COIN_BAG_TEMPLATE_ARK, pb {
+            str(1, "com.tencent.tuwen.lua")
+            str(2, "ai_app_center.QQ_PET")
+            num(3, 1)
+            msg(11) {
+                str(1, s.ensurePetId())
+                str(2, bagId)
+                str(3, petName)
+            }
+        }))
+
+    /**
+     * 福袋分享翻倍：福袋已被抢光（`leftTimes <= 0`）时拉取带签名随机 Ark（`0xa0aa_1`）。
+     * 请求 `{1:40020}`（`EDAILY_SHARE_CONINBAG`）。
+     */
+    fun fetchCoinBagRandomArk(): String =
+        Parsers.coinBagRandomArk(s.read(Commands.COIN_BAG_RANDOM_ARK, pb { num(1, 40020) }))
+
+    /**
+     * 福袋分享翻倍：向服务器（`0x96a6_1`）上报分享成功并领取翻倍金币。
+     * 请求 `{1:自己petId, 3:{1:1000, 2:1100, 3:1110}, 5:{3:map{to_uin, channel=qq_friend, coinbag_id}}}`。
+     * @return 回包 `f3` 的额外翻倍金币数（`bagShareAddCoin`）。
+     */
+    fun reportCoinBagShare(bagId: String, toUin: String): Long =
+        Parsers.coinBagShareAddCoin(s.write(Commands.REPORT_EVENT) {
+            pb {
+                str(1, s.ensurePetId())
+                msg(3) {
+                    num(1, 1000)
+                    num(2, 1100)
+                    num(3, 1110)
+                }
+                msg(5) {
+                    msg(3) { str(1, "to_uin"); str(2, toUin) }
+                    msg(3) { str(1, "channel"); str(2, "qq_friend") }
+                    msg(3) { str(1, "coinbag_id"); str(2, bagId) }
+                }
+            }
+        })
+
     /** 取消雇佣 HIRE_CANCEL(0x9bb3_0)：`{1:自己petId, 2:好友petId}`（抓包实测 2026-10-14 20:42:47）。 */
     fun cancelHire(friendPetId: String): String = Parsers.describe(s.write(Commands.HIRE_CANCEL) { pb { str(1, s.ensurePetId()); str(2, friendPetId) } })
 

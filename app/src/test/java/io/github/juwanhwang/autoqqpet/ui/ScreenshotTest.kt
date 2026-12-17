@@ -150,6 +150,25 @@ class ScreenshotTest {
         shoot("home_running_light") { HomeScreen(l) {} }
     }
 
+    @Test fun homeRankShowsWeekAndLocationHintsOnlyWhileSelected() {
+        val state = live()
+        state.backend.setMode("auto")
+        state.refresh()
+        render { HomeScreen(state) {} }
+        compose.onNodeWithText(Copy.rankWeekHint).assertDoesNotExist()
+        compose.onNodeWithText("冲榜").performClick()
+        compose.onNodeWithText(Copy.rankWeekHint).assertExists()
+        compose.onNodeWithText(Copy.rankLocationHint).assertExists()
+        compose.onRoot().captureRoboImage("build/outputs/roborazzi/home_rank_light.png")
+        compose.onNodeWithText("学分榜").performClick()
+        compose.onNodeWithText("学分榜").assertIsSelected()
+        compose.onNodeWithText(Copy.rankWeekHint).assertExists()
+        compose.onNodeWithText(Copy.rankLocationHint).assertExists()
+        compose.onNodeWithText("开职业").performClick()
+        compose.onNodeWithText(Copy.rankWeekHint).assertDoesNotExist()
+        compose.onNodeWithText(Copy.rankLocationHint).assertDoesNotExist()
+    }
+
     @Test fun homeModeAndSettingsStayOnLastTapWhenPreviousReplyArrives() {
         val state = live()
         state.backend.setMode("auto")

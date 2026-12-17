@@ -88,6 +88,7 @@ import io.github.juwanhwang.autoqqpet.ui.components.PetMood
 import io.github.juwanhwang.autoqqpet.ui.components.Pill
 import io.github.juwanhwang.autoqqpet.ui.components.ProgressRing
 import io.github.juwanhwang.autoqqpet.ui.components.PulseDot
+import io.github.juwanhwang.autoqqpet.ui.components.SegmentedGridPicker
 import io.github.juwanhwang.autoqqpet.ui.components.RollingNumber
 import io.github.juwanhwang.autoqqpet.ui.components.SectionLabel
 import io.github.juwanhwang.autoqqpet.ui.components.SegmentOption
@@ -110,6 +111,7 @@ import io.github.juwanhwang.autoqqpet.ui.theme.AevumType
 import io.github.juwanhwang.autoqqpet.ui.theme.Radius
 import io.github.juwanhwang.autoqqpet.ui.theme.Space
 import io.github.juwanhwang.autoqqpet.ui.theme.reducedMotion
+import io.github.juwanhwang.autoqqpet.ui.theme.rememberHaptics
 import io.github.juwanhwang.autoqqpet.ui.theme.snappySpring
 import kotlin.math.roundToLong
 
@@ -130,6 +132,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
     var restartingQQ by remember { mutableStateOf(false) }
     var availableUpdate by remember { mutableStateOf(UpdateChecker.cachedUpdate(context)) }
     val toast = rememberToast()
+    val haptics = rememberHaptics()
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val reduced = reducedMotion
@@ -264,10 +267,11 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                 Staggered(3) {
                     Column {
                         SectionLabel("怎么干活")
-                        SegmentedPicker(
+                        SegmentedGridPicker(
                             options = Copy.homeModes.map { SegmentOption(it.key, it.label) },
                             selectedKey = snap.mode,
                             onSelect = { backend.setMode(it); live.refresh() },
+                            columns = 3,
                             contentDescription = "干活方式",
                         )
                         Spacer(Modifier.height(Space.sm))
@@ -276,14 +280,75 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                             AevumType.caption, c.inkMuted,
                             modifier = Modifier.padding(horizontal = Space.xs),
                         )
+                        if (snap.mode == "rank") {
+                            Row(
+                                Modifier.padding(start = Space.xs, end = Space.xs, top = Space.xs),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Icon(Glyphs.Warning, null, tint = c.warning, modifier = Modifier.padding(top = 2.dp).size(14.dp))
+                                Spacer(Modifier.width(Space.xs))
+                                Text(Copy.rankLocationHint, style = AevumType.caption, color = c.ink)
+                            }
+                        }
                         AnimatedVisibility(
                             visible = snap.mode == "custom",
                             enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                             exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
                         ) {
+                            val schLib = remember(live.dataVersion, backend.observe()) { backend.loadScheduleLibrary() }
                             Column {
+                                if (schLib.plans.size > 1) {
+                                    Spacer(Modifier.height(Space.sm))
+                                    Text(
+                                        "起始排班（共 ${schLib.plans.size} 套，点按快捷切换）",
+                                        style = AevumType.caption,
+                                        color = c.inkMuted,
+                                        modifier = Modifier.padding(horizontal = Space.xs),
+                                    )
+                                    Spacer(Modifier.height(Space.xs))
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                                    ) {
+                                        schLib.plans.forEach { p ->
+                                            val sel = p.id == schLib.startId
+                                            Box(
+                                                Modifier
+                                                    .clip(RoundedCornerShape(Radius.md))
+                                                    .background(if (sel) c.accentSoft else c.sunken)
+                                                    .border(
+                                                        1.dp,
+                                                        if (sel) c.accent else c.line,
+                                                        RoundedCornerShape(Radius.md),
+                                                    )
+                                                    .clickable {
+                                                        if (!sel) {
+                                                            haptics.segment()
+                                                            backend.saveScheduleLibrary(schLib.copy(startId = p.id))
+                                                            live.refresh()
+                                                            toast.show("已切起始排班为「${p.name}」")
+                                                        }
+                                                    }
+                                                    .padding(horizontal = Space.md, vertical = 7.dp),
+                                            ) {
+                                                Text(
+                                                    p.name,
+                                                    style = if (sel) AevumType.label else AevumType.caption,
+                                                    color = if (sel) c.accent else c.ink,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                                 Spacer(Modifier.height(Space.sm))
-                                AevumButton("编辑排班", onClick = { onOpen(Route.SCHEDULE) }, tone = ButtonTone.SECONDARY, glyph = Glyphs.Calendar)
+                                AevumButton(
+                                    if (schLib.plans.size > 1) "编辑排班（${schLib.startPlan.name}）" else "编辑排班",
+                                    onClick = { onOpen(Route.SCHEDULE) },
+                                    tone = ButtonTone.SECONDARY,
+                                    glyph = Glyphs.Calendar,
+                                )
                             }
                         }
                     }
@@ -559,7 +624,9 @@ private fun Header(snap: PetSnapshot, onSettings: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("AUTOQQPET", style = AevumType.micro, color = c.inkMuted)
+            val isClone = io.github.juwanhwang.autoqqpet.store.UserSpace.isCloneUser()
+            val brandLabel = if (isClone) "AUTOQQPET · 分身空间" else "AUTOQQPET"
+            Text(brandLabel, style = AevumType.micro, color = if (isClone) c.accent else c.inkMuted)
             Spacer(Modifier.height(2.dp))
             val name = HeartbeatFields.petName(snap.heartbeat)
             Text(name ?: greeting(), style = AevumType.title, color = c.ink, modifier = Modifier.semantics { heading() })
@@ -696,7 +763,7 @@ internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String
         when (rank?.phase) {
             "prep_wait" -> return Triple("周日蓄力等卡分", reason.ifEmpty { defaultSub }, "accent")
             "cross_midnight" -> return Triple("跨零点卡分", reason.ifEmpty { defaultSub }, "accent")
-            "wait_lock" -> return Triple("等待 21:59 定榜", reason.ifEmpty { "已停单留定榜延迟，22:01 自动切回" }, "accent")
+            "wait_lock" -> return Triple("等待 22:00 定榜", reason.ifEmpty { "已停止派单，预留结算时间" }, "accent")
             "done" -> return Triple("本周已定榜", reason.ifEmpty { "本周冲榜已定榜完成" }, "success")
             "blocked" -> return Triple(
                 if (reason.contains("金币不足")) "金币不足" else "冲榜暂缓",
@@ -1357,6 +1424,8 @@ private fun ForceRestartQQBar(
     val tint = if (warn) c.warning else c.accent
     val bg = if (warn) c.warning.copy(alpha = if (c.isDark) 0.16f else 0.10f) else c.surface
     val borderColor = if (warn) c.warning.copy(alpha = 0.35f) else c.line
+    val isClone = io.github.juwanhwang.autoqqpet.store.UserSpace.isCloneUser()
+    val qqLabel = if (isClone) "分身 QQ" else "QQ"
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1367,7 +1436,7 @@ private fun ForceRestartQQBar(
             .clickable(
                 enabled = !busy,
                 role = Role.Button,
-                onClickLabel = "强制重启 QQ",
+                onClickLabel = "强制重启 $qqLabel",
                 onClick = { haptics.tick(); onClick() },
             )
             .padding(horizontal = Space.lg, vertical = Space.md),
@@ -1377,7 +1446,7 @@ private fun ForceRestartQQBar(
         Spacer(Modifier.width(Space.md))
         Column(Modifier.weight(1f)) {
             Text(
-                if (busy) "正在强制重启 QQ…" else "强制重启 QQ",
+                if (busy) "正在强制重启 $qqLabel…" else "强制重启 $qqLabel",
                 style = AevumType.bodyStrong,
                 color = c.ink,
             )

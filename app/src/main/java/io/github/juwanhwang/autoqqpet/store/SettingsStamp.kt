@@ -17,9 +17,17 @@ object SettingsStamp {
     /** 干活方式按用户点击顺序同步，不能用 QQ 执行命令、打包整份设置的时刻代替。 */
     const val MODE = "__mode_at"
 
-    /** 同一次点击只允许开职业完成后切出，迟到的「进入开职业」不能撤销这次自动切换。 */
-    fun staleMode(incoming: Long, local: Long, from: String, to: String): Boolean =
-        local > 0 && (incoming < local || (incoming == local && from != to && from != "career"))
+    /** 同一次点击允许开职业完成或冲榜定榜后切出，迟到的进入回执不能撤销自动切换。 */
+    fun staleMode(incoming: Long, local: Long, from: String, to: String, targetWeek: Int): Boolean {
+        if (local <= 0 || incoming > local) return false
+        if (incoming < local) return true
+        if (from == to || from == "career") return false
+        return !(from == "rank" && targetWeek == 0 && to in SettingKeys.RANK_PREV_MODE.choices)
+    }
+
+    /** 冲榜目标周和干活模式一起生效，旧回执也不能单独改写目标周。 */
+    fun isModeKey(key: String): Boolean =
+        key == SettingKeys.ADV_MODE.key || key == SettingKeys.RANK_TARGET_WEEK.key
 
     /** incoming 是否可以覆盖 local。 */
     fun accept(incomingAt: Long, localAt: Long): Boolean = when {

@@ -388,11 +388,37 @@ object Parsers {
      */
     fun coinBag(bagId: String, body: ByteArray): CoinBag {
         val root = parse(body)
-        val layer = if (root.containsKey(11) || root.containsKey(12)) root else ProtoBuf.sub(root, 1)
-        val fixed = ProtoBuf.firstString(ProtoBuf.sub(ProtoBuf.sub(root, 1), 3), 2)   // body.1.3.2「5个福袋共 330 金币，已领2个」
+        val f1 = ProtoBuf.sub(root, 1)
+        val layer = if (root.containsKey(11) || root.containsKey(12)) root else f1
+        val f1f3 = ProtoBuf.sub(f1, 3)
+        val fixed = ProtoBuf.firstString(f1f3, 2)   // body.1.3.2「5个福袋共 330 金币，已领2个」
         val summary = fixed.ifBlank { ProtoBuf.strings(body).map { it.second }.firstOrNull { it.contains("福袋") || it.contains("金币") }.orEmpty() }
-        return CoinBag(bagId, ProtoBuf.firstVarint(layer, 11), ProtoBuf.firstVarint(layer, 12), summary)
+        val shareButtonStatus = ProtoBuf.firstVarint(root, 3).toInt()
+        val canShare = ProtoBuf.firstVarint(f1f3, 4) != 0L
+        val f1f1 = ProtoBuf.sub(f1, 1)
+        val leftTimes = if (f1f1.containsKey(14)) ProtoBuf.firstVarint(f1f1, 14).toInt() else -1
+        return CoinBag(
+            bagId = bagId,
+            total = ProtoBuf.firstVarint(layer, 11),
+            remaining = ProtoBuf.firstVarint(layer, 12),
+            summary = summary,
+            shareButtonStatus = shareButtonStatus,
+            canShare = canShare,
+            leftTimes = leftTimes,
+        )
     }
+
+    /** 0x9ae7_0 福袋模板分享 Ark：回包 `f1 = arkJson bytes`。 */
+    fun coinBagTemplateArk(body: ByteArray): String =
+        ProtoBuf.firstString(parse(body), 1).trim()
+
+    /** 0xa0aa_1 福袋随机分享 Ark：回包 `f1 = arkId, f2 = arkJson bytes`。 */
+    fun coinBagRandomArk(body: ByteArray): String =
+        ProtoBuf.firstString(parse(body), 2).trim()
+
+    /** 0x96a6_1 福袋分享上报回包：`f3 = bagShareAddCoin`（额外到账的翻倍金币数）。 */
+    fun coinBagShareAddCoin(body: ByteArray): Long =
+        ProtoBuf.firstVarint(parse(body), 3)
 
     /** 袋 id 的样子：`<场景号>-<随机串>`（抓包 `6400-…`，前缀=来源场景）。 */
     private val BAG_ID = Regex("^6[1-9]00-[0-9A-Za-z_\\-]{6,64}$")

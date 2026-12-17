@@ -115,12 +115,12 @@ object SideStore {
      * 向模块 App 要一次备份并等一小会儿。返回是否拿到了内容。
      * 拿不到不报错也不重试：本改动之前的行为就是这样，绝不让循环卡在这儿。
      */
-    fun requestRestore(ctx: Context): Boolean {
+    fun requestRestore(ctx: Context, accountUin: String? = null): Boolean {
         install(ctx)
         if (!installed) return false
         latch = CountDownLatch(1)
         lastRefreshAt = System.currentTimeMillis()
-        runCatching { ctx.sendBroadcast(Store.hostIntent(ask = "both")) }
+        runCatching { ctx.sendBroadcast(Store.hostIntent(ask = "both", askUin = accountUin)) }
         val got = runCatching { latch.await(ASK_WAIT_MS, TimeUnit.MILLISECONDS) }.getOrDefault(false)
         if (got && restored) PLog.i(TAG, "🗂 已向模块 App 取回主存备份（设置与当日进度）")
         else PLog.d(TAG, "本次未取到主存备份")
@@ -139,7 +139,8 @@ object SideStore {
         val obj = JSONObject()
         sp.all.forEach { (k, v) ->
             // 只上交界面与恢复需要的部分：名单、自动拉黑记录、最近一次 PK 对手、好友名册
-            if (v != null && (k.startsWith("whitelist") || k.startsWith("blacklist") || k.startsWith("friend_list") || k.startsWith("hire_list") ||
+            if (v != null && (k.startsWith("whitelist") || k.startsWith("blacklist") || k.startsWith("friend_list") ||
+                    k.startsWith("pk_list") || k.startsWith("care_list") || k.startsWith("hire_list") ||
                     k.startsWith("auto:") || k.startsWith("last.pk") || k.startsWith("roster") || k.startsWith("spark"))
             ) obj.put(k, v)
         }
@@ -189,8 +190,8 @@ object SideStore {
             .onFailure { PLog.d(TAG, "诊断快照送不出去：${it.message?.take(60)}") }
     }
 
-    /** 当日进度上交；[force] 用于开工/结算/跨天这类不能丢的节点，其余按 50s 防抖。 */
-    fun backupDaily(sp: SharedPreferences, force: Boolean = false) {
+    /** 当日进度上交；[force] 用于开工/结算/跨天这类不能丢的节点，其余按 50s 防抖。带 `__uin` 标明所属账号。 */
+    fun backupDaily(sp: SharedPreferences, force: Boolean = false, accountUin: String = "") {
         val ctx = appCtx ?: return
         val now = System.currentTimeMillis()
         if (!force && now - lastPush < PUSH_MIN_MS) return
@@ -200,6 +201,11 @@ object SideStore {
             // 事件环形录体积最大且只供现场排障，不进主存；台账（ledger）留着，它才是事后对账的依据
             if (v != null && k != "events") obj.put(k, v)
         }
+        val cleanUin = accountUin.trim().takeIf { it.isNotEmpty() && it != "0" }
+            ?: runCatching {
+                io.github.juwanhwang.autoqqpet.hook.HostRuntime.selfUin?.trim()?.takeIf { it.isNotEmpty() && it != "0" }
+            }.getOrNull().orEmpty()
+        if (cleanUin.isNotEmpty()) obj.put(DailyStore.KEY_BACKUP_UIN, cleanUin)
         runCatching { ctx.sendBroadcast(Store.hostIntent(dailyJson = obj.toString())) }
     }
 
@@ -246,14 +252,15 @@ object SideStore {
         val mode = SettingKeys.ADV_MODE.key
         val incomingModeAt = obj.optLong(SettingsStamp.MODE)
         val localModeAt = sp.getLong(SettingsStamp.MODE, 0L)
-        val staleMode = SettingsStamp.staleMode(
+        val staleMode = obj.has(mode) && SettingsStamp.staleMode(
             incomingModeAt, localModeAt, SettingKeys.string(sp, SettingKeys.ADV_MODE), obj.optString(mode),
+            obj.optInt(SettingKeys.RANK_TARGET_WEEK.key, -1),
         )
         val advanceMode = incomingModeAt > localModeAt && obj.optString(mode) in SettingKeys.ADV_MODE.choices
         if (advanceMode) ed.putLong(SettingsStamp.MODE, incomingModeAt)
         obj.keys().forEach { k ->
             if (k == SettingsStamp.KEY || k == SettingsStamp.MODE || k == Store.KEY_CHANGED_KEYS) return@forEach
-            if (k == mode && staleMode) return@forEach
+            if (staleMode && SettingsStamp.isModeKey(k)) return@forEach
             val v = obj.get(k)
             // 只统计真变化的键：主存回包里每次都是全量，拿“键数”当变化量会让循环每 5 分钟重建一次
             val differs = when (v) {

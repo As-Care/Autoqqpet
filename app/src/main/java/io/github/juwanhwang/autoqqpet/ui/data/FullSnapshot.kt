@@ -175,10 +175,13 @@ data class FullSnapshot(
         )
     }
 
-    /** 切冲榜赛道后立即隔离旧赛道快照，防工分/学分切换闪烁旧状态。 */
-    fun forRankTrack(track: String): FullSnapshot {
+    /** 新赛道、新目标周不复用旧进度。定榜或切换时刻已到时，先用本地时钟预览，等新心跳。 */
+    fun forRankTrack(track: String, targetWeekMonday: Int = 0, now: Long = System.currentTimeMillis()): FullSnapshot {
         val previous = rank ?: return this
-        if (previous.track == track) return this
+        if (previous.track == track && (targetWeekMonday <= 0 || previous.targetWeekMonday == targetWeekMonday)) {
+            if (previous.dayIndex >= 7 && previous.nextMilestoneAt in 1L..now) return copy(rank = null)
+            return this
+        }
         return copy(
             rank = null,
             alerts = alerts.filterNot { it.id == "rank_done" },
@@ -252,6 +255,15 @@ data class FullSnapshot(
                     active = h.optBoolean("active", false),
                     canUnlock = h.optBoolean("can_unlock", false),
                     price = h.optLong("price", 0L),
+                    goalMin = h.optLong("goal_min", 0L),
+                    goalMax = h.optLong("goal_max", 0L),
+                    needMin = h.optLong("need_min", 0L),
+                    needMax = h.optLong("need_max", 0L),
+                    etaDaysMin = h.optInt("eta_days_min", -1),
+                    etaDaysMax = h.optInt("eta_days_max", -1),
+                    dailyGain = h.optLong("daily_gain", 0L),
+                    needText = h.strOrEmpty("need_text"),
+                    etaText = h.strOrEmpty("eta_text"),
                 )
             }
             val master = o.optJSONObject("master")?.let { m ->
@@ -266,6 +278,10 @@ data class FullSnapshot(
                     charm = m.optLong("charm", 0L),
                     goal = m.optLong("goal", 2500L).takeIf { it > 0L } ?: 2500L,
                     pointsText = RichText.career(m.strOrEmpty("points_text")),
+                    totalNeed = m.optLong("total_need", 0L),
+                    etaDays = m.optInt("eta_days", -1),
+                    dailyGain = m.optLong("daily_gain", 0L),
+                    etaText = m.strOrEmpty("eta_text"),
                 )
             }
             val unlock = o.optJSONObject("unlock")?.let { u ->

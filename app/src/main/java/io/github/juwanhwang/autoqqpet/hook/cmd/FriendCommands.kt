@@ -15,14 +15,36 @@ object FriendCommands {
         CommandSpec("poke", Lane.CMD, "踩踩一个好友") { c -> HostRuntime.friends?.pokeOnce() ?: c.log("好友模块未就绪") },
         CommandSpec("roster", Lane.CMD, "刷新好友名册并交主存") { c ->
             val n = runCatching { HostRuntime.friends?.refreshRoster() ?: 0 }.getOrDefault(0)
-            c.log("👥 好友名册：$n 人；互动名单=${HostRuntime.policy?.friendList()}（模式=${HostRuntime.policy?.friendListMode()}）")
+            c.log("👥 好友名册：$n 人；PK名单=${HostRuntime.policy?.pkList()}（${HostRuntime.policy?.pkListMode()}） 照顾名单=${HostRuntime.policy?.careList()}（${HostRuntime.policy?.careListMode()}）")
         },
-        CommandSpec("friend", Lane.CMD, "互动名单 op=set|add|rm --es uins a,b --es mode wl|bl") { c ->
+        CommandSpec("pklist", Lane.CMD, "PK 名单 op=set|add|rm --es uins a,b --es mode wl|bl（空=不限）") { c ->
+            HostRuntime.policy?.let { p ->
+                val next = when (c.op) { "add" -> p.pkList() + c.uins; "rm" -> p.pkList() - c.uins.toSet(); else -> c.uins.toSet() }
+                p.setPkList(next)
+                c.str("mode").takeIf { it.isNotEmpty() }?.let { p.setPkListMode(it) }
+                c.log("PK 名单=$next 模式=${p.pkListMode()}")
+            }
+        },
+        CommandSpec("carelist", Lane.CMD, "照顾名单 op=set|add|rm --es uins a,b --es mode wl|bl（空=不限）") { c ->
+            HostRuntime.policy?.let { p ->
+                val next = when (c.op) { "add" -> p.careList() + c.uins; "rm" -> p.careList() - c.uins.toSet(); else -> c.uins.toSet() }
+                p.setCareList(next)
+                c.str("mode").takeIf { it.isNotEmpty() }?.let { p.setCareListMode(it) }
+                c.log("照顾名单=$next 模式=${p.careListMode()}")
+            }
+        },
+        CommandSpec("friend", Lane.CMD, "（兼容旧命令）同时更新互动/PK/照顾名单 op=set|add|rm --es uins a,b --es mode wl|bl") { c ->
             HostRuntime.policy?.let { p ->
                 val next = when (c.op) { "add" -> p.friendList() + c.uins; "rm" -> p.friendList() - c.uins.toSet(); else -> c.uins.toSet() }
                 p.setFriendList(next)
-                c.str("mode").takeIf { it.isNotEmpty() }?.let { p.setFriendListMode(it) }
-                c.log("互动名单=$next 模式=${p.friendListMode()}")
+                p.setPkList(next)
+                p.setCareList(next)
+                c.str("mode").takeIf { it.isNotEmpty() }?.let { m ->
+                    p.setFriendListMode(m)
+                    p.setPkListMode(m)
+                    p.setCareListMode(m)
+                }
+                c.log("互动/PK/照顾名单=$next 模式=${p.friendListMode()}")
             }
         },
         CommandSpec("wl", Lane.CMD, "（旧）白名单 = 互动名单 + 白名单模式 op=set|add|rm --es uins a,b") { c ->
@@ -73,7 +95,7 @@ object FriendCommands {
             HostRuntime.sendStatus(HostRuntime.lastState, heartbeat = true)
             c.log("👣 本轮踩了 $n 人")
         },
-        CommandSpec("lists", Lane.CMD, "打印各名单与模式") { c -> HostRuntime.policy?.let { c.log("互动名单=${it.friendList()}（${it.friendListMode()}） 雇佣名单=${it.hireList()}（${it.hireListMode()}） 火花名单=${it.sparkBlacklist()}（${it.sparkListMode()}）") } },
+        CommandSpec("lists", Lane.CMD, "打印各名单与模式") { c -> HostRuntime.policy?.let { c.log("PK名单=${it.pkList()}（${it.pkListMode()}） 照顾名单=${it.careList()}（${it.careListMode()}） 雇佣名单=${it.hireList()}（${it.hireListMode()}） 火花名单=${it.sparkBlacklist()}（${it.sparkListMode()}）") } },
         CommandSpec("friendpet", Lane.CMD, "好友三属性（f1=好友 petId）--es pet") { c ->
             val s = c.service() ?: return@CommandSpec
             if (c.pet.isEmpty()) { c.log("friendpet 需要 --es pet <好友petId>"); return@CommandSpec }
@@ -98,7 +120,10 @@ object FriendCommands {
                 if (c.pet.isNotEmpty()) c.log("🧧 领袋 → " + PetResult.write { s.friend.openCoinBag(c.pet, bag) }.describe())
                 return@CommandSpec
             }
-            c.log("🧧 本轮领到 ${HostRuntime.friends?.coinBagRound(cfgInt(SettingKeys.COINBAG_MAX)) ?: 0} 个")
+            val sp = HostRuntime.settings()
+            val shareOn = sp?.let { SettingKeys.bool(it, SettingKeys.COINBAG_SHARE_DOUBLE_ON) } ?: false
+            val shareUin = sp?.let { SettingKeys.string(it, SettingKeys.COINBAG_SHARE_TARGET_UIN) }.orEmpty()
+            c.log("🧧 本轮领到 ${HostRuntime.friends?.coinBagRound(cfgInt(SettingKeys.COINBAG_MAX), shareDoubleOn = shareOn, shareTargetUin = shareUin) ?: 0} 个")
         },
         CommandSpec("cancelhire", Lane.CMD, "取消雇佣好友--es pet <好友petId>") { c ->
             val s = c.service() ?: return@CommandSpec

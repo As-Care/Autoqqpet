@@ -108,6 +108,9 @@ object SettingKeys {
     val COINBAG_ON = b("coinbag_on", true, "自动领福袋", "自己名下的、好友头像上的福袋都自动领")
     val COINBAG_MAX = i("coinbag_max", -1, "每日领福袋上限", "-1=不限，是默认；正数是每天最多领几个", -1L..1_000_000L)
     val COINBAG_EVERY_MIN = i("coinbag_every_min", 5, "福袋扫描间隔", "每隔多少分钟扫一次有没有新福袋；到点准时扫，不等手头的任务结束；默认 5 分钟", 1L..60L)
+    val COINBAG_SHARE_DOUBLE_ON = b("coinbag_share_double_on", false, "福袋分享金币翻倍", "领完支持翻倍的福袋时，自动静默向指定好友发送分享卡片并领取额外翻倍金币（默认关闭）")
+    val COINBAG_SHARE_TARGET_UIN = Def("coinbag_share_target_uin", Type.STRING, "", "福袋分享好友 QQ", "福袋分享翻倍发送卡片的目标好友 QQ 号")
+    val COINBAG_SHARE_TARGET_NAME = Def("coinbag_share_target_name", Type.STRING, "", "福袋分享好友昵称", "福袋分享翻倍目标好友的保存昵称")
     val SVIP_GIFT_ON = b("svip_gift_on", false, "每日领 SVIP 礼包", "每天自动领取 QQ SVIP 每日礼包（点券、饼干等）；不是 SVIP 或今天已领过会跳过")
     val DIARY_LIKE_ON = b("diary_like_on", false, "日记点赞", "每天给最近几篇日记点赞；已经点过的服务器不会理会，不会重复计")
     val DAILY_ITEM_ON = b("daily_item_on", false, "每日领学习道具", "每天领一次免费学习道具（高钙奶×1，出门学习可用）；已经领过会跳过")
@@ -198,12 +201,12 @@ object SettingKeys {
     // —— 一键冲榜（周榜工分/学分冲刺）——
     val RANK_TRACK = Def(
         "rank_track", Type.STRING, "work", "冲榜赛道",
-        "一键冲榜的周榜赛道：work=工分榜（周日卡 4 小时跨零点 + 周一至周六 24 小时 45 分连轴 + 周日 21:45 补 10 分后 21:55 停工定榜）；study=学分榜（周日动态卡长课跨零点 + 周一至周六 24 小时 45 分连轴 + 周日 21:45 停课定榜）",
+        "work=工分榜，study=学分榜。周日新开启默认冲下周，周一至周六优先 45 分钟档，冲榜周周日按剩余时间补短工或短课，预留 2 分钟结算。",
         choices = listOf("work", "study"),
     )
     val RANK_AFTER_DONE = Def(
         "rank_after_done", Type.STRING, "prev", "定榜后自动切换",
-        "周日 22:00 定榜后的动作：prev=切回进入冲榜前的模式；preset=切到最优排班；auto=切到最优调度；only=切到只冒险；custom=切到自定义排班；notify=仅通知并保持待机",
+        "周日 22:00 定榜，22:01 执行所选操作。prev=切回进入冲榜前的模式，preset=最优排班，auto=最优调度，only=只冒险，custom=自定义排班，notify=仅通知并保持待机",
         choices = listOf("prev", "preset", "auto", "only", "custom", "notify"),
     )
     val RANK_PREV_MODE = Def(
@@ -225,7 +228,7 @@ object SettingKeys {
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
         HIRE_FEED_MODE, HIRE_FEED_COUNT, HIRE_FEED_TARGET,
         GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, MOOD_ADV_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
-        SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QUICK_SPARK_TARGETS, DAILY_SPARK_ON, DAILY_SPARK_AT_MIN, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
+        SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, COINBAG_SHARE_DOUBLE_ON, COINBAG_SHARE_TARGET_UIN, COINBAG_SHARE_TARGET_NAME, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QUICK_SPARK_TARGETS, DAILY_SPARK_ON, DAILY_SPARK_AT_MIN, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
         WORK_ITEM_ON, STUDY_ITEM_ON,
         FRIEND_CARE_ON, FRIEND_CARE_MAX, FRIEND_CARE_FLOOR, FRIEND_ONECLICK_ON, FRIEND_ONECLICK_MAX, DAILY_REPORT_ON,
         MAIL_CLAIM_ON, SETTLE_CLAIM_ON, ATTR_READ_ON, EXP_READ_ON, PK_MARGIN, SPARK_ON, SPARK_MAX, SPARK_PER_ROUND, SPARK_REMIND_ON,

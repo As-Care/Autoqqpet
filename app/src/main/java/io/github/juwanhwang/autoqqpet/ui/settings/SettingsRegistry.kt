@@ -65,7 +65,9 @@ interface SettingsEnv {
     fun navigate(route: Route)
     fun dialog(spec: DialogSpec)
     fun openFriendList(which: String)
+    fun openSingleFriend(which: String) {}
     fun openFatigueAlign() {}
+    fun openCloneSpaces() {}
     val today: io.github.juwanhwang.autoqqpet.ui.data.TodayStats? get() = null
     fun note(text: String)
 }
@@ -239,7 +241,7 @@ object SettingsRegistry {
                 Option("preset", "最优排班", "前 8h 自动跑最高效档，疲劳后切 45 分钟，临近 0 点自动降档不跨天"),
                 Option("auto", "最优调度", "按自动目标算今天的最优安排"),
                 Option("career", "开职业", "自动冲刺三隐藏与万象宗师，达成后按设定切换模式"),
-                Option("rank", "冲榜", "一键全自动周榜冲刺：周日卡跨零点、全周 24h×45m、尾盘精准停单定榜"),
+                Option("rank", "冲榜", "周日新开启默认冲下周。请保持参榜地理位置设置开启，周日 22:00 定榜。"),
                 Option("only", "只冒险", "不学习、不打工，只刷冒险"),
                 Option("custom", "排班", "按排班页自己排好的顺序做"),
                 Option("mix", "学习优先", "旧逻辑，疲惫后转冒险"),
@@ -680,6 +682,32 @@ object SettingsRegistry {
             visible = { env -> env.bool(K.COINBAG_ON.key, bd(K.COINBAG_ON)) },
         ),
         Toggle(
+            K.COINBAG_SHARE_DOUBLE_ON.key, Group.FREEBIES, "福袋分享金币翻倍", Glyphs.External,
+            on = "领完支持翻倍的福袋时，自动静默发分享卡片给指定好友并领额外翻倍金币（同一福袋当日只分享一次）。",
+            off = "只正常领福袋，不发送分享卡片。",
+            action = Backend.SETOPT, default = bd(K.COINBAG_SHARE_DOUBLE_ON),
+            visible = { env -> env.bool(K.COINBAG_ON.key, bd(K.COINBAG_ON)) },
+        ),
+        Action(
+            "coinbag_share_target", Group.FREEBIES, "福袋分享对象", Glyphs.Users,
+            summary = { env ->
+                val uin = env.string(K.COINBAG_SHARE_TARGET_UIN.key, "").trim()
+                val savedName = env.string(K.COINBAG_SHARE_TARGET_NAME.key, "").trim()
+                if (uin.isEmpty()) {
+                    "未选择好友 · 点击指定 1 位好友接收分享卡片"
+                } else {
+                    val matched = rosterFriends(env).firstOrNull { it.uin == uin }
+                    val showName = matched?.displayName?.ifBlank { savedName }.orEmpty().ifBlank { savedName }
+                    if (showName.isNotEmpty() && showName != uin) "$showName（$uin）" else uin
+                }
+            },
+            run = { env -> env.openSingleFriend("coinbag_share") },
+            visible = { env ->
+                env.bool(K.COINBAG_ON.key, bd(K.COINBAG_ON)) &&
+                    env.bool(K.COINBAG_SHARE_DOUBLE_ON.key, bd(K.COINBAG_SHARE_DOUBLE_ON))
+            },
+        ),
+        Toggle(
             K.SVIP_GIFT_ON.key, Group.FREEBIES, "每日领 SVIP 礼包", Glyphs.Sparkle,
             on = "每天自动领取 SVIP 每日礼包（点券、饼干等）；不是 SVIP 或今天已领过会跳过。",
             off = "不自动领取。",
@@ -733,7 +761,7 @@ object SettingsRegistry {
         ),
         Toggle(
             K.PK_BLACKLIST_ON_LOSS.key, Group.PK, "PK 输了拉黑对方", Glyphs.Target,
-            on = "PK 输了就把对方排除出互动（黑名单模式加进名单、白名单模式从名单移除），之后不再和他 PK（默认）。",
+            on = "PK 输了仅将对方排除出 PK 名单（黑名单加进、白名单移出），不影响照顾与雇佣。",
             off = "PK 输了也不处理，还能再和他打。",
             action = Backend.SETOPT, default = bd(K.PK_BLACKLIST_ON_LOSS),
             visible = { env -> env.bool(K.PK_ON.key, bd(K.PK_ON)) },
@@ -751,6 +779,22 @@ object SettingsRegistry {
             summary = { n -> "对手战力不超过我的 $n%" },
             action = Backend.SETOPT,
             visible = { env -> env.bool(K.PK_ON.key, bd(K.PK_ON)) },
+        ),
+        Action(
+            "pk_list", Group.PK, "PK 名单", Glyphs.Users,
+            summary = { env ->
+                val f = friends(env)
+                val rawList = if (f.has("pk_list") || f.has("pk_list_mode")) f.optString("pk_list") else f.optString("friend_list")
+                val rawMode = if (f.has("pk_list_mode")) f.optString("pk_list_mode") else f.optString("friend_list_mode")
+                val n = csv(rawList).size
+                val mode = rawMode.takeIf { it == "wl" || it == "bl" } ?: "bl"
+                when {
+                    n == 0 -> "不限 · 所有好友都可作为 PK 对手"
+                    mode == "wl" -> "白名单 · 只和勾选的 $n 位好友 PK"
+                    else -> "黑名单 · 不和勾选的 $n 位好友 PK。输掉的对手会自动加进来。"
+                }
+            },
+            run = { env -> env.openFriendList("pk") },
         ),
         Toggle(
             K.FRIEND_CARE_ON.key, Group.FRIEND_CARE, "替好友喂食洗澡", Glyphs.Heart,
@@ -803,18 +847,20 @@ object SettingsRegistry {
             visible = { env -> env.bool(K.FRIEND_ONECLICK_ON.key, bd(K.FRIEND_ONECLICK_ON)) },
         ),
         Action(
-            "friend_list", Group.FRIENDS, "互动名单", Glyphs.Users,
+            "care_list", Group.FRIEND_CARE, "照顾名单", Glyphs.Users,
             summary = { env ->
                 val f = friends(env)
-                val n = csv(f.optString("friend_list")).size
-                val mode = f.optString("friend_list_mode").takeIf { it == "wl" || it == "bl" } ?: "bl"
+                val rawList = if (f.has("care_list") || f.has("care_list_mode")) f.optString("care_list") else f.optString("friend_list")
+                val rawMode = if (f.has("care_list_mode")) f.optString("care_list_mode") else f.optString("friend_list_mode")
+                val n = csv(rawList).size
+                val mode = rawMode.takeIf { it == "wl" || it == "bl" } ?: "bl"
                 when {
-                    n == 0 -> "不限 · 和所有好友 PK，也帮他们照顾"
-                    mode == "wl" -> "白名单 · 只和勾选的 $n 位好友互动"
-                    else -> "黑名单 · 不和勾选的 $n 位好友互动。输掉的对手会自动加进来。"
+                    n == 0 -> "不限 · 会帮所有需要的好友喂食洗澡"
+                    mode == "wl" -> "白名单 · 只帮勾选的 $n 位好友照顾"
+                    else -> "黑名单 · 不帮勾选的 $n 位好友照顾"
                 }
             },
-            run = { env -> env.openFriendList("friend") },
+            run = { env -> env.openFriendList("care") },
         ),
         Action(
             "refresh_roster", Group.FRIENDS, "刷新好友列表", Glyphs.Refresh,
@@ -848,6 +894,12 @@ object SettingsRegistry {
         ),
 
         // ── 诊断与反馈 ──
+        Action(
+            "clone_spaces", Group.SUPPORT, "QQ 分身双开支持", Glyphs.Users,
+            summary = { "为系统 QQ 分身安装独立的分身版 Autoqqpet，主/分身双挂互不干扰" },
+            run = { env -> env.openCloneSpaces() },
+            visible = { !io.github.juwanhwang.autoqqpet.store.UserSpace.isCloneUser() },
+        ),
         Link(
             "diagnostics", Group.SUPPORT, "运行诊断", Glyphs.Pulse, Route.DIAGNOSTICS,
             summary = { "体检、运行快照、提交反馈" },

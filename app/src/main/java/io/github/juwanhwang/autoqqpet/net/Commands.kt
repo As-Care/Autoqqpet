@@ -140,6 +140,10 @@ object Commands {
     val ONE_CLICK_CARE = op("OidbSvcTrpcTcp.0x9b80_1")
     /** 开/领好友金币袋（福袋）。抓包实测 2026-10-14 20:08:34，sub=0。 */
     val COIN_BAG_OPEN = op("OidbSvcTrpcTcp.0x9d70_0")
+    /** 福袋分享翻倍：福袋尚有剩余份数时拉取带签名模板 Ark（QQ 9.3.95 pet_home.apk 逆向坐实，sub=0）。 */
+    val COIN_BAG_TEMPLATE_ARK = op("OidbSvcTrpcTcp.0x9ae7_0")
+    /** 福袋分享翻倍：福袋已被抢光时拉取带签名随机 Ark（scene=40020，QQ 9.3.95 pet_home.apk 逆向坐实，sub=1）。 */
+    val COIN_BAG_RANDOM_ARK = op("OidbSvcTrpcTcp.0xa0aa_1")
     /** 取消雇佣好友代打。抓包实测 2026-10-14 20:42:47。 */
     val HIRE_CANCEL = op("OidbSvcTrpcTcp.0x9bb3_0")
     /**

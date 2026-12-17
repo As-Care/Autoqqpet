@@ -34,7 +34,11 @@ enum class RuleThen(val cn: String) {
 }
 
 /** 跑完一整轮之后怎么办。 */
-enum class Wrap(val cn: String) { LOOP("回到第一步继续"), STOP("停下来等明天") }
+enum class Wrap(val cn: String, val shortCn: String) {
+    LOOP("回到第一步继续", "回到第一步"),
+    STOP("停下来等明天", "等明天"),
+    NEXT_SCHEDULE("切到下一个排班", "切下一套"),
+}
 
 /**
  * 一步：做【什么】直到【满足什么】。
@@ -122,6 +126,8 @@ data class Schedule(
     val wrap: Wrap = Wrap.LOOP,
     val steps: List<Step> = emptyList(),
     val rules: List<Rule> = emptyList(),
+    /** [wrap] 为 [Wrap.NEXT_SCHEDULE] 时，本轮完成后自动切入的目标排班 ID。 */
+    val nextScheduleId: String = "",
 ) {
     /** 排班里有可执行的步骤吗（没步骤、或步骤全被禁用时，即使选了“自定义”也要回退自动择优）。 */
     val usable: Boolean get() = steps.any { it.enabled }
@@ -240,13 +246,20 @@ data class Schedule(
             return Schedule(
                 wrap = o.optString("wrap").toEnumOrNull<Wrap>() ?: Wrap.LOOP,
                 steps = steps, rules = rules,
+                nextScheduleId = o.optString("next_id", "").trim(),
             ).sanitized()
         }
 
         fun encode(s: Schedule): String {
-            val o = JSONObject()
+            val o = toJsonObject(s)
             o.put("v", SCHEMA_V)
+            return o.toString()
+        }
+
+        internal fun toJsonObject(s: Schedule): JSONObject {
+            val o = JSONObject()
             o.put("wrap", s.wrap.name.lowercase())
+            if (s.nextScheduleId.isNotBlank()) o.put("next_id", s.nextScheduleId.trim())
             o.put("steps", JSONArray().apply {
                 s.steps.forEach {
                     put(
@@ -264,7 +277,46 @@ data class Schedule(
                         .put("value", it.value).put("then", it.then.name))
                 }
             })
-            return o.toString()
+            return o
+        }
+
+        internal fun parseFromObject(o: JSONObject): Schedule {
+            val steps = arrayListOf<Step>()
+            o.optJSONArray("steps").orEmpty().let { arr ->
+                for (i in 0 until arr.length()) {
+                    val st = arr.optJSONObject(i) ?: continue
+                    val kind = st.optString("kind").toEnumOrNull<StepKind>() ?: continue
+                    val goal = st.optString("goal").toEnumOrNull<GoalType>() ?: GoalType.COUNT
+                    steps += Step(
+                        id = st.optString("id").ifBlank { "s$i" },
+                        kind = kind,
+                        career = st.optLong("career", 0L),
+                        attr = st.optString("attr", ""),
+                        sub = st.optLong("sub", 0L),
+                        groupName = st.optString("group", ""),
+                        itemName = st.optString("item", ""),
+                        goal = goal,
+                        n = st.optInt("n", 1),
+                        dur = st.optInt("dur", 0).coerceIn(0, 1440),
+                        enabled = st.optBoolean("enabled", true),
+                    )
+                }
+            }
+            val rules = arrayListOf<Rule>()
+            o.optJSONArray("rules").orEmpty().let { arr ->
+                for (i in 0 until arr.length()) {
+                    val r = arr.optJSONObject(i) ?: continue
+                    val cond = r.optString("cond").toEnumOrNull<RuleWhen>() ?: continue
+                    val then = r.optString("then").toEnumOrNull<RuleThen>() ?: RuleThen.SKIP_STEP
+                    rules += Rule(id = r.optString("id").ifBlank { "r$i" }, cond = cond, value = r.optInt("value", 0), then = then)
+                }
+            }
+            return Schedule(
+                wrap = o.optString("wrap").toEnumOrNull<Wrap>() ?: Wrap.LOOP,
+                steps = steps,
+                rules = rules,
+                nextScheduleId = o.optString("next_id", "").trim(),
+            ).sanitized()
         }
 
         /** 界面"添加一步"的默认值：加在末尾，所以允许无限循环。 */
@@ -416,5 +468,151 @@ data class Schedule(
         }.getOrNull()
 
         private fun JSONArray?.orEmpty(): JSONArray = this ?: JSONArray()
+    }
+}
+
+/** 一套命名的自定义排班（多套排班方案库中的一项）。 */
+data class NamedSchedule(
+    val id: String,
+    val name: String,
+    val schedule: Schedule = Schedule(),
+)
+
+/**
+ * 多套排班方案库：
+ *  - 兼容存放在原有的 `schedule_json` 键中（顶层仍镜像 `startPlan` 的 `wrap/steps/rules` 字段，老版本零破坏）；
+ *  - 支持最多 [MAX_PLANS] 套命名排班、指定每日起始排班 [startId]，以及跑完一套自动串联切入下一套（[Wrap.NEXT_SCHEDULE]）。
+ */
+data class ScheduleLibrary(
+    val startId: String,
+    val plans: List<NamedSchedule>,
+) {
+    val startPlan: NamedSchedule
+        get() = plans.firstOrNull { it.id == startId } ?: plans.first()
+
+    fun planById(id: String): NamedSchedule? =
+        id.trim().takeIf { it.isNotEmpty() }?.let { clean -> plans.firstOrNull { it.id == clean } }
+
+    /** 解析当日当前应运行的排班：优先用当日串联切入的 [runtimePlanId]，不存在或为空则用每日起始排班。 */
+    fun resolveActivePlan(runtimePlanId: String): NamedSchedule =
+        planById(runtimePlanId) ?: startPlan
+
+    fun sanitized(): ScheduleLibrary {
+        if (plans.isEmpty()) {
+            return ScheduleLibrary(DEFAULT_ID, listOf(NamedSchedule(DEFAULT_ID, DEFAULT_NAME, Schedule.OFF)))
+        }
+        val seenIds = HashSet<String>()
+        val normalized = plans.take(MAX_PLANS).mapIndexed { idx, p ->
+            var id = p.id.trim().ifBlank { "p${idx + 1}" }
+            if (!seenIds.add(id)) {
+                var k = 2
+                while (!seenIds.add("$id-$k")) k++
+                id = "$id-$k"
+            }
+            val name = p.name.trim().ifBlank { "排班 ${idx + 1}" }.take(24)
+            NamedSchedule(id = id, name = name, schedule = p.schedule.sanitized())
+        }
+        val validIds = normalized.map { it.id }.toSet()
+        val fixedPlans = normalized.map { p ->
+            val nextId = p.schedule.nextScheduleId.trim()
+            if (nextId.isNotEmpty() && (nextId == p.id || nextId !in validIds)) {
+                p.copy(schedule = p.schedule.copy(nextScheduleId = ""))
+            } else p
+        }
+        val resolvedStart = startId.takeIf { it in validIds } ?: fixedPlans.first().id
+        return ScheduleLibrary(resolvedStart, fixedPlans)
+    }
+
+    fun updatePlan(id: String, transform: (NamedSchedule) -> NamedSchedule): ScheduleLibrary =
+        copy(plans = plans.map { if (it.id == id) transform(it) else it }).sanitized()
+
+    fun addPlan(name: String, schedule: Schedule = Schedule()): Pair<ScheduleLibrary, NamedSchedule> {
+        val used = plans.map { it.id }.toSet()
+        var idx = plans.size + 1
+        while ("p$idx" in used) idx++
+        val id = "p$idx"
+        val cleanName = name.trim().ifBlank { "排班 $idx" }.take(24)
+        val created = NamedSchedule(id, cleanName, schedule.cloneWithFreshIds())
+        val lib = copy(plans = plans + created).sanitized()
+        return lib to (lib.planById(id) ?: lib.startPlan)
+    }
+
+    fun deletePlan(id: String): ScheduleLibrary {
+        if (plans.size <= 1) return this
+        val remain = plans.filterNot { it.id == id }
+        val nextStart = if (startId == id) remain.first().id else startId
+        return ScheduleLibrary(nextStart, remain).sanitized()
+    }
+
+    companion object {
+        const val DEFAULT_ID = "p1"
+        const val DEFAULT_NAME = "默认排班"
+        const val MAX_PLANS = 10
+        const val MAX_CHAIN_HOPS_PER_DAY = 32
+
+        fun single(schedule: Schedule = Schedule.OFF, name: String = DEFAULT_NAME): ScheduleLibrary =
+            ScheduleLibrary(DEFAULT_ID, listOf(NamedSchedule(DEFAULT_ID, name, schedule.sanitized())))
+
+        fun parse(text: String?): ScheduleLibrary {
+            if (text.isNullOrBlank()) return single()
+            val o = runCatching { JSONObject(text) }.getOrNull() ?: return single()
+            if (o.optInt("v", -1) > Schedule.SCHEMA_V) return single()
+            val plansArr = o.optJSONArray("plans")
+            if (plansArr != null && plansArr.length() > 0) {
+                val list = ArrayList<NamedSchedule>(plansArr.length())
+                for (i in 0 until plansArr.length()) {
+                    val po = plansArr.optJSONObject(i) ?: continue
+                    val id = po.optString("id", "").trim().ifBlank { "p${i + 1}" }
+                    val name = po.optString("name", "").trim().ifBlank { "排班 ${i + 1}" }
+                    val sch = Schedule.parseFromObject(po)
+                    list += NamedSchedule(id, name, sch)
+                }
+                if (list.isNotEmpty()) {
+                    val startId = o.optString("start_id", "").trim()
+                    return ScheduleLibrary(startId, list).sanitized()
+                }
+            }
+            return single(Schedule.parse(text))
+        }
+
+        fun encode(library: ScheduleLibrary): String {
+            val clean = library.sanitized()
+            val start = clean.startPlan
+            val o = Schedule.toJsonObject(start.schedule)
+            o.put("v", Schedule.SCHEMA_V)
+            o.put("start_id", clean.startId)
+            o.put("plans", JSONArray().apply {
+                clean.plans.forEach { p ->
+                    val po = Schedule.toJsonObject(p.schedule)
+                    po.put("id", p.id)
+                    po.put("name", p.name)
+                    put(po)
+                }
+            })
+            return o.toString()
+        }
+
+        /** 校验是否为合法单排班或排班库 JSON（用于 `CoreCommands.handleSchedule`）。 */
+        fun parseValidOrNull(json: String): ScheduleLibrary? {
+            val o = runCatching { JSONObject(json) }.getOrNull() ?: return null
+            if (o.optInt("v", -1) > Schedule.SCHEMA_V) return null
+            val plansArr = o.optJSONArray("plans")
+            if (plansArr != null && plansArr.length() > 0) {
+                val parsed = parse(json)
+                for (i in 0 until plansArr.length()) {
+                    val po = plansArr.optJSONObject(i) ?: continue
+                    val rawSteps = po.optJSONArray("steps")
+                    val p = parsed.plans.getOrNull(i)
+                    if (rawSteps != null && rawSteps.length() > 0 && (p == null || p.schedule.steps.isEmpty())) {
+                        return null
+                    }
+                }
+                return parsed
+            }
+            val stepsArr = o.optJSONArray("steps") ?: return null
+            val single = Schedule.parse(json)
+            if (stepsArr.length() > 0 && single.steps.isEmpty()) return null
+            return single(single)
+        }
     }
 }

@@ -92,7 +92,9 @@ private sealed class SheetReq {
     data class SelectSheet(val s: Select) : SheetReq()
     data class NumberSheet(val s: NumberSetting) : SheetReq()
     data class Friends(val which: String) : SheetReq()
+    data class SingleFriend(val which: String) : SheetReq()
     data object FatigueAlign : SheetReq()
+    data object CloneSpaces : SheetReq()
 }
 
 /**
@@ -121,8 +123,15 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
                 backend.requestRoster()
                 sheet = SheetReq.Friends(which)
             }
+            override fun openSingleFriend(which: String) {
+                backend.requestRoster()
+                sheet = SheetReq.SingleFriend(which)
+            }
             override fun openFatigueAlign() {
                 sheet = SheetReq.FatigueAlign
+            }
+            override fun openCloneSpaces() {
+                sheet = SheetReq.CloneSpaces
             }
             override val today get() = live.snapshot.today
             override fun note(text: String) = toast.show(text)
@@ -273,7 +282,22 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = 
         is SheetReq.Friends -> FriendListSheet(env, req.which, onDismiss = { close() }) { chosen, mode ->
             close()
             env.backend.setList(req.which, chosen, mode)
-            note(when (req.which) { "hire" -> "雇佣名单已保存"; else -> "互动名单已保存" })
+            note(
+                when (req.which) {
+                    "hire" -> "雇佣名单已保存"
+                    "pk" -> "PK 名单已保存"
+                    "care" -> "照顾名单已保存"
+                    else -> "名单已保存"
+                },
+            )
+            changed()
+        }
+        is SheetReq.SingleFriend -> SingleFriendPickerSheet(env, req.which, onDismiss = { close() }) { uin, name ->
+            close()
+            if (req.which == "coinbag_share") {
+                env.backend.setCoinBagShareTarget(uin, name)
+                note(if (uin.isEmpty()) "已清除福袋分享对象" else "已保存福袋分享对象：${name.ifBlank { uin }}")
+            }
             changed()
         }
         is SheetReq.FatigueAlign -> {
@@ -303,6 +327,11 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = 
                 },
             )
         }
+        is SheetReq.CloneSpaces -> CloneSpacesSheet(
+            env = env,
+            onDismiss = { close() },
+            note = note,
+        )
         null -> Unit
     }
 }
@@ -331,6 +360,13 @@ fun SettingsCard(live: LiveState, rows: List<Setting>, note: (String) -> Unit, o
             override fun openFriendList(which: String) {
                 backend.requestRoster()
                 sheet = SheetReq.Friends(which)
+            }
+            override fun openSingleFriend(which: String) {
+                backend.requestRoster()
+                sheet = SheetReq.SingleFriend(which)
+            }
+            override fun openCloneSpaces() {
+                sheet = SheetReq.CloneSpaces
             }
             override fun note(text: String) = noteFn(text)
         }
@@ -588,11 +624,22 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
     val roster = remember { SettingsRegistry.rosterFriends(env) }
     val friendsJson = remember { SettingsRegistry.friends(env) }
     val current = remember {
-        SettingsRegistry.csv(friendsJson.optString(when (which) { "hire" -> "hire_list"; else -> "friend_list" })).toSet()
+        val raw = when (which) {
+            "hire" -> friendsJson.optString("hire_list")
+            "pk" -> if (friendsJson.has("pk_list") || friendsJson.has("pk_list_mode")) friendsJson.optString("pk_list") else friendsJson.optString("friend_list")
+            "care" -> if (friendsJson.has("care_list") || friendsJson.has("care_list_mode")) friendsJson.optString("care_list") else friendsJson.optString("friend_list")
+            else -> friendsJson.optString("friend_list")
+        }
+        SettingsRegistry.csv(raw).toSet()
     }
     var mode by remember {
-        mutableStateOf(friendsJson.optString(when (which) { "hire" -> "hire_list_mode"; else -> "friend_list_mode" })
-            .takeIf { it == "wl" || it == "bl" } ?: if (which == "hire") "wl" else "bl")
+        val rawMode = when (which) {
+            "hire" -> friendsJson.optString("hire_list_mode")
+            "pk" -> if (friendsJson.has("pk_list_mode")) friendsJson.optString("pk_list_mode") else friendsJson.optString("friend_list_mode")
+            "care" -> if (friendsJson.has("care_list_mode")) friendsJson.optString("care_list_mode") else friendsJson.optString("friend_list_mode")
+            else -> friendsJson.optString("friend_list_mode")
+        }
+        mutableStateOf(rawMode.takeIf { it == "wl" || it == "bl" } ?: if (which == "hire") "wl" else "bl")
     }
     var chosen by remember { mutableStateOf(current) }
     var query by remember { mutableStateOf("") }
@@ -602,12 +649,21 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
     AevumSheet(
         onDismiss = onDismiss,
         sheetGesturesEnabled = false,
-        title = when (which) { "hire" -> "雇佣名单"; else -> "互动名单" },
+        title = when (which) {
+            "hire" -> "雇佣名单"
+            "pk" -> "PK 名单"
+            "care" -> "照顾名单"
+            else -> "互动名单"
+        },
         subtitle = when {
-            which == "hire" && mode == "wl" -> "白名单模式：开工雇人时只从勾选的好友里挑；一个都不勾 = 不限。"
-            which == "hire" -> "黑名单模式：开工雇人时不雇勾选的好友；一个都不勾 = 不限。"
-            mode == "wl" -> "白名单模式：只和勾选的好友互动（PK、照顾、互踩）；一个都不勾 = 不限。"
-            else -> "黑名单模式：勾选的好友不会被互动（PK、照顾、互踩）。"
+            which == "hire" && mode == "wl" -> "白名单模式：开工雇人时只从勾选的好友里挑（与 PK/照顾独立）；一个都不勾 = 不限。"
+            which == "hire" -> "黑名单模式：开工雇人时不雇勾选的好友（与 PK/照顾独立）；一个都不勾 = 不限。"
+            which == "pk" && mode == "wl" -> "白名单模式：只向勾选的好友发起 PK（不影响照顾与雇佣）；一个都不勾 = 不限。"
+            which == "pk" -> "黑名单模式：不向勾选的好友发起 PK（输掉的对手也会自动加到这里，不影响照顾与雇佣）。"
+            which == "care" && mode == "wl" -> "白名单模式：只帮勾选的好友喂食、洗澡或一键照顾（不影响 PK 与雇佣）；一个都不勾 = 不限。"
+            which == "care" -> "黑名单模式：不帮勾选的好友喂食、洗澡或一键照顾（不影响 PK 与雇佣）。"
+            mode == "wl" -> "白名单模式：只和勾选的好友互动；一个都不勾 = 不限。"
+            else -> "黑名单模式：勾选的好友不会被互动。"
         },
     ) {
         // 名单模式：白名单 = 只认名单内，黑名单 = 排除名单内；名单为空时两种都不限
@@ -685,6 +741,253 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
             Spacer(Modifier.height(Space.xs))
             AevumButton("清空", onClick = { haptics.tick(); chosen = emptySet() }, tone = ButtonTone.GHOST)
         }
+        }
+    }
+}
+
+/** 单选好友面板（例如福袋分享翻倍目标好友）：支持昵称/宠物名/QQ 号搜索，选中即保存。 */
+@Composable
+private fun SingleFriendPickerSheet(
+    env: SettingsEnv,
+    which: String,
+    onDismiss: () -> Unit,
+    onSelect: (uin: String, name: String) -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val roster = remember { SettingsRegistry.rosterFriends(env) }
+    val currentUin = remember {
+        when (which) {
+            "coinbag_share" -> env.string(io.github.juwanhwang.autoqqpet.store.SettingKeys.COINBAG_SHARE_TARGET_UIN.key, "").trim()
+            else -> ""
+        }
+    }
+    var query by remember { mutableStateOf("") }
+    val shown = remember(query, roster) {
+        if (query.isBlank()) roster else roster.filter { it.matchesQuery(query) }
+    }
+    AevumSheet(
+        onDismiss = onDismiss,
+        sheetGesturesEnabled = false,
+        title = when (which) {
+            "coinbag_share" -> "选择福袋分享对象"
+            else -> "选择好友"
+        },
+        subtitle = "领完支持翻倍的福袋后，后台静默向该好友发送分享卡片并领取翻倍金币。",
+    ) {
+        if (roster.isEmpty()) {
+            Text("还没有好友列表。QQ 在运行时，点下面刷新后再选。", style = AevumType.body, color = c.inkMuted)
+            Spacer(Modifier.height(Space.lg))
+            AevumButton("刷新好友列表", onClick = { env.backend.requestRoster(); onDismiss() }, tone = ButtonTone.SECONDARY, glyph = Glyphs.Refresh)
+        } else {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(Radius.md))
+                    .background(c.sunken)
+                    .padding(horizontal = Space.md, vertical = Space.md),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Glyphs.Search, null, tint = c.inkMuted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(Space.sm))
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) Text("搜昵称、宠物名或 QQ 号", style = AevumType.body, color = c.inkMuted)
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = AevumType.body.copy(color = c.ink),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = "搜索分享好友" },
+                    )
+                }
+            }
+            Spacer(Modifier.height(Space.sm))
+            LazyColumn(Modifier.fillMaxWidth().then(if (shown.size >= 6) Modifier.height(380.dp) else Modifier.heightIn(max = 380.dp))) {
+                items(shown, key = { it.uin }) { item ->
+                    val selected = item.uin == currentUin
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(Radius.sm))
+                            .background(if (selected) c.accentSoft else androidx.compose.ui.graphics.Color.Transparent)
+                            .selectable(selected = selected, role = Role.RadioButton, onClick = {
+                                haptics.confirm()
+                                onSelect(item.uin, item.displayName.ifBlank { item.uin })
+                            })
+                            .padding(horizontal = Space.sm, vertical = Space.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(item.displayName.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
+                            val sub = if (item.displayPetName.isNotEmpty()) "宠物：${item.displayPetName} · ${item.uin}" else item.uin
+                            Text(sub, style = AevumType.caption, color = c.inkMuted)
+                        }
+                        if (selected) Icon(Glyphs.Check, null, tint = c.accent, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+            if (currentUin.isNotEmpty()) {
+                Spacer(Modifier.height(Space.sm))
+                AevumButton("清除已选好友", onClick = { haptics.tick(); onSelect("", "") }, tone = ButtonTone.GHOST)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloneSpacesSheet(
+    env: SettingsEnv,
+    onDismiss: () -> Unit,
+    note: (String) -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    var loading by remember { mutableStateOf(true) }
+    var busyUserId by remember { mutableStateOf<Int?>(null) }
+    var spaces by remember { mutableStateOf<List<io.github.juwanhwang.autoqqpet.store.UserSpace.CloneSpace>?>(null) }
+
+    fun refresh() {
+        loading = true
+        env.backend.inspectCloneSpaces { res ->
+            spaces = res
+            loading = false
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(Unit) { refresh() }
+
+    AevumSheet(
+        onDismiss = onDismiss,
+        title = "QQ 分身双开支持",
+        subtitle = "在系统 QQ 分身空间里安装独立的分身版 Autoqqpet，主 QQ 与分身 QQ 完全隔离、同时双挂互不影响。",
+    ) {
+        when {
+            loading -> {
+                Text("正在检测系统分身空间…", style = AevumType.body, color = c.inkMuted)
+            }
+            spaces == null -> {
+                Text(
+                    "未能获取 Root 权限，无法自动扫描或安装到分身空间。",
+                    style = AevumType.body,
+                    color = c.ink,
+                )
+                Spacer(Modifier.height(Space.sm))
+                Text(
+                    "如果你已开启系统 QQ 分身，可在电脑 ADB 或 Root 终端执行：\npm install-existing --user 999 ${env.context.packageName}",
+                    style = AevumType.caption,
+                    color = c.inkMuted,
+                )
+                Spacer(Modifier.height(Space.md))
+                AevumButton("重新检测", onClick = { haptics.tick(); refresh() }, tone = ButtonTone.SECONDARY, glyph = Glyphs.Refresh)
+            }
+            spaces.isNullOrEmpty() -> {
+                Text(
+                    "未检测到系统应用分身或工作资料空间。",
+                    style = AevumType.body,
+                    color = c.ink,
+                )
+                Spacer(Modifier.height(Space.sm))
+                Text(
+                    "请先在手机「系统设置 → 应用分身 / 双开」中开启 QQ 分身并登录一次，再回到这里一键安装分身版 Autoqqpet。",
+                    style = AevumType.caption,
+                    color = c.inkMuted,
+                )
+                Spacer(Modifier.height(Space.md))
+                AevumButton("重新检测", onClick = { haptics.tick(); refresh() }, tone = ButtonTone.SECONDARY, glyph = Glyphs.Refresh)
+            }
+            else -> {
+                val list = spaces.orEmpty()
+                Column(verticalArrangement = Arrangement.spacedBy(Space.sm)) {
+                    list.forEach { sp ->
+                        val busy = busyUserId == sp.userId
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(Radius.md))
+                                .background(c.sunken)
+                                .padding(Space.md),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(sp.displayLabel, style = AevumType.bodyStrong, color = c.ink)
+                                    Spacer(Modifier.height(2.dp))
+                                    val statusText = when {
+                                        sp.hasQQ && sp.hasAutoqqpet -> "已安装分身 QQ · 已安装分身版 Autoqqpet"
+                                        sp.hasQQ -> "检测到分身 QQ · 尚未安装分身版 Autoqqpet"
+                                        sp.hasAutoqqpet -> "未检测到 QQ · 已安装分身版 Autoqqpet"
+                                        else -> "该空间尚未安装 QQ"
+                                    }
+                                    Text(statusText, style = AevumType.caption, color = c.inkMuted)
+                                }
+                            }
+                            Spacer(Modifier.height(Space.sm))
+                            if (!sp.hasAutoqqpet) {
+                                AevumButton(
+                                    if (busy) "正在安装…" else "一键安装到该分身空间",
+                                    enabled = !busy && sp.hasQQ,
+                                    onClick = {
+                                        haptics.confirm()
+                                        busyUserId = sp.userId
+                                        env.backend.installIntoCloneSpace(sp.userId) { ok ->
+                                            busyUserId = null
+                                            if (ok) {
+                                                note("已安装到${sp.displayLabel}，桌面已生成分身图标")
+                                                refresh()
+                                            } else {
+                                                note("安装失败，请检查 Root 授权后重试")
+                                            }
+                                        }
+                                    },
+                                )
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                                    AevumButton(
+                                        if (busy) "处理中…" else "打开分身版",
+                                        enabled = !busy,
+                                        onClick = {
+                                            haptics.tick()
+                                            busyUserId = sp.userId
+                                            env.backend.launchCloneApp(sp.userId) { ok ->
+                                                busyUserId = null
+                                                if (ok) onDismiss() else note("拉起失败，请直接从桌面点击分身图标打开")
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    AevumButton(
+                                        "卸载分身",
+                                        enabled = !busy,
+                                        tone = ButtonTone.GHOST,
+                                        onClick = {
+                                            haptics.tick()
+                                            busyUserId = sp.userId
+                                            env.backend.uninstallFromCloneSpace(sp.userId) { ok ->
+                                                busyUserId = null
+                                                if (ok) {
+                                                    note("已卸载该空间的分身版（不影响主空间）")
+                                                    refresh()
+                                                } else {
+                                                    note("卸载失败")
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(Space.md))
+                Text(
+                    "使用说明：Zygisk 模式无需额外设置，安装后重启分身 QQ 即可自动连接；LSPosed 模式请在作用域里同时勾选分身 QQ。主空间与分身空间完全隔离，互不影响。",
+                    style = AevumType.caption,
+                    color = c.inkMuted,
+                )
+            }
         }
     }
 }

@@ -95,7 +95,33 @@ class OfflineStopAndPacingTest {
             wakeSec = 300,
         )
         assertEquals("QQ 宠物托管 · 运行中", running.title)
-        assertEquals("started:work:编织安眠美梦", running.text)
+        assertEquals("正在打工 · 编织安眠美梦", running.text)
+        assertEquals("正常 · 心跳 5秒前 · 下次唤醒 5分后", running.statusLine)
+
+        val busyRaw = KeepAliveService.formatNotification(
+            autoOn = true,
+            offlineStopped = false,
+            state = "busy:6100_043fdd44-9b71-41ae-a8ce-1e9e97130fea 剩74s（30s 后扫福袋）",
+            healthy = true,
+            hbSec = 3,
+            wakeSec = 52,
+        )
+        assertFalse(busyRaw.text.contains("6100_"))
+        assertEquals("正在上课 · 剩 1分14秒（30s 后扫福袋）", busyRaw.text)
+
+        val snapJson = """{"config":{"mode":"auto"},"task":{"story_id":"6100_abc","kind":"study","name":"格斗训练","remaining_sec":74,"ends_at":1074000}}"""
+        val withSnap = KeepAliveService.formatNotification(
+            autoOn = true,
+            offlineStopped = false,
+            state = "busy:6100_abc 剩74s（5min 后复查）",
+            healthy = true,
+            hbSec = 3,
+            wakeSec = 52,
+            snapshotJson = snapJson,
+            nowMs = 1_000_000L,
+        )
+        assertEquals("QQ 宠物托管 · 运行中 · 最优调度", withSnap.title)
+        assertEquals("正在上课 · 格斗训练 · 剩 1分14秒", withSnap.text)
 
         val paused = KeepAliveService.formatNotification(
             autoOn = false,

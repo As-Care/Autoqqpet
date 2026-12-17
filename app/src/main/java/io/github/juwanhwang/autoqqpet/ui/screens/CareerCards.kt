@@ -263,6 +263,25 @@ internal fun CareerProgressCard(career: CareerSnap?, target: String, now: Long) 
                             HiddenCareerTile(item, Modifier.weight(1f))
                         }
                     }
+                    val focusHidden = career.hidden.firstOrNull { it.active && !it.unlocked && !it.canUnlock }
+                        ?: career.hidden.firstOrNull { !it.unlocked && !it.canUnlock && (it.needText.isNotBlank() || it.etaText.isNotBlank()) }
+                    if (focusHidden != null && (focusHidden.needText.isNotBlank() || focusHidden.etaText.isNotBlank())) {
+                        Spacer(Modifier.height(Space.xs))
+                        val detailLine = buildString {
+                            append("估算（${focusHidden.name}·${focusHidden.attr}）：")
+                            if (focusHidden.needText.isNotBlank()) append(focusHidden.needText)
+                            if (focusHidden.etaText.isNotBlank()) {
+                                if (focusHidden.needText.isNotBlank()) append(" · ")
+                                append(focusHidden.etaText)
+                            }
+                            if (focusHidden.dailyGain > 0L) append("（日均 +${focusHidden.dailyGain}）")
+                        }
+                        Text(
+                            detailLine,
+                            style = AevumType.micro,
+                            color = c.inkMuted,
+                        )
+                    }
                 }
 
                 // 万象宗师三属性进度
@@ -349,6 +368,25 @@ private fun HiddenCareerTile(item: CareerHiddenItem, modifier: Modifier) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        if (!item.unlocked && !item.canUnlock && item.needText.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                item.needText,
+                style = AevumType.micro,
+                color = c.inkFaint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (item.etaText.isNotBlank()) {
+                Text(
+                    item.etaText,
+                    style = AevumType.micro,
+                    color = if (item.active) c.accent else c.inkFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
@@ -424,6 +462,10 @@ private fun MasterCareerSection(master: CareerMasterSnap, activeAttr: String) {
                     },
                 )
             }
+        }
+        if (master.etaText.isNotBlank() && !master.unlocked && !master.canUnlock) {
+            Spacer(Modifier.height(Space.xs))
+            Text(master.etaText, style = AevumType.micro, color = c.inkMuted)
         }
         if (master.pointsText.isNotBlank()) {
             Spacer(Modifier.height(Space.sm))

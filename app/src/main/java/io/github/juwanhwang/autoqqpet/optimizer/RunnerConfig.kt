@@ -86,6 +86,8 @@ data class RunnerConfig(
     val coinBagOn: Boolean = false,
     val coinBagMaxPerDay: Int = -1,
     val coinBagEveryMin: Int = 5,
+    val coinBagShareDoubleOn: Boolean = false,
+    val coinBagShareTargetUin: String = "",
     /** 每日白捡：自动领 SVIP 礼包（0x9bd4 读状态 + WebSSO 0x9377 领取）。 */
     val svipGiftOn: Boolean = false,
     /** 每日白捡：给最近几篇日记点赞（0x9762 列表 + 0x9ba3 点赞）。 */
@@ -249,6 +251,8 @@ data class RunnerConfig(
                 coinBagOn = K.bool(sp, K.COINBAG_ON),
                 coinBagMaxPerDay = K.int(sp, K.COINBAG_MAX),
                 coinBagEveryMin = K.int(sp, K.COINBAG_EVERY_MIN),
+                coinBagShareDoubleOn = K.bool(sp, K.COINBAG_SHARE_DOUBLE_ON),
+                coinBagShareTargetUin = K.string(sp, K.COINBAG_SHARE_TARGET_UIN),
                 svipGiftOn = K.bool(sp, K.SVIP_GIFT_ON),
                 diaryLikeOn = K.bool(sp, K.DIARY_LIKE_ON),
                 dailyItemOn = K.bool(sp, K.DAILY_ITEM_ON),

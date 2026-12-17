@@ -135,6 +135,15 @@ object CareerPlanner {
         val active: Boolean,
         val canUnlock: Boolean = false,
         val price: Long = 0L,
+        val goalMin: Long = 0L,
+        val goalMax: Long = 0L,
+        val needMin: Long = 0L,
+        val needMax: Long = 0L,
+        val etaDaysMin: Int = -1,
+        val etaDaysMax: Int = -1,
+        val dailyGain: Long = 0L,
+        val needText: String = "",
+        val etaText: String = "",
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("type", type)
@@ -145,6 +154,15 @@ object CareerPlanner {
             .put("active", active)
             .put("can_unlock", canUnlock)
             .put("price", price)
+            .put("goal_min", goalMin)
+            .put("goal_max", goalMax)
+            .put("need_min", needMin)
+            .put("need_max", needMax)
+            .put("eta_days_min", etaDaysMin)
+            .put("eta_days_max", etaDaysMax)
+            .put("daily_gain", dailyGain)
+            .put("need_text", needText)
+            .put("eta_text", etaText)
     }
 
     data class BeggarPoints(
@@ -186,6 +204,10 @@ object CareerPlanner {
         val charm: Long,
         val goal: Long = MASTER_ATTR_GOAL,
         val pointsText: String = "",
+        val totalNeed: Long = 0L,
+        val etaDays: Int = -1,
+        val dailyGain: Long = 0L,
+        val etaText: String = "",
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("name", name)
@@ -197,18 +219,216 @@ object CareerPlanner {
             .put("charm", charm)
             .put("goal", goal)
             .put("points_text", pointsText)
+            .put("total_need", totalNeed)
+            .put("eta_days", etaDays)
+            .put("daily_gain", dailyGain)
+            .put("eta_text", etaText)
     }
 
-    private fun masterProgress(node: CareerNode?, attrs: Attributes, points: BeggarPoints?) = MasterProgress(
-        name = node?.displayName ?: CareerNode.defaultCareerName(CareerNode.MASTER_TYPE),
-        unlocked = node?.isOwned == true,
-        canUnlock = node?.isUnlockable == true,
-        price = node?.unlockCost ?: 0L,
-        strength = attrs.strength,
-        intel = attrs.intel,
-        charm = attrs.charm,
-        pointsText = if (node?.isOwned == true || node?.isUnlockable == true) "" else points?.label.orEmpty(),
-    )
+    private const val HIDDEN_FIRST_MIN = 36L
+    private const val HIDDEN_FIRST_MAX = 2100L
+    private val EXPLICIT_ATTR_PAIR = Regex("""(力量|智力|魅力)\s*[:：]?\s*\d+\s*[/／]\s*(\d{2,6})""")
+
+    /** 从服务端条件文案提取明文属性门槛（例如 `力量 120/750` 返回 `750`；遇到 `???` 返回 null）。 */
+    internal fun explicitAttrGoal(conditionText: String, targetAttr: Attr): Long? {
+        if (conditionText.isBlank()) return null
+        val cn = attrCn(targetAttr)
+        if (cn.isEmpty()) return null
+        val match = EXPLICIT_ATTR_PAIR.findAll(conditionText).firstOrNull { it.groupValues[1] == cn } ?: return null
+        return match.groupValues[2].toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    /**
+     * 估算每日单属性有效学习产能（点/天）：
+     * - `full`：前 8h 满额（480 等效分钟）；
+     * - `no10`：前 8h 满额 + 8~12h 五折（480 + 120 = 600 等效分钟）；
+     * - 不停课或开启隐藏职业疲惫强推：额外按保守 6h 一折计（+36 = 636 等效分钟）。
+     */
+    internal fun estimateDailyAttrGain(
+        courses: List<CourseInfo>,
+        targetAttr: Attr,
+        studyBrake: String = "no10",
+        pushTired: Boolean = false,
+    ): Long {
+        val valid = courses.filter { it.attrGain > 0 && it.durationMin > 0 }
+        if (valid.isEmpty()) return 0L
+        val pool = valid.filter { it.attr == targetAttr }
+            .ifEmpty { valid.filter { it.attr == Attr.RANDOM } }
+            .ifEmpty { valid }
+        val bestPerMin = pool.maxOf { it.attrGain.toDouble() / it.durationMin.toDouble() }
+        if (bestPerMin <= 0.0) return 0L
+        val effectiveMin = when {
+            pushTired || studyBrake == "never" || studyBrake == "off" -> 636.0
+            studyBrake == "full" -> 480.0
+            else -> 600.0
+        }
+        return kotlin.math.round(bestPerMin * effectiveMin).toLong().coerceAtLeast(1L)
+    }
+
+    /**
+     * 计算三隐藏职业一层的属性缺口与预计解锁天数（依据八大职业进阶路线规则）：
+     * - 已解锁 0 个隐藏（第 1 个）：参考触发区间 `36 ~ 2100`；
+     * - 已解锁 1~2 个隐藏（第 2/3 个）：参考触发区间 `(另外两属性之和) × 2 ~ 6`；
+     * - 若服务端返回明文分母则直接按明文精确值计算。
+     */
+    internal fun computeHiddenEstimate(
+        node: CareerNode,
+        targetAttr: Attr,
+        attrs: Attributes,
+        unlockedHiddenCount: Int,
+        dailyGain: Long,
+    ): HiddenProgress {
+        val cur = attrs.of(targetAttr)
+        if (node.isOwned || node.isUnlockable) {
+            return HiddenProgress(
+                type = node.careerType,
+                name = node.displayName,
+                attr = attrCn(targetAttr),
+                cur = cur,
+                unlocked = node.isOwned,
+                active = false,
+                canUnlock = node.isUnlockable,
+                price = node.unlockCost,
+                dailyGain = dailyGain,
+            )
+        }
+        val explicit = explicitAttrGoal(node.detail.conditionText, targetAttr)
+        val (refMin, refMax) = if (unlockedHiddenCount <= 0) {
+            HIDDEN_FIRST_MIN to HIDDEN_FIRST_MAX
+        } else {
+            val otherSum = (attrs.strength + attrs.intel + attrs.charm - cur).coerceAtLeast(0L)
+            val lo = (otherSum * 2L).coerceAtLeast(HIDDEN_FIRST_MIN)
+            val hi = (otherSum * 6L).coerceAtLeast(lo)
+            lo to hi
+        }
+        // 节点仍处于未解锁且不可解锁状态时，服务端 conditionText 若包含 ≤cur 的基础/占位分母
+        // （例如第 2/3 个隐藏职业仍写静态基础分母，实际触发门槛是动态偏科比例 otherSum×2~6），
+        // 绝不能误判成「属性已达标」；仅当明文分母严格高于当前值且不低于规则门槛下限时才采纳明文。
+        val trustedExplicit = explicit?.takeIf { goal ->
+            goal > cur && if (unlockedHiddenCount <= 0) goal >= refMax else goal >= refMin
+        }
+        val (goalMin, goalMax) = if (trustedExplicit != null) {
+            trustedExplicit to trustedExplicit
+        } else {
+            refMin to refMax
+        }
+        val needMin = (goalMin - cur).coerceAtLeast(0L)
+        val needMax = (goalMax - cur).coerceAtLeast(0L)
+        val daysMin = if (dailyGain > 0L) {
+            if (needMin == 0L) 0 else kotlin.math.ceil(needMin.toDouble() / dailyGain.toDouble()).toInt().coerceAtLeast(1)
+        } else -1
+        val daysMax = if (dailyGain > 0L) {
+            if (needMax == 0L) 0 else kotlin.math.ceil(needMax.toDouble() / dailyGain.toDouble()).toInt().coerceAtLeast(1)
+        } else -1
+
+        val (needText, etaText) = when {
+            goalMin == goalMax -> {
+                val nt = if (needMax == 0L) "已超参考上限($goalMax)" else "差 $needMax"
+                val et = when {
+                    needMax == 0L -> "持续冲刺中"
+                    daysMax < 0 -> ""
+                    daysMax <= 1 -> "预计今日可达"
+                    else -> "约 $daysMax 天"
+                }
+                nt to et
+            }
+            cur < goalMin -> {
+                val nt = "差约 ${needMin}~${needMax}"
+                val et = when {
+                    daysMax < 0 -> ""
+                    daysMax <= 1 -> "预计今日可入区间"
+                    daysMin == daysMax -> "约 $daysMax 天"
+                    else -> "约 ${daysMin}~${daysMax} 天"
+                }
+                nt to et
+            }
+            cur <= goalMax -> {
+                val nt = "已入区间 · 上限差 $needMax"
+                val et = when {
+                    daysMax < 0 -> "随时可触发"
+                    daysMax <= 1 -> "随时可出 · 上限今日"
+                    else -> "随时可出 · 上限约 $daysMax 天"
+                }
+                nt to et
+            }
+            else -> {
+                "已超参考上限($goalMax)" to "持续冲刺中"
+            }
+        }
+        return HiddenProgress(
+            type = node.careerType,
+            name = node.displayName,
+            attr = attrCn(targetAttr),
+            cur = cur,
+            unlocked = false,
+            active = false,
+            canUnlock = false,
+            price = node.unlockCost,
+            goalMin = goalMin,
+            goalMax = goalMax,
+            needMin = needMin,
+            needMax = needMax,
+            etaDaysMin = daysMin,
+            etaDaysMax = daysMax,
+            dailyGain = dailyGain,
+            needText = needText,
+            etaText = etaText,
+        )
+    }
+
+    private fun masterProgress(
+        node: CareerNode?,
+        attrs: Attributes,
+        points: BeggarPoints?,
+        courses: List<CourseInfo> = emptyList(),
+        studyBrake: String = "no10",
+    ): MasterProgress {
+        val unlocked = node?.isOwned == true
+        val canUnlock = node?.isUnlockable == true
+        val needStr = (MASTER_ATTR_GOAL - attrs.strength).coerceAtLeast(0L)
+        val needInt = (MASTER_ATTR_GOAL - attrs.intel).coerceAtLeast(0L)
+        val needCha = (MASTER_ATTR_GOAL - attrs.charm).coerceAtLeast(0L)
+        val totalNeed = needStr + needInt + needCha
+        var etaDays = -1
+        var avgDaily = 0L
+        var etaText = ""
+        if (!unlocked && !canUnlock) {
+            if (totalNeed == 0L) {
+                etaDays = 0
+                etaText = "三属性已达标"
+            } else {
+                val gStr = estimateDailyAttrGain(courses, Attr.STRENGTH, studyBrake, pushTired = false)
+                val gInt = estimateDailyAttrGain(courses, Attr.INTEL, studyBrake, pushTired = false)
+                val gCha = estimateDailyAttrGain(courses, Attr.CHARM, studyBrake, pushTired = false)
+                val validGains = listOf(gStr, gInt, gCha).filter { it > 0L }
+                if (validGains.isNotEmpty()) {
+                    avgDaily = validGains.average().toLong().coerceAtLeast(1L)
+                    val dSum = (if (needStr > 0L && gStr > 0L) needStr.toDouble() / gStr else if (needStr > 0L) needStr.toDouble() / avgDaily else 0.0) +
+                        (if (needInt > 0L && gInt > 0L) needInt.toDouble() / gInt else if (needInt > 0L) needInt.toDouble() / avgDaily else 0.0) +
+                        (if (needCha > 0L && gCha > 0L) needCha.toDouble() / gCha else if (needCha > 0L) needCha.toDouble() / avgDaily else 0.0)
+                    etaDays = kotlin.math.ceil(dSum).toInt().coerceAtLeast(1)
+                    val dayStr = if (etaDays <= 1) "预计今日可达" else "约 $etaDays 天"
+                    etaText = "三属性共差 $totalNeed · $dayStr（日均 +$avgDaily）"
+                } else {
+                    etaText = "三属性共差 $totalNeed"
+                }
+            }
+        }
+        return MasterProgress(
+            name = node?.displayName ?: CareerNode.defaultCareerName(CareerNode.MASTER_TYPE),
+            unlocked = unlocked,
+            canUnlock = canUnlock,
+            price = node?.unlockCost ?: 0L,
+            strength = attrs.strength,
+            intel = attrs.intel,
+            charm = attrs.charm,
+            pointsText = if (unlocked || canUnlock) "" else points?.label.orEmpty(),
+            totalNeed = totalNeed,
+            etaDays = etaDays,
+            dailyGain = avgDaily,
+            etaText = etaText,
+        )
+    }
 
     data class UnlockSummary(
         val enabled: Boolean = false,
@@ -339,6 +559,9 @@ object CareerPlanner {
         unlock: UnlockSummary = UnlockSummary(),
         reasonOverride: String? = null,
         nowMs: Long = System.currentTimeMillis(),
+        courses: List<CourseInfo> = emptyList(),
+        studyBrake: String = "no10",
+        hiddenPushTired: Boolean = false,
     ): CareerProgressSnapshot {
         val attrs = tree.attrs
         val masterNode = tree.masterNode()
@@ -362,23 +585,17 @@ object CareerPlanner {
             )
         }
 
+        val unlockedHiddenCount = hiddenResolved.count { it.third?.isOwned == true }
+
         fun buildHiddenProgress(activeType: Int?): List<HiddenProgress> =
             hiddenResolved.mapNotNull { (type, attr, node) ->
                 if (node == null) return@mapNotNull null
-                HiddenProgress(
-                    type = type,
-                    name = node.displayName,
-                    attr = attrCn(attr),
-                    cur = attrs.of(attr),
-                    unlocked = node.isOwned,
-                    active = (type == activeType),
-                    canUnlock = node.isUnlockable,
-                    price = node.unlockCost,
-                )
+                val dailyGain = estimateDailyAttrGain(courses, attr, studyBrake, pushTired = hiddenPushTired)
+                computeHiddenEstimate(node, attr, attrs, unlockedHiddenCount, dailyGain).copy(active = (type == activeType))
             }
 
         val points = beggarPoints(tree.beggarNode())
-        val masterProgress = masterProgress(masterNode, attrs, points)
+        val masterProgress = masterProgress(masterNode, attrs, points, courses, studyBrake)
 
         fun finish(
             phase: String,
@@ -575,23 +792,17 @@ object CareerPlanner {
             Triple(type, attr, node)
         }
 
+        val unlockedHiddenCount = hiddenResolved.count { it.third?.isOwned == true }
+
         fun buildHiddenProgress(activeType: Int?): List<HiddenProgress> =
             hiddenResolved.mapNotNull { (type, attr, node) ->
                 if (node == null) return@mapNotNull null
-                HiddenProgress(
-                    type = type,
-                    name = node.displayName,
-                    attr = attrCn(attr),
-                    cur = attrs.of(attr),
-                    unlocked = node.isOwned,
-                    active = (type == activeType),
-                    canUnlock = node.isUnlockable,
-                    price = node.unlockCost,
-                )
+                val dailyGain = estimateDailyAttrGain(input.courses, attr, input.studyBrake, pushTired = input.hiddenPushTired)
+                computeHiddenEstimate(node, attr, attrs, unlockedHiddenCount, dailyGain).copy(active = (type == activeType))
             }
 
         val points = beggarPoints(tree.beggarNode())
-        val masterProgress = masterProgress(masterNode, attrs, points)
+        val masterProgress = masterProgress(masterNode, attrs, points, input.courses, input.studyBrake)
 
         // —— 阶段 1：三隐藏（hidden / all_in_one）——
         if (input.target == CareerTarget.HIDDEN || input.target == CareerTarget.ALL_IN_ONE) {

@@ -38,6 +38,8 @@ class SchedulePlanner(private val auto: DayPlanner) {
         val step: Step?,
         val wrapped: Boolean = false,
         val finishedRound: Boolean = false,
+        /** `wrap == Wrap.NEXT_SCHEDULE` 且本轮已全部跑完/跳过：上层应自动切换到 [Schedule.nextScheduleId]。 */
+        val chainNext: Boolean = false,
         val blocked: BlockReason = BlockReason.NONE,
         /** wrapped 时还没做完的步：换轮后它们的进度要带进新一轮（见类注释的轮次语义）。 */
         val incompleteOnWrap: Set<String> = emptySet(),
@@ -87,9 +89,10 @@ class SchedulePlanner(private val auto: DayPlanner) {
             val (c, m) = progressOf(st)
             if (st.enabled && !completed(st, c, m)) break
             if (idx + 1 < steps.size) { idx++; continue }
-            if (sch.wrap == Wrap.STOP) {
+            if (sch.wrap == Wrap.STOP || sch.wrap == Wrap.NEXT_SCHEDULE) {
                 return Result(
-                    Decision(Kind.IDLE, "", "排班本轮 ${steps.count { it.enabled }} 步已全部完成"), idx, null, finishedRound = true,
+                    Decision(Kind.IDLE, "", "排班本轮 ${steps.count { it.enabled }} 步已全部完成"), idx, null,
+                    finishedRound = true, chainNext = sch.wrap == Wrap.NEXT_SCHEDULE,
                 )
             }
             idx = 0; wrapped = true      // 回到第一步：本轮计数作废，所以它必然未完成
@@ -107,10 +110,10 @@ class SchedulePlanner(private val auto: DayPlanner) {
             if (!st.enabled) {
                 // 禁用的步整步跳过：不算「做不了」，不触发规则，往后挪一格（末尾同样受 wrap 约束）
                 if (idx + 1 < steps.size) { idx++; continue }
-                if (sch.wrap == Wrap.STOP)
+                if (sch.wrap == Wrap.STOP || sch.wrap == Wrap.NEXT_SCHEDULE)
                     return Result(
                         Decision(Kind.IDLE, "", "排班剩余步骤都做不了（$blocked），本轮结束"), idx, st, wrapped,
-                        finishedRound = true, blocked = blocked,
+                        finishedRound = true, chainNext = sch.wrap == Wrap.NEXT_SCHEDULE, blocked = blocked,
                     )
                 idx = 0; wrapped = true
                 continue
@@ -159,10 +162,10 @@ class SchedulePlanner(private val auto: DayPlanner) {
             }
             // 跳过这一步：往后挪一格，末尾同样受 wrap 约束
             if (idx + 1 < steps.size) { idx++; continue }
-            if (sch.wrap == Wrap.STOP)
+            if (sch.wrap == Wrap.STOP || sch.wrap == Wrap.NEXT_SCHEDULE)
                 return Result(
                     Decision(Kind.IDLE, "", "排班剩余步骤都做不了（$why），本轮结束"), idx, st, wrapped,
-                    finishedRound = true, blocked = blocked,
+                    finishedRound = true, chainNext = sch.wrap == Wrap.NEXT_SCHEDULE, blocked = blocked,
                 )
             idx = 0; wrapped = true
         }

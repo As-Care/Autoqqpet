@@ -215,6 +215,9 @@ object StatusSnapshot {
                 target = target,
                 unlock = unlock,
                 nowMs = v.jobTreeAt.takeIf { it > 0L } ?: now,
+                courses = v.cachedCourses,
+                studyBrake = cfg.studyBrake,
+                hiddenPushTired = cfg.careerHiddenPushTired,
             )
             else -> CareerPlanner.CareerProgressSnapshot(
                 at = 0L,

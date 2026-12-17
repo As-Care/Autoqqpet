@@ -144,7 +144,7 @@ internal fun RankModePanel(
 
         // 5. 定榜后自动切换为
         Spacer(Modifier.height(Space.md))
-        SectionLabel("周日 22:01 定榜后自动切换为")
+        SectionLabel("周日 22:00 定榜，22:01 执行")
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(Space.sm),
@@ -253,7 +253,8 @@ private fun RankProgressCard(rank: RankSnap, now: Long) {
                 )
                 Spacer(Modifier.width(Space.sm))
                 val rightTag = when {
-                    rank.nextMilestoneAt > now && (rank.phase == RankPlanner.Phase.PREP_WAIT.key || rank.phase == RankPlanner.Phase.WAIT_LOCK.key) ->
+                    rank.nextMilestoneAt > now && (rank.phase == RankPlanner.Phase.PREP_WAIT.key ||
+                        rank.phase == RankPlanner.Phase.WAIT_LOCK.key || rank.phase == RankPlanner.Phase.DONE.key) ->
                         "剩 ${Copy.countdown(rank.nextMilestoneAt - now)}"
                     rank.dayIndex in 1..7 -> "今日 ${rank.todayRounds}/32 轮"
                     else -> Copy.rankTrackLabel(rank.track)

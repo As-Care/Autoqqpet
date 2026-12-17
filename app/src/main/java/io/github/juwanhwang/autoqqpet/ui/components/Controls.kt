@@ -72,6 +72,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -278,6 +279,94 @@ fun SegmentedPicker(
                         textAlign = TextAlign.Center,
                         maxLines = 2,
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 网格分段选择（如 3×2 六宫格）：解决 5~6 个选项塞进单行时文字拥挤换行的问题。
+ * 视觉语言与 [SegmentedPicker] 一致：沉底容器 + 选中卡片浮起 + 轻触感 + 语义 RadioButton。
+ */
+@Composable
+fun SegmentedGridPicker(
+    options: List<SegmentOption>,
+    selectedKey: String?,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    columns: Int = 3,
+    contentDescription: String? = null,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val cols = columns.coerceAtLeast(1)
+    val rows = options.chunked(cols)
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(Radius.md))
+            .background(c.sunken)
+            .padding(4.dp)
+            .semantics { if (contentDescription != null) this.contentDescription = contentDescription }
+            .selectableGroup(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        rows.forEach { row ->
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                row.forEach { o ->
+                    val selected = o.key == selectedKey
+                    val bg by animateColorAsState(
+                        if (selected) c.surface else Color.Transparent,
+                        snappySpring(),
+                        label = "sgrid_bg",
+                    )
+                    val border by animateColorAsState(
+                        if (selected) c.line else Color.Transparent,
+                        snappySpring(),
+                        label = "sgrid_bd",
+                    )
+                    val fg by animateColorAsState(
+                        if (selected) c.accent else c.inkMuted,
+                        snappySpring(),
+                        label = "sgrid_fg",
+                    )
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp)
+                            .clip(RoundedCornerShape(Radius.md - 4.dp))
+                            .background(bg)
+                            .border(1.dp, border, RoundedCornerShape(Radius.md - 4.dp))
+                            .selectable(
+                                selected = selected,
+                                role = Role.RadioButton,
+                                onClick = {
+                                    if (!selected) {
+                                        haptics.segment()
+                                        onSelect(o.key)
+                                    }
+                                },
+                            )
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            o.label,
+                            style = if (selected) AevumType.bodyStrong else AevumType.body,
+                            color = fg,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                repeat(cols - row.size) {
+                    Spacer(Modifier.weight(1f))
                 }
             }
         }

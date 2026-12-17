@@ -149,6 +149,37 @@ class ScheduleSaveSyncTest {
     }
 
     @Test
+    fun rankCompletionReturnsHomeToPreviousModeAndIgnoresLateRankReply() {
+        val backend = Backend(app)
+        val key = SettingKeys.ADV_MODE.key
+        val week = SettingKeys.RANK_TARGET_WEEK.key
+        val host = HostRuntime.settings()!!
+        backend.setMode("preset")
+        backend.setMode("rank")
+        val click = shadowOf(app).broadcastIntents.last { it.getStringExtra("action") == "adv" }
+        CoreCommands.handleAdv(CmdContext(click))
+        val before = SideStore.buildSettingsBackupJson(host, setOf(key, week))
+        Store.receiveHostSettings(app, before)
+        assertEquals("rank", backend.mode)
+        assertTrue(backend.rankTargetWeek > 0)
+
+        assertTrue(HostRuntime.autoSwitchFromRank("preset", HostRuntime.modeEpoch.get(), "本周工分榜已定榜"))
+        val later = System.currentTimeMillis() + 1000L
+        host.edit().putLong(SettingsStamp.KEY, later).commit()
+        Store.receiveHostSettings(app, SideStore.buildSettingsBackupJson(host, setOf(key, week)), now = later)
+        assertEquals("preset", backend.mode)
+        assertEquals(0, backend.rankTargetWeek)
+
+        val stale = JSONObject(before).put(SettingsStamp.KEY, later + 1).toString()
+        Store.receiveHostSettings(app, stale, now = later + 1)
+        SideStore.applySettings(app, stale)
+        assertEquals("preset", backend.mode)
+        assertEquals(0, backend.rankTargetWeek)
+        assertEquals("preset", SettingKeys.string(host, SettingKeys.ADV_MODE))
+        assertEquals(0, SettingKeys.int(host, SettingKeys.RANK_TARGET_WEEK))
+    }
+
+    @Test
     fun repeatedSameValueNeedsLatestClickAndDoesNotBlockOtherSettings() {
         val backend = Backend(app)
         val key = SettingKeys.ADV_MODE.key
