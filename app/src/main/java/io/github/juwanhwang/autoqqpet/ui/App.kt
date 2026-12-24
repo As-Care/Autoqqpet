@@ -45,7 +45,7 @@ import io.github.juwanhwang.autoqqpet.ui.theme.Motion
 import io.github.juwanhwang.autoqqpet.ui.theme.reducedMotion
 
 /** 页面。单 Activity + 自管返回栈：页面切换才能做连续的空间动效，且不必为每页登记 Activity。 */
-enum class Route { HOME, SETTINGS, SCHEDULE, DIAGNOSTICS, ABOUT, LICENSE, SPARK, AD_SWEEP, MANUAL, PROFILE_LIKE }
+enum class Route { HOME, SETTINGS, SCHEDULE, DIAGNOSTICS, ABOUT, LICENSE, SPARK, AD_SWEEP, MANUAL, PROFILE_LIKE, REPORTS }
 
 class Navigator {
     val stack = mutableStateListOf(Route.HOME)
@@ -148,6 +148,7 @@ private fun MainHost(live: LiveState, nav: Navigator) {
                 Route.LICENSE -> LicenseScreen(onBack = back)
                 Route.SPARK -> SparkScreen(live, onBack = back)
                 Route.MANUAL -> ManualScreen(live, onBack = back, onOpen = { nav.push(it) })
+                Route.REPORTS -> io.github.juwanhwang.autoqqpet.ui.screens.ReportHistoryScreen(live, onBack = back)
                 Route.PROFILE_LIKE -> ProfileLikeScreen(live, onBack = back)
                 Route.AD_SWEEP -> AdSweepScreen(live, onBack = back)
             }

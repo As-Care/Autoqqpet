@@ -155,9 +155,12 @@ class DailyStore(
                 prefs.getInt("day", -1), prefs.getString("counts", ""), prefs.getString("ledger", ""),
             )
         ) {
-            // 空台账也可能携带新登记的解锁。旧日备份只补跨天保留的待确认及最近结果。
+            // 空台账也可能携带新登记的解锁。旧日备份只补跨天保留的待确认及最近结果，并保留历史战报并集。
             val ed = prefs.edit()
             mergeUnlockBackup(obj, ed, includeToday = incomingDay == localDay)
+            if (obj.has("report_history")) {
+                ed.putString("report_history", DailyReport.mergeHistories(obj.optString("report_history", ""), prefs.getString("report_history", "") ?: ""))
+            }
             ed.apply()
             PLog.i("DailyStore", "🛡 跳过过期或空白日账本，合并职业解锁记录后重新上交主存")
             syncUpNow()
@@ -206,11 +209,14 @@ class DailyStore(
             if (obj.has("adv_minutes")) {
                 ed.putInt("adv_minutes", maxOf(prefs.getInt("adv_minutes", 0), obj.optInt("adv_minutes", 0)))
             }
-            for (k in listOf("ledger_ids", "done_ids", "settled", "counted_ids", "started_ids")) {
+            for (k in listOf("ledger_ids", "done_ids", "settled", "counted_ids", "started_ids", "confirmed_hired_ids")) {
                 if (obj.has(k)) ed.putString(k, unionCsv(prefs.getString(k, "") ?: "", obj.optString(k, "")))
             }
             if (obj.has("ledger")) ed.putString("ledger", mergeLedger(prefs.getString("ledger", "") ?: "", obj.optString("ledger", "")))
             if (obj.has("gold_curve")) ed.putString("gold_curve", mergeCurve(prefs.getString("gold_curve", "") ?: "", obj.optString("gold_curve", "")))
+        }
+        if (obj.has("report_history")) {
+            ed.putString("report_history", DailyReport.mergeHistories(prefs.getString("report_history", "") ?: "", obj.optString("report_history", "")))
         }
         ed.apply()
         PLog.i("DailyStore", "🗂 已从主存恢复当日进度 $n 项：${snapshot()}")
@@ -415,6 +421,7 @@ class DailyStore(
                 .remove("dec_stats")        // 当日决策计数按天清（诊断靠它看“一整天为什么冒险”）
                 .remove("events")           // 旧的 prefs 环形录彻底退役，不再写也不再占空间
                 .remove("last_task_end")    // 任务间隔起算点按天重开（昨晚的结束时间不拦今天第一件）
+                .remove("last_task_end_kind")
                 .remove("hire_notice_binds")    // 雇佣通知的绑定按天重开（通知本身就是当天的）
                 .remove("bonus_caps")       // 雇佣加成上限表按天重开（本金随宠物状态浮动，昨天的上限不带进今天）
                 .remove("gold.start")       // 今日起始金币 / 金币曲线 / 实收奖励 / 雇佣支出：报告已归档，按天重开
@@ -896,11 +903,16 @@ class DailyStore(
         else prefs.edit().remove("$failKey-ban-until").apply()
     }
 
-    fun noteTaskEnd(atMs: Long = System.currentTimeMillis()) {
-        prefs.edit().putLong("last_task_end", atMs).apply()
+    fun noteTaskEnd(atMs: Long = System.currentTimeMillis(), kind: String = "") {
+        prefs.edit()
+            .putLong("last_task_end", atMs)
+            .putString("last_task_end_kind", kind)
+            .apply()
     }
 
     fun lastTaskEnd(): Long = prefs.getLong("last_task_end", 0L)
+
+    fun lastTaskEndKind(): String = prefs.getString("last_task_end_kind", "") ?: ""
 
     /**
      * 结算时补记一趟**从没进过账**的已完成任务（开工未确认被漏登记、或外部开的）：
@@ -1291,17 +1303,48 @@ class DailyStore(
      * 持久化已确认的 storyId 后，同一趟被雇打工不会在后续复查/刷新中被退回成“未确认外部打工”，
      * 保证跨重启、跨午夜、已读通知后仍稳稳展示“被好友雇去打工了”并按时机自动召回。
      */
-    fun markConfirmedHired(storyId: String) {
+    fun markConfirmedHired(storyId: String, employer: String = "") {
         if (storyId.isEmpty()) return
         val cur = (prefs.getString("confirmed_hired_ids", "") ?: "").split(',').filter { it.isNotEmpty() }
-        if (cur.contains(storyId)) return
-        val kept = (cur + storyId).takeLast(40)
-        prefs.edit().putString("confirmed_hired_ids", kept.joinToString(",")).apply()
+        val ed = prefs.edit()
+        var dirty = false
+        if (!cur.contains(storyId)) {
+            val kept = (cur + storyId).takeLast(40)
+            ed.putString("confirmed_hired_ids", kept.joinToString(","))
+            dirty = true
+        }
+        val cleanEmp = employer.trim()
+        if (cleanEmp.isNotEmpty()) {
+            val map = LinkedHashMap<String, String>()
+            (prefs.getString("confirmed_hired_employers", "") ?: "").split(';').forEach { pair ->
+                val i = pair.indexOf('=')
+                if (i > 0) map[unescBind(pair.substring(0, i))] = unescBind(pair.substring(i + 1))
+            }
+            if (map[storyId] != cleanEmp) {
+                map.remove(storyId)
+                map[storyId] = cleanEmp
+                val encoded = map.entries.toList().takeLast(40)
+                    .joinToString(";") { "${escBind(it.key)}=${escBind(it.value)}" }
+                ed.putString("confirmed_hired_employers", encoded)
+                dirty = true
+            }
+        }
+        if (dirty) ed.apply()
     }
 
     /** 这条 storyId 是否已确认为被好友雇佣的打工。 */
     fun isConfirmedHired(storyId: String): Boolean =
         storyId.isNotEmpty() && (prefs.getString("confirmed_hired_ids", "") ?: "").split(',').contains(storyId)
+
+    /** 查已确认被雇打工的雇主昵称（持久化，0x994a 已读清空后仍可读到）。 */
+    fun confirmedHiredEmployer(storyId: String): String {
+        if (storyId.isEmpty()) return ""
+        (prefs.getString("confirmed_hired_employers", "") ?: "").split(';').forEach { pair ->
+            val i = pair.indexOf('=')
+            if (i > 0 && unescBind(pair.substring(0, i)) == storyId) return unescBind(pair.substring(i + 1))
+        }
+        return ""
+    }
 
     // ---- “这条任务是不是本模块开的” ----
     /**
@@ -1654,6 +1697,14 @@ class DailyStore(
     /** 最近一次归档的“昨日报告”（JSON 串，空=还没有）。 */
     fun lastReport(): String = prefs.getString("report_last", "") ?: ""
 
+    /** 近 30 天归档战报历史（JSON 数组串，按日期降序）；旧版本首次升级自动把 report_last 补进数组。 */
+    fun reportHistory(): String {
+        val raw = prefs.getString("report_history", "") ?: ""
+        if (raw.isNotBlank() && raw != "[]") return raw
+        val last = lastReport()
+        return if (last.isNotBlank()) DailyReport.appendHistory("[]", last) else "[]"
+    }
+
     private fun archiveReport(day: Int) {
         // 归档前先按被归档那天的日志做一次实收对账（与 rewards() 同一套自愈）：
         // 免得白天没读过快照、丢掉的脏名工分就这么进了昨日报告。这里不走 rewards()——它会回调 rollDayIfNeeded 造成递归。
@@ -1672,7 +1723,8 @@ class DailyStore(
             goldStart = prefs.getInt("gold.start", -1), goldEnd = goldCurve().lastOrNull()?.second ?: -1,
             rewards = yRewards, decisions = decisionStats(),
         )
-        prefs.edit().putString("report_last", json).apply()
+        val history = DailyReport.appendHistory(prefs.getString("report_history", "") ?: "", json)
+        prefs.edit().putString("report_last", json).putString("report_history", history).apply()
         PLog.i("DailyStore", "📊 昨日报告已归档：${DailyReport.oneLine(json)}")
     }
 

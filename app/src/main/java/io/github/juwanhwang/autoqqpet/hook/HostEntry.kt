@@ -148,6 +148,10 @@ object HostEntry {
             DailySparkScheduler.onSettingsRestored(SideStore.lastChangedKeys, ctx)
             QQQuickEntry.refreshAll()
         }
+        SideStore.onFriendsRestored = {
+            val n = HostRuntime.policy?.adoptFromStore() ?: 0
+            if (n > 0) PLog.i(TAG, "👥 已从主存同步恢复 $n 项好友名单配置")
+        }
         if (SideStore.requestRestore(ctx, HostRuntime.selfUin)) PLog.i(TAG, "🗂 已从主存恢复设置")
         SettingKeys.migrate(settings).takeIf { it > 0 }?.let {
             PLog.i(TAG, "🔧 设置迁移：改动 $it 项")

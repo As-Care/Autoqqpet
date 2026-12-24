@@ -1,5 +1,6 @@
 package io.github.juwanhwang.autoqqpet.pet
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 
@@ -63,4 +64,55 @@ object DailyReport {
     }.getOrDefault("")
 
     private fun signed(v: Int) = if (v >= 0) "+$v" else "$v"
+
+    const val MAX_HISTORY_DAYS = 30
+
+    /** 把一份日报压缩进历史列表（省略仅排障用的 decisions 字段，控制快照体积）。 */
+    fun compactForHistory(json: String): JSONObject? = runCatching {
+        val o = JSONObject(json)
+        if (o.optString("day").isBlank()) return@runCatching null
+        o.remove("decisions")
+        o
+    }.getOrNull()
+
+    /** 追加一份日报到近 [maxDays] 天历史 JSON 数组：同日覆盖、按日期降序排列、超出裁剪。 */
+    fun appendHistory(existingArrayJson: String, reportJson: String, maxDays: Int = MAX_HISTORY_DAYS): String {
+        val incoming = compactForHistory(reportJson) ?: return existingArrayJson
+        val byDay = LinkedHashMap<String, JSONObject>()
+        runCatching {
+            val arr = JSONArray(existingArrayJson)
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val d = item.optString("day").trim()
+                if (d.isNotEmpty()) byDay[d] = item
+            }
+        }
+        val day = incoming.optString("day").trim()
+        if (day.isNotEmpty()) byDay[day] = incoming
+        val sorted = byDay.entries.sortedByDescending { it.key }.take(maxDays.coerceAtLeast(1))
+        return JSONArray().apply { sorted.forEach { put(it.value) } }.toString()
+    }
+
+    /** 合并两份近 30 天战报历史 JSON 数组：按日期并集去重（后者同日优先）、按日期降序裁剪至 [maxDays] 天。 */
+    fun mergeHistories(firstArrayJson: String, secondArrayJson: String, maxDays: Int = MAX_HISTORY_DAYS): String {
+        val byDay = LinkedHashMap<String, JSONObject>()
+        fun absorb(raw: String) {
+            if (raw.isBlank()) return
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val d = item.optString("day").trim()
+                    if (d.isNotEmpty()) {
+                        item.remove("decisions")
+                        byDay[d] = item
+                    }
+                }
+            }
+        }
+        absorb(firstArrayJson)
+        absorb(secondArrayJson)
+        val sorted = byDay.entries.sortedByDescending { it.key }.take(maxDays.coerceAtLeast(1))
+        return JSONArray().apply { sorted.forEach { put(it.value) } }.toString()
+    }
 }

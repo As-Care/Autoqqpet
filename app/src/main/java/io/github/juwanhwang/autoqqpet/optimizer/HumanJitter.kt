@@ -19,7 +19,7 @@ object HumanJitter {
         "settle" -> rng.nextLong(1_000L, 5_000L)
         "task-gap" -> rng.nextLong(1_000L, 6_000L)
         "recheck" -> rng.nextLong(5_000L, 20_000L)
-        "coinbag" -> rng.nextLong(5_000L, 20_000L)
+        "coinbag" -> rng.nextLong(0L, 1_500L)
         "paused" -> if (delayMs > 5 * 60_000L) {
             rng.nextLong(15_000L, 90_000L)
         } else {
@@ -40,6 +40,13 @@ object HumanJitter {
         val lo = (everyMs / 50L).coerceIn(1_500L, 30_000L)
         val hi = (everyMs / 12L).coerceIn(lo + 1_000L, 2 * 60_000L)
         return rng.nextLong(lo, hi)
+    }
+
+    /** 福袋扫描周期的轻量随机漂移：短间隔（≤5 分钟）仅加 0.5~2.5 秒尾数，避免 1 分钟档被拉长。 */
+    fun forCoinBagInterval(everyMs: Long, rng: Random = Random.Default): Long {
+        if (everyMs <= 0L) return 0L
+        if (everyMs <= 5 * 60_000L) return rng.nextLong(500L, 2_500L)
+        return forInterval(everyMs, rng)
     }
 
     /** 每日分享 / 定时名片赞 / 定时踩踩的轻量随机延后（+5s ~ +30s），准点触发又不踩死整秒。 */

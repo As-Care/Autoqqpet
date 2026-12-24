@@ -68,6 +68,7 @@ interface SettingsEnv {
     fun openSingleFriend(which: String) {}
     fun openFatigueAlign() {}
     fun openCloneSpaces() {}
+    fun openConfigBackup() {}
     val today: io.github.juwanhwang.autoqqpet.ui.data.TodayStats? get() = null
     fun note(text: String)
 }
@@ -642,9 +643,13 @@ object SettingsRegistry {
 
         Toggle(
             K.DAILY_REPORT_ON.key, Group.DATA, "每日报告", Glyphs.Calendar,
-            on = "每天零点把昨天做了什么、赚了多少归档，主页能看到。",
+            on = "每天零点把昨天做了什么、赚了多少归档，保留近 30 天历史趋势。",
             off = "不生成报告。",
             action = Backend.SETOPT, default = bd(K.DAILY_REPORT_ON),
+        ),
+        Link(
+            "report_history", Group.DATA, "历史战报与趋势", Glyphs.Pulse, Route.REPORTS,
+            summary = { "查看近 7 天 / 30 天金币、属性、工分与学工时长趋势" },
         ),
 
         // ── 每日白捡（只领自己的东西，不花金币）──
@@ -899,6 +904,11 @@ object SettingsRegistry {
             summary = { "为系统 QQ 分身安装独立的分身版 Autoqqpet，主/分身双挂互不干扰" },
             run = { env -> env.openCloneSpaces() },
             visible = { !io.github.juwanhwang.autoqqpet.store.UserSpace.isCloneUser() },
+        ),
+        Action(
+            "config_backup", Group.SUPPORT, "配置备份与迁移", Glyphs.Download,
+            summary = { "一键导出/导入设置、排班与好友名单（JSON），换机或跨分身直接套用" },
+            run = { env -> env.openConfigBackup() },
         ),
         Link(
             "diagnostics", Group.SUPPORT, "运行诊断", Glyphs.Pulse, Route.DIAGNOSTICS,

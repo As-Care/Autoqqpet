@@ -353,10 +353,25 @@ class Backend(context: Context) {
         if (key !in SettingKeys.ADV_MODE.choices) return@guard
         recordPrevModeIfEnteringCareer(key)
         recordPrevModeIfEnteringRank(key)
+        // 手动切离定时切回绑定的模式时，自动清掉旧定时，防止到点误切
+        val clearReturn = modeReturnAt > 0L && (modeReturnFrom.isBlank() || modeReturnFrom != key)
+        val delta = linkedMapOf<String, Any>(KEY_MODE to key)
+        if (clearReturn) {
+            delta[SettingKeys.MODE_RETURN_AT.key] = 0L
+            delta[SettingKeys.MODE_RETURN_TO.key] = ""
+            delta[SettingKeys.MODE_RETURN_FROM.key] = ""
+        }
         // 先记录点击次序再发命令。偏好监听器随后看到相同的值，不会重复盖戳。
-        Store.mergeSettingsLocal(ctx, mapOf(KEY_MODE to key), forceTouch = true)
+        Store.mergeSettingsLocal(ctx, delta, forceTouch = true)
         val stamp = Store.settingsJson(ctx).getLong(SettingsStamp.MODE)
-        prefs.edit().putString(KEY_MODE, key).apply()
+        prefs.edit().apply {
+            putString(KEY_MODE, key)
+            if (clearReturn) {
+                putLong(SettingKeys.MODE_RETURN_AT.key, 0L)
+                putString(SettingKeys.MODE_RETURN_TO.key, "")
+                putString(SettingKeys.MODE_RETURN_FROM.key, "")
+            }
+        }.apply()
         touched()
         send("adv") {
             putExtra("op", key)
@@ -518,6 +533,44 @@ class Backend(context: Context) {
         Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RANK_PK_ON.key to value))
         setOpt(SettingKeys.RANK_PK_ON.key, value)
     }
+
+    /** 到点定时自动切回设置（冲榜 / 自定义排班共用）。 */
+    val modeReturnAt: Long
+        get() = SettingKeys.long(prefs, SettingKeys.MODE_RETURN_AT)
+
+    val modeReturnTo: String
+        get() = SettingKeys.string(prefs, SettingKeys.MODE_RETURN_TO)
+
+    val modeReturnFrom: String
+        get() = SettingKeys.string(prefs, SettingKeys.MODE_RETURN_FROM)
+
+    fun setModeReturn(atMs: Long, targetMode: String, fromMode: String) = guard {
+        val cleanTarget = SettingKeys.coerce(SettingKeys.MODE_RETURN_TO, targetMode) as? String ?: ""
+        val cleanFrom = SettingKeys.coerce(SettingKeys.MODE_RETURN_FROM, fromMode) as? String ?: ""
+        val cleanAt = if (atMs > 0L && cleanTarget.isNotBlank()) atMs else 0L
+        val finalTarget = if (cleanAt > 0L) cleanTarget else ""
+        val finalFrom = if (cleanAt > 0L) cleanFrom else ""
+        prefs.edit()
+            .putLong(SettingKeys.MODE_RETURN_AT.key, cleanAt)
+            .putString(SettingKeys.MODE_RETURN_TO.key, finalTarget)
+            .putString(SettingKeys.MODE_RETURN_FROM.key, finalFrom)
+            .apply()
+        touched()
+        Store.mergeSettingsLocal(
+            ctx,
+            mapOf(
+                SettingKeys.MODE_RETURN_AT.key to cleanAt,
+                SettingKeys.MODE_RETURN_TO.key to finalTarget,
+                SettingKeys.MODE_RETURN_FROM.key to finalFrom,
+            ),
+            forceTouch = true,
+        )
+        setOpt(SettingKeys.MODE_RETURN_AT.key, cleanAt)
+        setOpt(SettingKeys.MODE_RETURN_TO.key, finalTarget)
+        setOpt(SettingKeys.MODE_RETURN_FROM.key, finalFrom)
+    }
+
+    fun clearModeReturn() = setModeReturn(0L, "", "")
 
     /** 只冒险模式固定刷的冒险名（空=自动）：写 UI 存 + 走通用 setopt 通道让 QQ 侧立即生效。 */
     val advOnlyName: String get() = prefs.getString(KEY_ADV_ONLY_NAME, "") ?: ""

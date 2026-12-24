@@ -202,8 +202,10 @@ data class StoryProgress(val storyId: String, val lines: List<String>) {
 }
 
 /**
- * 金币袋（0x9d70/0x9d71）。⚠ f11/f12 **不是恒定字段**（2026-10-15 好友A那袋根本没有）→ 只当参考；
- * 可靠的是文案 `body.1.3.2`（「5个福袋共 330 金币，已领2个」）+ 自己余额前后差。
+ * 金币袋（0x9d71_0 拆袋 / 0x9d70_0 详情）。
+ * 反编译 `pet_home.apk` `c7/u.java` + `j6/j0.java` + `j6/g.java` 实锤：
+ *  - `0x9d71_0` 才是拆/领福袋的写命令，回包 `f2.f4` 直接带本次到账金币（[snatchedGold]）；
+ *  - `0x9d70_0` 是只读详情，回包 `f3` 带 `shareButtonStatus`（2=支持分享翻倍），`f1.f3.f2` 带汇总文案。
  */
 data class CoinBag(
     val bagId: String,
@@ -212,10 +214,12 @@ data class CoinBag(
     val summary: String,
     /** 0x9d70_0 回包 f3：2=支持分享翻倍。 */
     val shareButtonStatus: Int = 0,
-    /** 0x9d70_0 回包 f1.f3.f4：是否可分享。 */
+    /** 0x9d70_0 / 0x9d71_0 回包 f1.f3.f4：是否可分享。 */
     val canShare: Boolean = false,
-    /** 0x9d70_0 回包 f1.f1.f14：福袋剩余份数（>0 走模板 Ark，<=0 走随机 Ark；-1 未知）。 */
+    /** 0x9d70_0 / 0x9d71_0 回包 f1.f1.f14：福袋剩余份数（>0 走模板 Ark，<=0 走随机 Ark；-1 未知）。 */
     val leftTimes: Int = -1,
+    /** 0x9d71_0 拆袋回包 `f2.f4`（或 `f1.f2` 列表里本人条目）：本次拆袋直接到账的金币数。 */
+    val snatchedGold: Long = 0L,
 ) {
     val canShareDouble: Boolean get() = shareButtonStatus == 2
 }
@@ -270,10 +274,20 @@ data class LikeVisitor(val uin: String, val nick: String, val count: Int, val to
 data class DiaryEntry(val date: String, val uuid: String)
 
 /**
- * 背包里的一格任务道具（0x9bd5）：[family] 是道具族 id（356=学习、357=打工），[count] 是持有数量。
- * 同族可以有多个 SKU（如学习族的高钙奶/咕噜酸奶），使用命令只传族 id。抓包 2026-11-11。
+ * 背包/商店里的一格任务道具（0x975f_1 故事进度背包 `Lv5/p.f16` 或 0x9bd5_1 道具商城 `Lo5/v`）：
+ * [family] 是道具族 id（356=学习、357=打工），[itemId] 是真实 SKU id（如波波奶茶/元气美式/咕噜酸奶/高钙奶），
+ * [count] 是实际持有数量，[usable] 表示当前故事能否立即使用。
+ * 反编译 `pet_play.apk` `i6/f.smali` + `v5/z0.smali` + `p5/b.smali` 实锤：
+ * `0x9d9e_0` 使用命令的 `f4.f2` 必须传真实 [itemId]，而非场景号。
  */
-data class ItemStack(val family: Long, val count: Long, val name: String, val desc: String)
+data class ItemStack(
+    val family: Long,
+    val count: Long,
+    val name: String,
+    val desc: String,
+    val itemId: Long = 0L,
+    val usable: Boolean = true,
+)
 
 /**
  * SVIP/VIP 每日礼包（0x9bd4）：[state] 1=可领取、2=已领取；[subActId] 领取时交给 WebSSO 0x9377；

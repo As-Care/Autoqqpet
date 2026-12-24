@@ -61,7 +61,14 @@ object StatusSnapshot {
             io.github.juwanhwang.autoqqpet.optimizer.TaskClock.endAt(st.startedAt, st.durationSeconds, v.storyAt, st.remainingSeconds) > now
         val pend = if (!serverLive && d != null) pendingTask(d.pendingId(), d.pendingKind(), d.pendingEnd(), d.pendingDurationSec(), d.pendingName(), now) else null
         if (pend != null) {
-            o.put("task", pend.put("mine", d?.isMine(d.pendingId()) ?: JSONObject.NULL).put("hired", v.hiredNow).put("narrative", v.narrative))
+            o.put(
+                "task",
+                pend.put("mine", d?.isMine(d.pendingId()) ?: JSONObject.NULL)
+                    .put("hired", v.hiredNow)
+                    .put("hired_by", if (v.hiredNow) v.hiredEmployer else "")
+                    .put("recall_at", if (v.hiredNow) v.hiredRecallAt else 0L)
+                    .put("narrative", v.narrative),
+            )
         } else if (st != null && (st.storyId.isNotEmpty() || st.remainingSeconds > 0)) {
             val elapsed = ((now - v.storyAt) / 1000).coerceAtLeast(0)
             val total = st.durationSeconds
@@ -81,6 +88,8 @@ object StatusSnapshot {
                 .put("mine", v.storyMine ?: JSONObject.NULL)
                 .put("recallable", st.recallable)
                 .put("hired", v.hiredNow)
+                .put("hired_by", if (v.hiredNow) v.hiredEmployer else "")
+                .put("recall_at", if (v.hiredNow) v.hiredRecallAt else 0L)
                 .put("narrative", v.narrative))
         } else o.put("task", JSONObject.NULL)
 
@@ -108,6 +117,7 @@ object StatusSnapshot {
                 .put("gold_curve", JSONArray().apply { d.goldCurve().forEach { (t, g) -> put(JSONArray().put(t * 1000).put(g)) } })
                 .put("decisions", JSONObject().apply { d.decisionStats().entries.sortedByDescending { it.value }.take(6).forEach { put(it.key, it.value) } }))
             o.put("report_last", d.lastReport().takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject.NULL)
+            o.put("report_history", runCatching { JSONArray(d.reportHistory()) }.getOrNull() ?: JSONArray())
         }
 
         o.put("next_wake_at", nextWakeAt)

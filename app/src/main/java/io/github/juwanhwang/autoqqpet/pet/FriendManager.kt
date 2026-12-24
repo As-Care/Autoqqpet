@@ -54,6 +54,13 @@ class FriendManager(
         private val POKE_REPEAT_HINTS = listOf("今天已", "今日已", "已踩过", "已经踩", "重复踩", "已赞过", "已经赞")
         private val POKE_PERMANENT_HINTS = listOf("上限", "非好友", "不是好友", "不存在", "未开通", "黑名单", "拉黑", "已删除", "无权限")
         private val POKE_RATE_LIMIT_HINTS = listOf("频", "过快", "太快", "限流", "繁忙", "稍后再试", "稍后重试", "系统忙", "服务忙", "超时", "网络", "系统错误")
+        /** 福袋永久不可领业务码（反编译 `pet_home.apk` `c7/u.java`）：已领完/过期/已拆/上限等，命中才记 `markBag`。 */
+        private val COINBAG_PERMANENT_CODES = setOf(135079, 135091, 135092, 135093, 135094, 135095, 135096, 135098)
+        private val COINBAG_PERMANENT_HINTS = listOf("已领", "领完", "抢光", "已拆", "过期", "失效", "不存在", "上限")
+
+        /** 判断福袋拆袋拒单是否属于永久终态（纯函数，可单测）；瞬态失败不标已见，留待下轮自动重试。 */
+        internal fun isCoinBagPermanentRejection(code: Int, message: String): Boolean =
+            code in COINBAG_PERMANENT_CODES || COINBAG_PERMANENT_HINTS.any { message.contains(it) }
 
         /**
          * 区分踩踩拒单原因：
@@ -137,6 +144,18 @@ class FriendManager(
             }
         }
         val p = PetResult.read { service.friend.pool() }.getOrNull().orEmpty()
+        if (p.isNotEmpty()) {
+            shortPoolCache = now to p
+            policy.rememberRosterItems(p.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) }, full = false, accountUin = self)
+        }
+        return p
+    }
+
+    /** 福袋专用实时池：跳过 60s 短池缓存，直拉主页好友栏（source=1，最多 500 人），失败回退 PK 池。 */
+    private fun freshCoinBagPool(): List<FriendApi.Friend> {
+        val self = ensureAccountCachesFresh()
+        val now = System.currentTimeMillis()
+        val p = PetResult.read { service.friend.coinBagPool() }.getOrNull().orEmpty()
         if (p.isNotEmpty()) {
             shortPoolCache = now to p
             policy.rememberRosterItems(p.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) }, full = false, accountUin = self)
@@ -363,24 +382,79 @@ class FriendManager(
     }
 
     /**
-     * 福袋一轮。两个来源，领取走同一条链（0x9d71 `{1:自己petId, 3:袋id}` 查详情 → 0x9d70 领，区别只在领取时 f2 传谁）：
-     *  - **自己的袋**：0x9acb_0 事件聚合查（抓包定案 2026-10-17 02:10–02:23）：袋 id 在回包 `.1.2.1`，
-     *    未领会重复报、领完即无，不用记账；领取时 f2 传自己 petId。事件流里好友的袋也会出现，
-     *    所以先扫好友池、同轮已知是好友的 id 从自己候选里剔掉（拿错会白占一次领取记账）。
-     *  - **好友的袋**：好友栏 0x985d 每条记录的 `.21` 是福袋标记（**在就是有，领完服务器自己去掉**，不用自己记账），
-     *    领取时 f2 传好友 petId。只看好友栏里的人（非好友客户端本地就拦，服务器不认）。
-     * 到手 = 领前后金币差；文案 `.1.3.2` 记日志。
+     * 福袋一轮。反编译 `pet_home.apk` `c7/u.java` + `c7/c.java` + `j6/d.java` 实锤协议链：
+     *  - **拆/领写命令**：`0x9d71_0` (`snatchCoinBag`)，回包 `f2.f4` 直接带本次到账金币（无需额外读余额差）；
+     *  - **详情只读查询**：`0x9d70_0` (`openCoinBag`，`source=1` 自己家 / `2` 好友家)，仅在开启「福袋分享翻倍」时补拉 `shareButtonStatus` 与 `leftTimes`；
+     *  - **防漏领**：不在发包前提前 `markBag`，仅在确认拆成功或命中永久终态（已领完/过期/已拆）时标记，瞬态失败自动在下轮重试；
+     *  - **覆盖与速度**：实时直拉主页好友栏（`source=1`，不复用 60s 过期缓存，覆盖最多 500 好友），去除每袋 4~6 秒冗余等待。
      */
     fun coinBagRound(
         cap: Int,
-        perRound: Int = 6,
+        perRound: Int = 20,
         shareDoubleOn: Boolean = false,
         shareTargetUin: String = "",
     ): Int {
         service.ensurePetId()
+        val self = liveSelfUin()
+        // 实时拉好友栏（不复用 60s 过期短池缓存），覆盖更多好友并拿到最新 .21 福袋标记
+        val freshFriends = freshCoinBagPool()
+        val withBag = freshFriends.filter { it.bagId.isNotEmpty() && it.uin != self && !policy.bagBlocked(it.uin) }
+        val friendBagIds = withBag.map { it.bagId }.toSet()
+        val ownIds = PetResult.read { service.friend.ownCoinBagIds() }.getOrNull().orEmpty()
+            .filter { it !in friendBagIds }
+        val targets = ArrayList<Triple<String, String, Pair<String, Boolean>>>(ownIds.size + withBag.size)
+        val selfPetId = service.ensurePetId()
+        for (bag in ownIds) targets += Triple(selfPetId, "自己", bag to true)
+        for (f in withBag) targets += Triple(f.petId, f.displayName, f.bagId to false)
+        return claimCoinBagTargets(
+            targets = targets,
+            cap = cap,
+            budget = maxOf(perRound, 20),
+            shareDoubleOn = shareDoubleOn,
+            shareTargetUin = shareTargetUin,
+        )
+    }
+
+    /**
+     * 轻量检查并立即领取自己宠物带回来的福袋（仅发 1 条 `0x9acb_0`，不扫好友池）。
+     * 用于主任务（学习/打工/冒险）结算完成后的即时收袋，避免自家福袋滞留到手动进页面才领。
+     */
+    fun claimOwnCoinBags(
+        cap: Int,
+        shareDoubleOn: Boolean = false,
+        shareTargetUin: String = "",
+    ): Int {
+        if (!service.isLoggedIn()) return 0
+        if (!Caps.allows(policy.dayCount("coinbag"), cap)) return 0
+        val selfPetId = runCatching { service.ensurePetId() }.getOrDefault("")
+        if (selfPetId.isEmpty()) return 0
+        val self = liveSelfUin()
+        val cachedFriendBagIds = shortPoolCache?.second
+            ?.filter { it.bagId.isNotEmpty() && it.uin != self }
+            ?.map { it.bagId }
+            ?.toSet()
+            .orEmpty()
+        val ownIds = PetResult.read { service.friend.ownCoinBagIds() }.getOrNull().orEmpty()
+            .filter { it !in cachedFriendBagIds && !policy.bagSeen(it) }
+        if (ownIds.isEmpty()) return 0
+        return claimCoinBagTargets(
+            targets = ownIds.map { Triple(selfPetId, "自己", it to true) },
+            cap = cap,
+            budget = ownIds.size.coerceAtLeast(1),
+            shareDoubleOn = shareDoubleOn,
+            shareTargetUin = shareTargetUin,
+        )
+    }
+
+    private fun claimCoinBagTargets(
+        targets: List<Triple<String, String, Pair<String, Boolean>>>,
+        cap: Int,
+        budget: Int,
+        shareDoubleOn: Boolean,
+        shareTargetUin: String,
+    ): Int {
+        if (targets.isEmpty()) return 0
         var opened = 0
-        var gold: Long? = null   // 第一袋开领前才读（没袋就不读）
-        val budget = perRound.coerceAtLeast(1)   // 每轮上限（与火花踩同一个“每轮最多几人”），剩下的下一轮再领
         val cleanShareUin = shareTargetUin.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }.orEmpty()
         var cachedPetName: String? = null
 
@@ -415,15 +489,14 @@ class FriendManager(
                 }
                 is io.github.juwanhwang.autoqqpet.pet.service.DailyShareSendResult.Sent -> Unit
             }
-            sleepRandom(400, 800)
+            sleepRandom(350, 650)
             var rep = PetResult.write { service.friend.reportCoinBagShare(bag, cleanShareUin) }
             if (!rep.ok) {
-                sleepRandom(500, 900)
+                sleepRandom(450, 800)
                 rep = PetResult.write { service.friend.reportCoinBagShare(bag, cleanShareUin) }
             }
             val addCoin = rep.getOrNull() ?: 0L
             if (addCoin > 0L) {
-                gold = gold?.plus(addCoin)
                 daily?.let { d ->
                     d.increment("coinbag_double")
                     d.setCount("coinbag_gold", d.count("coinbag_gold") + addCoin.toInt())
@@ -434,50 +507,52 @@ class FriendManager(
             }
         }
 
-        // 领一袋。@return 还能不能继续（每轮上限或每日上限用完 → false，停下）
-        fun claim(ownerPetId: String, label: String, bag: String): Boolean {
+        for ((ownerPetId, label, bagPair) in targets) {
+            val (bag, isOwn) = bagPair
             if (!service.isLoggedIn()) {
                 log("⚠️ 领福袋中止：检测到 QQ 已离线")
-                return false
+                break
             }
-            if (policy.bagSeen(bag)) return true
-            if (opened >= budget) return false
-            policy.markBag(bag)
-            if (!policy.tryAcquire("coinbag", cap)) return false
-            pace()
-            PetResult.read { service.friend.coinBagInfo(bag) }
-            sleepRandom(500, 1_000)
-            if (gold == null) gold = PetResult.read { service.profile.values().gold.toLong() }.getOrNull()
-            val r = PetResult.write { service.friend.openCoinBag(ownerPetId, bag) }
-            sleepRandom(600, 1_000)
-            val after = PetResult.read { service.profile.values().gold.toLong() }.getOrNull()
-            val before = gold
-            val got = if (before != null && after != null) (after - before).coerceAtLeast(0) else 0
-            if (after != null) gold = after
-            log("🧧 领 $label 的福袋 → ${r.describe()}；${r.getOrNull()?.summary.orEmpty()} 到手 $got 金币（余额差）")
-            if (r.ok) {
-                opened++
-                daily?.let { d -> d.increment("coinbag"); d.setCount("coinbag_gold", d.count("coinbag_gold") + got.toInt()) }
-                r.getOrNull()?.let { bagResp ->
-                    if (got > 0 || bagResp.canShareDouble) tryShareDouble(bag, bagResp, label)
+            if (policy.bagSeen(bag)) continue
+            if (opened >= budget) break
+            if (!Caps.allows(policy.dayCount("coinbag"), cap)) break
+
+            val r = PetResult.write { service.friend.snatchCoinBag(bag, isOwn = isOwn) }
+            when (r) {
+                is PetResult.Ok -> {
+                    policy.markBag(bag)
+                    policy.tryAcquire("coinbag", cap)
+                    val bagResp = r.value
+                    val got = bagResp.snatchedGold.coerceAtLeast(0L)
+                    val summaryPart = bagResp.summary.takeIf { it.isNotBlank() }?.let { "$it " }.orEmpty()
+                    log("🧧 领 $label 的福袋 → 成功；${summaryPart}到手 $got 金币")
+                    opened++
+                    daily?.let { d ->
+                        d.increment("coinbag")
+                        if (got > 0L) d.setCount("coinbag_gold", d.count("coinbag_gold") + got.toInt())
+                    }
+                    if (shareDoubleOn && cleanShareUin.isNotEmpty() && !policy.bagShared(bag)) {
+                        val detail = PetResult.read {
+                            service.friend.openCoinBag(ownerPetId, bag, source = if (isOwn) 1 else 2)
+                        }.getOrNull()
+                        if (detail != null && detail.canShareDouble) {
+                            tryShareDouble(bag, detail, label)
+                        }
+                    }
+                }
+                is PetResult.Rejected -> {
+                    if (isCoinBagPermanentRejection(r.code, r.message)) {
+                        policy.markBag(bag)
+                        log("🧧 领 $label 的福袋 → ${r.describe()}（已跳过）")
+                    } else {
+                        log("🧧 领 $label 的福袋暂时被拒 → ${r.describe()}（下轮自动重试）")
+                    }
+                }
+                else -> {
+                    log("🧧 领 $label 的福袋未确认 → ${r.describe()}（下轮自动重试）")
                 }
             }
-            sleepRandom(1_000, 2_000)
-            return true
-        }
-
-        // 先扫好友池：既是好友袋的领取名单，也是自己候选的排除表（事件流里混有好友的袋）
-        val withBag = pool().filter { it.bagId.isNotEmpty() && it.uin != selfUin && !policy.bagBlocked(it.uin) }
-        val friendBagIds = withBag.map { it.bagId }.toSet()
-        // 先领自己的
-        val ownIds = PetResult.read { service.friend.ownCoinBagIds() }.getOrNull().orEmpty()
-            .filter { it !in friendBagIds }
-        for (bag in ownIds) {
-            if (!claim(service.ensurePetId(), "自己", bag)) return opened
-        }
-        // 再领好友的
-        for (f in withBag) {
-            if (!claim(f.petId, f.displayName, f.bagId)) return opened
+            sleepRandom(250, 550)
         }
         return opened
     }

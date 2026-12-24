@@ -156,7 +156,15 @@ class ScreenshotTest {
         state.refresh()
         render { HomeScreen(state) {} }
         compose.onNodeWithText(Copy.rankWeekHint).assertDoesNotExist()
+        // 首次点「冲榜」先弹二次确认弹窗，点「暂不切换」不切模式
         compose.onNodeWithText("冲榜").performClick()
+        compose.onNodeWithText("确认切换到「冲榜」模式？").assertExists()
+        compose.onNodeWithText("暂不切换").performClick()
+        compose.onNodeWithText("确认切换到「冲榜」模式？").assertDoesNotExist()
+        compose.onNodeWithText(Copy.rankWeekHint).assertDoesNotExist()
+        // 再次点「冲榜」并点「确认开启冲榜」才真正切入冲榜模式
+        compose.onNodeWithText("冲榜").performClick()
+        compose.onNodeWithText("确认开启冲榜").performClick()
         compose.onNodeWithText(Copy.rankWeekHint).assertExists()
         compose.onNodeWithText(Copy.rankLocationHint).assertExists()
         compose.onRoot().captureRoboImage("build/outputs/roborazzi/home_rank_light.png")

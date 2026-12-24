@@ -220,7 +220,170 @@ internal fun RankModePanel(
                 AevumSwitch(snap.rankPkOn)
             }
         }
+
+        // 7. 到点定时自动切回（适合临时冲一阵子、到点静默切回日常模式）
+        Spacer(Modifier.height(Space.md))
+        ModeReturnCard(
+            snap = snap,
+            now = now,
+            currentMode = "rank",
+            defaultTarget = snap.rankPrevMode.takeIf { it.isNotBlank() && it != "rank" } ?: "preset",
+            backend = backend,
+            onRefresh = onRefresh,
+        )
     }
+}
+
+/**
+ * 冲榜 / 自定义排班共用的「到点自动切回」卡片：
+ * 到达设定时刻后静默切回目标模式（不发额外通知），手动切离当前模式时自动取消。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ModeReturnCard(
+    snap: PetSnapshot,
+    now: Long,
+    currentMode: String,
+    defaultTarget: String = "preset",
+    backend: Backend,
+    onRefresh: () -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val active = snap.modeReturnAt > now &&
+        snap.modeReturnTo.isNotBlank() &&
+        snap.modeReturnTo != currentMode &&
+        (snap.modeReturnFrom.isBlank() || snap.modeReturnFrom == currentMode)
+    val chosenTarget = if (active) snap.modeReturnTo else defaultTarget.takeIf { it != currentMode } ?: "preset"
+
+    val targetOptions = remember(currentMode) {
+        listOf("preset" to "最优排班", "auto" to "最优调度", "career" to "开职业", "only" to "只冒险")
+            .filter { it.first != currentMode }
+    }
+
+    SectionLabel("到点自动切回", trailing = {
+        if (active) Pill("${formatReturnClock(snap.modeReturnAt, now)} 切回", c.accent)
+        else Text("可选", style = AevumType.caption, color = c.inkMuted)
+    })
+    AevumCard(contentPadding = PaddingValues(Space.md)) {
+        Column(verticalArrangement = Arrangement.spacedBy(Space.sm)) {
+            Text(
+                if (active) {
+                    "将于 ${formatReturnClock(snap.modeReturnAt, now)} 自动切回「${Copy.modeLabel(chosenTarget)}」（静默切换，不发额外通知）"
+                } else {
+                    "适合临时切过来跑一段时间，到点自动切回日常模式（默认不定时）"
+                },
+                style = AevumType.caption,
+                color = if (active) c.ink else c.inkMuted,
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                verticalArrangement = Arrangement.spacedBy(Space.xs),
+            ) {
+                val presets = listOf(
+                    "off" to "不定时",
+                    "2h" to "2 小时后",
+                    "6h" to "6 小时后",
+                    "22:00" to "今日 22:00",
+                    "00:00" to "明日 00:00",
+                )
+                presets.forEach { (key, label) ->
+                    val isOffChip = key == "off"
+                    val selected = isOffChip && !active
+                    Box(
+                        Modifier
+                            .heightIn(min = 34.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(if (selected) c.accentSoft else c.sunken)
+                            .border(
+                                BorderStroke(1.dp, if (selected) c.accent.copy(alpha = 0.45f) else c.line),
+                                RoundedCornerShape(50),
+                            )
+                            .selectable(
+                                selected = selected,
+                                role = Role.RadioButton,
+                                onClick = {
+                                    haptics.segment()
+                                    if (isOffChip) {
+                                        backend.clearModeReturn()
+                                    } else {
+                                        val at = computeModeReturnAt(key, System.currentTimeMillis())
+                                        backend.setModeReturn(at, chosenTarget, currentMode)
+                                    }
+                                    onRefresh()
+                                },
+                            )
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(label, style = AevumType.caption, color = if (selected) c.accent else c.ink)
+                    }
+                }
+            }
+            if (active) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                ) {
+                    Text("切回为：", style = AevumType.micro, color = c.inkMuted)
+                    FlowRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                        verticalArrangement = Arrangement.spacedBy(Space.xs),
+                    ) {
+                        targetOptions.forEach { (key, label) ->
+                            val sel = chosenTarget == key
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (sel) c.accentSoft else c.sunken)
+                                    .border(
+                                        BorderStroke(1.dp, if (sel) c.accent.copy(alpha = 0.45f) else c.line),
+                                        RoundedCornerShape(50),
+                                    )
+                                    .selectable(selected = sel, role = Role.RadioButton) {
+                                        if (!sel) {
+                                            haptics.segment()
+                                            backend.setModeReturn(snap.modeReturnAt, key, currentMode)
+                                            onRefresh()
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(label, style = AevumType.micro, color = if (sel) c.accent else c.ink)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun computeModeReturnAt(presetKey: String, nowMs: Long): Long {
+    val zone = java.time.ZoneId.systemDefault()
+    val nowDt = java.time.Instant.ofEpochMilli(nowMs).atZone(zone)
+    return when (presetKey) {
+        "2h" -> nowMs + 2L * 3600_000L
+        "6h" -> nowMs + 6L * 3600_000L
+        "22:00" -> {
+            val today22 = nowDt.toLocalDate().atTime(22, 0).atZone(zone).toInstant().toEpochMilli()
+            if (today22 > nowMs + 60_000L) today22
+            else nowDt.toLocalDate().plusDays(1).atTime(22, 0).atZone(zone).toInstant().toEpochMilli()
+        }
+        "00:00" -> nowDt.toLocalDate().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        else -> 0L
+    }
+}
+
+private fun formatReturnClock(atMs: Long, nowMs: Long): String {
+    val zone = java.time.ZoneId.systemDefault()
+    val today = java.time.Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    val targetDate = java.time.Instant.ofEpochMilli(atMs).atZone(zone).toLocalDate()
+    val clock = Copy.clock(atMs)
+    return if (targetDate.isAfter(today)) "明日 $clock" else "今日 $clock"
 }
 
 @Composable

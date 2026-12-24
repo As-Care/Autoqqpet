@@ -29,6 +29,8 @@ data class FullSnapshot(
     val career: CareerSnap? = null,
     /** 「一键冲榜」实时进度快照（可选，兼容旧快照）。 */
     val rank: RankSnap? = null,
+    /** 近 30 天归档战报（按日期降序，兼容旧快照自动回退 [yesterday]）。 */
+    val reportHistory: List<DayReport> = emptyList(),
 ) {
     @Immutable
     data class PetValues(
@@ -69,6 +71,10 @@ data class FullSnapshot(
         val narrative: String?,
         /** 已确认是被好友雇走的（state=51 + 0x994a 通知）。 */
         val hired: Boolean = false,
+        /** 雇主好友昵称（读不到为空）。 */
+        val hiredBy: String? = null,
+        /** 预计 71% 自动召回的墙钟时刻（毫秒；null=无定时召回）。 */
+        val recallAt: Long? = null,
     )
 
     /** 快照 config 里与召回有关的设置原值（缺字段 = null，界面据此决定文案，不猜摘要）。 */
@@ -118,7 +124,13 @@ data class FullSnapshot(
         val goldDelta: Long,
         val goldEnd: Long?,
         val rewards: List<Pair<String, Long>>,
-    )
+    ) {
+        fun rewardGain(name: String): Long =
+            rewards.filter { io.github.juwanhwang.autoqqpet.pet.parse.Parsers.cleanRewardName(it.first) == name }
+                .sumOf { it.second }
+
+        fun attrGainTotal(): Long = rewardGain("力量") + rewardGain("智力") + rewardGain("魅力")
+    }
 
     enum class Level { ACTION, INFO }
 
@@ -197,13 +209,20 @@ data class FullSnapshot(
 
         private fun from(o: JSONObject): FullSnapshot {
             val act = o.optJSONObject("activity")
+            val yest = o.optJSONObject("report_last")?.let(::report)
+            val hist = o.optJSONArray("report_history")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::report) }
+                    .filter { it.day.isNotBlank() }
+                    .distinctBy { it.day }
+                    .sortedByDescending { it.day }
+            }.orEmpty().ifEmpty { listOfNotNull(yest) }
             return FullSnapshot(
                 version = o.optInt("v", 0),
                 at = o.optLong("at", 0),
                 pet = o.optJSONObject("pet")?.let(::pet),
                 task = o.optJSONObject("task")?.let(::task),
                 today = o.optJSONObject("today")?.let(::earnings),
-                yesterday = o.optJSONObject("report_last")?.let(::report),
+                yesterday = yest,
                 alerts = o.optJSONArray("alerts")?.let(::alerts).orEmpty(),
                 health = health(o.optJSONObject("health")),
                 activityText = act?.str("text")?.let(RichText::career),
@@ -211,6 +230,7 @@ data class FullSnapshot(
                 config = o.optJSONObject("config")?.let(::config),
                 career = o.optJSONObject("career")?.let(::career),
                 rank = o.optJSONObject("rank")?.let(::rank),
+                reportHistory = hist,
             )
         }
 
@@ -358,6 +378,8 @@ data class FullSnapshot(
                     ?.takeIf { io.github.juwanhwang.autoqqpet.pet.parse.RichText.isNarrative(it) }
                     ?.let { io.github.juwanhwang.autoqqpet.pet.parse.RichText.truncate(it, 80) },
                 hired = o.optBoolean("hired", false),
+                hiredBy = o.str("hired_by"),
+                recallAt = o.optLong("recall_at", 0L).takeIf { it > 0L },
             )
         }
 
@@ -474,4 +496,17 @@ fun employedSubtitle(cfg: FullSnapshot.SnapConfig?): String = when {
         "会按设置立即召回，之后接着干自己的"
     else ->
         "进度到 71% 按设置召回（分成最高），之后接着干自己的"
+}
+
+/** 带任务名与预计召回时刻的被雇佣副标题（不增加任何通知，仅主页卡片展示）。 */
+fun employedSubtitle(cfg: FullSnapshot.SnapConfig?, task: CurrentTask?, now: Long): String {
+    val jobPrefix = task?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { "打工「$it」· " }.orEmpty()
+    val recallAt = task?.recallAt
+    val base = when {
+        cfg?.recallOn != false && cfg?.recallMode != "immediate" && recallAt != null && recallAt > 0L ->
+            if (recallAt > now) "预计 ${io.github.juwanhwang.autoqqpet.ui.Copy.clock(recallAt)}（71%）自动召回"
+            else "已到 71% 召回点，即将自动召回"
+        else -> employedSubtitle(cfg)
+    }
+    return jobPrefix + base
 }

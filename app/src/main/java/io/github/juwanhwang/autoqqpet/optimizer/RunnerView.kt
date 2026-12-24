@@ -85,6 +85,10 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     }
     /** 当前任务已确认是被好友雇走的。 */
     @Volatile var hiredNow: Boolean = false
+    /** 当前被雇打工的雇主昵称（读不到为空）。 */
+    @Volatile var hiredEmployer: String = ""
+    /** 当前被雇打工预计 71% 自动召回的墙钟时刻（毫秒；0=无定时召回）。 */
+    @Volatile var hiredRecallAt: Long = 0L
     /** 开职业实时进度快照（career 模式决策或自动解锁后刷新）。 */
     @Volatile var careerSnapshot: CareerPlanner.CareerProgressSnapshot? = null
     /** 一键冲榜实时进度快照（rank 模式决策或预览时刷新）。 */
@@ -178,6 +182,9 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         activity = "idle"
         activityText = "切换账号中…"
         lastDecision = ""
+        hiredNow = false
+        hiredEmployer = ""
+        hiredRecallAt = 0L
         lastError = ""
         lastErrorAt = 0L
         lastTickAt = 0L

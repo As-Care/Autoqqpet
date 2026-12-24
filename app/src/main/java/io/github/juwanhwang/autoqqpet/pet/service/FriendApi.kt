@@ -108,6 +108,36 @@ class FriendApi(private val s: PetSession) {
         return mergeRosterPools(bar, pk)
     }
 
+    /**
+     * 福袋专用实时好友池：优先拉取**主页底部好友栏**（`source=1`，权威携带 `.21` 福袋标记，覆盖最多 500 位真实好友），
+     * 失败或为空时自动回退到 **PK 好友池**（`source=6`）。不走短池缓存，保证高频扫描每次拿到的都是最新福袋状态。
+     */
+    fun coinBagPool(maxPages: Int = 50): List<Friend> {
+        val bar = PetResult.read {
+            poolWithStatus(
+                source = SOURCE_FRIEND_BAR,
+                maxPages = maxPages,
+                requireComplete = false,
+                pageRetries = 2,
+                retryDelayMs = 200L,
+                extraField6 = null,
+                requirePetId = true,
+                excludeStrangers = true,
+            )
+        }.getOrNull()?.friends.orEmpty()
+        if (bar.isNotEmpty()) return bar
+        return poolWithStatus(
+            source = SOURCE_PK_POOL,
+            maxPages = maxPages,
+            requireComplete = false,
+            pageRetries = 2,
+            retryDelayMs = 200L,
+            extraField6 = null,
+            requirePetId = true,
+            excludeStrangers = true,
+        ).friends
+    }
+
     companion object {
         /** 0x985d_0 主页底部好友栏数据源（反编译 `pet_home.apk` `FriendsSelectController` 定案：`f2=1`，仅真实好友）。 */
         const val SOURCE_FRIEND_BAR = 1
@@ -411,26 +441,44 @@ class FriendApi(private val s: PetSession) {
         return r.isNotEmpty() && ProtoBuf.firstVarint(ProtoBuf.parseMessage(r), 1) == 1L
     }
 
-    /** 金币袋列表/前置 COIN_BAG_LIST(0x9d71_0)：`{1:自己petId, 3:袋id}`（不带好友 petId；抓包实测 2026-10-14 20:08:34）。 */
-    fun coinBagInfo(bagId: String): CoinBag = Parsers.coinBag(bagId, s.read(Commands.COIN_BAG_LIST, pb { str(1, s.ensurePetId()); str(3, bagId) }))
+    /**
+     * 拆/领金币袋（`0x9d71_0`，反编译 `pet_home.apk` `c7/u.java` + `e6/f.java` + `j6/j0.java` 实锤）：
+     * `{1:自己petId, 3:袋id}`——这才是真正执行拆袋入账的写命令，回包 `f2.f4` 直接返回本次到账金币（[CoinBag.snatchedGold]）。
+     */
+    fun snatchCoinBag(bagId: String, isOwn: Boolean = false): CoinBag {
+        val selfPetId = s.ensurePetId()
+        val raw = s.write(Commands.COIN_BAG_LIST) { pb { str(1, selfPetId); str(3, bagId) } }
+        return Parsers.coinBag(bagId, raw, selfPetId = selfPetId, isOwn = isOwn)
+    }
+
+    /** 兼容旧名：0x9d71_0 拆袋。 */
+    fun coinBagInfo(bagId: String): CoinBag = snatchCoinBag(bagId, isOwn = false)
 
     /**
-     * 自己名下的福袋 id HOME_EVENTS(0x9acb_0)：`{1:自己petId, 2:11 个 msgTypes 打包}`，
-     * 袋 id 在回包 body `.1.2.1`（抓包定案 2026-10-17 02:10–02:23，未领会重复报、领完即无）。
-     * 回包是事件聚合，好友的袋也会出现在里面——调用方要按好友池排除，不是扫到的都算自己的。
+     * 自己名下的福袋 id HOME_EVENTS(0x9acb_0)：`{1:自己petId, 2:[14]}`（反编译 `pet_home.apk` `c7/u.java:172` + `k8/b.java:1132` 定案，
+     * 仅请求 `msgType=14 (PET_COINBAG)`，回包 `e6/j.f1` 中 `f1=14` 的 `f2` 即为 `j6/d`，彻底排除其它无关事件噪音）。
      */
     fun ownCoinBagIds(): List<String> = Parsers.coinBagIds(s.read(Commands.HOME_EVENTS, pb {
         str(1, s.ensurePetId())
-        bytes(2, byteArrayOf(0x01, 0x03, 0x04, 0x05, 0x08, 0x09, 0x0b, 0x0f, 0x0a, 0x0e, 0x0d))
+        bytes(2, byteArrayOf(0x0e))
     }))
 
     /**
-     * 开/领金币袋 COIN_BAG_OPEN(0x9d70_0)：`{1:自己petId, 2:袋主petId, 3:袋id, 11:2}`。
-     * 领自己的袋与领好友的袋是同一条命令，区别只在 f2 传谁（抓包实测 2026-10-17 01:04：拆自己袋时 f2=自己petId）。
+     * 查金币袋详情（`0x9d70_0`，反编译 `pet_home.apk` `c7/c.java` + `j6/n.java` + `j6/o.java` 实锤为只读详情查询）：
+     * `{1:自己petId, 2:袋主petId, 3:袋id, 11:source(1=自己家, 2=好友家)}`。
+     * 回包带 `shareButtonStatus`（f3=2 表示支持分享翻倍）、`leftTimes`（f1.f1.f14）与汇总文案（f1.f3.f2）。
      */
-    fun openCoinBag(ownerPetId: String, bagId: String): CoinBag = Parsers.coinBag(bagId, s.write(Commands.COIN_BAG_OPEN) { pb {
-        str(1, s.ensurePetId()); str(2, ownerPetId); str(3, bagId); num(11, 2)
-    } })
+    fun openCoinBag(ownerPetId: String, bagId: String, source: Int = 2): CoinBag {
+        val selfPetId = s.ensurePetId()
+        return Parsers.coinBag(
+            bagId = bagId,
+            body = s.read(Commands.COIN_BAG_OPEN, pb {
+                str(1, selfPetId); str(2, ownerPetId); str(3, bagId); num(11, source.toLong())
+            }),
+            selfPetId = selfPetId,
+            isOwn = source == 1,
+        )
+    }
 
     /**
      * 福袋分享翻倍：福袋还有剩余份数（`leftTimes > 0`）时拉取带签名模板 Ark（`0x9ae7_0`）。

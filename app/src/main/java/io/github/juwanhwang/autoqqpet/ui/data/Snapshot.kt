@@ -45,6 +45,10 @@ data class CurrentTask(
     val narrative: String? = null,
     /** true=本模块开的；false=外来；null=不知道。 */
     val mine: Boolean? = null,
+    /** 雇主昵称（仅被好友雇佣时有值）。 */
+    val hiredBy: String? = null,
+    /** 预计 71% 自动召回时刻（毫秒）。 */
+    val recallAt: Long? = null,
 ) {
     fun progress(now: Long): Float? {
         val s = startAt ?: return null
@@ -259,6 +263,12 @@ data class PetSnapshot(
     val rankPkOn: Boolean = false,
     /** 锁定的冲榜目标周周一纪元日号（0=自动）。 */
     val rankTargetWeek: Int = 0,
+    /** 到点定时自动切回时刻（毫秒；0=关闭）。 */
+    val modeReturnAt: Long = 0L,
+    /** 到点定时自动切回目标模式。 */
+    val modeReturnTo: String = "",
+    /** 定时切回绑定的当前模式。 */
+    val modeReturnFrom: String = "",
 ) {
     companion object {
         val EMPTY = PetSnapshot(

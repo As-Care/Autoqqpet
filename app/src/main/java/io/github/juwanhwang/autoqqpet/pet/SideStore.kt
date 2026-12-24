@@ -64,6 +64,10 @@ object SideStore {
     @Volatile
     var onRestored: (() -> Unit)? = null
 
+    /** 主存推送好友名单变更时（如配置导入恢复）通知外层立即采纳。 */
+    @Volatile
+    var onFriendsRestored: (() -> Unit)? = null
+
     /** 最近一次 [applySettings] 实际变更的设置键集合（供 [onRestored] 按键触发定向同步）。 */
     @Volatile
     var lastChangedKeys: Set<String> = emptySet()
@@ -75,6 +79,7 @@ object SideStore {
         override fun onReceive(c: Context, i: Intent) {
             if (i.getStringExtra(Store.EXTRA_FROM) != Store.MODULE_PKG) return
             var touched = false
+            var friendsTouched = false
             i.getStringExtra(Store.EXTRACT_SETTINGS)?.let { json ->
                 val n = applySettings(c, json)
                 if (n > 0) {
@@ -83,7 +88,10 @@ object SideStore {
                 }
             }
             i.getStringExtra(Store.EXTRACT_DAILY)?.let { pendingDailyJson = it }
-            i.getStringExtra(Store.EXTRACT_FRIENDS)?.let { pendingFriendsJson = it }
+            i.getStringExtra(Store.EXTRACT_FRIENDS)?.let {
+                pendingFriendsJson = it
+                friendsTouched = true
+            }
             i.getStringExtra(Store.EXTRACT_CATALOG)?.let { cat ->
                 val owner = i.getStringExtra(JobCatalog.KEY_CATALOG_OWNER).orEmpty()
                 runCatching { io.github.juwanhwang.autoqqpet.hook.HostRuntime.seedJobCache(cat, owner) }
@@ -91,6 +99,7 @@ object SideStore {
             }
             restored = true
             latch.countDown()
+            if (friendsTouched) runCatching { onFriendsRestored?.invoke() }
             if (touched) runCatching { onRestored?.invoke() }
         }
     }

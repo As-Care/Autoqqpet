@@ -120,7 +120,7 @@ class RecallGuard(
     private fun matchNotice(st: StoryStatus): HiredNotice? {
         val m = HireDetect.match(st, false, view.hiredNotices, daily.hireNoticeBinds(), System.currentTimeMillis()) ?: return null
         daily.bindHireNotice(HireDetect.noticeKey(m), st.storyId)
-        daily.markConfirmedHired(st.storyId)
+        daily.markConfirmedHired(st.storyId, m.employer)
         return m
     }
 
@@ -145,6 +145,26 @@ class RecallGuard(
         val source = story?.takeIf { !daily.isSettled(it.storyId) }?.let { confirmSource(it) }
         val isHired = source != null
         view.hiredNow = isHired
+        if (isHired && story != null) {
+            view.hiredEmployer = if (source == Source.NOTICE) {
+                daily.confirmedHiredEmployer(story.storyId).ifBlank {
+                    val binds = daily.hireNoticeBinds()
+                    view.hiredNotices.firstOrNull { binds[HireDetect.noticeKey(it)] == story.storyId }?.employer.orEmpty()
+                }
+            } else ""
+            val mode = config.effectiveRecallMode
+            view.hiredRecallAt = if (config.effectiveRecallEnabled && mode != "immediate" && story.durationSeconds > 0) {
+                if (story.startedAt > 1_000_000_000L) {
+                    story.startedAt * 1000L + (story.durationSeconds * StoryStatus.RECALL_AT_PROGRESS * 1000.0).toLong()
+                } else {
+                    val toSplit = (story.durationSeconds * StoryStatus.RECALL_AT_PROGRESS - story.elapsedSeconds).coerceAtLeast(0.0)
+                    System.currentTimeMillis() + (toSplit * 1000.0).toLong()
+                }
+            } else 0L
+        } else {
+            view.hiredEmployer = ""
+            view.hiredRecallAt = 0L
+        }
         remind(story, source)
         if (story == null || !isHired || !config.effectiveRecallEnabled) return Outcome.None
         val label = if (source == Source.EXTERNAL) "外部打工" else "被雇打工"

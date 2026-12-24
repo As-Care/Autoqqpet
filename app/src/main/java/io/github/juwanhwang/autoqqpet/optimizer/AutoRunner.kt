@@ -121,6 +121,8 @@ class AutoRunner(
     private val onCareerDone: (String, Long, String) -> Boolean = { _, _, _ -> false },
     /** 一键冲榜定榜完成后的自动切挡回调：(targetMode, expectedEpoch, reason) -> 是否成功切换。 */
     private val onRankDone: (String, Long, String) -> Boolean = { _, _, _ -> false },
+    /** 到点定时自动切回模式回调：(targetMode, expectedEpoch, reason) -> 是否成功切换。 */
+    private val onTimedModeReturn: (String, Long, String) -> Boolean = { _, _, _ -> false },
     /** 关键状态更新时立即推快照（解锁成功、等待手动解锁等）。 */
     private val onStatusChanged: (String) -> Unit = {},
     /** 可选金币读取覆盖（默认读 service.readValues；单测可注入）。 */
@@ -169,6 +171,29 @@ class AutoRunner(
          */
         internal fun remainingMinutesToMidnight(nowMinOfDay: Int, bufferMin: Int = 5): Int =
             (24 * 60 - nowMinOfDay.coerceIn(0, 24 * 60) - bufferMin).coerceAtLeast(0)
+
+        /**
+         * 学习与打工本身耗时较长，正常结算后直接在同一轮 tick 无缝衔接下一轮，不再插 `task-gap` 唤醒
+         * （避免 Android Doze 把 10~20s 短间隔拖成 2~5 分钟空窗）；短冒险、天气召回、结算被拒仍保留间隔。
+         */
+        internal fun shouldSkipTaskGap(lastEndKind: String): Boolean =
+            lastEndKind == "study" || lastEndKind == "work"
+
+        /**
+         * 从当前故事进度背包（`0x975f_1`）与商城兜底列表（`0x9bd5_1`）中筛选可用加成道具候选（纯函数，可单测）。
+         */
+        internal fun selectUsableTaskItems(
+            fromProgress: List<io.github.juwanhwang.autoqqpet.pet.ItemStack>,
+            fromMall: List<io.github.juwanhwang.autoqqpet.pet.ItemStack>,
+            family: Long,
+        ): List<io.github.juwanhwang.autoqqpet.pet.ItemStack> {
+            val primary = fromProgress.filter { it.family == family && it.count > 0L && it.itemId > 0L && it.usable }
+            if (primary.isNotEmpty()) return primary
+            val fallbackProgress = fromProgress.filter { it.family == family && it.count > 0L && it.itemId > 0L }
+            if (fallbackProgress.isNotEmpty()) return fallbackProgress
+            return fromMall.filter { it.family == family && it.count > 0L }
+                .sortedWith(compareByDescending<io.github.juwanhwang.autoqqpet.pet.ItemStack> { it.itemId > 0L }.thenByDescending { it.count })
+        }
         /** 全局 tick 锁：改设置重建出的新 runner 也受它管（真机 2026-10-11 并发双计）。 */
         private val TICK_LOCK = java.util.concurrent.locks.ReentrantLock()
         /** 有请求在锁忙时被丢弃过（R2：只留一个标记，由驱动方排一次补跑）。 */
@@ -369,10 +394,20 @@ class AutoRunner(
             HumanJitter.forWake(tag, baseDelay)
         }
         val targetMs = (wallMs + jitter).coerceAtMost(maxWallMs)
-        // 火花“今晚熄灭”检查的时刻比这次唤醒早 → 唤醒对齐到那个时刻（并进现有调度，不新增驱动源）
-        val hint = runCatching { chores.wakeHint() }.getOrDefault(0L)
-        if (hint > now && hint < targetMs) scheduler.scheduleAt(hint, "$tag+spark-tonight")
-        else scheduler.scheduleAt(targetMs, tag)
+        // 火花“今晚熄灭”或“定时切回模式”时刻比这次唤醒早 → 唤醒对齐到最早的那个时刻（不新增驱动源）
+        val sparkHint = runCatching { chores.wakeHint() }.getOrDefault(0L)
+        val returnHint = config.pendingTimedReturnAt(now)
+        var bestMs = targetMs
+        var bestTag = tag
+        if (sparkHint > now && sparkHint < bestMs) {
+            bestMs = sparkHint
+            bestTag = "$tag+spark-tonight"
+        }
+        if (returnHint > now && returnHint < bestMs) {
+            bestMs = returnHint
+            bestTag = "$tag+mode-return"
+        }
+        scheduler.scheduleAt(bestMs, bestTag)
     }
 
     /**
@@ -382,6 +417,7 @@ class AutoRunner(
      * 没设间隔 / 还没有结案时刻 → 不排，返回 false，调用方走原有兜底。
      */
     private fun armTaskGapWake(): Boolean {
+        if (shouldSkipTaskGap(daily.lastTaskEndKind())) return false
         val at = TaskGapWake.atMillis(daily.lastTaskEnd(), config.effectiveTaskGapSec) ?: return false
         armAt(at, "task-gap")
         return true
@@ -499,6 +535,15 @@ class AutoRunner(
     private var lastPauseText = ""
 
     private fun tickInner(): String {
+        // 定时自动切回模式：到达设定时刻立即切回目标模式并由新模式继续本轮调度（不发额外系统通知）。
+        val dueReturnMode = config.timedModeReturnDue(System.currentTimeMillis())
+        if (dueReturnMode != null) {
+            val switched = onTimedModeReturn(dueReturnMode, modeEpoch, "已到定时切回时刻")
+            if (switched) {
+                armed = true
+                return "timed-mode-return:$dueReturnMode"
+            }
+        }
         // PAUSE（#11）：息屏/夜间暂停命中时本轮不发任何包——连 READY 的读也不发，只在本地排下一次唤醒。
         // 暂停不丢活：到期结算与断点恢复本来就能吃数小时延迟（到期不领也到账、明细与流水事后可对），
         // 恢复后的第一轮就按 SETTLE/认领路径把暂停期间到期的任务续上。
@@ -809,7 +854,7 @@ class AutoRunner(
         val recallSec = resolveWeatherRecallSeconds(story.durationSeconds, story.elapsedSeconds, recallDispatchedAt)
         daily.noteDone(story.storyId, "adventure", recallSec)
         daily.markSettled(story.storyId)
-        daily.noteTaskEnd()   // 与普通结算同一口径：任务间隔从这一刻起算
+        daily.noteTaskEnd(kind = "adventure")   // 与普通结算同一口径：任务间隔从这一刻起算
         daily.clearPending()
         // 主页展示当场切走并写明是召回：不清 view.story 的话，旧趟倒计时会残留到下一轮才被覆盖
         view.noteRecalled("🌦 天色不对，已召回，重新出发")
@@ -867,7 +912,7 @@ class AutoRunner(
             }
             daily.markLedgerRejected(target)   // 统一账本：台账行打「被拒」标，完成数与步进度从此不认它（旧版要靠各计数点自觉不记，漏一处就虚增）
             daily.markSettled(target)
-            daily.noteTaskEnd()
+            daily.noteTaskEnd(kind = "rejected")
             armTaskGapWake()   // 这趟已结案：按任务间隔精确排下一件的唤醒
             if (pendingId.isEmpty() || isPending || daily.pendingEnd() <= System.currentTimeMillis()) daily.clearPending()
             else log("🧾 本次被拒的是 $target，登记中的 $pendingId 未到期，保留登记")
@@ -932,8 +977,21 @@ class AutoRunner(
         daily.markSettled(target)
         if (!dur.abortedEarly) maybeWatchSettleAd(target, tag, stale)
         maybeAutoUnlockAfterSettle(tag, stale, dur.abortedEarly)
-        daily.noteTaskEnd()   // 任务间隔的起算点（上一件任务到此为止）
-        armTaskGapWake()   // 结案这一笔就按「结案时刻 + 设定间隔」钉住下一次唤醒，不等周期 tick
+        // 宠物刚结束任务带回来的自家福袋：结算当口立刻查一次 0x9acb_0 并拆袋，不用等到下一轮周期扫描
+        val fm = friends
+        if (config.coinBagOn && !stale && fm != null) {
+            runCatching {
+                fm.claimOwnCoinBags(
+                    cap = config.coinBagMaxPerDay,
+                    shareDoubleOn = config.coinBagShareDoubleOn,
+                    shareTargetUin = config.coinBagShareTargetUin,
+                )
+            }.onFailure { log("🧧 结算后检查自家福袋出错：${it.message}") }
+        }
+        val endKind = if (stale || dur.abortedEarly) "" else tag
+        daily.noteTaskEnd(kind = endKind)   // 任务间隔的起算点（上一件任务到此为止）
+        // 学习与打工正常结算后直接由本轮 tick 无缝衔接下一轮，不再插入 task-gap 唤醒（避免 Doze 把短间隔拖成几分钟空窗）
+        if (!shouldSkipTaskGap(endKind)) armTaskGapWake()
         // 只清“就是这一趟”的登记：结算的若是另一趟（延迟结算），别把还在跑的登记任务一起清掉
         // （2026-10-16 01:51 实测：延迟结算后登记被清，下一轮误判空闲又去开工、被 135054 挡回）。
         if (pendingId.isEmpty() || isPending || daily.pendingEnd() <= System.currentTimeMillis()) daily.clearPending()
@@ -2313,8 +2371,13 @@ class AutoRunner(
         return planner.decide(snap)
     }
 
-    /** 任务间隔还剩多少毫秒（<= 0 = 已歇够或没设间隔）。起算点是上一件任务的结算时刻。 */
+    /**
+     * 任务间隔还剩多少毫秒（<= 0 = 已歇够或没设间隔）。
+     * 学习/打工正常结算后直接无缝开下一轮，不再因 `taskGapSec` 多睡一轮 AlarmManager（避免 Doze 延迟 2~5 分钟）；
+     * 短冒险、天气召回、结算被拒仍按设定间隔防连发。
+     */
     private fun taskGapWaitMs(): Long {
+        if (shouldSkipTaskGap(daily.lastTaskEndKind())) return 0L
         val lastEnd = daily.lastTaskEnd()
         return if (lastEnd > 0 && config.effectiveTaskGapSec > 0)
             lastEnd + config.effectiveTaskGapSec * 1000L - System.currentTimeMillis()
@@ -2730,10 +2793,12 @@ class AutoRunner(
     private fun cn(k: Kind) = when (k) { Kind.STUDY -> "开课"; Kind.WORK -> "开工"; else -> "冒险" }
 
     /**
-     * 任务加成道具（2026-11-11 抓包定案）：开工成功后按类型查背包（0x9bd5），有就用一颗（0x9d9e）。
-     * 使用命令只传**道具族 id**（学习 356 / 打工 357），服务端按该号背包里的 SKU 扣——不同账号持有什么 SKU 都能用。
-     * 学习每趟限 1 杯（135109），只发一次。
-     * 若同一族道具当天连续被服务端拒绝（如 135105 不可用/上限）达 [ITEM_REJECT_LIMIT] 次，当天自动跳过不再反复试探，次日恢复。
+     * 任务加成道具（反编译 `pet_play.apk` `Li6/f;` + `Ld6/j0;` + `Lv5/z0;` + `Lp5/b;` 实锤修复）：
+     *  1. 先从当前故事进度 `0x975f_1` (`Lv5/p.f16`) 读取本趟真实可用背包（含真实 SKU `itemId` 与持有量）；
+     *     若回包未带 `f16`，再回退查 `0x9bd5_1` 的真实背包库存字段 `f3.f2.f5`；
+     *  2. 调 `0x9d9e_0` 时把真实 `stock.itemId` 放进 `f4.2`（此前误传场景号 1/2，导致打工的元气美式等非 1 号 SKU 全部 135105 失败）；
+     *  3. 若同族持有多个 SKU，前一个 SKU 被拒（非 135109）会自动尝试下一个已持有的 SKU；
+     *  4. 仅当全部已持有 SKU 都连续被拒达 [ITEM_REJECT_LIMIT] 次才当天跳过，次日恢复。
      */
     private fun maybeUseTaskItem(sid: String, kind: Kind, inferred: Boolean) {
         val family = when (kind) { Kind.STUDY -> ItemFamily.STUDY; Kind.WORK -> ItemFamily.WORK; else -> return }
@@ -2743,31 +2808,49 @@ class AutoRunner(
         val rejectKey = "item_reject_$family"
         if (daily.count(rejectKey) >= ITEM_REJECT_LIMIT) return
         runCatching {
-            val inv = PetResult.read { service.item.inventory(family) }.getOrNull().orEmpty()
-            val stock = inv.firstOrNull { it.count > 0 }
-            if (stock == null) {
-                log("🍹 任务道具：背包里没有${label}加成道具，跳过")
+            val fromProgress = PetResult.read {
+                io.github.juwanhwang.autoqqpet.pet.parse.Parsers.storyBagItems(service.story.progressRaw(sid), family)
+            }.getOrNull().orEmpty()
+            val candidates = selectUsableTaskItems(
+                fromProgress = fromProgress,
+                fromMall = if (fromProgress.isEmpty()) PetResult.read { service.item.inventory(family) }.getOrNull().orEmpty() else emptyList(),
+                family = family,
+            )
+            if (candidates.isEmpty()) {
+                log("🍹 任务道具：背包里没有可用的${label}加成道具，跳过")
                 return
             }
-            when (val r = PetResult.write { service.item.use(family, sid) }) {
-                is PetResult.Ok -> {
-                    daily.setCount(rejectKey, 0)
-                    log("🍹 已用一颗${label}加成道具「${stock.name}」：${r.value}")
-                }
-                is PetResult.Rejected -> {
-                    if (r.code == 135109) {
-                        log("🍹 本趟已喝过 1 杯，跳过（${stock.name}）")
-                    } else {
-                        val fails = daily.count(rejectKey) + 1
-                        daily.setCount(rejectKey, fails)
-                        if (fails >= ITEM_REJECT_LIMIT) {
-                            log("🍹 道具使用连续被拒 $fails 次（${r.describe()}），今日自动跳过${label}加成道具，明天恢复")
-                        } else {
-                            log("🍹 道具使用被拒（$fails/$ITEM_REJECT_LIMIT）：${r.describe()}")
+            var lastReject: PetResult.Rejected? = null
+            for (stock in candidates) {
+                when (val r = PetResult.write { service.item.use(family, sid, stock.itemId) }) {
+                    is PetResult.Ok -> {
+                        daily.setCount(rejectKey, 0)
+                        val name = stock.name.ifBlank { "id=${stock.itemId}" }
+                        log("🍹 已用一颗${label}加成道具「$name」（剩余 ${(stock.count - 1).coerceAtLeast(0)}）：${r.value}")
+                        return
+                    }
+                    is PetResult.Rejected -> {
+                        if (r.code == 135109) {
+                            log("🍹 本趟已喝过 1 杯，跳过（${stock.name.ifBlank { "id=${stock.itemId}" }}）")
+                            return
                         }
+                        lastReject = r
+                        log("🍹 尝试使用${label}加成道具「${stock.name.ifBlank { "id=${stock.itemId}" }}」(itemId=${stock.itemId}) 被拒：${r.describe()}")
+                    }
+                    else -> {
+                        log("🍹 道具使用未确认（${stock.name.ifBlank { "id=${stock.itemId}" }}）：${r.describe()}")
+                        return
                     }
                 }
-                else -> log("🍹 道具使用未确认：${r.describe()}")
+            }
+            if (lastReject != null) {
+                val fails = daily.count(rejectKey) + 1
+                daily.setCount(rejectKey, fails)
+                if (fails >= ITEM_REJECT_LIMIT) {
+                    log("🍹 道具使用连续被拒 $fails 次（${lastReject.describe()}），今日自动跳过${label}加成道具，明天恢复")
+                } else {
+                    log("🍹 道具使用被拒（$fails/$ITEM_REJECT_LIMIT）：${lastReject.describe()}")
+                }
             }
         }.onFailure { log("🍹 自动用道具出错：${it.message}") }
     }

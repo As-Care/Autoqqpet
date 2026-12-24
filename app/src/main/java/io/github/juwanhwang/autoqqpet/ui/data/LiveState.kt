@@ -265,6 +265,9 @@ class LiveState(context: Context) {
             rankPrevMode = backend.rankPrevMode,
             rankPkOn = backend.rankPkOn,
             rankTargetWeek = rankTargetWeek,
+            modeReturnAt = backend.modeReturnAt,
+            modeReturnTo = backend.modeReturnTo,
+            modeReturnFrom = backend.modeReturnFrom,
             status = status,
             lastHeartbeatAt = hbAt,
             nextWakeAt = StatusStore.nextWakeAt,
@@ -310,7 +313,13 @@ class LiveState(context: Context) {
         val end = t.endsAt ?: return null
         if (end <= now) return null
         val start = t.startedAt ?: if (t.totalSec > 0) end - t.totalSec * 1000 else null
-        return CurrentTask(kind, t.name, start, end, narrative = t.narrative, mine = t.mine)
+        return CurrentTask(
+            kind, t.name, start, end,
+            narrative = t.narrative,
+            mine = t.mine,
+            hiredBy = t.hiredBy,
+            recallAt = t.recallAt,
+        )
     }
 
     private fun fullToday(full: FullSnapshot?): TodayStats? {

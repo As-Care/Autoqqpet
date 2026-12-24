@@ -61,7 +61,8 @@ class SideTasks(
             val next = nextDue[key] ?: 0L
             if (!force && next > 0L && now < next) return false
             last[key] = now
-            nextDue[key] = now + everyMs + HumanJitter.forInterval(everyMs)
+            val drift = if (key == "coinbag") HumanJitter.forCoinBagInterval(everyMs) else HumanJitter.forInterval(everyMs)
+            nextDue[key] = now + everyMs + drift
             return true
         }
 
@@ -169,7 +170,7 @@ class SideTasks(
             step(config.coinBagOn && due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L)) {
                 val n = f.coinBagRound(
                     cap = config.coinBagMaxPerDay,
-                    perRound = config.sparkPerRound,
+                    perRound = maxOf(config.sparkPerRound, 20),
                     shareDoubleOn = config.coinBagShareDoubleOn,
                     shareTargetUin = config.coinBagShareTargetUin,
                 )

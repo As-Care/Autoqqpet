@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -219,14 +220,28 @@ internal fun AttrsCard(attrs: FullSnapshot.Attrs?, exp: FullSnapshot.Exp?, targe
     }
 }
 
-/** 昨日报告：一句话总结 + 两排格子（次数/金币 + 实收涨幅）。 */
+/** 昨日报告：一句话总结 + 两排格子（次数/金币 + 实收涨幅）。点击可进入近 7/30 天历史战报趋势。 */
 @Composable
-internal fun YesterdayCard(r: FullSnapshot.DayReport) {
+internal fun YesterdayCard(r: FullSnapshot.DayReport, onOpenHistory: (() -> Unit)? = null) {
     val c = Aevum.colors
     val up = r.goldDelta >= 0
     Column {
-        SectionLabel("昨天", trailing = { Text(r.day, style = AevumType.label, color = c.inkMuted) })
-        AevumCard(contentPadding = PaddingValues(Space.lg)) {
+        SectionLabel("昨天", trailing = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = if (onOpenHistory != null) Modifier.clickable(onClick = onOpenHistory) else Modifier,
+            ) {
+                Text(r.day, style = AevumType.label, color = c.inkMuted)
+                if (onOpenHistory != null) {
+                    Spacer(Modifier.width(Space.xs))
+                    Text("历史趋势 ›", style = AevumType.label, color = c.accent)
+                }
+            }
+        })
+        AevumCard(
+            modifier = if (onOpenHistory != null) Modifier.clickable(onClick = onOpenHistory) else Modifier,
+            contentPadding = PaddingValues(Space.lg),
+        ) {
             Text(headline(r), style = AevumType.bodyStrong, color = c.ink)
             Spacer(Modifier.height(Space.md))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
@@ -258,9 +273,6 @@ internal fun YesterdayCard(r: FullSnapshot.DayReport) {
 }
 
 /** 昨日某项实收合计（按归一后的名字取：旧报告里的变体名、带尾部运算符的脏名都洗净后算进本体）。 */
-private fun FullSnapshot.DayReport.rewardGain(name: String): Long =
-    rewards.filter { Parsers.cleanRewardName(it.first) == name }.sumOf { it.second }
-
 private fun headline(r: FullSnapshot.DayReport): String {
     val busy = r.studyWorkMin + r.adventureMin
     val sign = if (r.goldDelta >= 0) "赚了 ${r.goldDelta}" else "花了 ${-r.goldDelta}"

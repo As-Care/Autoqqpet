@@ -444,6 +444,9 @@ object HostRuntime {
             onRankDone = { targetMode, expectedEpoch, reason ->
                 autoSwitchFromRank(targetMode, expectedEpoch, reason)
             },
+            onTimedModeReturn = { targetMode, expectedEpoch, reason ->
+                autoSwitchTimedMode(targetMode, expectedEpoch, reason)
+            },
             onStatusChanged = { st -> sendStatus(st) },
         )
         if (cfg.rankMode) rebuildRankPreview()
@@ -515,12 +518,20 @@ object HostRuntime {
             val todayDay = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay().toInt()
             val needRankWeek = coerced == "rank" && (old != "rank" || storedWeek <= 0 || todayDay - storedWeek > 6)
             val newRankWeek = if (needRankWeek) io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.defaultTargetWeekMonday(nowMs) else storedWeek
+            val storedReturnAt = SettingKeys.long(sp, SettingKeys.MODE_RETURN_AT)
+            val storedReturnFrom = SettingKeys.string(sp, SettingKeys.MODE_RETURN_FROM)
+            val clearReturn = storedReturnAt > 0L && (storedReturnFrom.isBlank() || storedReturnFrom != coerced)
             val changed = buildSet {
                 // 连点后可能刚好又选回 QQ 当前模式，仍要确认最新点击，防旧命令稍后生效。
                 if (stamp > 0L || !sp.contains(def.key) || old != coerced) add(def.key)
                 if (savePrev && (!sp.contains(prevKey.key) || SettingKeys.string(sp, prevKey) != prev)) add(prevKey.key)
                 if (saveRankPrev && (!sp.contains(rankPrevKey.key) || SettingKeys.string(sp, rankPrevKey) != rankPrev)) add(rankPrevKey.key)
                 if (needRankWeek && (!sp.contains(SettingKeys.RANK_TARGET_WEEK.key) || storedWeek != newRankWeek)) add(SettingKeys.RANK_TARGET_WEEK.key)
+                if (clearReturn) {
+                    add(SettingKeys.MODE_RETURN_AT.key)
+                    add(SettingKeys.MODE_RETURN_TO.key)
+                    add(SettingKeys.MODE_RETURN_FROM.key)
+                }
             }
             if (changed.isNotEmpty()) {
                 persist(changed) { ed ->
@@ -528,6 +539,11 @@ object HostRuntime {
                     if (savePrev) SettingKeys.put(ed, prevKey, prev)
                     if (saveRankPrev) SettingKeys.put(ed, rankPrevKey, rankPrev)
                     if (needRankWeek) SettingKeys.put(ed, SettingKeys.RANK_TARGET_WEEK, newRankWeek)
+                    if (clearReturn) {
+                        SettingKeys.put(ed, SettingKeys.MODE_RETURN_AT, 0L)
+                        SettingKeys.put(ed, SettingKeys.MODE_RETURN_TO, "")
+                        SettingKeys.put(ed, SettingKeys.MODE_RETURN_FROM, "")
+                    }
                     if (stamp > 0L) ed.putLong(SettingsStamp.MODE, stamp)
                     else if (last > 0L) ed.putLong(SettingsStamp.MODE, maxOf(last + 1, System.currentTimeMillis()))
                 }
@@ -590,9 +606,20 @@ object HostRuntime {
                 logLine("🛡 用户已手动切换模式，跳过冲榜定榜自动切挡（当前=${advModeCn(curMode)}，期望代号=$expectedEpoch/当前=${modeEpoch.get()}）")
                 return false
             }
-            persist(setOf(SettingKeys.ADV_MODE.key, SettingKeys.RANK_TARGET_WEEK.key)) { ed ->
+            persist(
+                setOf(
+                    SettingKeys.ADV_MODE.key,
+                    SettingKeys.RANK_TARGET_WEEK.key,
+                    SettingKeys.MODE_RETURN_AT.key,
+                    SettingKeys.MODE_RETURN_TO.key,
+                    SettingKeys.MODE_RETURN_FROM.key,
+                ),
+            ) { ed ->
                 SettingKeys.put(ed, SettingKeys.ADV_MODE, sanitized)
                 SettingKeys.put(ed, SettingKeys.RANK_TARGET_WEEK, 0)
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_AT, 0L)
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_TO, "")
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_FROM, "")
             }
             modeEpoch.incrementAndGet()
             lastObservedMode = sanitized
@@ -607,6 +634,46 @@ object HostRuntime {
         rebuildRunner()
         sendStatus("冲榜已定榜，已切换为${advModeCn(sanitized)}")
         rearmSoon("冲榜定榜自动切挡")
+        return true
+    }
+
+    /**
+     * 到点定时自动切回模式（如冲榜 / 自定义排班定时切回最优排班）：
+     * - 锁内验证 `modeEpoch == expectedEpoch`，防止覆盖用户刚手动切好的模式；
+     * - 静默切回并写日志，**不发任何额外通知或 Alert**。
+     */
+    fun autoSwitchTimedMode(targetMode: String, expectedEpoch: Long, reason: String): Boolean {
+        val sanitized = SettingKeys.coerce(SettingKeys.ADV_MODE, targetMode) as? String ?: "preset"
+        val switched = synchronized(modeSwitchLock) {
+            val sp = settings() ?: return false
+            if (modeEpoch.get() != expectedEpoch) return false
+            val curMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
+            val changed = mutableSetOf(
+                SettingKeys.ADV_MODE.key,
+                SettingKeys.MODE_RETURN_AT.key,
+                SettingKeys.MODE_RETURN_TO.key,
+                SettingKeys.MODE_RETURN_FROM.key,
+            )
+            if (curMode == "rank") changed += SettingKeys.RANK_TARGET_WEEK.key
+            persist(changed) { ed ->
+                SettingKeys.put(ed, SettingKeys.ADV_MODE, sanitized)
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_AT, 0L)
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_TO, "")
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_FROM, "")
+                if (curMode == "rank") SettingKeys.put(ed, SettingKeys.RANK_TARGET_WEEK, 0)
+            }
+            modeEpoch.incrementAndGet()
+            lastObservedMode = sanitized
+            if (sanitized == "preset") daily?.setSchedule(0, 0)
+            if (curMode == "rank") view.rankSnapshot = null
+            if (curMode == "career") view.careerSnapshot = null
+            true
+        }
+        if (!switched) return false
+        logLine("⏰ $reason，已自动切换为【${advModeCn(sanitized)}】")
+        rebuildRunner()
+        sendStatus("已到点自动切换为${advModeCn(sanitized)}")
+        rearmSoon("定时自动切回")
         return true
     }
 

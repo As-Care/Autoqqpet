@@ -232,15 +232,18 @@ object Parsers {
 
     private val BAG_IN_TEXT = Regex("6[1-9]00-[0-9A-Za-z_\\-]{4,80}")
 
+    private val STRUCTURED_BAG_ID = Regex("^[0-9A-Za-z_\\-]{8,96}$")
+
     /**
      * 福袋标记 `.21` → 袋 id。线上形如 `⏎16100-<hash>`：其实是子消息 `{1:"6100-<hash>"}`（0x0a=字段1、0x31=长度）；
-     * 交接里“去掉换行与前导 1”是把它当文本看的等价读法。两种都认：先按子消息取 f1，失败再按文本剥 `\n` 与前导 `1`。
+     * 交接里“去掉换行与前导 1”是把它当文本看的等价读法。两种都认：先按子消息取 f1（支持任意场景/活动前缀），
+     * 失败再按文本剥 `\n` 与前导 `1`。
      */
     fun bagIdOf(raw: ByteArray): String {
         if (raw.isEmpty()) return ""
         runCatching { ProtoBuf.parseMessage(raw) }.getOrNull()?.let { m ->
             val f1 = ProtoBuf.firstString(m, 1).trim()
-            if (BAG_ID.matches(f1)) return f1
+            if (f1.contains('-') && STRUCTURED_BAG_ID.matches(f1)) return f1
         }
         var t = String(raw, Charsets.UTF_8).trim { it == '\n' || it == '\r' || it.isWhitespace() }
         if (t.startsWith("1") && BAG_ID.matches(t.substring(1))) t = t.substring(1)
@@ -383,10 +386,12 @@ object Parsers {
         StoryProgress(storyId, RichText.narrativeLines(ProtoBuf.strings(body).map { it.second.trim() }.filter { it != storyId }))
 
     /**
-     * 0x9d70/0x9d71 金币袋：f11=总额、f12=余额（抓包时 197/192，与“5个福袋共 197 金币，已领1个”对齐）。
-     * 抓包记录写的是“回包里 f11/f12”，没注明在哪一层 → 先找根层，再找 f1 层。
+     * 0x9d71_0 拆袋 / 0x9d70_0 详情：
+     *  - `0x9d71_0` (`j6/j0`)：`f1=CoinBagDetail(j6/e)`，`f2=CoinBagSnatchInfo(j6/g)`，其中 `f2.f4` 为本次直接到账金币；
+     *    若 `f2.f4` 为 0，再按 `c7/u.java` 口径从 `f1.f2`（已抢列表）中筛选本人 `petId`（或 `isOwner`）条目求和；
+     *  - `0x9d70_0` (`j6/o`)：`f1=CoinBagDetail(j6/e)`，`f3=shareButtonStatus(2=可分享翻倍)`，`f1.f3.f2=汇总文案`，`f1.f1.f14=剩余份数`。
      */
-    fun coinBag(bagId: String, body: ByteArray): CoinBag {
+    fun coinBag(bagId: String, body: ByteArray, selfPetId: String = "", isOwn: Boolean = false): CoinBag {
         val root = parse(body)
         val f1 = ProtoBuf.sub(root, 1)
         val layer = if (root.containsKey(11) || root.containsKey(12)) root else f1
@@ -397,6 +402,19 @@ object Parsers {
         val canShare = ProtoBuf.firstVarint(f1f3, 4) != 0L
         val f1f1 = ProtoBuf.sub(f1, 1)
         val leftTimes = if (f1f1.containsKey(14)) ProtoBuf.firstVarint(f1f1, 14).toInt() else -1
+        val directSnatch = ProtoBuf.firstVarint(ProtoBuf.sub(root, 2), 4)
+        val snatchedGold = if (directSnatch > 0L) {
+            directSnatch
+        } else if (selfPetId.isNotEmpty() || isOwn) {
+            ProtoBuf.repeated(f1, 2).sumOf { item ->
+                val itemPetId = ProtoBuf.firstString(item, 2).trim()
+                val itemIsOwner = ProtoBuf.firstVarint(item, 5) != 0L
+                val match = (selfPetId.isNotEmpty() && itemPetId == selfPetId) || (isOwn && itemIsOwner)
+                if (match) ProtoBuf.firstVarint(item, 4).coerceAtLeast(0L) else 0L
+            }
+        } else {
+            0L
+        }
         return CoinBag(
             bagId = bagId,
             total = ProtoBuf.firstVarint(layer, 11),
@@ -405,6 +423,7 @@ object Parsers {
             shareButtonStatus = shareButtonStatus,
             canShare = canShare,
             leftTimes = leftTimes,
+            snatchedGold = snatchedGold,
         )
     }
 
@@ -424,13 +443,42 @@ object Parsers {
     private val BAG_ID = Regex("^6[1-9]00-[0-9A-Za-z_\\-]{6,64}$")
 
     /**
-     * 从任意回包里收集形如袋 id 的串。用在 0x9acb_0（事件聚合，查自己的袋）：定案字段是 body `.1.2.1`，
-     * 但事件流结构多变，先按形状全量扫、再由调用方按好友池排除。袋 id 是完整三段
-     * （如 `6400-6ad24a17-00374a34ffae050aaad9c25831244ce207b`）——先前“自己的袋是短 hash”的说法
-     * 是被截断显示骗了，不成立；这个正则只认「场景号-串」的形状，不按长度分谁的袋。
+     * 0x9acb_0 首页事件聚合回包里的未领福袋 id：
+     *  1. 结构化主路径（反编译 `pet_home.apk` `k8/b.java:945` + `c7/c.java:488` + `j6/d.java`）：
+     *     `root.f1` 为事件列表 `{f1=msgType, f2=payload bytes}`；当 `msgType == 14` (`PET_COINBAG`) 时，
+     *     `f2` 解为 `j6/d`（`f1=coinbagId`, `f5=status(4=已过期)`, `f31=alreadyOpened`）。
+     *     跳过已过期（`f5 == 4`）或已拆开（`f31 == true`）的袋子，其余直接采纳其 `coinbagId`（不受前缀限制）。
+     *  2. 兜底路径：兼容任意非标准嵌套回包与单测样本，按 `BAG_ID` 正则扫描其余字符串（排除已确认过期/已拆的 id）。
      */
-    fun coinBagIds(body: ByteArray): List<String> =
-        ProtoBuf.strings(body).map { it.second.trim() }.filter { BAG_ID.matches(it) }.distinct()
+    fun coinBagIds(body: ByteArray): List<String> {
+        if (body.isEmpty()) return emptyList()
+        val root = parse(body)
+        val events = ProtoBuf.repeated(root, 1)
+        val hasStructuredEvents = events.any { ev ->
+            ev.containsKey(1) && ProtoBuf.firstVarint(ev, 1) in 1L..50L && ev.containsKey(2)
+        }
+        if (hasStructuredEvents) {
+            val out = LinkedHashSet<String>()
+            for (ev in events) {
+                if (ProtoBuf.firstVarint(ev, 1) != 14L) continue
+                val payload = ProtoBuf.firstBytes(ev, 2)
+                if (payload.isEmpty()) continue
+                val bagMsg = parse(payload)
+                val id = ProtoBuf.firstString(bagMsg, 1).trim()
+                if (id.isEmpty()) continue
+                val status = ProtoBuf.firstVarint(bagMsg, 5)
+                val opened = ProtoBuf.firstVarint(bagMsg, 31) != 0L
+                if (status != 4L && !opened) out += id
+            }
+            return out.toList()
+        }
+        val out = LinkedHashSet<String>()
+        for ((_, s) in ProtoBuf.strings(body)) {
+            val t = s.trim()
+            if (BAG_ID.matches(t)) out += t
+        }
+        return out.toList()
+    }
 
     /**
      * 0x9c11_0 信箱（交接 §9.6）：body.f1 = repeated 邮件
@@ -550,19 +598,79 @@ object Parsers {
         if (body.isEmpty()) "" else ProtoBuf.firstString(parse(body), 1).trim()
 
     /**
-     * 0x9bd5 背包（按族）：inner `.1` 重复 `{1:族id, 2:数量, 6:名称, 7:描述}`；
-     * 模块自读拿到的是内层 body，抓包日志里的 `.4.x` 是信封位置，两种都兼容。抓包 2026-11-11。
+     * 0x9bd5_1 道具商店列表（反编译 `pet_play.apk` `Lo5/v` + `Li6/l` 定案）：
+     *  - `f1 = familyId`（356=学习、357=打工）
+     *  - `f2 = itemId`（SKU ID，**不是数量**！此前误把 `f2` 当持有数量）
+     *  - `f3 = MarketingEntries(Lo5/n)` → `f2 = Lo5/p` → `f5 = inBagCount`（真实背包持有量）
+     *  - `f6 = name`、`f7 = desc`
+     * 若回包里无 `f3`（兼容旧测试样本），回退按旧口径读 `f2` 为数量。
      */
     fun itemInventory(body: ByteArray): List<ItemStack> {
         val root = parse(body)
         val inner = ProtoBuf.sub(root, 4)
-        val d = if (inner.isNotEmpty()) inner else root
+        val d = if (inner.isNotEmpty() && ProtoBuf.repeated(inner, 1).isNotEmpty()) inner else root
         return ProtoBuf.repeated(d, 1).mapNotNull {
             val fam = ProtoBuf.firstVarint(it, 1)
-            if (fam <= 0) null else ItemStack(
-                fam, ProtoBuf.firstVarint(it, 2), ProtoBuf.firstString(it, 6).trim(), ProtoBuf.firstString(it, 7).trim(),
+            if (fam <= 0L) return@mapNotNull null
+            val rawF2 = ProtoBuf.firstVarint(it, 2)
+            val marketing = ProtoBuf.sub(it, 3)
+            val hasMallMeta = marketing.isNotEmpty() || it.containsKey(4) || it.containsKey(8)
+            val (itemId, count) = if (hasMallMeta) {
+                val bagMeta = ProtoBuf.sub(marketing, 2)
+                rawF2 to ProtoBuf.firstVarint(bagMeta, 5)
+            } else {
+                0L to rawF2
+            }
+            ItemStack(
+                family = fam,
+                count = count,
+                name = ProtoBuf.firstString(it, 6).trim(),
+                desc = ProtoBuf.firstString(it, 7).trim(),
+                itemId = itemId,
+                usable = true,
             )
         }
+    }
+
+    /**
+     * 0x975f_1 故事进度回包（`Lv5/p`）里的真实可用背包（反编译 `pet_play.apk` `Ld6/j0` + `Lv5/p` + `Lv5/m0` + `Lv5/d` + `Lo5/b` 定案）：
+     *  - `root.f16` = `repeated Lv5/m0`（`storeItems` 分组）
+     *  - `m0.f2` = `repeated Lv5/d`（`BagItem`）
+     *    - `d.f1` = `Lo5/b`：`f1 = itemId`、`f7 = name`、`f8.f2.f5 = ownedCount`、`f9 = desc`、`f11 = appId(可选)`
+     *    - `d.f2` = `usable`（当前故事是否可用，缺省按 true）
+     * 返回所有持有量 > 0 的道具，优先排 `usable == true` 且库存更多的 SKU。
+     */
+    fun storyBagItems(body: ByteArray, family: Long): List<ItemStack> {
+        if (body.isEmpty()) return emptyList()
+        val root = parse(body)
+        val byItemId = LinkedHashMap<Long, ItemStack>()
+        for (block in ProtoBuf.repeated(root, 16)) {
+            for (entry in ProtoBuf.repeated(block, 2)) {
+                val bagItem = ProtoBuf.sub(entry, 1)
+                val itemId = ProtoBuf.firstVarint(bagItem, 1)
+                if (itemId <= 0L) continue
+                val itemAppId = ProtoBuf.firstVarint(bagItem, 11)
+                if ((itemAppId == 356L || itemAppId == 357L) && itemAppId != family) continue
+                val count = ProtoBuf.firstVarint(ProtoBuf.sub(ProtoBuf.sub(bagItem, 8), 2), 5)
+                if (count <= 0L) continue
+                val usable = !entry.containsKey(2) || ProtoBuf.firstVarint(entry, 2) != 0L
+                val stack = ItemStack(
+                    family = family,
+                    count = count,
+                    name = ProtoBuf.firstString(bagItem, 7).trim(),
+                    desc = ProtoBuf.firstString(bagItem, 9).trim(),
+                    itemId = itemId,
+                    usable = usable,
+                )
+                val prev = byItemId[itemId]
+                if (prev == null || (stack.usable && !prev.usable) || stack.count > prev.count) {
+                    byItemId[itemId] = stack
+                }
+            }
+        }
+        return byItemId.values.sortedWith(
+            compareByDescending<ItemStack> { it.usable }.thenByDescending { it.count }.thenBy { it.itemId },
+        )
     }
 
     /**

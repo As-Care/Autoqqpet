@@ -35,14 +35,22 @@ class ItemApi(private val s: PetSession) {
     )
 
     /**
-     * 0x9d9e：使用 `{1:petId, 2:storyId, 3:族id, 4:{1:族id,2:场景,3:1}, 5:trace}`。
-     * 回包是效果描述（如「金币 +500」）；学习重复喝会拒 135109。
+     * 0x9d9e_0：使用加成道具（反编译 `pet_play.apk` `Li6/f;` + `Lv5/z0;` + `Lp5/b;` 定案）：
+     * `{1:petId, 2:storyId, 3:族id, 4:{1:族id, 2:真实itemId(SKU), 3:1}, 5:trace}`。
+     * 注意 `f4.2` 必须是背包里实际持有的 SKU `itemId`（例如波波奶茶=1、元气美式=2 等），而非场景号；
+     * 回包是效果描述（如「金币 +500」）；同趟重复使用会拒 135109。
      */
-    fun use(family: Long, storyId: String): String = Parsers.describe(s.write(Commands.ITEM_USE) { pb {
-        str(1, s.ensurePetId()); str(2, storyId); num(3, family)
-        msg(4) { num(1, family); num(2, ItemFamily.scene(family)); num(3, 1) }
-        str(5, "${System.currentTimeMillis()}_${Random.nextInt(100_000, 10_000_000)}")
-    } })
+    fun use(family: Long, storyId: String, itemId: Long = ItemFamily.scene(family)): String = Parsers.describe(
+        s.write(Commands.ITEM_USE) {
+            useBody(
+                petId = s.ensurePetId(),
+                storyId = storyId,
+                family = family,
+                itemId = itemId,
+                traceId = "${System.currentTimeMillis()}_${Random.nextInt(100_000, 10_000_000)}",
+            )
+        },
+    )
 
     /** 0x9e9c_1：读取道具商店每日福利列表 `{1:petId}`（含免费每日福利的 `ruleId` 与 `claimStatus`）。 */
     fun dailyGifts(): List<DailyGift> = Parsers.dailyGifts(
@@ -100,6 +108,28 @@ class ItemApi(private val s: PetSession) {
     }
 
     companion object {
+        /** 构造 `0x9d9e_0`（`Lv5/z0`）使用道具请求体（纯函数，单测直验 `f4.2 = itemId`）。 */
+        internal fun useBody(
+            petId: String,
+            storyId: String,
+            family: Long,
+            itemId: Long,
+            traceId: String,
+        ): ByteArray {
+            val targetId = if (itemId > 0L) itemId else ItemFamily.scene(family)
+            return pb {
+                str(1, petId)
+                str(2, storyId)
+                num(3, family)
+                msg(4) {
+                    num(1, family)
+                    num(2, targetId)
+                    num(3, 1)
+                }
+                str(5, traceId)
+            }
+        }
+
         private fun extractWebSsoJson(args: Array<Any?>?): String {
             val bytes = args?.filterIsInstance<ByteArray>()?.maxByOrNull { it.size } ?: return ""
             return runCatching { ProtoBuf.firstString(ProtoBuf.parseMessage(bytes), 4) }.getOrDefault("")

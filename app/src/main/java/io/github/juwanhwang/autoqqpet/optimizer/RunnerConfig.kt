@@ -155,7 +155,31 @@ data class RunnerConfig(
     val rankPkOn: Boolean = false,
     /** 本轮冲榜锁定的目标周周一（本地纪元日号；0=按当前日期自动判定）。 */
     val rankTargetWeekMonday: Int = 0,
+    /** 定时自动切回触发时刻（毫秒；0=未开启）。 */
+    val modeReturnAt: Long = 0L,
+    /** 定时自动切回的目标模式（preset/auto/only/custom/career/mix/work）。 */
+    val modeReturnTo: String = "",
+    /** 定时自动切回绑定的发起模式（如 rank / custom），提前手动切换其它模式后自动失效。 */
+    val modeReturnFrom: String = "",
 ) {
+    /** 当前是否已到「定时自动切回」触发时刻：命中返回目标模式键，否则 null。 */
+    fun timedModeReturnDue(nowMs: Long): String? {
+        if (modeReturnAt <= 0L || nowMs < modeReturnAt) return null
+        val target = modeReturnTo.trim()
+        if (target.isEmpty() || target == mode) return null
+        if (modeReturnFrom.isNotBlank() && modeReturnFrom != mode) return null
+        return target
+    }
+
+    /** 未来尚未到点的「定时自动切回」时刻（毫秒；0=无有效定时）。 */
+    fun pendingTimedReturnAt(nowMs: Long): Long {
+        if (modeReturnAt <= nowMs) return 0L
+        val target = modeReturnTo.trim()
+        if (target.isEmpty() || target == mode) return 0L
+        if (modeReturnFrom.isNotBlank() && modeReturnFrom != mode) return 0L
+        return modeReturnAt
+    }
+
     /** 任务模式原文（preset/auto/career/rank/mix/work/only/custom）。 */
     val mode: String get() = when {
         presetMode -> "preset"
@@ -305,6 +329,9 @@ data class RunnerConfig(
                 rankPrevMode = K.string(sp, K.RANK_PREV_MODE),
                 rankPkOn = K.bool(sp, K.RANK_PK_ON),
                 rankTargetWeekMonday = K.int(sp, K.RANK_TARGET_WEEK),
+                modeReturnAt = K.long(sp, K.MODE_RETURN_AT),
+                modeReturnTo = K.string(sp, K.MODE_RETURN_TO),
+                modeReturnFrom = K.string(sp, K.MODE_RETURN_FROM),
             )
         }
     }

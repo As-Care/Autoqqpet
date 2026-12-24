@@ -49,6 +49,7 @@ fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
     val context = LocalContext.current
     val toast = rememberToast()
     var availableUpdate by remember { mutableStateOf(UpdateChecker.cachedUpdate(context)) }
+    var updateSheetInfo by remember { mutableStateOf<UpdateChecker.ReleaseInfo?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxSize()) {
     Page(title = "关于", onBack = onBack) {
@@ -82,7 +83,7 @@ fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
                     title = if (availableUpdate != null) "发现新版本 ${availableUpdate!!.tag}" else "检查更新",
                     summary = when {
                         checkingUpdate -> "正在检查 GitHub 最新版本…"
-                        availableUpdate != null -> "点击前往 GitHub Release 下载更新"
+                        availableUpdate != null -> "点击一键下载更新或前往 GitHub Release"
                         else -> "当前 v${BuildConfig.VERSION_NAME}，点击检查 GitHub 新版本"
                     },
                     glyph = Glyphs.ArrowUp,
@@ -90,7 +91,7 @@ fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
                     onClick = {
                         val existing = availableUpdate
                         if (existing != null) {
-                            open(context, existing.url)
+                            updateSheetInfo = existing
                         } else if (!checkingUpdate) {
                             checkingUpdate = true
                             UpdateChecker.checkAsync(context, force = true) { info, err ->
@@ -98,8 +99,7 @@ fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
                                 availableUpdate = info
                                 when {
                                     info != null -> {
-                                        toast.show("发现新版本 ${info.tag}，正在打开发布页…")
-                                        open(context, info.url)
+                                        updateSheetInfo = info
                                     }
                                     err -> toast.show("检查更新失败，请确认网络可访问 GitHub")
                                     else -> toast.show("已是最新版本（v${BuildConfig.VERSION_NAME}）")
@@ -129,6 +129,13 @@ fun AboutScreen(onBack: () -> Unit, onOpen: (Route) -> Unit) {
         }
     }
     ToastHost(toast)
+    updateSheetInfo?.let { upd ->
+        UpdateSheet(
+            info = upd,
+            onDismiss = { updateSheetInfo = null },
+            onNote = { toast.show(it) },
+        )
+    }
     }
 }
 

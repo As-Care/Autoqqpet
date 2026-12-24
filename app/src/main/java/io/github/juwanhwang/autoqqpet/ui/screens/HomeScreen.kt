@@ -131,6 +131,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
     var dismissBump by remember { mutableIntStateOf(0) }
     var restartingQQ by remember { mutableStateOf(false) }
     var availableUpdate by remember { mutableStateOf(UpdateChecker.cachedUpdate(context)) }
+    var updateSheetInfo by remember { mutableStateOf<UpdateChecker.ReleaseInfo?>(null) }
     val toast = rememberToast()
     val haptics = rememberHaptics()
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -178,7 +179,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                 toast.show("正在同步当前状态…")
                             },
                             availableUpdate = availableUpdate,
-                            onOpenUpdate = { info -> open(context, info.url) },
+                            onOpenUpdate = { info -> updateSheetInfo = info },
                         )
                     }
                 }
@@ -270,7 +271,33 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                         SegmentedGridPicker(
                             options = Copy.homeModes.map { SegmentOption(it.key, it.label) },
                             selectedKey = snap.mode,
-                            onSelect = { backend.setMode(it); live.refresh() },
+                            onSelect = { next ->
+                                if (next == "rank" && snap.mode != "rank") {
+                                    val hiredNow = snap.phase == Phase.EMPLOYED || snap.full?.task?.hired == true
+                                    val hiredNote = if (hiredNow) {
+                                        "⚠️ 检测到宠物当前正被好友雇佣打工，切换后会立刻召回，无法等到 71% 拿大头分成！\n\n"
+                                    } else ""
+                                    dialog = DialogSpec(
+                                        title = "确认切换到「冲榜」模式？",
+                                        message = hiredNote +
+                                            "开启冲榜后会自动接管以下冲榜护栏（退出冲榜后自动恢复原设置）：\n" +
+                                            "• 防被雇秒召回：被好友雇佣会立刻召回（不等 71% 拿大头），且暂停主动雇人\n" +
+                                            "• 24h 连轴冲刺：自动无视停课线、息屏暂停与夜间暂停，体力/清洁地板保底 ≥60\n" +
+                                            "• 紧凑节奏与自动用道具：零任务间隔、2 秒结算缓冲，自动使用对应加成道具\n" +
+                                            "• 参榜提醒：周日新开启默认准备下周；请保持 QQ 宠物地理位置设置开启",
+                                        confirm = "确认开启冲榜",
+                                        onConfirm = {
+                                            backend.setMode("rank")
+                                            live.refresh()
+                                        },
+                                        dismiss = "暂不切换",
+                                        danger = hiredNow,
+                                    )
+                                } else {
+                                    backend.setMode(next)
+                                    live.refresh()
+                                }
+                            },
                             columns = 3,
                             contentDescription = "干活方式",
                         )
@@ -348,6 +375,15 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                     onClick = { onOpen(Route.SCHEDULE) },
                                     tone = ButtonTone.SECONDARY,
                                     glyph = Glyphs.Calendar,
+                                )
+                                Spacer(Modifier.height(Space.md))
+                                ModeReturnCard(
+                                    snap = snap,
+                                    now = now,
+                                    currentMode = "custom",
+                                    defaultTarget = "preset",
+                                    backend = backend,
+                                    onRefresh = { live.refresh() },
                                 )
                             }
                         }
@@ -593,7 +629,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
             }
             snap.full?.yesterday?.let { r ->
                 item(key = "yesterday") {
-                    Staggered(9) { YesterdayCard(r) }
+                    Staggered(9) { YesterdayCard(r, onOpenHistory = { onOpen(Route.REPORTS) }) }
                 }
             }
             item(key = "footer") {
@@ -609,6 +645,13 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
         }
         ToastHost(toast)
         AevumDialogHost(dialog) { dialog = null }
+        updateSheetInfo?.let { upd ->
+            UpdateSheet(
+                info = upd,
+                onDismiss = { updateSheetInfo = null },
+                onNote = { toast.show(it) },
+            )
+        }
     }
 }
 
@@ -681,7 +724,26 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
             null, s.autoOn, null, null,
         )
         Phase.CARE -> StageLook(c.care, PetMood.BUSY, "正在照顾", "喂食、洗澡，吃饱洗净再干活", null, true, null, null)
-        Phase.EMPLOYED -> StageLook(c.accent, PetMood.BUSY, "被好友雇去打工了", employedSubtitle(s.full?.config), null, true, null, null)
+        Phase.EMPLOYED -> {
+            val who = task?.hiredBy?.trim().orEmpty()
+            val title = if (who.isNotEmpty()) "被「$who」雇去打工" else "被好友雇去打工了"
+            val recallTarget = task?.recallAt?.takeIf {
+                it > now && s.full?.config?.recallOn != false && s.full?.config?.recallMode != "immediate"
+            }
+            val countdownMs = recallTarget?.let { it - now } ?: task?.remainingMs(now)
+            StageLook(
+                tint = c.accent,
+                mood = PetMood.BUSY,
+                title = title,
+                subtitle = employedSubtitle(s.full?.config, task, now),
+                progress = task?.progress(now),
+                showRing = true,
+                countdown = countdownMs?.let { Copy.countdown(it) },
+                countdownSpoken = countdownMs?.let {
+                    if (recallTarget != null) "距离自动召回还有 ${Copy.countdownSpoken(it)}" else Copy.countdownSpoken(it)
+                },
+            )
+        }
         Phase.OUTING -> StageLook(c.rest, PetMood.BUSY, "宠物可能在外面", "最近一次状态显示在忙；等 QQ 下一帧快照确认", null, true, null, null)
         Phase.TASK -> {
             val t = task!!

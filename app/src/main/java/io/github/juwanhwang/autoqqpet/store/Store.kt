@@ -109,6 +109,11 @@ object Store {
         val target = if (keepLocal) local else inc
         val other = if (keepLocal) inc else local
         JobUnlockBackup.mergeInto(target, other, includeToday = day == oldDay)
+        val histA = other.optString("report_history", "")
+        val histB = target.optString("report_history", "")
+        if (histA.isNotBlank() || histB.isNotBlank()) {
+            target.put("report_history", io.github.juwanhwang.autoqqpet.pet.DailyReport.mergeHistories(histA, histB))
+        }
         return target.toString()
     }
 
@@ -290,6 +295,9 @@ object Store {
         SettingKeys.CAREER_PREV_MODE.key,
         SettingKeys.RANK_PREV_MODE.key,
         SettingKeys.RANK_TARGET_WEEK.key,
+        SettingKeys.MODE_RETURN_AT.key,
+        SettingKeys.MODE_RETURN_TO.key,
+        SettingKeys.MODE_RETURN_FROM.key,
     )
 
     /** 仅由 UI 侧编辑、QQ 从不自主改动的权威键（旧版全量上交绝不覆盖本地非空值）。 */

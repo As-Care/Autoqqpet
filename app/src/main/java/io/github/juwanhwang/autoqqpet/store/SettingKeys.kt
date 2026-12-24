@@ -224,6 +224,23 @@ object SettingKeys {
         0L..100_000L,
     )
 
+    // —— 定时自动切回模式（冲榜 / 自定义排班等到点自动切回目标模式）——
+    val MODE_RETURN_AT = Def(
+        "mode_return_at", Type.LONG, 0L, "到点自动切回时刻",
+        "到达该毫秒时间戳后自动把干活模式切换为 mode_return_to（0=关闭）",
+        range = 0L..Long.MAX_VALUE,
+    )
+    val MODE_RETURN_TO = Def(
+        "mode_return_to", Type.STRING, "", "到点自动切回目标模式",
+        "定时切回触发后切换到的模式键（空串=未设置）",
+        choices = listOf("", "preset", "auto", "only", "custom", "career", "mix", "work"),
+    )
+    val MODE_RETURN_FROM = Def(
+        "mode_return_from", Type.STRING, "", "定时切回绑定原模式",
+        "内部记录：该定时切回绑定的当前模式，用户提前手动切换其它模式时自动失效",
+        choices = listOf("", "rank", "custom", "preset", "auto", "career", "only", "mix", "work"),
+    )
+
     val ALL: List<Def> = listOf(
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
         HIRE_FEED_MODE, HIRE_FEED_COUNT, HIRE_FEED_TARGET,
@@ -237,6 +254,7 @@ object SettingKeys {
         CAREER_TARGET, CAREER_AFTER_DONE, CAREER_PREV_MODE, CAREER_HIDDEN_PUSH_TIRED,
         JOB_AUTO_UNLOCK_ON, JOB_AUTO_UNLOCK_SCOPE, JOB_UNLOCK_MAX_SINGLE, JOB_UNLOCK_MAX_DAILY,
         RANK_TRACK, RANK_AFTER_DONE, RANK_PREV_MODE, RANK_PK_ON, RANK_TARGET_WEEK,
+        MODE_RETURN_AT, MODE_RETURN_TO, MODE_RETURN_FROM,
     )
 
     private val BY_KEY = ALL.associateBy { it.key }

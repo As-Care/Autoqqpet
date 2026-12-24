@@ -86,6 +86,7 @@ import io.github.juwanhwang.autoqqpet.ui.theme.Radius
 import io.github.juwanhwang.autoqqpet.ui.theme.Space
 import io.github.juwanhwang.autoqqpet.ui.theme.rememberHaptics
 import io.github.juwanhwang.autoqqpet.ui.theme.snappySpring
+import kotlinx.coroutines.launch
 
 private sealed class SheetReq {
     data class ChoiceSheet(val s: Choice) : SheetReq()
@@ -95,6 +96,7 @@ private sealed class SheetReq {
     data class SingleFriend(val which: String) : SheetReq()
     data object FatigueAlign : SheetReq()
     data object CloneSpaces : SheetReq()
+    data object ConfigBackup : SheetReq()
 }
 
 /**
@@ -132,6 +134,9 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
             }
             override fun openCloneSpaces() {
                 sheet = SheetReq.CloneSpaces
+            }
+            override fun openConfigBackup() {
+                sheet = SheetReq.ConfigBackup
             }
             override val today get() = live.snapshot.today
             override fun note(text: String) = toast.show(text)
@@ -332,6 +337,13 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = 
             onDismiss = { close() },
             note = note,
         )
+        is SheetReq.ConfigBackup -> ConfigBackupSheet(
+            env = env,
+            live = live,
+            onDismiss = { close() },
+            note = note,
+            changed = changed,
+        )
         null -> Unit
     }
 }
@@ -367,6 +379,9 @@ fun SettingsCard(live: LiveState, rows: List<Setting>, note: (String) -> Unit, o
             }
             override fun openCloneSpaces() {
                 sheet = SheetReq.CloneSpaces
+            }
+            override fun openConfigBackup() {
+                sheet = SheetReq.ConfigBackup
             }
             override fun note(text: String) = noteFn(text)
         }
@@ -987,6 +1002,214 @@ private fun CloneSpacesSheet(
                     style = AevumType.caption,
                     color = c.inkMuted,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfigBackupSheet(
+    env: SettingsEnv,
+    live: LiveState?,
+    onDismiss: () -> Unit,
+    note: (String) -> Unit,
+    changed: () -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    var parsedToImport by remember { mutableStateOf<io.github.juwanhwang.autoqqpet.store.ConfigBackup.ParsedBackup?>(null) }
+    var includeFriends by remember { mutableStateOf(true) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    val saveLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val json = pendingExportJson
+        pendingExportJson = null
+        if (uri == null || json == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                io.github.juwanhwang.autoqqpet.store.ConfigBackup.writeToUri(env.context, uri, json)
+            }
+            if (ok) {
+                haptics.confirm()
+                note("配置 JSON 已导出")
+            } else {
+                errorText = "写入文件失败，请改用「复制 JSON」"
+            }
+        }
+    }
+
+    val openLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val text = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                io.github.juwanhwang.autoqqpet.store.ConfigBackup.readFromUri(env.context, uri)
+            }
+            if (text == null) {
+                errorText = "读取文件失败"
+                return@launch
+            }
+            val res = io.github.juwanhwang.autoqqpet.store.ConfigBackup.parse(text)
+            res.onSuccess { b ->
+                errorText = null
+                includeFriends = b.friends.isNotEmpty()
+                parsedToImport = b
+            }.onFailure { e ->
+                errorText = e.message ?: "无法解析配置文件"
+            }
+        }
+    }
+
+    AevumSheet(
+        onDismiss = onDismiss,
+        title = "配置备份与迁移",
+        subtitle = "包含全部设置、排班方案、好友名单与外观偏好；不含账号会话与今日账本，换机或跨分身可直接导入。",
+    ) {
+        val parsed = parsedToImport
+        if (parsed != null) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(Radius.md))
+                    .background(c.sunken)
+                    .padding(Space.md),
+                verticalArrangement = Arrangement.spacedBy(Space.xs),
+            ) {
+                Text("已识别备份内容", style = AevumType.bodyStrong, color = c.ink)
+                val meta = buildList {
+                    add("${parsed.settings.size} 项设置")
+                    if (parsed.scheduleCount > 0) add("${parsed.scheduleCount} 套排班")
+                    if (parsed.friendListGroups > 0) add("${parsed.friendListGroups} 组好友名单")
+                    if (parsed.uiPrefs.isNotEmpty()) add("外观偏好")
+                }.joinToString(" · ")
+                Text("内容：$meta", style = AevumType.caption, color = c.inkMuted)
+                if (parsed.appVersion.isNotBlank()) {
+                    Text("来源版本：v${parsed.appVersion}", style = AevumType.micro, color = c.inkFaint)
+                }
+            }
+            if (parsed.friends.isNotEmpty()) {
+                Spacer(Modifier.height(Space.sm))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(Radius.md))
+                        .clickable { includeFriends = !includeFriends }
+                        .padding(vertical = Space.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CheckBoxDot(includeFriends)
+                    Spacer(Modifier.width(Space.sm))
+                    Column(Modifier.weight(1f)) {
+                        Text("同时导入好友名单", style = AevumType.body, color = c.ink)
+                        Text("同号换机建议保留；迁到不同 QQ 小号可取消勾选", style = AevumType.caption, color = c.inkMuted)
+                    }
+                }
+            }
+            Spacer(Modifier.height(Space.md))
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                AevumButton(
+                    "返回",
+                    tone = ButtonTone.GHOST,
+                    onClick = { parsedToImport = null; errorText = null },
+                    modifier = Modifier.weight(1f),
+                )
+                AevumButton(
+                    "确认覆盖导入",
+                    onClick = {
+                        val r = io.github.juwanhwang.autoqqpet.store.ConfigBackup.apply(
+                            context = env.context,
+                            backup = parsed,
+                            includeFriends = includeFriends,
+                        )
+                        haptics.confirm()
+                        live?.refresh()
+                        changed()
+                        note("已导入 ${r.settingsCount} 项设置" + if (r.friendsCount > 0) "与好友名单" else "")
+                        onDismiss()
+                    },
+                    modifier = Modifier.weight(1.4f),
+                )
+            }
+        } else {
+            Text("导出配置", style = AevumType.label, color = c.inkMuted)
+            Spacer(Modifier.height(Space.xs))
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                AevumButton(
+                    "导出文件",
+                    glyph = Glyphs.Download,
+                    onClick = {
+                        errorText = null
+                        val json = io.github.juwanhwang.autoqqpet.store.ConfigBackup.exportJson(env.context)
+                        pendingExportJson = json
+                        val ok = runCatching {
+                            saveLauncher.launch(io.github.juwanhwang.autoqqpet.store.ConfigBackup.exportFileName())
+                            true
+                        }.getOrDefault(false)
+                        if (!ok) {
+                            pendingExportJson = null
+                            errorText = "无法打开系统文件选择器，请改用「复制 JSON」"
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                AevumButton(
+                    "复制 JSON",
+                    glyph = Glyphs.Copy,
+                    tone = ButtonTone.SECONDARY,
+                    onClick = {
+                        errorText = null
+                        val json = io.github.juwanhwang.autoqqpet.store.ConfigBackup.exportJson(env.context)
+                        val cm = env.context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Autoqqpet 配置备份", json))
+                        haptics.confirm()
+                        note("配置 JSON 已复制到剪贴板，可在分身版直接粘贴导入")
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(Space.lg))
+            Text("导入配置", style = AevumType.label, color = c.inkMuted)
+            Spacer(Modifier.height(Space.xs))
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                AevumButton(
+                    "从文件导入",
+                    tone = ButtonTone.SECONDARY,
+                    onClick = {
+                        errorText = null
+                        val ok = runCatching {
+                            openLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                            true
+                        }.getOrDefault(false)
+                        if (!ok) errorText = "无法打开系统文件选择器"
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                AevumButton(
+                    "从剪贴板导入",
+                    tone = ButtonTone.SECONDARY,
+                    onClick = {
+                        errorText = null
+                        val cm = env.context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        val clip = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(env.context)?.toString().orEmpty()
+                        val res = io.github.juwanhwang.autoqqpet.store.ConfigBackup.parse(clip)
+                        res.onSuccess { b ->
+                            includeFriends = b.friends.isNotEmpty()
+                            parsedToImport = b
+                        }.onFailure { e ->
+                            errorText = e.message ?: "剪贴板不是有效的 Autoqqpet 配置 JSON"
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            errorText?.let { err ->
+                Spacer(Modifier.height(Space.sm))
+                Text(err, style = AevumType.caption, color = c.danger)
             }
         }
     }

@@ -15,8 +15,12 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -30,8 +34,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -45,13 +51,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import io.github.juwanhwang.autoqqpet.diag.Diagnostics
+import io.github.juwanhwang.autoqqpet.diag.LogFilter
 import io.github.juwanhwang.autoqqpet.store.Store
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.EulaTerms
@@ -111,6 +120,8 @@ fun DiagnosticsScreen(live: LiveState, onBack: () -> Unit) {
     var busy by remember { mutableStateOf<String?>(null) }
     var expanded by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<String?>(null) }
+    var logCategory by remember { mutableStateOf(LogFilter.Category.ALL) }
+    var logQuery by remember { mutableStateOf("") }
     var pendingExportText by remember { mutableStateOf<String?>(null) }
     val createDoc = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         val text = pendingExportText
@@ -300,8 +311,88 @@ fun DiagnosticsScreen(live: LiveState, onBack: () -> Unit) {
                         expanded = !expanded
                     })
                     AnimatedVisibility(visible = expanded && report != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                        val filtered = remember(report, logCategory, logQuery) {
+                            LogFilter.filter(report.orEmpty(), logCategory, logQuery)
+                        }
                         Column {
                             Spacer(Modifier.height(Space.sm))
+                            // 关键词搜索栏
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(Radius.md))
+                                    .background(c.sunken)
+                                    .border(BorderStroke(1.dp, c.line), RoundedCornerShape(Radius.md))
+                                    .padding(horizontal = Space.md, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Glyphs.Search, null, tint = c.inkMuted, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(Space.sm))
+                                Box(Modifier.weight(1f)) {
+                                    if (logQuery.isEmpty()) {
+                                        Text("搜索日志关键词（如 召回 / 福袋 / 失败）", style = AevumType.caption, color = c.inkFaint)
+                                    }
+                                    BasicTextField(
+                                        value = logQuery,
+                                        onValueChange = { logQuery = it },
+                                        singleLine = true,
+                                        textStyle = AevumType.caption.copy(color = c.ink),
+                                        cursorBrush = SolidColor(c.accent),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (logQuery.isNotEmpty()) {
+                                    Spacer(Modifier.width(Space.xs))
+                                    Icon(
+                                        Glyphs.Close, null, tint = c.inkMuted,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(CircleShape)
+                                            .clickable { logQuery = "" }
+                                            .padding(3.dp)
+                                            .semantics { contentDescription = "清空日志搜索" },
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(Space.xs))
+                            // 类别筛选芯片
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                            ) {
+                                LogFilter.Category.entries.forEach { cat ->
+                                    val selected = logCategory == cat
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(if (selected) c.accentSoft else c.sunken)
+                                            .border(
+                                                BorderStroke(1.dp, if (selected) c.accent.copy(alpha = 0.45f) else c.line),
+                                                RoundedCornerShape(50),
+                                            )
+                                            .selectable(selected = selected, role = Role.RadioButton) {
+                                                if (!selected) {
+                                                    haptics.segment()
+                                                    logCategory = cat
+                                                }
+                                            }
+                                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(cat.label, style = AevumType.micro, color = if (selected) c.accent else c.ink)
+                                    }
+                                }
+                            }
+                            if (filtered.filtered) {
+                                Spacer(Modifier.height(Space.xs))
+                                Text(
+                                    "命中 ${filtered.matchedLines} / ${filtered.totalLines} 行",
+                                    style = AevumType.micro,
+                                    color = c.inkMuted,
+                                )
+                            }
+                            Spacer(Modifier.height(Space.xs))
                             Box(
                                 Modifier
                                     .fillMaxWidth()
@@ -314,13 +405,37 @@ fun DiagnosticsScreen(live: LiveState, onBack: () -> Unit) {
                             ) {
                                 // 长按可选中任意一段复制（v2.1.1），不只“复制全文”
                                 androidx.compose.foundation.text.selection.SelectionContainer {
-                                    Text(report.orEmpty(), style = AevumType.mono, color = c.ink, softWrap = false)
+                                    Text(
+                                        if (filtered.text.isEmpty() && filtered.filtered) "没有匹配当前筛选条件的日志行" else filtered.text,
+                                        style = AevumType.mono,
+                                        color = if (filtered.text.isEmpty() && filtered.filtered) c.inkMuted else c.ink,
+                                        softWrap = false,
+                                    )
                                 }
                             }
                             Spacer(Modifier.height(Space.sm))
-                            AevumButton("复制全文", glyph = Glyphs.Copy, tone = ButtonTone.SECONDARY, onClick = {
-                                copy(context, report.orEmpty()); haptics.confirm(); toast.show("已复制")
-                            })
+                            Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                                if (filtered.filtered && filtered.text.isNotEmpty()) {
+                                    AevumButton(
+                                        "复制筛选结果",
+                                        glyph = Glyphs.Copy,
+                                        tone = ButtonTone.SECONDARY,
+                                        onClick = {
+                                            copy(context, filtered.text); haptics.confirm(); toast.show("已复制 ${filtered.matchedLines} 行筛选日志")
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                AevumButton(
+                                    "复制全文",
+                                    glyph = Glyphs.Copy,
+                                    tone = ButtonTone.SECONDARY,
+                                    onClick = {
+                                        copy(context, report.orEmpty()); haptics.confirm(); toast.show("已复制")
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
                 }

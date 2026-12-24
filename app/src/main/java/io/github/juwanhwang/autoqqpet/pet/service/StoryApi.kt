@@ -23,11 +23,18 @@ class StoryApi(private val s: PetSession) {
     fun status(): StoryStatus = Parsers.storyStatus(s.read(Commands.STORY_STATUS, pb { str(1, s.ensurePetId()); num(100, Proto.OUTDOOR_V) }))
 
     /**
+     * 进度轮询原始回包 STORY_PROGRESS(0x975f_1)：`{1:storyId, 2:petId, 100:2}`。
+     * 回包 `Lv5/p` 既包含叙事流水，也在 `f16` (`storeItems`) 中携带当前故事真实可用的背包道具与库存。
+     */
+    fun progressRaw(storyId: String): ByteArray =
+        s.read(Commands.STORY_PROGRESS, pb { str(1, storyId); str(2, s.ensurePetId()); num(100, Proto.OUTDOOR_V) })
+
+    /**
      * 进度轮询 STORY_PROGRESS(0x975f_1)：`{1:storyId, 2:petId, 100:2}`（抓包实测 2026-10-14，打工中客户端每 7s 一次）。
      * 回包带叙事流水与搭档昵称；我们只在 tick/复查时读一次（不跟客户端 7s 一刷）。
      */
     fun progress(storyId: String): StoryProgress =
-        Parsers.storyProgress(storyId, s.read(Commands.STORY_PROGRESS, pb { str(1, storyId); str(2, s.ensurePetId()); num(100, Proto.OUTDOOR_V) }))
+        Parsers.storyProgress(storyId, progressRaw(storyId))
 
     /**
      * 结算展示页 SETTLE_VIEW(0x9874_1)：`{1:petId, 2:storyId, 3:结算时间戳ms, 4:2, 100:2}`（抓包实测 2026-10-14 19:33:12，
