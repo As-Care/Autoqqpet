@@ -103,6 +103,8 @@ data class FullSnapshot(
         val adventureSec: Int = -1,
         /** 规划口径的当日学工疲劳分钟（含进行中与人工校准偏移；-1 = 旧版没给）。 */
         val planningStudyWorkMin: Int = -1,
+        /** 今日累计场外/活动支出（已从收益口径剔除）。 */
+        val goldExternalOut: Long = 0L,
     ) {
         fun count(k: String): Int = counts[k] ?: 0
     }
@@ -124,6 +126,8 @@ data class FullSnapshot(
         val goldDelta: Long,
         val goldEnd: Long?,
         val rewards: List<Pair<String, Long>>,
+        /** 当日累计场外/活动支出（已从收益口径剔除）。 */
+        val goldExternalOut: Long = 0L,
     ) {
         fun rewardGain(name: String): Long =
             rewards.filter { io.github.juwanhwang.autoqqpet.pet.parse.Parsers.cleanRewardName(it.first) == name }
@@ -402,6 +406,7 @@ data class FullSnapshot(
                 studyWorkSec = if (o.has("study_work_sec")) o.optInt("study_work_sec") else -1,
                 adventureSec = if (o.has("adventure_sec")) o.optInt("adventure_sec") else -1,
                 planningStudyWorkMin = if (o.has("planning_study_work_min")) o.optInt("planning_study_work_min") else -1,
+                goldExternalOut = o.optLong("gold_external_out", 0L).coerceAtLeast(0L),
             )
         }
 
@@ -421,6 +426,7 @@ data class FullSnapshot(
             goldDelta = o.optLong("gold_delta"),
             goldEnd = o.optLong("gold_end", -1).takeIf { it >= 0 },
             rewards = rewards(o.optJSONObject("rewards")),
+            goldExternalOut = o.optLong("gold_external_out", 0L).coerceAtLeast(0L),
         )
 
         private fun alerts(a: JSONArray): List<SnapAlert> = (0 until a.length()).mapNotNull { i ->

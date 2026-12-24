@@ -59,4 +59,19 @@ class GoldBaselineTest {
         assertEquals(1000, r.newStart)
         assertEquals(0, r.unexplained)
     }
+
+    @Test fun solverBaselineAndNetDeltaHandleLargeExternalSpendWithoutTruncation() {
+        // 今早 12000 起步，挂机赚 6000 到 18000，抽 16666 活动剩 1334
+        assertEquals(0, GoldBaseline.solverBaseline(rawStart = 12_000, externalOut = 16_666))
+        assertEquals(6_000, GoldBaseline.netDelta(rawStart = 12_000, observed = 1_334, externalOut = 16_666))
+
+        // 连续两发 16666（总 33332），余额剩 500（期间挂机净赚 = (500 - 12000) + 33332 = 21832）
+        assertEquals(0, GoldBaseline.solverBaseline(rawStart = 12_000, externalOut = 33_332))
+        assertEquals(21_832, GoldBaseline.netDelta(rawStart = 12_000, observed = 500, externalOut = 33_332))
+
+        // 无有效起止数时净变化为 0；负数 externalOut 保护为 0
+        assertEquals(0, GoldBaseline.netDelta(rawStart = -1, observed = 1_334, externalOut = 16_666))
+        assertEquals(0, GoldBaseline.netDelta(rawStart = 12_000, observed = -1, externalOut = 16_666))
+        assertEquals(12_000, GoldBaseline.solverBaseline(rawStart = 12_000, externalOut = -500))
+    }
 }

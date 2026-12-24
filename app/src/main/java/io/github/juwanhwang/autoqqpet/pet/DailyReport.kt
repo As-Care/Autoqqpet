@@ -27,7 +27,9 @@ object DailyReport {
         goldEnd: Int,
         rewards: Map<String, Int>,
         decisions: Map<String, Int> = emptyMap(),
+        goldExternalOut: Int = 0,
     ): String {
+        val extOut = goldExternalOut.coerceAtLeast(0)
         val o = JSONObject()
         o.put("day", LocalDate.ofEpochDay(day.toLong()).toString())
         o.put("study", counts["study"] ?: 0)
@@ -46,7 +48,8 @@ object DailyReport {
         o.put("adventure_min", adventureMin)
         o.put("gold_start", goldStart)
         o.put("gold_end", goldEnd)
-        o.put("gold_delta", if (goldStart >= 0 && goldEnd >= 0) goldEnd - goldStart else 0)
+        o.put("gold_external_out", extOut)
+        o.put("gold_delta", GoldBaseline.netDelta(goldStart, goldEnd, extOut))
         o.put("rewards", JSONObject().apply { rewards.forEach { (k, v) -> put(k, v) } })
         o.put("decisions", JSONObject().apply { decisions.entries.sortedByDescending { it.value }.take(8).forEach { put(it.key, it.value) } })
         return o.toString()
@@ -57,8 +60,10 @@ object DailyReport {
         val o = JSONObject(json)
         val rw = o.optJSONObject("rewards")
         val rewards = rw?.keys()?.asSequence()?.filter { !isStatusReward(it) }?.joinToString(" ") { "$it+${rw.optInt(it)}" }.orEmpty()
+        val extOut = o.optInt("gold_external_out", 0)
         "${o.optString("day")} 学${o.optInt("study")} 工${o.optInt("work")} 冒险${o.optInt("adventure")} PK${o.optInt("pk")}" +
             " 学工${o.optInt("study_work_min")}min 金币${signed(o.optInt("gold_delta"))}" +
+            (if (extOut > 0) " 场外-$extOut" else "") +
             (if (o.optInt("hire_spent") > 0) " 雇佣-${o.optInt("hire_spent")}" else "") +
             (if (rewards.isNotEmpty()) " 实收[$rewards]" else "")
     }.getOrDefault("")

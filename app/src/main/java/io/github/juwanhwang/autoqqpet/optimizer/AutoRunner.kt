@@ -1998,10 +1998,10 @@ class AutoRunner(
         if (!daily.advGoldCapped()) daily.learnReward("a$durMin", gold, points)
     }
 
-    /** 记一笔余额观测；若判出非模块支出（用户在官方界面手动花钱），基线已在 DailyStore 里等额下调，这里留一行日志说明。 */
+    /** 记一笔余额观测；若判出非模块场外/活动支出，累计记入 gold.ext_out 并同步下调求解器底线，这里留一行日志说明。 */
     private fun noteGoldObserved(gold: Int) {
         val unexplained = daily.noteGold(gold)
-        if (unexplained > 0) log("📉 检测到非模块支出 $unexplained 金币，今日金币基线已下调至 ${daily.goldStart()}")
+        if (unexplained > 0) log("📉 检测到场外/活动支出 $unexplained 金币（今日累计 ${daily.goldExternalOut()}，已剔除不计亏损），求解器底线调整为 ${daily.goldStart()}")
     }
 
     /** 本轮学习的目标属性：选了「均衡」时按轮转指针与本轮可用课程定（见 [StudyRotation]），否则就是设置里的目标属性。 */

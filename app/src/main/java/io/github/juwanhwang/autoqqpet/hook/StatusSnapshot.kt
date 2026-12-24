@@ -97,7 +97,9 @@ object StatusSnapshot {
             val counts = d.counts()
             val done = d.doneTally()   // 「今天」唯一口径（台账去重、只算已完成），与界面时间线同源
             val goldNow = v.values?.gold?.toLong() ?: -1L
-            val goldStart = d.goldStart().toLong()
+            val goldStart = d.goldRawStart().toLong()
+            val goldExternalOut = d.goldExternalOut().toLong()
+            val goldDelta = d.goldNetDelta(goldNow.toInt()).toLong()
             o.put("today", JSONObject()
                 .put("day", Day.todayDate().toString())
                 // “今天”只算已完成（study/work/adventure 次数与时长同源：完成时记）；开工计数放 started，规划用分钟放 planning_study_work_min
@@ -110,7 +112,8 @@ object StatusSnapshot {
                 .put("planning_study_work_min", d.fatigueMinutes())
                 .put("gold_start", goldStart)
                 .put("gold_now", goldNow)
-                .put("gold_delta", if (goldStart >= 0 && goldNow >= 0) goldNow - goldStart else 0)
+                .put("gold_external_out", goldExternalOut)
+                .put("gold_delta", goldDelta)
                 .put("hire", counts["hire"] ?: 0)
                 .put("hire_spent", counts["hire_spent"] ?: 0)
                 .put("rewards", JSONObject().apply { d.rewards().forEach { (k, c) -> put(k, c) } })

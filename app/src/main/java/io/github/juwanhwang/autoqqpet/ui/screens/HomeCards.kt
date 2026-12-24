@@ -148,6 +148,7 @@ internal fun EarningsCard(e: FullSnapshot.Earnings, hero: EarningsHero = Earning
                     if (hero != EarningsHero.GOLD) append("今日金币 ${if (up) "+" else "−"}${abs(e.goldDelta)} · ")
                     append(if (e.goldStart != null) "今早 ${e.goldStart} 起步" else "从今天第一次心跳算起")
                     if (e.hireSpent > 0) append(" · 已含雇佣支出 ${e.hireSpent}")
+                    if (e.goldExternalOut > 0) append(" · 场外/活动支出 ${e.goldExternalOut}（已剔除）")
                 },
                 style = AevumType.caption, color = c.inkMuted,
             )
@@ -263,6 +264,7 @@ internal fun YesterdayCard(r: FullSnapshot.DayReport, onOpenHistory: (() -> Unit
                 if (r.hire > 0) add("雇佣 ${r.hire} 次")
                 if (r.friendCare > 0) add("帮好友 ${r.friendCare} 次")
                 if (r.coinbag > 0) add("福袋 ${r.coinbag} 个")
+                if (r.goldExternalOut > 0) add("场外/活动支出 ${r.goldExternalOut}（已剔除）")
             }
             if (extras.isNotEmpty()) {
                 Spacer(Modifier.height(Space.md))

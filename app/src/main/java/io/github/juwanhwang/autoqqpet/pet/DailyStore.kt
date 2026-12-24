@@ -214,6 +214,44 @@ class DailyStore(
             }
             if (obj.has("ledger")) ed.putString("ledger", mergeLedger(prefs.getString("ledger", "") ?: "", obj.optString("ledger", "")))
             if (obj.has("gold_curve")) ed.putString("gold_curve", mergeCurve(prefs.getString("gold_curve", "") ?: "", obj.optString("gold_curve", "")))
+            if (!keepBalance) {
+                val localHasRaw = prefs.contains("gold.raw_start")
+                val backupHasRaw = obj.has("gold.raw_start")
+                val localRaw = if (localHasRaw) prefs.getInt("gold.raw_start", -1) else prefs.getInt("gold.start", -1)
+                val backupRaw = if (backupHasRaw) obj.optInt("gold.raw_start", -1) else obj.optInt("gold.start", -1)
+                val localAt = prefs.getLong("gold.start.at", 0L).takeIf { it > 0L } ?: Long.MAX_VALUE
+                val backupAt = obj.optLong("gold.start.at", 0L).takeIf { it > 0L } ?: Long.MAX_VALUE
+                val mergedRaw = when {
+                    localRaw >= 0 && backupRaw >= 0 -> when {
+                        localHasRaw && !backupHasRaw -> localRaw
+                        !localHasRaw && backupHasRaw -> backupRaw
+                        backupAt < localAt -> backupRaw
+                        else -> localRaw
+                    }
+                    localRaw >= 0 -> localRaw
+                    backupRaw >= 0 -> backupRaw
+                    else -> -1
+                }
+                val mergedAt = minOf(localAt, backupAt).takeIf { it < Long.MAX_VALUE }
+                val localExtOut = prefs.getInt("gold.ext_out", 0).coerceAtLeast(0)
+                val backupExtOut = obj.optInt("gold.ext_out", 0).coerceAtLeast(0)
+                val mergedExtOut = maxOf(localExtOut, backupExtOut)
+                if (mergedRaw >= 0) {
+                    ed.putInt("gold.raw_start", mergedRaw)
+                    ed.putInt("gold.start", GoldBaseline.solverBaseline(mergedRaw, mergedExtOut))
+                }
+                if (mergedAt != null) {
+                    ed.putLong("gold.start.at", mergedAt)
+                }
+                if (mergedExtOut > 0 || prefs.contains("gold.ext_out") || obj.has("gold.ext_out")) {
+                    ed.putInt("gold.ext_out", mergedExtOut)
+                }
+                // 若本地已观测到更多场外支出，保留本地最新余额与自家支出，防止被较旧备份的 gold.last 覆写后二次扣减
+                if (localExtOut > backupExtOut && prefs.contains("gold.last")) {
+                    ed.putInt("gold.last", prefs.getInt("gold.last", 0))
+                    ed.putInt("gold.self", prefs.getInt("gold.self", 0))
+                }
+            }
         }
         if (obj.has("report_history")) {
             ed.putString("report_history", DailyReport.mergeHistories(prefs.getString("report_history", "") ?: "", obj.optString("report_history", "")))
@@ -424,7 +462,9 @@ class DailyStore(
                 .remove("last_task_end_kind")
                 .remove("hire_notice_binds")    // 雇佣通知的绑定按天重开（通知本身就是当天的）
                 .remove("bonus_caps")       // 雇佣加成上限表按天重开（本金随宠物状态浮动，昨天的上限不带进今天）
-                .remove("gold.start")       // 今日起始金币 / 金币曲线 / 实收奖励 / 雇佣支出：报告已归档，按天重开
+                .remove("gold.start")       // 今日起始金币 / 求解器底线 / 真实起步 / 场外支出 / 金币曲线：报告已归档，按天重开
+                .remove("gold.raw_start")
+                .remove("gold.ext_out")
                 .remove("gold.start.at")
                 .remove("gold.last")        // 基线校正用的上次观测余额与自家支出累计，同样按天重开
                 .remove("gold.self")
@@ -1369,11 +1409,13 @@ class DailyStore(
     // ---- 今日收益：起始金币、金币曲线、实收奖励、雇佣支出（跨天随报告归档后清零）----
 
     /**
-     * 每轮读到金币就记一笔：当天第一次记为起点；曲线 ≥10 分钟一个点（或变动 ≥50），最多 [CURVE_CAP] 个。
-     * 同时校正今日基线：余额比上次观测（`gold.last`）低时，先扣掉模块自家支出
-     * （`gold.self`，由 [noteModuleGoldSpend] 累计），还解释不了的差额视为用户在官方
-     * 界面手动花的，把基线等额下调（口径见 [GoldBaseline]）。观测后自家支出累计清零。
-     * @return 本次判定的非模块支出额（基线下调额）；0 = 本轮没有下调。
+     * 每轮读到金币就记一笔：拆成三本独立账维护：
+     *  - `gold.raw_start`：当天首次观测的真实起步余额，只写一次永不篡改（中途升级自动从 `gold.start` 迁移）；
+     *  - `gold.ext_out`：今日累计场外/活动支出（非模块自身消费），无上限累加、绝不截断；
+     *  - `gold.start`：求解器底线 `GoldBaseline.solverBaseline(rawStart, extOut)`，防止求解器把抽奖当亏损去回血。
+     * 金币曲线记录剔除场外支出后的等效余额 `gold + extOut`（≥10 分钟或变动 ≥50 或检测到场外支出记点，最多 [CURVE_CAP] 个），
+     * 避免大额活动/抽奖造成收益折线垂直跳水。观测后自家支出累计清零。
+     * @return 本次判定的非模块场外支出额；0 = 本轮没有检测到场外支出。
      */
     fun noteGold(gold: Int, now: Long = System.currentTimeMillis()): Int = synchronized(jobUnlockLock) {
         rollDayIfNeeded()
@@ -1386,14 +1428,28 @@ class DailyStore(
             (spent - observed).coerceAtLeast(0L)
         } ?: 0L
         var unexplained = 0
-        if (!prefs.contains("gold.start")) {
+        val newExtOut: Int
+        if (!prefs.contains("gold.start") && !prefs.contains("gold.raw_start")) {
+            newExtOut = 0
+            ed.putInt("gold.raw_start", gold)
             ed.putInt("gold.start", gold).putLong("gold.start.at", now)
+            ed.putInt("gold.ext_out", 0)
             ed.putInt("gold.last", gold).putInt("gold.self", 0)
         } else if (!prefs.contains("gold.last")) {
-            // 旧版存量只有基线、没有上次观测：从这轮起开始跟踪，本轮不判（没有可比的上一笔）
+            // 旧版存量只有基线、没有上次观测：迁移真实起步并从这轮起开始跟踪，本轮不判（没有可比的上一笔）
+            val start = prefs.getInt("gold.start", gold)
+            if (!prefs.contains("gold.raw_start")) ed.putInt("gold.raw_start", start)
+            newExtOut = prefs.getInt("gold.ext_out", 0).coerceAtLeast(0)
             ed.putInt("gold.last", gold).putInt("gold.self", 0)
         } else {
             val start = prefs.getInt("gold.start", gold)
+            val rawStart = if (prefs.contains("gold.raw_start")) {
+                prefs.getInt("gold.raw_start", start)
+            } else {
+                ed.putInt("gold.raw_start", start)
+                start
+            }
+            val prevExtOut = prefs.getInt("gold.ext_out", 0).coerceAtLeast(0)
             val r = GoldBaseline.adjusted(
                 start = start,
                 last = prefs.getInt("gold.last", gold),
@@ -1401,13 +1457,17 @@ class DailyStore(
                 observed = gold,
             )
             unexplained = r.unexplained
-            if (r.newStart != start) ed.putInt("gold.start", r.newStart)
+            newExtOut = prevExtOut + unexplained
+            if (unexplained > 0) ed.putInt("gold.ext_out", newExtOut)
+            val newSolverBase = GoldBaseline.solverBaseline(rawStart, newExtOut)
+            if (newSolverBase != start) ed.putInt("gold.start", newSolverBase)
             ed.putInt("gold.last", gold).putInt("gold.self", 0)
         }
+        val effectiveGold = (gold.toLong() + newExtOut.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val curve = goldCurve()
         val last = curve.lastOrNull()
-        if (last == null || now / 1000 - last.first >= 600 || kotlin.math.abs(gold - last.second) >= 50) {
-            val kept = (curve + ((now / 1000) to gold)).takeLast(CURVE_CAP)
+        if (last == null || now / 1000 - last.first >= 600 || kotlin.math.abs(effectiveGold - last.second) >= 50 || unexplained > 0) {
+            val kept = (curve + ((now / 1000) to effectiveGold)).takeLast(CURVE_CAP)
             ed.putString("gold_curve", kept.joinToString(";") { "${it.first}:${it.second}" })
         }
         ed.apply()
@@ -1424,10 +1484,41 @@ class DailyStore(
         prefs.edit().putInt("gold.self", prefs.getInt("gold.self", 0) + amount).apply()
     }
 
-    /** 今日起始金币；-1=今天还没读到过。 */
+    /** 今日求解器金币底线（已扣减累计场外支出并保底 0）；-1=今天还没读到过。 */
     fun goldStart(): Int {
         rollDayIfNeeded()
         return prefs.getInt("gold.start", -1)
+    }
+
+    /** 今日真实起步金币（当天首次观测值，永不被场外支出篡改；旧版升级缺省时回退 [goldStart]）；-1=今天还没读到过。 */
+    fun goldRawStart(): Int {
+        rollDayIfNeeded()
+        return rawGoldStartNoRoll()
+    }
+
+    /** 今日累计场外/活动支出（非模块消费，无上限累加、不计入今日亏损）。 */
+    fun goldExternalOut(): Int {
+        rollDayIfNeeded()
+        return goldExternalOutNoRoll()
+    }
+
+    /** 今日真实金币净变化 = (当前余额 - 真实起步) + 累计场外支出；缺少有效起止数时返回 0。 */
+    fun goldNetDelta(currentGold: Int): Int {
+        rollDayIfNeeded()
+        return GoldBaseline.netDelta(rawGoldStartNoRoll(), currentGold, goldExternalOutNoRoll())
+    }
+
+    private fun rawGoldStartNoRoll(): Int =
+        if (prefs.contains("gold.raw_start")) prefs.getInt("gold.raw_start", -1) else prefs.getInt("gold.start", -1)
+
+    private fun goldExternalOutNoRoll(): Int =
+        prefs.getInt("gold.ext_out", 0).coerceAtLeast(0)
+
+    private fun lastRealGoldNoRoll(extOut: Int): Int {
+        val last = prefs.getInt("gold.last", -1)
+        if (last >= 0) return last
+        val curveLast = goldCurve().lastOrNull()?.second ?: return -1
+        return (curveLast - extOut).coerceAtLeast(0)
     }
 
     /** 金币曲线：(epoch 秒, 金币)。 */
@@ -1688,11 +1779,16 @@ class DailyStore(
     }
 
     /** 今日报告（未归档的实时版本），JSON 串。 */
-    fun todayReport(currentGold: Int = -1): String = doneTally().let { t -> DailyReport.build(
-        day = today(), counts = t.into(counts()), studyWorkMin = t.studyWorkMin, adventureMin = t.adventureMin,
-        goldStart = prefs.getInt("gold.start", -1), goldEnd = if (currentGold >= 0) currentGold else goldCurve().lastOrNull()?.second ?: -1,
-        rewards = rewards(), decisions = decisionStats(),
-    ) }
+    fun todayReport(currentGold: Int = -1): String = doneTally().let { t ->
+        val extOut = goldExternalOut()
+        val goldEnd = if (currentGold >= 0) currentGold else lastRealGoldNoRoll(extOut)
+        DailyReport.build(
+            day = today(), counts = t.into(counts()), studyWorkMin = t.studyWorkMin, adventureMin = t.adventureMin,
+            goldStart = goldRawStart(), goldEnd = goldEnd,
+            rewards = rewards(), decisions = decisionStats(),
+            goldExternalOut = extOut,
+        )
+    }
 
     /** 最近一次归档的“昨日报告”（JSON 串，空=还没有）。 */
     fun lastReport(): String = prefs.getString("report_last", "") ?: ""
@@ -1718,10 +1814,14 @@ class DailyStore(
         // 实收 = 场外存量 + 昨日台账各行实收（与 rewards() 同一口径；此刻 ledger 还是昨天的行）
         val yRewards = parsePairs("rewards")
         for ((name, amt) in journalRewards()) yRewards[name] = (yRewards[name] ?: 0) + amt
+        val rawStart = rawGoldStartNoRoll()
+        val extOut = goldExternalOutNoRoll()
+        val goldEnd = lastRealGoldNoRoll(extOut)
         val json = DailyReport.build(
             day = day, counts = t.into(yCounts), studyWorkMin = t.studyWorkMin, adventureMin = t.adventureMin,
-            goldStart = prefs.getInt("gold.start", -1), goldEnd = goldCurve().lastOrNull()?.second ?: -1,
+            goldStart = rawStart, goldEnd = goldEnd,
             rewards = yRewards, decisions = decisionStats(),
+            goldExternalOut = extOut,
         )
         val history = DailyReport.appendHistory(prefs.getString("report_history", "") ?: "", json)
         prefs.edit().putString("report_last", json).putString("report_history", history).apply()
