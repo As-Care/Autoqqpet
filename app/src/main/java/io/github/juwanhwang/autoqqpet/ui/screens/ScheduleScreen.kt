@@ -226,11 +226,30 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
         commitLib(nextLib, selectedPlan.id, toastText)
     }
 
+    /**
+     * 实时读取当前选中排班。拖拽回调由 pointerInput 的长期协程持有，捕获的 model 是
+     * 组合期快照；这里直接读 lib 这个 State，保证拿到 move() 之后的最新顺序。
+     */
+    fun currentSchedule(): Schedule =
+        lib.planById(selectedPlanId)?.schedule ?: selectedPlan.schedule
+
+    /** 落盘当前 lib 里的排班（不经调用点的 model 快照，避免把拖拽结果写回去）。 */
+    fun commitCurrent(toastText: String? = null) {
+        dragDirty = false
+        val cur = currentSchedule()
+        val lost = cur.steps.filterIndexed { i, s -> s.goal == GoalType.FOREVER && i != cur.steps.size - 1 }
+        note = if (lost.isEmpty()) "" else "无限循环只能留在最后一步，已把离开末尾的那一步改成 1 次。想让它循环，拖回最后。"
+        val fixed = backend.withUniqueIds(cur.sanitized())
+        val nextLib = lib.updatePlan(selectedPlanId) { it.copy(schedule = fixed) }
+        commitLib(nextLib, selectedPlanId, toastText)
+    }
+
     fun move(from: Int, to: Int) {
-        if (from == to || from !in model.steps.indices || to !in model.steps.indices) return
-        val l = model.steps.toMutableList()
+        val steps = currentSchedule().steps
+        if (from == to || from !in steps.indices || to !in steps.indices) return
+        val l = steps.toMutableList()
         l.add(to, l.removeAt(from))
-        lib = lib.updatePlan(selectedPlan.id) { it.copy(schedule = it.schedule.copy(steps = l)) }
+        lib = lib.updatePlan(selectedPlanId) { it.copy(schedule = it.schedule.copy(steps = l)) }
         dragDirty = true
     }
 
@@ -535,8 +554,8 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                         },
                         onMenu = { haptics.longPress(); stepMenu = index },
                         onMoveBy = { d ->
-                            val to = (index + d).coerceIn(0, model.steps.lastIndex)
-                            if (to != index) { move(index, to); commit(model, "已移动") }
+                            val to = (index + d).coerceIn(0, currentSchedule().steps.lastIndex)
+                            if (to != index) { move(index, to); commitCurrent("已移动") }
                         },
                         dragHandle = Modifier.reorderHandle(
                             key = "step_" + step.id,
@@ -548,10 +567,11 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                                 if (awaitIndex >= 0 && cur.index != awaitIndex) return@reorderHandle   // 上一次交换还没落到布局上
                                 awaitIndex = -1
                                 val center = cur.offset + dragOffset + cur.size / 2f
-                                val i = model.steps.indexOfFirst { it.id == step.id }
+                                val liveSteps = currentSchedule().steps
+                                val i = liveSteps.indexOfFirst { it.id == step.id }
                                 val next = info.firstOrNull { it.index == cur.index + 1 && (it.key as? String)?.startsWith("step_") == true }
                                 val prev = info.firstOrNull { it.index == cur.index - 1 && (it.key as? String)?.startsWith("step_") == true }
-                                if (next != null && center > next.offset + next.size / 2f && i < model.steps.lastIndex) {
+                                if (next != null && center > next.offset + next.size / 2f && i < liveSteps.lastIndex) {
                                     move(i, i + 1)
                                     dragOffset -= (next.offset + next.size - (cur.offset + cur.size)).toFloat()
                                     awaitIndex = cur.index + 1
@@ -566,7 +586,7 @@ fun ScheduleScreen(live: LiveState, onBack: () -> Unit) {
                             onEnd = {
                                 haptics.dragEnd()
                                 // 松手才落盘；位置差用弹簧收回
-                                if (dragDirty) commit(model)
+                                if (dragDirty) commitCurrent()
                                 val from = dragOffset
                                 scope.launch {
                                     animate(from, 0f, animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f)) { v, _ -> dragOffset = v }
@@ -1117,24 +1137,32 @@ private fun toKind(k: StepKind) = when (k) {
 }
 
 /** 把手上的拖拽手势：按下即开始（不需要长按），把位移交给调用方。 */
+@Composable
 private fun Modifier.reorderHandle(
     key: String,
     onStart: () -> Unit,
     onDrag: (Float) -> Unit,
     onEnd: () -> Unit,
-): Modifier = this.then(
-    Modifier.pointerInput(key) {
-        detectDragGestures(
-            onDragStart = { onStart() },
-            onDragEnd = { onEnd() },
-            onDragCancel = { onEnd() },
-            onDrag = { change, amount ->
-                change.consume()
-                onDrag(amount.y)
-            },
-        )
-    },
-)
+): Modifier {
+    // pointerInput 的协程在 key（step id）不变时不会重启，捕获的回调是首次组合的旧引用。
+    // rememberUpdatedState 在每次重组时更新 State.value，协程读 .value 即拿到最新回调。
+    val start by rememberUpdatedState(onStart)
+    val drag by rememberUpdatedState(onDrag)
+    val end by rememberUpdatedState(onEnd)
+    return this.then(
+        Modifier.pointerInput(key) {
+            detectDragGestures(
+                onDragStart = { start() },
+                onDragEnd = { end() },
+                onDragCancel = { end() },
+                onDrag = { change, amount ->
+                    change.consume()
+                    drag(amount.y)
+                },
+            )
+        }
+    )
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
