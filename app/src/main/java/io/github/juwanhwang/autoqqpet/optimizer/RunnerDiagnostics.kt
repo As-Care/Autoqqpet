@@ -17,6 +17,7 @@ object RunnerDiagnostics {
         careerSnapshot: CareerPlanner.CareerProgressSnapshot? = null,
         unlockSummary: CareerPlanner.UnlockSummary? = null,
         rankSnapshot: RankPlanner.RankProgressSnapshot? = null,
+        view: RunnerView? = null,
     ): String = buildString {
         appendLine("【设置】${config.summary()}")
         if (snapshot == null) appendLine("【读数】快照读失败（下面只有当日计数）")
@@ -98,10 +99,46 @@ object RunnerDiagnostics {
             }
         }
         if (config.rankMode || rankSnapshot != null) {
-            appendLine("【一键冲榜】赛道=${config.rankTrack.label} 定榜后=${config.rankAfterDone}(原=${config.rankPrevMode}) 目标周=${config.rankTargetWeekMonday} 冲榜PK=${config.rankPkOn}")
+            appendLine("【一键冲榜】赛道=${config.rankTrack.label} 定榜后=${config.rankAfterDone}(原=${config.rankPrevMode}) 目标周=${config.rankTargetWeekMonday} 冲榜PK=${config.rankPkOn} 极致冲榜=${config.rankTurboOn}")
             rankSnapshot?.let { rs ->
                 appendLine("        冲榜进度：阶段=${rs.phase} 第${rs.dayIndex}天 今日${rs.todayRounds}轮 里程碑=${rs.nextMilestoneText} 原因=${rs.reason}")
             }
+        }
+        val linkPkHireDone = daily.count(AccountLinkPolicy.KEY_PK_HIRE_DONE)
+        val linkWorkHireDone = daily.count(AccountLinkPolicy.KEY_WORK_HIRE_DONE)
+        val linkPkLoseLosses = daily.count(AccountLinkPolicy.KEY_PK_LOSE_LOSSES)
+        val linkPkLoseAttempts = daily.count(AccountLinkPolicy.KEY_PK_LOSE_ATTEMPTS)
+        val linkPkLoseStreak = daily.count(AccountLinkPolicy.KEY_PK_LOSE_WIN_STREAK)
+        if (config.linkOn || linkPkHireDone > 0 || linkWorkHireDone > 0 || linkPkLoseLosses > 0 || linkPkLoseAttempts > 0) {
+            val lc = config.linkConfig
+            appendLine(
+                "【大小号联动】开关=${if (config.linkOn) "开" else "关"} 目标大号=${lc.cleanMainUin.ifBlank { "未设" }} " +
+                    "雇PK=${lc.pkHireOn}($linkPkHireDone/${lc.pkHireTarget}${if (daily.count(AccountLinkPolicy.KEY_PK_HIRE_CAPPED) > 0) "·上限" else ""}) " +
+                    "强雇工=${lc.workHireOn}($linkWorkHireDone 次,策略=${lc.workWaitPolicy}${if (daily.count(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) > 0) "·大号上限" else ""}) " +
+                    "送败=${lc.pkLoseOn}($linkPkLoseLosses/${lc.pkLoseTarget},试$linkPkLoseAttempts,连赢$linkPkLoseStreak,时机=${lc.pkLoseTiming}${if (daily.count(AccountLinkPolicy.KEY_PK_LOSE_CAPPED) > 0) "·上限" else ""}) " +
+                    "伙伴=${lc.partnerUinSet().size}人(召回=${lc.partnerRecallMode})",
+            )
+        }
+        val todayFreeRefresh = daily.count(DailyStore.COUNT_WORK_REFRESH_FREE)
+        val todayTicketRefresh = daily.count(DailyStore.COUNT_WORK_REFRESH_TICKET)
+        val todayHgUsed = daily.count(DailyStore.COUNT_HOURGLASS_USED)
+        val todayHgSavedSec = daily.count(DailyStore.COUNT_HOURGLASS_SAVED_SEC)
+        val v27Detected = view?.v2701Enabled == true || view?.story?.isV2701 == true
+        if (v27Detected || config.workRefreshOn || config.hourglassOn || config.adStudyOn ||
+            todayFreeRefresh > 0 || todayTicketRefresh > 0 || todayHgUsed > 0
+        ) {
+            val freeLeft = view?.v2701FreeRefreshLeft?.takeIf { it >= 0 }?.toString() ?: "?"
+            val tickets = view?.v2701RefreshTickets?.takeIf { it >= 0L }?.toString() ?: "?"
+            val hgCount = view?.v2701HourglassCount?.takeIf { it >= 0L }?.toString() ?: "?"
+            appendLine(
+                "【v2701 委托与沙漏】协议=${if (v27Detected) "v2701" else "未检出"} " +
+                    "刷单=${if (config.workRefreshOn) "开(${config.workOfferStrategy}/${config.workRefreshMinQuality},免费=${config.workRefreshFreeOn},券=${config.workRefreshTicketOn}≤${config.workRefreshMaxTickets}/留${config.workRefreshTicketReserve})" else "关"} " +
+                    "沙漏=${if (config.hourglassOn) "开(${config.hourglassScope}/${config.hourglassStrategy},留${config.hourglassReserve},趟≤${config.hourglassMaxPerTask})" else "关"} " +
+                    "学广告=${config.adStudyOn}",
+            )
+            appendLine(
+                "        库存与今日：免费剩$freeLeft / 刷新券$tickets / 沙漏$hgCount ｜ 今日免费刷$todayFreeRefresh / 用券$todayTicketRefresh / 沙漏$todayHgUsed 颗(省${todayHgSavedSec}s)",
+            )
         }
         appendLine("【当日计数】${daily.snapshot()}")
         appendLine("【今日实收】${daily.rewards().entries.joinToString(" ") { "${it.key}+${it.value}" }.ifBlank { "暂无" }} ｜ 起始金币 ${daily.goldStart()}")

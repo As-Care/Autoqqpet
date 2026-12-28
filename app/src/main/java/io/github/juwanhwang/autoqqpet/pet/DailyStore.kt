@@ -161,7 +161,7 @@ class DailyStore(
             if (obj.has("report_history")) {
                 ed.putString("report_history", DailyReport.mergeHistories(obj.optString("report_history", ""), prefs.getString("report_history", "") ?: ""))
             }
-            ed.apply()
+            ed.commit()
             PLog.i("DailyStore", "🛡 跳过过期或空白日账本，合并职业解锁记录后重新上交主存")
             syncUpNow()
             return 0
@@ -256,7 +256,7 @@ class DailyStore(
         if (obj.has("report_history")) {
             ed.putString("report_history", DailyReport.mergeHistories(prefs.getString("report_history", "") ?: "", obj.optString("report_history", "")))
         }
-        ed.apply()
+        ed.commit()
         PLog.i("DailyStore", "🗂 已从主存恢复当日进度 $n 项：${snapshot()}")
         n
     }
@@ -264,6 +264,10 @@ class DailyStore(
     companion object {
         const val LEGACY_PREFS_NAME = "autoqqpet_daily"
         const val KEY_BACKUP_UIN = "__uin"
+        const val COUNT_WORK_REFRESH_FREE = "work_refresh_free"
+        const val COUNT_WORK_REFRESH_TICKET = "work_refresh_ticket"
+        const val COUNT_HOURGLASS_USED = "hourglass_used"
+        const val COUNT_HOURGLASS_SAVED_SEC = "hourglass_saved_sec"
         private const val KEY_LEGACY_MIGRATED = "__migrated_to_scoped"
         private const val KEY_LEGACY_MIGRATED_UIN = "__migrated_uin"
         private const val UNLOCK_PREFIX = JobUnlockBackup.PREFIX
@@ -329,16 +333,65 @@ class DailyStore(
         internal fun unionCsv(local: String, backup: String, cap: Int = 600): String =
             (local.split(',') + backup.split(',')).filter { it.isNotEmpty() }.distinct().takeLast(cap).joinToString(",")
 
-        /** 台账按 storyId（第 4 段）并集：本地行在前，备份独有的行按备份顺序追加。 */
+        /**
+         * 台账按 storyId（第 4 段）并集：本地顺序在前，备份独有的行按备份顺序追加。
+         * 同 storyId 在两侧都存在（非「重复进账」行）时合并两者标记，绝不让未结算的旧行吞掉另一侧的
+         * `结`/`赏=`/`步=`/`被拒`/`提前召回` 及实际结算时长（2026-12-28 实机复盘修复）。
+         */
         internal fun mergeLedger(local: String, backup: String): String {
-            fun idOf(line: String): String = line.split('|').getOrNull(3).orEmpty()
+            fun idOf(line: String): String = line.split('|').getOrNull(3)?.trim().orEmpty()
+            fun isDup(line: String): Boolean = line.split('|').drop(4).any { it.contains("重复") }
             val kept = local.split('\n').filter { it.isNotBlank() }.toMutableList()
-            val seen = kept.map { idOf(it) }.filter { it.isNotEmpty() }.toHashSet()
+            val indexById = HashMap<String, Int>()
+            kept.forEachIndexed { idx, line ->
+                val id = idOf(line)
+                if (id.isNotEmpty() && !isDup(line) && !indexById.containsKey(id)) {
+                    indexById[id] = idx
+                }
+            }
             backup.split('\n').filter { it.isNotBlank() }.forEach { line ->
                 val id = idOf(line)
-                if (id.isEmpty() || id !in seen) { kept += line; if (id.isNotEmpty()) seen += id }
+                if (id.isEmpty()) {
+                    kept += line
+                    return@forEach
+                }
+                val existingIdx = indexById[id]
+                if (existingIdx == null) {
+                    if (!isDup(line)) indexById[id] = kept.size
+                    kept += line
+                } else if (!isDup(line)) {
+                    kept[existingIdx] = mergeLedgerEntry(kept[existingIdx], line)
+                }
             }
             return kept.takeLast(LEDGER_CAP).joinToString("\n")
+        }
+
+        /** 合并同一 storyId 的两条非重复台账行：保留更完整的终态时长、步归属与实收奖励标记。 */
+        private fun mergeLedgerEntry(primary: String, secondary: String): String {
+            if (primary == secondary) return primary
+            val pf = primary.split('|')
+            val sf = secondary.split('|')
+            if (pf.size < 4 || sf.size < 4) return primary
+            val pMarks = pf.drop(4)
+            val sMarks = sf.drop(4)
+            val pFinal = pMarks.any { it == "结" || it == "被拒" || it == "提前召回" }
+            val sFinal = sMarks.any { it == "结" || it == "被拒" || it == "提前召回" }
+            val out = pf.take(4).toMutableList()
+            // 仅一侧带终态（结/被拒/提前召回）时，采用终态侧的实际时长（如提前召回改写后的秒数）
+            if (!pFinal && sFinal && sf[2].isNotBlank()) out[2] = sf[2]
+            val mergedMarks = LinkedHashSet<String>()
+            mergedMarks.addAll(pMarks)
+            val hasStep = pMarks.any { it.startsWith("步=") }
+            val hasReward = pMarks.any { it.startsWith("赏=") }
+            for (m in sMarks) {
+                when {
+                    m.startsWith("步=") -> if (!hasStep) mergedMarks.add(m)
+                    m.startsWith("赏=") -> if (!hasReward) mergedMarks.add(m)
+                    else -> mergedMarks.add(m)
+                }
+            }
+            out.addAll(mergedMarks)
+            return out.joinToString("|")
         }
 
         /** 按台账行 + 人工偏移计算规划口径的当日学工疲劳分钟（供 DailyStore 与 UI 降级解析共用）。 */
@@ -482,20 +535,35 @@ class DailyStore(
                         ) ed.remove(key)
                     }
                 }
-                .apply()
+                .commit()
             dropOlderLogs()                 // 日志文件一天一个，保留 log_keep_days 天（默认 3）
         }
     }
 
     fun count(action: String): Int = counts()[action] ?: 0
 
-    fun increment(action: String) {
+    fun increment(action: String) = addCount(action, 1)
+
+    /** 原子累加某个当日计数（与 [increment] 共用 `countsLock`，跨天自动清零，同日恢复逐项取大）。 */
+    fun addCount(action: String, delta: Int) {
+        if (delta <= 0) return
         rollDayIfNeeded()
         synchronized(countsLock) {
             val map = parseCounts()
-            map[action] = (map[action] ?: 0) + 1
-            prefs.edit().putString("counts", map.entries.joinToString(";") { "${it.key}:${it.value}" }).apply()
+            map[action] = (map[action] ?: 0) + delta
+            prefs.edit().putString("counts", map.entries.joinToString(";") { "${it.key}:${it.value}" }).commit()
         }
+    }
+
+    /** 记录一次 v2701 打工委托刷新消耗（免费或刷新券）。 */
+    fun noteWorkRefresh(useTicket: Boolean, count: Int = 1) {
+        addCount(if (useTicket) COUNT_WORK_REFRESH_TICKET else COUNT_WORK_REFRESH_FREE, count)
+    }
+
+    /** 记录一次 v2701 加速沙漏消耗与预计省时秒数。 */
+    fun noteHourglassUsed(usedCount: Int, savedSec: Long) {
+        if (usedCount > 0) addCount(COUNT_HOURGLASS_USED, usedCount)
+        if (savedSec > 0L) addCount(COUNT_HOURGLASS_SAVED_SEC, savedSec.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
     }
 
     /**
@@ -507,7 +575,7 @@ class DailyStore(
         synchronized(countsLock) {
             val map = parseCounts()
             if (value > 0) map[action] = value else map.remove(action)
-            prefs.edit().putString("counts", map.entries.joinToString(";") { "${it.key}:${it.value}" }).apply()
+            prefs.edit().putString("counts", map.entries.joinToString(";") { "${it.key}:${it.value}" }).commit()
         }
     }
 
@@ -636,8 +704,8 @@ class DailyStore(
         rollDayIfNeeded()
         val cur = (prefs.getString("settled", "") ?: "").split(",").filter { it.isNotEmpty() }.toMutableSet()
         cur += storyId
-        prefs.edit().putString("settled", cur.joinToString(",")).apply()
-        syncUpNow()   // 结算是不可丢的节点：已结算名单立刻上交，重启后不会重复领同一份奖
+        prefs.edit().putString("settled", cur.joinToString(",")).commit()
+        syncUpNow()   // 结算是不可丢的节点：已结算名单立刻同步落盘并上交，重启后不会重复领同一份奖
     }
 
     /** 今日冒险金币已判到上限（经验判定：当日出过金币后连续多趟无金币）；跨天在 [rollDayIfNeeded] 里清。 */
@@ -701,7 +769,7 @@ class DailyStore(
         val f = lines[idx].split('|').toMutableList()
         transform(f)
         lines[idx] = f.joinToString("|")
-        prefs.edit().putString("ledger", lines.joinToString("\n")).apply()
+        prefs.edit().putString("ledger", lines.joinToString("\n")).commit()
         return true
     }
 
@@ -900,9 +968,9 @@ class DailyStore(
         val kept = (ledger() + line).takeLast(LEDGER_CAP)
         prefs.edit().putString(
             "ledger", kept.joinToString("\n"),
-        ).putString("ledger_ids", (ledgerIds() + storyId).distinct().takeLast(LEDGER_CAP).joinToString(",")).apply()
+        ).putString("ledger_ids", (ledgerIds() + storyId).distinct().takeLast(LEDGER_CAP).joinToString(",")).commit()
         if (dup) return false        // 同一条任务不再次计入（之前就是这里双计把 4 次记成 8 次）
-        syncUpNow()                 // 开工是不可丢的节点：立刻上交主存
+        syncUpNow()                 // 开工是不可丢的节点：立刻同步落盘并上交主存
         return true
     }
 
@@ -927,7 +995,7 @@ class DailyStore(
         val dur = if (seconds > 0 && seconds % 60 != 0L) "${seconds}s" else "${seconds.coerceAtLeast(0) / 60}m"
         val line = "$t|$tag|$dur|$storyId|补记|结"
         prefs.edit().putString("ledger", (ledger() + line).takeLast(LEDGER_CAP).joinToString("\n"))
-            .putString("ledger_ids", (ledgerIds() + storyId).distinct().takeLast(LEDGER_CAP).joinToString(",")).apply()
+            .putString("ledger_ids", (ledgerIds() + storyId).distinct().takeLast(LEDGER_CAP).joinToString(",")).commit()
         syncUpNow()
         return true
     }
@@ -972,7 +1040,7 @@ class DailyStore(
         if (stepId.isNotEmpty()) line += "|步=$stepId@${if (stepRound >= 0) stepRound else scheduleRound()}"
         drainRewardBuffer(storyId)?.takeIf { it.isNotEmpty() }?.let { line += "|赏=$it" }
         prefs.edit().putString("ledger", (ledger() + line).takeLast(LEDGER_CAP).joinToString("\n"))
-            .putString("ledger_ids", (ledgerIds() + storyId).distinct().takeLast(LEDGER_CAP).joinToString(",")).apply()
+            .putString("ledger_ids", (ledgerIds() + storyId).distinct().takeLast(LEDGER_CAP).joinToString(",")).commit()
         syncUpNow()
         return true
     }
@@ -1094,7 +1162,7 @@ class DailyStore(
         }
         val ed = prefs.edit()
         if (text.isEmpty()) ed.remove("sch_steps") else ed.putString("sch_steps", text)
-        ed.apply()
+        ed.commit()
     }
 
     /** 升版当天的旧步进度覆盖层（sch_steps 原样快照）；没有覆盖层或轮次对不上时为 0。 */
@@ -1343,7 +1411,7 @@ class DailyStore(
      * 持久化已确认的 storyId 后，同一趟被雇打工不会在后续复查/刷新中被退回成“未确认外部打工”，
      * 保证跨重启、跨午夜、已读通知后仍稳稳展示“被好友雇去打工了”并按时机自动召回。
      */
-    fun markConfirmedHired(storyId: String, employer: String = "") {
+    fun markConfirmedHired(storyId: String, employer: String = "", employerUin: String = "") {
         if (storyId.isEmpty()) return
         val cur = (prefs.getString("confirmed_hired_ids", "") ?: "").split(',').filter { it.isNotEmpty() }
         val ed = prefs.edit()
@@ -1369,6 +1437,22 @@ class DailyStore(
                 dirty = true
             }
         }
+        val cleanUin = normalizeUin(employerUin)
+        if (cleanUin.isNotEmpty()) {
+            val map = LinkedHashMap<String, String>()
+            (prefs.getString("confirmed_hired_employer_uins", "") ?: "").split(';').forEach { pair ->
+                val i = pair.indexOf('=')
+                if (i > 0) map[unescBind(pair.substring(0, i))] = unescBind(pair.substring(i + 1))
+            }
+            if (map[storyId] != cleanUin) {
+                map.remove(storyId)
+                map[storyId] = cleanUin
+                val encoded = map.entries.toList().takeLast(40)
+                    .joinToString(";") { "${escBind(it.key)}=${escBind(it.value)}" }
+                ed.putString("confirmed_hired_employer_uins", encoded)
+                dirty = true
+            }
+        }
         if (dirty) ed.apply()
     }
 
@@ -1380,6 +1464,16 @@ class DailyStore(
     fun confirmedHiredEmployer(storyId: String): String {
         if (storyId.isEmpty()) return ""
         (prefs.getString("confirmed_hired_employers", "") ?: "").split(';').forEach { pair ->
+            val i = pair.indexOf('=')
+            if (i > 0 && unescBind(pair.substring(0, i)) == storyId) return unescBind(pair.substring(i + 1))
+        }
+        return ""
+    }
+
+    /** 查已确认被雇打工的雇主 QQ 号（持久化，供大号侧识别联动小号执行伙伴召回策略）。 */
+    fun confirmedHiredEmployerUin(storyId: String): String {
+        if (storyId.isEmpty()) return ""
+        (prefs.getString("confirmed_hired_employer_uins", "") ?: "").split(';').forEach { pair ->
             val i = pair.indexOf('=')
             if (i > 0 && unescBind(pair.substring(0, i)) == storyId) return unescBind(pair.substring(i + 1))
         }
@@ -1399,7 +1493,7 @@ class DailyStore(
         val cur = prefs.getString("started_ids", "") ?: ""
         if (cur.split(',').contains(storyId)) return
         val kept = (cur.split(',').filter { it.isNotEmpty() } + storyId).takeLast(60)
-        prefs.edit().putString("started_ids", kept.joinToString(",")).apply()
+        prefs.edit().putString("started_ids", kept.joinToString(",")).commit()
     }
 
     /** 这条 storyId 是否由本模块亲自开启（没记过则 false，包括 QQ 界面手动开的与被好友雇佣的）。 */
@@ -1470,7 +1564,7 @@ class DailyStore(
             val kept = (curve + ((now / 1000) to effectiveGold)).takeLast(CURVE_CAP)
             ed.putString("gold_curve", kept.joinToString(";") { "${it.first}:${it.second}" })
         }
-        ed.apply()
+        ed.commit()
         unexplained
     }
 
@@ -1541,7 +1635,7 @@ class DailyStore(
         rollDayIfNeeded()
         val m = parsePairs("rewards")
         clean.forEach { r -> m[r.name.take(10)] = (m[r.name.take(10)] ?: 0) + r.amount.toInt() }
-        prefs.edit().putString("rewards", writePairs(m)).apply()
+        prefs.edit().putString("rewards", writePairs(m)).commit()
     }
 
     /** 今日实收 = 场外存量（照顾等）+ 台账各行「赏=」现算。两边来源不重叠，永远不会双计。 */
@@ -1582,8 +1676,19 @@ class DailyStore(
         }
         // 统一账本后：台账行已带实收（rewards() 另行现算合并），日志汇总再取大会把同一笔算两遍——
         // 今天已有台账实收时只做存量归一折回，不再并日志。
+        // 多号隔离（2026-12-28 真机复盘）：日志文件跨账号共用，若已绑定独立账号且当天日志出现过切号记录，
+        // 仅汇总属于本账号台账/已结算集合的 storyId，绝不把别的 QQ 号的实收串进当前账号！
         if (journalRewards().isEmpty()) {
-            val sums = ledgerRewardSums(lines)
+            val multiAccountLog = activeAccountUin.isNotEmpty() && lines.any { it.contains("检测到 QQ 切换账号") }
+            val scopedLines = if (multiAccountLog) {
+                val ownIds = (ledgerIds() + (prefs.getString("settled", "") ?: "").split(',')).filter { it.isNotEmpty() }.toSet()
+                if (ownIds.isEmpty()) emptyList()
+                else lines.filter { line ->
+                    val id = line.substringAfter("id=", "").substringBefore(' ').trim()
+                    id.isNotEmpty() && id in ownIds
+                }
+            } else lines
+            val sums = ledgerRewardSums(scopedLines)
             // 存量里没有的名字直接采用汇总（汇总可以是负数，如体力值净消耗，别拿 0 当缺省比掉）；已有的才取大
             for ((name, sum) in sums) {
                 val cur = folded[name]
@@ -1591,7 +1696,7 @@ class DailyStore(
             }
         }
         if (folded != stored) {
-            prefs.edit().putString("rewards", writePairs(folded)).apply()
+            prefs.edit().putString("rewards", writePairs(folded)).commit()
             PLog.i("DailyStore", "🧾 实收已按归一口径对账：存量折回本体并与结算记录取大，$folded")
         }
     }
@@ -1842,9 +1947,10 @@ class DailyStore(
             .putInt("pend.retry", 0)
             // 自动鼓励记账（v2.1.2）：目标次数只由开工时写入（>0 才补发），已发次数/上次时刻随补发更新
             .putInt("pend.enc_target", encourageTarget).putInt("pend.enc_done", 0).putLong("pend.enc_at", 0L)
+            .remove("pend.deducted_sec").remove("pend.hg_used")
             .putString("pend.weather", "")   // 新登记作废上一趟的天色检查记号（记号只由派出方在登记后按需挂）
             .remove("pend.weather.tries").remove("pend.weather.rtries").remove("pend.weather.next").remove("pend.weather.done")
-            .apply()
+            .commit()
     }
 
     // ---- 开工认领：发开工指令之前先记下（种类/目录名/发出时刻），与 pend.* 同处管理 ----
@@ -1883,6 +1989,22 @@ class DailyStore(
     fun pendingCareer(): Long = prefs.getLong("pend.career", 0)
     fun pendingExpected(): Int = prefs.getInt("pend.exp", 0)
     fun pendingName(): String = prefs.getString("pend.name", "") ?: ""
+    /** 当前挂起任务已通过加速沙漏扣减的累计秒数（用于防误判提前召回与进度展示）。 */
+    fun pendingDeductedSec(): Long = prefs.getLong("pend.deducted_sec", 0L).coerceAtLeast(0L)
+    /** 当前挂起任务本趟已使用的沙漏个数（受 `hourglass_max_per_task` 约束）。 */
+    fun pendingHourglassUsed(): Int = prefs.getInt("pend.hg_used", 0).coerceAtLeast(0)
+
+    /** 加速沙漏生效后更新挂起任务的真实到期时刻与累计扣减秒数（绝不改标称总时长，避免误判早退）。 */
+    fun updatePendingAcceleration(newEndMs: Long, deductedSec: Long, addedHourglassCount: Int = 0) {
+        val ed = prefs.edit()
+        if (newEndMs > 0L) ed.putLong("pend.end", newEndMs)
+        val merged = maxOf(pendingDeductedSec(), deductedSec.coerceAtLeast(0L))
+        ed.putLong("pend.deducted_sec", merged)
+        if (addedHourglassCount > 0) {
+            ed.putInt("pend.hg_used", pendingHourglassUsed() + addedHourglassCount)
+        }
+        ed.commit()
+    }
 
     // —— 自动鼓励记账（与 pending 同生命周期；target=0 表示这一趟不补发，如冒险/手动任务）——
     fun pendingEncourageTarget(): Int = prefs.getInt("pend.enc_target", 0)
@@ -1938,9 +2060,9 @@ class DailyStore(
 
     fun clearPending() {
         prefs.edit().remove("pend.id").remove("pend.kind").remove("pend.end").remove("pend.dur").remove("pend.retry").remove("pend.at")
-            .remove("pend.sub").remove("pend.exp").remove("pend.name")
+            .remove("pend.sub").remove("pend.exp").remove("pend.name").remove("pend.deducted_sec").remove("pend.hg_used")
             .remove("pend.enc_target").remove("pend.enc_done").remove("pend.enc_at").remove("pend.weather")
-            .remove("pend.weather.tries").remove("pend.weather.rtries").remove("pend.weather.next").remove("pend.weather.done").apply()
+            .remove("pend.weather.tries").remove("pend.weather.rtries").remove("pend.weather.next").remove("pend.weather.done").commit()
     }
 
     /** 结算实收低于预期的档位（当日有效）：与目录峰值比较一起构成 penalizedSubs。 */

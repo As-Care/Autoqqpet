@@ -96,10 +96,13 @@ class StatusReceiver : BroadcastReceiver() {
             PLog.d("StatusReceiver", "心跳到达 state=${state.take(40)} auto=$auto 距下次唤醒=${StatusStore.untilWakeSec()}s")
         // “需用户动手”的提醒没文本了就直接撤掉，**不能只靠服务里的 syncReminder**：
         // 服务没在跑时那条路径不会执行（真机 2026-10-11 实测：关掉提醒后 1003 仍挂在通知栏）。
+        // 仅当通知栏里确实挂着 1003 时才 cancel，避免每分钟心跳重复 cancel 触发系统通知限流告警。
         if (StatusStore.alertText.isEmpty()) {
             runCatching {
-                (context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
-                    .cancel(KeepAliveService.REMINDER_NOTIF_ID)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                if (nm.activeNotifications.any { it.id == KeepAliveService.REMINDER_NOTIF_ID }) {
+                    nm.cancel(KeepAliveService.REMINDER_NOTIF_ID)
+                }
             }
         }
         if (auto) KeepAliveService.start(context)

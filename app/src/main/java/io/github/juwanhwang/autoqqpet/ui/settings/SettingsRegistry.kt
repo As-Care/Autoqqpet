@@ -41,6 +41,7 @@ enum class Group(val title: String) {
     PLAN("干活"),
     MONEY("金币与雇佣"),
     HIRED("被好友雇走"),
+    ACCOUNT_LINK("大小号联动"),
     CARE("照顾与补给"),
     FREEBIES("每日白捡"),
     SPARK("火花"),
@@ -300,6 +301,153 @@ object SettingsRegistry {
             on = "每趟学习开始后自动用一瓶学习加成道具（高钙奶/咕噜酸奶等，每杯 +1 属性）；每趟限 1 杯，背包里没有就跳过。",
             off = "不自动喝。",
             action = Backend.SETOPT, default = bd(K.STUDY_ITEM_ON),
+        ),
+        // ── v2701 打工委托刷新 ──
+        Toggle(
+            K.WORK_REFRESH_ON.key, Group.PLAN, "打工委托自动刷新", Glyphs.Refresh,
+            on = "v2701 打工开工前按下方策略自动刷新委托，达标即停刷；绝不自动购买刷新券。",
+            off = "不自动刷新（仍会在当前 4 张委托中择优）。",
+            action = Backend.SETOPT, default = bd(K.WORK_REFRESH_ON),
+        ),
+        Choice(
+            K.WORK_OFFER_STRATEGY.key, Group.PLAN, "委托选单策略", Glyphs.Target,
+            options = listOf(
+                Option("net_gold_hr", "净时薪金币", "扣掉体力饼干与清洁香皂成本，按每小时净赚金币排序"),
+                Option("max_gold", "单次总金币最高", "按单趟总金币最高排序，同金币优先短单"),
+                Option("points_hr", "时薪工分最高", "按每小时工分最高排序"),
+                Option("balanced", "品质与净时薪均衡", "优先高品级委托，同品级按净时薪排序"),
+            ),
+            default = sd(K.WORK_OFFER_STRATEGY), action = Backend.SETOPT,
+            visible = { env -> env.bool(K.WORK_REFRESH_ON.key, bd(K.WORK_REFRESH_ON)) },
+        ),
+        Choice(
+            K.WORK_REFRESH_MIN_QUALITY.key, Group.PLAN, "达标停刷品质", Glyphs.Sparkle,
+            options = listOf(
+                Option("any", "不限品质", "有可做委托即停刷"),
+                Option("blue", "蓝色及以上", "出现蓝/紫/金/红委托即停刷"),
+                Option("purple", "紫色及以上", "出现紫/金/红委托即停刷"),
+                Option("gold", "金色及以上", "出现金/红委托即停刷（默认）"),
+                Option("red", "仅红色", "仅命中红色委托才停刷"),
+            ),
+            default = sd(K.WORK_REFRESH_MIN_QUALITY), action = Backend.SETOPT,
+            visible = { env -> env.bool(K.WORK_REFRESH_ON.key, bd(K.WORK_REFRESH_ON)) },
+        ),
+        Toggle(
+            K.WORK_REFRESH_FREE_ON.key, Group.PLAN, "优先用免费刷新", Glyphs.Refresh,
+            on = "先消耗每日免费刷新次数。",
+            off = "不使用每日免费刷新。",
+            action = Backend.SETOPT, default = bd(K.WORK_REFRESH_FREE_ON),
+            visible = { env -> env.bool(K.WORK_REFRESH_ON.key, bd(K.WORK_REFRESH_ON)) },
+        ),
+        Toggle(
+            K.WORK_REFRESH_TICKET_ON.key, Group.PLAN, "允许用刷新券", Glyphs.Coin,
+            on = "免费次数用完后消耗背包中的刷新券（遵守保留底线与单轮上限，疲劳期除工分策略外自动停用）。",
+            off = "仅用免费刷新，绝不消耗刷新券。",
+            action = Backend.SETOPT, default = bd(K.WORK_REFRESH_TICKET_ON),
+            confirmOn = { env ->
+                val maxT = env.int(K.WORK_REFRESH_MAX_TICKETS.key, id(K.WORK_REFRESH_MAX_TICKETS))
+                val res = env.int(K.WORK_REFRESH_TICKET_RESERVE.key, id(K.WORK_REFRESH_TICKET_RESERVE))
+                DialogSpec(
+                    title = "开启刷新券自动消耗？",
+                    message = "开启后，免费次数用完且当前 4 张委托未达品质阈值时，将自动使用背包中的委托刷新券。\n\n" +
+                        "安全保护：单轮最多用 $maxT 张，库存保留底线 $res 张；疲劳期（除工分策略外）自动停用，且绝不会自动花金币购买刷新券。",
+                    confirm = "确认开启",
+                    dismiss = "先不用",
+                )
+            },
+            visible = { env -> env.bool(K.WORK_REFRESH_ON.key, bd(K.WORK_REFRESH_ON)) },
+        ),
+        NumberSetting(
+            K.WORK_REFRESH_MAX_TICKETS.key, Group.PLAN, "单轮最多用券", Glyphs.Coin,
+            unit = "张", range = 0..20, default = id(K.WORK_REFRESH_MAX_TICKETS), presets = listOf(1, 3, 5, 10),
+            summary = { n -> if (n <= 0) "本轮不使用刷新券" else "单次开工最多消耗 $n 张刷新券" },
+            action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.WORK_REFRESH_ON.key, bd(K.WORK_REFRESH_ON)) &&
+                    env.bool(K.WORK_REFRESH_TICKET_ON.key, bd(K.WORK_REFRESH_TICKET_ON))
+            },
+        ),
+        NumberSetting(
+            K.WORK_REFRESH_TICKET_RESERVE.key, Group.PLAN, "刷新券保留底线", Glyphs.Lock,
+            unit = "张", range = 0..999, default = id(K.WORK_REFRESH_TICKET_RESERVE), presets = listOf(0, 5, 10, 30),
+            summary = { n -> if (n <= 0) "不留底，库存用完即止" else "持有量不高于 $n 张时停用刷新券" },
+            action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.WORK_REFRESH_ON.key, bd(K.WORK_REFRESH_ON)) &&
+                    env.bool(K.WORK_REFRESH_TICKET_ON.key, bd(K.WORK_REFRESH_TICKET_ON))
+            },
+        ),
+        Toggle(
+            K.WORK_ALLOW_MOOD_COST.key, Group.PLAN, "允许耗心情长单", Glyphs.Heart,
+            on = "允许选择扣减心情的 240 分钟长单参与择优。",
+            off = "默认避开扣心情的 240 分钟长单（4 张全扣心情时优先刷新，无刷新再兜底）。",
+            action = Backend.SETOPT, default = bd(K.WORK_ALLOW_MOOD_COST),
+            visible = { env -> env.bool(K.WORK_REFRESH_ON.key, bd(K.WORK_REFRESH_ON)) },
+        ),
+        // ── v2701 加速沙漏 ──
+        Toggle(
+            K.HOURGLASS_ON.key, Group.PLAN, "自动使用加速沙漏", Glyphs.Bolt,
+            on = "自家非被雇的打工/学习进行中自动使用背包沙漏缩短剩余时长，不增加额外疲劳。",
+            off = "不自动使用加速沙漏。",
+            action = Backend.SETOPT, default = bd(K.HOURGLASS_ON),
+            confirmOn = { env ->
+                val res = env.int(K.HOURGLASS_RESERVE.key, id(K.HOURGLASS_RESERVE))
+                val cap = env.int(K.HOURGLASS_MAX_PER_TASK.key, id(K.HOURGLASS_MAX_PER_TASK))
+                val capText = if (cap <= 0) "不限" else "$cap 颗"
+                DialogSpec(
+                    title = "开启自动使用加速沙漏？",
+                    message = "开启后，将按策略自动消耗背包中的加速沙漏缩短任务剩余时长，并拿满全额奖励、不增加额外工作疲劳。\n\n" +
+                        "安全保护：仅作用于本模块开启且未被好友雇佣的打工/学习；遵守保留底线（$res 颗）与单趟上限（$capText），自动避开尾部浪费。",
+                    confirm = "确认开启",
+                    dismiss = "先不用",
+                )
+            },
+        ),
+        Choice(
+            K.HOURGLASS_SCOPE.key, Group.PLAN, "沙漏适用范围", Glyphs.Compass,
+            options = listOf(
+                Option("work", "仅打工", "只在打工任务中使用沙漏"),
+                Option("study", "仅学习", "只在学习任务中使用沙漏"),
+                Option("both", "打工与学习", "打工与学习都使用沙漏（冒险不支持加速）"),
+            ),
+            default = sd(K.HOURGLASS_SCOPE), action = Backend.SETOPT,
+            visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
+        ),
+        Choice(
+            K.HOURGLASS_STRATEGY.key, Group.PLAN, "沙漏使用策略", Glyphs.Target,
+            options = listOf(
+                Option("anti_overflow", "防恢复溢出", "仅在自动恢复满仓暂停时用 1 颗重启倒计时"),
+                Option("min_remain", "按剩余时长触发", "剩余时长达到下方门槛时批量加速，防尾部浪费"),
+                Option("rank_only", "仅冲榜模式使用", "只在冲榜周冲刺期间自动加速"),
+                Option("burn_all", "有库存就用", "按背包可用库存尽量加速，仍保留底线并防尾部浪费"),
+            ),
+            default = sd(K.HOURGLASS_STRATEGY), action = Backend.SETOPT,
+            visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
+        ),
+        NumberSetting(
+            K.HOURGLASS_MIN_REMAIN_MIN.key, Group.PLAN, "触发最短剩余时长", Glyphs.Clock,
+            unit = "分钟", range = 5..240, default = id(K.HOURGLASS_MIN_REMAIN_MIN), presets = listOf(15, 30, 60, 120),
+            summary = { n -> "剩余不少于 $n 分钟时触发加速" },
+            action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) &&
+                    env.string(K.HOURGLASS_STRATEGY.key, sd(K.HOURGLASS_STRATEGY)) == "min_remain"
+            },
+        ),
+        NumberSetting(
+            K.HOURGLASS_RESERVE.key, Group.PLAN, "沙漏保留底线", Glyphs.Lock,
+            unit = "颗", range = 0..999, default = id(K.HOURGLASS_RESERVE), presets = listOf(0, 10, 30, 50),
+            summary = { n -> if (n <= 0) "不留底，按策略与单趟上限使用" else "沙漏库存不高于 $n 颗时停止使用" },
+            action = Backend.SETOPT,
+            visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
+        ),
+        NumberSetting(
+            K.HOURGLASS_MAX_PER_TASK.key, Group.PLAN, "单趟最多用沙漏", Glyphs.Bolt,
+            unit = "颗", range = 1..50, default = id(K.HOURGLASS_MAX_PER_TASK), presets = listOf(5, 10, 20, 45),
+            summary = { n -> "单趟任务最多使用 $n 颗沙漏" },
+            action = Backend.SETOPT, unlimitedValue = 0,
+            sheetNote = "防止单趟异常清空背包；设不限时仍受服务端单趟上限约束。",
+            visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
         ),
         NumberSetting(
             K.ENCOURAGE_TIMES.key, Group.PLAN, "学习/打工鼓励次数", Glyphs.Sparkle,
@@ -583,6 +731,130 @@ object SettingsRegistry {
             visible = { env -> env.bool(K.RECALL_ON.key, bd(K.RECALL_ON)) || env.bool(K.HIRE_ALERT_ON.key, bd(K.HIRE_ALERT_ON)) },
         ),
 
+        // ── 大小号联动 ──
+        Toggle(
+            K.LINK_ON.key, Group.ACCOUNT_LINK, "启用大小号联动", Glyphs.Users,
+            on = "按下方设置与指定大号及联动伙伴配合（雇大号 PK 保镖、强约束雇大号打工、送败给大号及大号侧召回保护）。",
+            off = "未启用大小号联动。",
+            action = Backend.SETOPT, default = bd(K.LINK_ON),
+        ),
+        Action(
+            "link_main_target", Group.ACCOUNT_LINK, "目标大号", Glyphs.Users,
+            summary = { env ->
+                val uin = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(
+                    env.string(K.LINK_MAIN_UIN.key, ""),
+                )
+                val savedName = env.string(K.LINK_MAIN_NAME.key, "").trim()
+                val selfUin = currentSelfUin(env)
+                when {
+                    uin.isEmpty() -> "未选择 · 点击从好友列表选大号、也可手动输入 QQ 号"
+                    selfUin.isNotEmpty() && uin == selfUin -> "⚠️ 已选 $uin 与当前账号相同（运行时自动熔断，请重选）"
+                    else -> {
+                        val matched = rosterFriends(env).firstOrNull { it.uin == uin }
+                        val showName = matched?.displayName?.ifBlank { savedName }.orEmpty().ifBlank { savedName }
+                        if (showName.isNotEmpty() && showName != uin) "$showName（$uin）" else uin
+                    }
+                }
+            },
+            run = { env -> env.openSingleFriend("link_main") },
+            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+        ),
+        Toggle(
+            K.LINK_PK_HIRE_ON.key, Group.ACCOUNT_LINK, "每天雇大号 PK", Glyphs.Target,
+            on = "每天优先雇佣指定大号当保镖打 PK（独立于普通顺带 PK 开关，同步计入每日 PK 次数）。",
+            off = "不雇佣大号当 PK 保镖。",
+            action = Backend.SETOPT, default = bd(K.LINK_PK_HIRE_ON),
+            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+        ),
+        NumberSetting(
+            K.LINK_PK_HIRE_TARGET.key, Group.ACCOUNT_LINK, "每天雇大号 PK 次数", Glyphs.Target,
+            unit = "次", range = 1..20, default = id(K.LINK_PK_HIRE_TARGET), presets = listOf(3, 5, 10),
+            summary = { n -> "每天雇大号当保镖打 $n 场 PK" },
+            sheetNote = "优先于普通随机 PK 与送败 PK；对手自动排除自己与大号，战力按我方与大号较高者估算。",
+            action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                    env.bool(K.LINK_PK_HIRE_ON.key, bd(K.LINK_PK_HIRE_ON))
+            },
+        ),
+        Toggle(
+            K.LINK_WORK_HIRE_ON.key, Group.ACCOUNT_LINK, "雇大号打工（强约束）", Glyphs.Briefcase,
+            on = "打工必须雇到指定大号才开工；大号不可雇或被拒时绝不换人、绝不独自开工（冲榜期间自动挂起防卡死）。",
+            off = "打工不强制绑定大号。",
+            action = Backend.SETOPT, default = bd(K.LINK_WORK_HIRE_ON),
+            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+        ),
+        Choice(
+            K.LINK_WORK_WAIT_POLICY.key, Group.ACCOUNT_LINK, "大号不可雇时策略", Glyphs.Clock,
+            options = listOf(
+                Option("wait", "严格等待大号空闲", "按 2→3→5 分钟阶梯等待重试，绝不独自打工"),
+                Option("other_task", "先做学习或冒险", "等待大号期间可改做学习或冒险，仍绝不独自打工"),
+            ),
+            default = sd(K.LINK_WORK_WAIT_POLICY), action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                    env.bool(K.LINK_WORK_HIRE_ON.key, bd(K.LINK_WORK_HIRE_ON))
+            },
+        ),
+        Toggle(
+            K.LINK_PK_LOSE_ON.key, Group.ACCOUNT_LINK, "每天输给大号 PK", Glyphs.Target,
+            on = "每天主动向指定大号发起 PK 送败，绕过战力与名单限制，双层保护绝不拉黑大号（连赢 3 场自动熔断）。",
+            off = "不向大号送败。",
+            action = Backend.SETOPT, default = bd(K.LINK_PK_LOSE_ON),
+            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+        ),
+        NumberSetting(
+            K.LINK_PK_LOSE_TARGET.key, Group.ACCOUNT_LINK, "每天输给大号次数", Glyphs.Target,
+            unit = "次", range = 1..10, default = id(K.LINK_PK_LOSE_TARGET), presets = listOf(1, 3, 5),
+            summary = { n -> "每天确认输给大号 $n 场" },
+            sheetNote = "只统计结算称号确认输掉的场次；若连续意外打赢大号 3 场或尝试达上限会自动熔断。",
+            action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                    env.bool(K.LINK_PK_LOSE_ON.key, bd(K.LINK_PK_LOSE_ON))
+            },
+        ),
+        Choice(
+            K.LINK_PK_LOSE_TIMING.key, Group.ACCOUNT_LINK, "送败时机", Glyphs.Clock,
+            options = listOf(
+                Option("after_reward", "打完今日收益 PK 后", "默认等满今日收益 PK 后再送败（未开普通 PK 时自动下调门槛防死锁）"),
+                Option("anytime", "随时（雇大号 PK 后）", "雇大号 PK 完成后即可向大号送败"),
+            ),
+            default = sd(K.LINK_PK_LOSE_TIMING), action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                    env.bool(K.LINK_PK_LOSE_ON.key, bd(K.LINK_PK_LOSE_ON))
+            },
+        ),
+        Action(
+            "link_partner_uins", Group.ACCOUNT_LINK, "信任的联动伙伴（大号侧）", Glyphs.Users,
+            summary = { env ->
+                val partners = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.parseUinCsv(
+                    env.string(K.LINK_PARTNER_UINS.key, ""),
+                )
+                val mainUin = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(
+                    env.string(K.LINK_MAIN_UIN.key, ""),
+                )
+                when {
+                    partners.isNotEmpty() -> "已信任 ${partners.size} 位联动伙伴（被其雇佣按下方召回策略执行）"
+                    mainUin.isNotEmpty() -> "未单独添加 · 目标大号已自动纳入互雇保护"
+                    else -> "未配置 · 大号可勾选自家小号，避免秒召回毁掉小号雇佣打工"
+                }
+            },
+            run = { env -> env.openFriendList("link_partners") },
+            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+        ),
+        Choice(
+            K.LINK_PARTNER_RECALL_MODE.key, Group.ACCOUNT_LINK, "被联动伙伴雇佣时召回", Glyphs.Bolt,
+            options = listOf(
+                Option("best_split", "进度到 71% 再召回", "默认：兼顾分成，防止大号秒召回作废小号打工"),
+                Option("none", "不召回（让伙伴干完）", "被联动伙伴雇走时不自动召回也不提醒"),
+                Option("follow", "跟随全局召回设置", "与普通好友采用相同的召回策略"),
+            ),
+            default = sd(K.LINK_PARTNER_RECALL_MODE), action = Backend.SETOPT,
+            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+        ),
+
         // ── 照顾与补给 ──
         NumberSetting(
             K.STAMINA_FLOOR.key, Group.CARE, "体力低于多少就喂", Glyphs.Bolt,
@@ -743,6 +1015,12 @@ object SettingsRegistry {
             action = Backend.SETOPT, default = bd(K.AD_COIN_ON),
         ),
         Toggle(
+            K.AD_STUDY_ON.key, Group.FREEBIES, "学习结算广告奖励", Glyphs.Sparkle,
+            on = "v2701 新版学习结算后自动领取激励广告奖励（如高钙奶等，极致冲榜期自动跳过）。",
+            off = "不领取学习结算广告奖励。",
+            action = Backend.SETOPT, default = bd(K.AD_STUDY_ON),
+        ),
+        Toggle(
             K.AD_BACKGROUND_CLAIM_ON.key, Group.FREEBIES, "后台领取广告奖励", Glyphs.Sparkle,
             on = "跳过广告播放直接上报完成领取（默认关）。这属于伪造广告曝光，可能触发账号风控或封禁，请自行评估风险。",
             off = "正常播放广告后再领取。",
@@ -779,9 +1057,10 @@ object SettingsRegistry {
             visible = { env -> env.bool(K.PK_ON.key, bd(K.PK_ON)) },
         ),
         NumberSetting(
-            K.PK_MARGIN.key, Group.PK, "只挑多弱的对手", Glyphs.Target,
-            unit = "%", range = 50..100, default = id(K.PK_MARGIN), presets = listOf(70, 80, 90, 95),
-            summary = { n -> "对手战力不超过我的 $n%" },
+            K.PK_MARGIN.key, Group.PK, "PK 战力上限", Glyphs.Target,
+            unit = "%", range = 50..10_000, default = id(K.PK_MARGIN), presets = listOf(83, 100, 200, 1000),
+            summary = { n -> "对手战力不超过我的 $n%（白名单指定好友不受限）" },
+            sheetNote = "默认 83%；点中间数字可直接输入（最高 10000%）。PK 名单设为白名单时，勾选的好友不受此限制。",
             action = Backend.SETOPT,
             visible = { env -> env.bool(K.PK_ON.key, bd(K.PK_ON)) },
         ),
@@ -795,7 +1074,7 @@ object SettingsRegistry {
                 val mode = rawMode.takeIf { it == "wl" || it == "bl" } ?: "bl"
                 when {
                     n == 0 -> "不限 · 所有好友都可作为 PK 对手"
-                    mode == "wl" -> "白名单 · 只和勾选的 $n 位好友 PK"
+                    mode == "wl" -> "白名单 · 只和勾选的 $n 位好友 PK（不受战力上限限制）"
                     else -> "黑名单 · 不和勾选的 $n 位好友 PK。输掉的对手会自动加进来。"
                 }
             },
@@ -1086,6 +1365,19 @@ object SettingsRegistry {
     fun friends(env: SettingsEnv): JSONObject = runCatching {
         JSONObject(Store.prefs(env.context).getString(Store.EXTRACT_FRIENDS, "{}") ?: "{}")
     }.getOrDefault(JSONObject())
+
+    /** 当前登录账号 UIN（界面侧用于联动目标自指提示）。 */
+    fun currentSelfUin(env: SettingsEnv): String {
+        val f = friends(env)
+        val fromFriends = f.optString(io.github.juwanhwang.autoqqpet.pet.FriendPolicy.KEY_SPARK_SELF_UIN).trim()
+            .ifEmpty { f.optString("self_uin").trim() }
+        return io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(fromFriends)
+            .ifEmpty {
+                io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(
+                    env.string("profile_like_last_uin", ""),
+                )
+            }
+    }
 
     fun csv(s: String, sep: String = ","): List<String> = s.split(sep).map { it.trim() }.filter { it.isNotEmpty() }
 

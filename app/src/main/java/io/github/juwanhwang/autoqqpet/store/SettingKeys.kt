@@ -142,7 +142,7 @@ object SettingKeys {
     val SETTLE_CLAIM_ON = b("settle_claim_on", true, "到期发领奖包", "任务到期时像人在页面一样点一下领奖")
     val ATTR_READ_ON = b("attr_read_on", true, "读属性与战力", "每小时读一次力量、智力、魅力，主页显示，PK 挑对手也用它")
     val EXP_READ_ON = b("exp_read_on", true, "读每日经验", "每小时读一次今日经验、上限和子任务进度，主页显示")
-    val PK_MARGIN = i("pk_margin", 83, "PK 战力余量", "只挑战力不超过我方百分之 N 的对手", 50L..100L)
+    val PK_MARGIN = i("pk_margin", 83, "PK 战力余量", "只挑战力不超过我方百分之 N 的对手（PK 白名单指定的好友不受此限）", 50L..10_000L)
     val SPARK_ON = b("spark_on", false, "每天自动踩好友", "每天把好友列表里的宠物好友各踩一次，陌生人不踩，火花名单排除的人除外（白名单模式只踩名单里的人）；每轮最多踩几人见下一项")
     val SPARK_MAX = i("spark_max", -1, "每日踩踩上限", "踩好友加回踩合计的每日总上限；-1=不限，是默认", -1L..1_000_000L)
     val SPARK_PER_ROUND = i("spark_per_round", 6, "每轮最多踩几人", "每 5 分钟一轮，一轮最多踩几人；默认 6 人", 1L..30L)
@@ -218,6 +218,10 @@ object SettingKeys {
         "rank_pk_on", false, "冲榜期间顺便打 PK",
         "默认关闭（冲榜周专注刷分不干扰节奏）；开启后冲榜期间按常规 PK 设置照常顺带打 PK",
     )
+    val RANK_TURBO_ON = b(
+        "rank_turbo_on", false, "极致冲榜",
+        "冲榜模式下启用极致衔接提速（1.2s 结算缓冲、强力闹钟唤醒、90s 静默禁区、杂事与历史后置、合并照顾与精简读包、跳过结算广告，每轮衔接压缩至 3~5s）；默认关闭，开启风险由用户自行判断",
+    )
     val RANK_TARGET_WEEK = i(
         "rank_target_week", 0, "冲榜目标周周一",
         "内部记录：本次冲榜锁定的目标周周一本地日号（0=按当前日期自动判定：周日切入自动卡分冲下周，周一至周六切入立即冲本周）",
@@ -241,6 +245,103 @@ object SettingKeys {
         choices = listOf("", "rank", "custom", "preset", "auto", "career", "only", "mix", "work"),
     )
 
+    // —— 大小号联动（雇大号 PK 保镖 / 强约束雇大号打工 / 每天送败给大号 / 大号侧召回保护）——
+    val LINK_ON = b("link_on", false, "大小号联动", "开启后按联动配置与指定大号及联动伙伴配合（雇大号 PK、强约束雇大号打工、送败给大号及大号侧召回保护）")
+    val LINK_MAIN_UIN = Def("link_main_uin", Type.STRING, "", "目标大号 QQ", "指定雇佣 PK 保镖、强约束雇佣打工与送败的目标大号 QQ 号（自动拦截自指）")
+    val LINK_MAIN_NAME = Def("link_main_name", Type.STRING, "", "目标大号昵称", "目标大号的保存昵称")
+    val LINK_PK_HIRE_ON = b("link_pk_hire_on", true, "每天雇大号 PK", "联动开启后每天优先雇佣指定大号当保镖打 PK（不依赖普通顺带 PK 开关，同步计入每日 PK 次数）")
+    val LINK_PK_HIRE_TARGET = i("link_pk_hire_target", 5, "每天雇大号 PK 次数", "每天最多雇佣大号当保镖打多少场 PK（默认 5 次）", 1L..20L)
+    val LINK_WORK_HIRE_ON = b("link_work_hire_on", true, "雇大号打工（强约束）", "打工强制雇佣指定大号：雇佣不成功绝不独自开工、绝不换其他好友；冲榜模式自动挂起防卡死")
+    val LINK_WORK_WAIT_POLICY = Def(
+        "link_work_wait_policy", Type.STRING, "wait", "大号不可雇时策略",
+        "wait=严格等待大号空闲（阶梯退避 2→3→5 分钟）；other_task=等待期间改做学习或冒险，绝不独自打工",
+        choices = listOf("wait", "other_task"),
+    )
+    val LINK_PK_LOSE_ON = b("link_pk_lose_on", true, "每天输给大号 PK", "每天主动向指定大号发起 PK 送败，绕过战力/名单/次数限制且双层防拉黑保护")
+    val LINK_PK_LOSE_TARGET = i("link_pk_lose_target", 3, "每天输给大号次数", "每天确认输给大号的 PK 场次（默认 3 次；连赢 3 场自动熔断）", 1L..10L)
+    val LINK_PK_LOSE_TIMING = Def(
+        "link_pk_lose_timing", Type.STRING, "after_reward", "送败时机",
+        "after_reward=打完每日收益 PK 后再送败（未开普通 PK 时自动下调门槛防死锁）；anytime=雇大号 PK 完成后即可送败",
+        choices = listOf("after_reward", "anytime"),
+    )
+    val LINK_PARTNER_UINS = Def("link_partner_uins", Type.STRING, "", "信任的联动伙伴", "大号侧/互雇保护名单（逗号分隔 QQ 号）：被名单里的联动小号及目标大号雇佣打工时按下方策略召回")
+    val LINK_PARTNER_RECALL_MODE = Def(
+        "link_partner_recall_mode", Type.STRING, "best_split", "被联动伙伴雇佣时召回",
+        "best_split=进度到 71% 再召回（默认，防止秒召回作废小号打工）；none=不召回让伙伴干完；follow=跟随全局召回设置",
+        choices = listOf("best_split", "none", "follow"),
+    )
+
+    // —— v2701 新版出门：打工委托自动刷新 / 加速沙漏自动使用 / 学习结算广告 ——
+    val WORK_REFRESH_ON = b(
+        "work_refresh_on", false, "打工委托自动刷新",
+        "v2701 打工开工前按策略自动刷新委托；关闭时仍可在当前 4 张委托中择优，不消耗任何刷新",
+    )
+    val WORK_REFRESH_FREE_ON = b(
+        "work_refresh_free_on", true, "优先用免费刷新",
+        "允许优先使用每日免费刷新次数",
+    )
+    val WORK_REFRESH_TICKET_ON = b(
+        "work_refresh_ticket_on", false, "允许用刷新券",
+        "免费次数用完后允许使用背包中的委托刷新券（疲劳期除工分策略外自动停用，绝不自动购买）",
+    )
+    val WORK_OFFER_STRATEGY = Def(
+        "work_offer_strategy", Type.STRING, "net_gold_hr", "委托选单策略",
+        "net_gold_hr=净时薪金币（扣体力饼干与清洁香皂成本）；max_gold=单次总金币最高；points_hr=时薪工分最高；balanced=品质与净时薪均衡",
+        choices = listOf("net_gold_hr", "max_gold", "points_hr", "balanced"),
+    )
+    val WORK_REFRESH_MIN_QUALITY = Def(
+        "work_refresh_min_quality", Type.STRING, "gold", "达标停刷品质",
+        "any=不限；blue=蓝；purple=紫；gold=金；red=红；命中任一达标可做委托立即停刷",
+        choices = listOf("any", "blue", "purple", "gold", "red"),
+    )
+    val WORK_REFRESH_MAX_TICKETS = i(
+        "work_refresh_max_tickets", 3, "单轮最多用券",
+        "单次开工最多使用几张刷新券（0=本轮不用券）",
+        0L..20L,
+    )
+    val WORK_REFRESH_TICKET_RESERVE = i(
+        "work_refresh_ticket_reserve", 5, "刷新券保留底线",
+        "刷新券持有量不高于此底线时停止用券",
+        0L..999L,
+    )
+    val WORK_ALLOW_MOOD_COST = b(
+        "work_allow_mood_cost", false, "允许耗心情长单",
+        "允许选择扣减心情的 240 分钟长单；关闭时默认过滤，4 张全扣心情时优先刷新，无刷新再兜底",
+    )
+    val AD_STUDY_ON = b(
+        "ad_study_on", false, "学习结算广告奖励",
+        "v2701 新版学习（6100_10_*）结算后自动领取激励广告奖励（rewardType=63）",
+    )
+    val HOURGLASS_ON = b(
+        "hourglass_on", false, "自动使用加速沙漏",
+        "任务进行中自动使用背包里的加速沙漏缩短剩余时长（仅自家非被雇学工，不增加额外疲劳）",
+    )
+    val HOURGLASS_SCOPE = Def(
+        "hourglass_scope", Type.STRING, "work", "沙漏适用范围",
+        "work=仅打工；study=仅学习；both=打工与学习（冒险无加速入口，不生效）",
+        choices = listOf("work", "study", "both"),
+    )
+    val HOURGLASS_STRATEGY = Def(
+        "hourglass_strategy", Type.STRING, "min_remain", "沙漏使用策略",
+        "anti_overflow=防恢复溢出（满仓暂停恢复时用 1 颗重启倒计时）；min_remain=剩余达指定时长时用；rank_only=仅冲榜模式用；burn_all=有库存就用（防尾部浪费）",
+        choices = listOf("anti_overflow", "min_remain", "rank_only", "burn_all"),
+    )
+    val HOURGLASS_MIN_REMAIN_MIN = i(
+        "hourglass_min_remain_min", 30, "触发最短剩余时长",
+        "按剩余时长策略下，任务剩余不少于此分钟数时才触发使用沙漏",
+        5L..240L,
+    )
+    val HOURGLASS_RESERVE = i(
+        "hourglass_reserve", 0, "沙漏保留底线",
+        "沙漏可用数量不高于此底线时停止使用",
+        0L..999L,
+    )
+    val HOURGLASS_MAX_PER_TASK = i(
+        "hourglass_max_per_task", 10, "单趟最多用沙漏",
+        "单趟任务最多使用多少颗沙漏（0=不限，仍受服务端单趟上限约束）",
+        0L..50L,
+    )
+
     val ALL: List<Def> = listOf(
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
         HIRE_FEED_MODE, HIRE_FEED_COUNT, HIRE_FEED_TARGET,
@@ -253,8 +354,16 @@ object SettingKeys {
         ALARM_CLOCK_ON, SCREEN_PAUSE_ON, NOTIFY_OPEN, NIGHT_PAUSE_ON, NIGHT_PAUSE_START, NIGHT_PAUSE_END, SHORT_ADV_GAP_S, SETTLE_BUFFER_S, LOG_KEEP_DAYS,
         CAREER_TARGET, CAREER_AFTER_DONE, CAREER_PREV_MODE, CAREER_HIDDEN_PUSH_TIRED,
         JOB_AUTO_UNLOCK_ON, JOB_AUTO_UNLOCK_SCOPE, JOB_UNLOCK_MAX_SINGLE, JOB_UNLOCK_MAX_DAILY,
-        RANK_TRACK, RANK_AFTER_DONE, RANK_PREV_MODE, RANK_PK_ON, RANK_TARGET_WEEK,
+        RANK_TRACK, RANK_AFTER_DONE, RANK_PREV_MODE, RANK_PK_ON, RANK_TURBO_ON, RANK_TARGET_WEEK,
         MODE_RETURN_AT, MODE_RETURN_TO, MODE_RETURN_FROM,
+        LINK_ON, LINK_MAIN_UIN, LINK_MAIN_NAME, LINK_PK_HIRE_ON, LINK_PK_HIRE_TARGET,
+        LINK_WORK_HIRE_ON, LINK_WORK_WAIT_POLICY, LINK_PK_LOSE_ON, LINK_PK_LOSE_TARGET,
+        LINK_PK_LOSE_TIMING, LINK_PARTNER_UINS, LINK_PARTNER_RECALL_MODE,
+        WORK_REFRESH_ON, WORK_REFRESH_FREE_ON, WORK_REFRESH_TICKET_ON, WORK_OFFER_STRATEGY,
+        WORK_REFRESH_MIN_QUALITY, WORK_REFRESH_MAX_TICKETS, WORK_REFRESH_TICKET_RESERVE, WORK_ALLOW_MOOD_COST,
+        AD_STUDY_ON,
+        HOURGLASS_ON, HOURGLASS_SCOPE, HOURGLASS_STRATEGY,
+        HOURGLASS_MIN_REMAIN_MIN, HOURGLASS_RESERVE, HOURGLASS_MAX_PER_TASK,
     )
 
     private val BY_KEY = ALL.associateBy { it.key }

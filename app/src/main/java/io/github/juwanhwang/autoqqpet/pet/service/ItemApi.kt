@@ -35,12 +35,12 @@ class ItemApi(private val s: PetSession) {
     )
 
     /**
-     * 0x9d9e_0：使用加成道具（反编译 `pet_play.apk` `Li6/f;` + `Lv5/z0;` + `Lp5/b;` 定案）：
-     * `{1:petId, 2:storyId, 3:族id, 4:{1:族id, 2:真实itemId(SKU), 3:1}, 5:trace}`。
-     * 注意 `f4.2` 必须是背包里实际持有的 SKU `itemId`（例如波波奶茶=1、元气美式=2 等），而非场景号；
-     * 回包是效果描述（如「金币 +500」）；同趟重复使用会拒 135109。
+     * 0x9d9e_0：使用加成道具 / 加速沙漏（反编译 `pet_play.apk` `Li6/f;` + `pet_outdoor.apk` `i6/i0.java:247` 定案）：
+     * `{1:petId, 2:storyId, 3:族id, 4:{1:族id, 2:真实itemId(SKU), 3:count}, 5:trace}`。
+     * 注意 `f4.2` 必须是背包里实际持有的 SKU `itemId`（例如波波奶茶=1、元气美式=2 或动态沙漏 itemId），而非场景号；
+     * `count` 默认 1，加速沙漏可传批量个数；回包是效果描述（如「金币 +500」）；普通学习加成同趟重复使用会拒 135109。
      */
-    fun use(family: Long, storyId: String, itemId: Long = ItemFamily.scene(family)): String = Parsers.describe(
+    fun use(family: Long, storyId: String, itemId: Long = ItemFamily.scene(family), count: Int = 1): String = Parsers.describe(
         s.write(Commands.ITEM_USE) {
             useBody(
                 petId = s.ensurePetId(),
@@ -48,6 +48,7 @@ class ItemApi(private val s: PetSession) {
                 family = family,
                 itemId = itemId,
                 traceId = "${System.currentTimeMillis()}_${Random.nextInt(100_000, 10_000_000)}",
+                count = count,
             )
         },
     )
@@ -108,13 +109,14 @@ class ItemApi(private val s: PetSession) {
     }
 
     companion object {
-        /** 构造 `0x9d9e_0`（`Lv5/z0`）使用道具请求体（纯函数，单测直验 `f4.2 = itemId`）。 */
+        /** 构造 `0x9d9e_0`（`Lv5/z0`）使用道具请求体（纯函数，单测直验 `f4.2 = itemId` 与 `f4.3 = count`）。 */
         internal fun useBody(
             petId: String,
             storyId: String,
             family: Long,
             itemId: Long,
             traceId: String,
+            count: Int = 1,
         ): ByteArray {
             val targetId = if (itemId > 0L) itemId else ItemFamily.scene(family)
             return pb {
@@ -124,7 +126,7 @@ class ItemApi(private val s: PetSession) {
                 msg(4) {
                     num(1, family)
                     num(2, targetId)
-                    num(3, 1)
+                    num(3, count.coerceAtLeast(1).toLong())
                 }
                 str(5, traceId)
             }

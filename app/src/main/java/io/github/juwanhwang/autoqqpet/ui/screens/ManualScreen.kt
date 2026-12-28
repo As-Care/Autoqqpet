@@ -1,6 +1,7 @@
 package io.github.juwanhwang.autoqqpet.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -449,7 +450,13 @@ private fun QuickSparkTargetsSheet(
         title = "快捷踩踩多号名单",
         subtitle = "按 QQ 号保存。已选好友的账号只踩所选好友，留空则沿用宠物好友列表。",
     ) {
-        LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        LazyColumn(
+            Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false),
+            contentPadding = PaddingValues(bottom = Space.sm),
+            verticalArrangement = Arrangement.spacedBy(Space.xs),
+        ) {
             item(key = "accounts") {
                 Column {
                     Text("选择要配置的 QQ 号", style = AevumType.label, color = c.inkMuted)
@@ -866,54 +873,82 @@ private fun DailyShareFriendSheet(
                 }
             }
             Spacer(Modifier.height(Space.sm))
-            Text("共 ${roster.size} 位好友", style = AevumType.label, color = c.inkMuted, modifier = Modifier.padding(Space.xs))
-            LazyColumn(
-                Modifier
-                    .fillMaxWidth()
-                    .then(if (shown.size >= 6) Modifier.height(360.dp) else Modifier.heightIn(max = 360.dp)),
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = Space.xs, vertical = Space.xs),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                items(shown, key = { it.first }) { (uin, name) ->
-                    val selected = uin == pickedUin
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .clip(RoundedCornerShape(Radius.sm))
-                            .selectable(
-                                selected = selected,
-                                role = Role.RadioButton,
-                                onClick = {
-                                    haptics.tick()
-                                    pickedUin = uin
-                                },
-                            )
-                            .padding(horizontal = Space.sm, vertical = Space.sm)
-                            .animateItem(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(name.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
-                            Text(uin, style = AevumType.caption, color = c.inkMuted)
+                Text("共 ${roster.size} 位好友", style = AevumType.label, color = c.inkMuted, modifier = Modifier.weight(1f))
+                Text(
+                    "刷新好友列表",
+                    style = AevumType.label,
+                    color = c.accent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(Radius.sm))
+                        .clickable(role = Role.Button) { haptics.tick(); onRefresh() }
+                        .padding(horizontal = Space.sm, vertical = Space.xs),
+                )
+            }
+            if (shown.isEmpty()) {
+                Text("没有匹配的好友", style = AevumType.caption, color = c.inkMuted, modifier = Modifier.padding(vertical = Space.md))
+            } else {
+                LazyColumn(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    contentPadding = PaddingValues(bottom = Space.sm),
+                ) {
+                    items(shown, key = { it.first }) { (uin, name) ->
+                        val selected = uin == pickedUin
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clip(RoundedCornerShape(Radius.sm))
+                                .selectable(
+                                    selected = selected,
+                                    role = Role.RadioButton,
+                                    onClick = {
+                                        haptics.tick()
+                                        pickedUin = uin
+                                    },
+                                )
+                                .padding(horizontal = Space.sm, vertical = Space.sm)
+                                .animateItem(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(name.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
+                                Text(uin, style = AevumType.caption, color = c.inkMuted)
+                            }
+                            Radio(selected)
                         }
-                        Radio(selected)
                     }
                 }
             }
-            Spacer(Modifier.height(Space.lg))
+            Spacer(Modifier.height(Space.md))
             val pickedName = roster.firstOrNull { it.first == pickedUin }?.second.orEmpty()
-            AevumButton(
-                "保存",
-                enabled = pickedUin.isNotEmpty(),
-                onClick = {
-                    haptics.confirm()
-                    onSelect(pickedUin, pickedName)
-                },
-            )
-            Spacer(Modifier.height(Space.xs))
-            AevumButton("刷新好友列表", onClick = onRefresh, tone = ButtonTone.SECONDARY, glyph = Glyphs.Refresh)
             if (currentUin.isNotEmpty()) {
-                Spacer(Modifier.height(Space.xs))
-                AevumButton("清除已选", onClick = { haptics.tick(); onSelect("", "") }, tone = ButtonTone.GHOST)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                    AevumButton("清除已选", onClick = { haptics.tick(); onSelect("", "") }, tone = ButtonTone.SECONDARY, modifier = Modifier.weight(1f))
+                    AevumButton(
+                        "保存",
+                        enabled = pickedUin.isNotEmpty(),
+                        onClick = {
+                            haptics.confirm()
+                            onSelect(pickedUin, pickedName)
+                        },
+                        modifier = Modifier.weight(2f),
+                    )
+                }
+            } else {
+                AevumButton(
+                    "保存",
+                    enabled = pickedUin.isNotEmpty(),
+                    onClick = {
+                        haptics.confirm()
+                        onSelect(pickedUin, pickedName)
+                    },
+                )
             }
         }
     }

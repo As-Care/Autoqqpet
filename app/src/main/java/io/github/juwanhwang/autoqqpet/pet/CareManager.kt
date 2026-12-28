@@ -66,14 +66,27 @@ class CareManager(
     private val alert: (String) -> Unit = {},
     /** 香皂单价（与求解器同源，来自设置 soap_price）：买洗护的回包只有成功码、没有金额，记账按单价×数量。 */
     private val soapPrice: Int = 2,
+    /** 冲榜等高时效场景压缩喂食后落账等待（~350ms vs 常规 ~700ms）。 */
+    private val fastSettle: Boolean = false,
+    /** 可选休眠注入（单测用；默认按 HumanJitter 休眠）。 */
+    private val sleeper: ((Long) -> Unit)? = null,
 ) {
+
+    /** 批量照顾返回：携带最新数值与动作数，避免调用方每喂/洗一次再多发一轮 `service.readValues()`。 */
+    data class CareResult(
+        val ok: Boolean,
+        val value: Double,
+        val actions: Int = 0,
+        val skippedNoStock: Boolean = false,
+    )
 
     companion object {
         const val FAIL_LIMIT = 3
         const val KEY_FEED_FAIL = "feed-fail"
         const val KEY_BATH_FAIL = "bath-fail"
         private const val RESTOCK = 10
-        private const val SETTLE_MS = 700L
+        internal const val SETTLE_MS = 700L
+        internal const val FAST_SETTLE_MS = 350L
         private const val MAX_ACTIONS = 30
     }
 
@@ -105,61 +118,106 @@ class CareManager(
     }
 
     /** 喂一颗饼干（缺货先补），以体力上涨为准。 */
-    fun feed(fromHunger: Double): Boolean {
-        if (feedBlocked() || noFood()) return false
-        var stock = PetResult.read { service.inventory.biscuits() }.getOrNull() ?: return false
-        if (stock <= 0L && autoBuy) {
-            log("🍪 饼干用完，自动补货 $RESTOCK 个…")
-            val buy = PetResult.write { service.inventory.buyFood(RESTOCK) }
-            log("  买饼干 → " + buy.describe())
-            // 买货回包带实付金额（cost 字段）：记成模块自家支出，免得今日基线把这笔算成用户手动消费
-            buy.getOrNull()?.let { text ->
-                Regex("""cost=(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
-                    ?.let { daily?.noteModuleGoldSpend(it) }
+    fun feed(fromHunger: Double): Boolean = feedToTarget(fromHunger, fromHunger + 0.1, maxActions = 1).let { it.ok && it.actions > 0 }
+
+    /**
+     * 批量喂食至 [target]（单轮最多 [maxActions] 次）：
+     * - 仅开场（与缺货自动补货后）读一次饼干库存，循环内本地递减，省去逐颗重复查库存包；
+     * - 直接返回最新体力值，调用方无需再额外补发 `service.readValues()`（省 2 包/颗）。
+     */
+    fun feedToTarget(startHunger: Double, target: Double, maxActions: Int = MAX_ACTIONS): CareResult {
+        var cur = startHunger
+        var actions = 0
+        if (cur >= target) return CareResult(ok = true, value = cur, actions = 0)
+        if (feedBlocked()) return CareResult(ok = false, value = cur, actions = 0)
+        if (noFood()) return CareResult(ok = false, value = cur, actions = 0, skippedNoStock = true)
+        var stock = PetResult.read { service.inventory.biscuits() }.getOrNull()
+            ?: return CareResult(ok = false, value = cur, actions = 0)
+        while (cur < target && actions < maxActions && !feedBlocked() && !noFood()) {
+            if (stock <= 0L && autoBuy) {
+                log("🍪 饼干用完，自动补货 $RESTOCK 个…")
+                val buy = PetResult.write { service.inventory.buyFood(RESTOCK) }
+                log("  买饼干 → " + buy.describe())
+                // 买货回包带实付金额（cost 字段）：记成模块自家支出，免得今日基线把这笔算成用户手动消费
+                buy.getOrNull()?.let { text ->
+                    Regex("""cost=(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                        ?.let { daily?.noteModuleGoldSpend(it) }
+                }
+                stock = PetResult.read { service.inventory.biscuits() }.getOrNull() ?: 0L
             }
-            stock = PetResult.read { service.inventory.biscuits() }.getOrNull() ?: 0L
+            if (stock <= 0L) {
+                noFoodUntil = System.currentTimeMillis() + 60_000L
+                log("🍪 暂无饼干，跳过喂食，60秒后复查库存")
+                return CareResult(ok = false, value = cur, actions = actions, skippedNoStock = true)
+            }
+            val r = PetResult.write { service.inventory.feed(Proto.BISCUIT_FOOD_ID) }
+            pause()
+            val now = service.profile.values(withGold = false).hunger
+            val ok = now > cur
+            log(if (ok) "🍖 喂食 ${cur.toInt()}→${now.toInt()}" else "🍖 喂食无效(${cur.toInt()}→${now.toInt()})：${r.describe()}")
+            if (ok) {
+                daily?.setCount(KEY_FEED_FAIL, 0); ban.clear(KEY_FEED_FAIL)
+                cur = now
+                stock = (stock - 1L).coerceAtLeast(0L)
+                actions++
+            } else {
+                noteFail(KEY_FEED_FAIL, "喂食", r.describe())
+                return CareResult(ok = false, value = now, actions = actions)
+            }
         }
-        if (stock <= 0L) {
-            noFoodUntil = System.currentTimeMillis() + 60_000L
-            log("🍪 暂无饼干，跳过喂食，60秒后复查库存")
-            return false
-        }
-        val r = PetResult.write { service.inventory.feed(Proto.BISCUIT_FOOD_ID) }
-        pause()
-        val now = service.profile.values(withGold = false).hunger
-        val ok = now > fromHunger
-        log(if (ok) "🍖 喂食 ${fromHunger.toInt()}→${now.toInt()}" else "🍖 喂食无效(${fromHunger.toInt()}→${now.toInt()})：${r.describe()}")
-        if (ok) { daily?.setCount(KEY_FEED_FAIL, 0); ban.clear(KEY_FEED_FAIL) } else noteFail(KEY_FEED_FAIL, "喂食", r.describe())
-        return ok
+        return CareResult(ok = true, value = cur, actions = actions)
     }
 
     /** 用一块香皂（缺货先补），以清洁上涨为准。没香皂又买不到 → 返回 true（不拿它卡住循环）。 */
-    fun bath(fromClean: Double): Boolean {
-        if (bathBlocked()) return false
-        if (noSoap()) return true
-        var soap = PetResult.read { service.inventory.soap() }.getOrNull() ?: return false
-        if (soap <= 0L && autoBuy) {
-            log("🧼 香皂用完，自动购买 $RESTOCK 个…")
-            val buy = PetResult.write { service.inventory.buyBathItem(Proto.SOAP_ITEM_ID, RESTOCK) }
-            log("  买香皂 → " + buy.describe())
-            // 买洗护回包只有成功码（result=1）没有金额：确认买成后按单价×数量记模块自家支出
-            val code = buy.getOrNull()?.let { Regex("""result=(\d+)""").find(it)?.groupValues?.get(1)?.toLongOrNull() }
-            if (code == 1L) daily?.noteModuleGoldSpend(RESTOCK * soapPrice)
-            soap = PetResult.read { service.inventory.soap() }.getOrNull() ?: 0L
+    fun bath(fromClean: Double): Boolean = bathToTarget(fromClean, fromClean + 0.1, maxActions = 1).ok
+
+    /**
+     * 批量洗澡至 [target]（单轮最多 [maxActions] 次）：
+     * - 仅开场（与缺货自动购买后）读一次香皂库存，循环内本地递减；
+     * - 写包回包首数即最新清洁值（`Parsers.bathClean`），免睡免再读 `values()`；
+     * - 没香皂又买不到返回 `ok = true, skippedNoStock = true`（不拿它卡住主循环）。
+     */
+    fun bathToTarget(startClean: Double, target: Double, maxActions: Int = MAX_ACTIONS): CareResult {
+        var cur = startClean
+        var actions = 0
+        if (cur >= target) return CareResult(ok = true, value = cur, actions = 0)
+        if (bathBlocked()) return CareResult(ok = false, value = cur, actions = 0)
+        if (noSoap()) return CareResult(ok = true, value = cur, actions = 0, skippedNoStock = true)
+        var soap = PetResult.read { service.inventory.soap() }.getOrNull()
+            ?: return CareResult(ok = false, value = cur, actions = 0)
+        while (cur < target && actions < maxActions && !bathBlocked()) {
+            if (noSoap()) return CareResult(ok = true, value = cur, actions = actions, skippedNoStock = true)
+            if (soap <= 0L && autoBuy) {
+                log("🧼 香皂用完，自动购买 $RESTOCK 个…")
+                val buy = PetResult.write { service.inventory.buyBathItem(Proto.SOAP_ITEM_ID, RESTOCK) }
+                log("  买香皂 → " + buy.describe())
+                // 买洗护回包只有成功码（result=1）没有金额：确认买成后按单价×数量记模块自家支出
+                val code = buy.getOrNull()?.let { Regex("""result=(\d+)""").find(it)?.groupValues?.get(1)?.toLongOrNull() }
+                if (code == 1L) daily?.noteModuleGoldSpend(RESTOCK * soapPrice)
+                soap = PetResult.read { service.inventory.soap() }.getOrNull() ?: 0L
+            }
+            if (soap <= 0L) {
+                noSoapUntil = System.currentTimeMillis() + 60_000L
+                log("🛁 暂无香皂，跳过洗澡，60秒后复查库存")
+                return CareResult(ok = true, value = cur, actions = actions, skippedNoStock = true)
+            }
+            val r = PetResult.write { service.inventory.bathRaw(Proto.SOAP_ITEM_ID, 1) }
+            // 写包回包首数 = 服务器新值（交接 §9.7④：洗澡回 f1=90 时清洁就是 90）→ 有值就不再复读
+            val replied = r.getOrNull()?.let { io.github.juwanhwang.autoqqpet.pet.parse.Parsers.bathClean(it) }
+            val now = replied?.toDouble() ?: run { pause(); service.profile.values(withGold = false).clean }
+            val ok = now > cur
+            log(if (ok) "🛁 洗澡 ${cur.toInt()}→${now.toInt()}" else "🛁 洗澡无效(${cur.toInt()}→${now.toInt()})：${r.describe()}")
+            if (ok) {
+                daily?.setCount(KEY_BATH_FAIL, 0); ban.clear(KEY_BATH_FAIL)
+                cur = now
+                soap = (soap - 1L).coerceAtLeast(0L)
+                actions++
+            } else {
+                noteFail(KEY_BATH_FAIL, "洗澡", r.describe())
+                return CareResult(ok = false, value = now, actions = actions)
+            }
         }
-        if (soap <= 0L) {
-            noSoapUntil = System.currentTimeMillis() + 60_000L
-            log("🛁 暂无香皂，跳过洗澡，60秒后复查库存")
-            return true
-        }
-        val r = PetResult.write { service.inventory.bathRaw(Proto.SOAP_ITEM_ID, 1) }
-        // 写包回包首数 = 服务器新值（交接 §9.7④：洗澡回 f1=90 时清洁就是 90）→ 有值就不再复读
-        val replied = r.getOrNull()?.let { io.github.juwanhwang.autoqqpet.pet.parse.Parsers.bathClean(it) }
-        val now = replied?.toDouble() ?: run { pause(); service.profile.values(withGold = false).clean }
-        val ok = now > fromClean
-        log(if (ok) "🛁 洗澡 ${fromClean.toInt()}→${now.toInt()}" else "🛁 洗澡无效(${fromClean.toInt()}→${now.toInt()})：${r.describe()}")
-        if (ok) { daily?.setCount(KEY_BATH_FAIL, 0); ban.clear(KEY_BATH_FAIL) } else noteFail(KEY_BATH_FAIL, "洗澡", r.describe())
-        return ok
+        return CareResult(ok = true, value = cur, actions = actions)
     }
 
     /** 手动入口：反复喂/洗直到达到目标（单轮最多 [MAX_ACTIONS] 次）。 */
@@ -206,7 +264,18 @@ class CareManager(
         }
     }
 
-    private fun pause() = try {
-        Thread.sleep(io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(SETTLE_MS, 0.9, 1.9))
-    } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+    private fun pause() {
+        val ms = if (fastSettle) {
+            io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(FAST_SETTLE_MS, 0.9, 1.3)
+        } else {
+            io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forSleep(SETTLE_MS, 0.9, 1.9)
+        }
+        if (sleeper != null) {
+            sleeper.invoke(ms)
+            return
+        }
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+    }
 }

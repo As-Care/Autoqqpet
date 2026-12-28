@@ -66,6 +66,8 @@ class RecallGuard(
 
     /** 已经为哪份工记过“拉了通知也没匹配上”的诊断（每份工只记一次，免得刷屏）。 */
     private val noMatchLogged = mutableSetOf<String>()
+    /** 已经为哪份工记过“被联动伙伴雇佣不召回”的日志（每份工只记一次）。 */
+    private val partnerNoRecallLogged = mutableSetOf<String>()
 
     /**
      * 这份工按什么口径算“该召回/该提醒”的：
@@ -120,8 +122,38 @@ class RecallGuard(
     private fun matchNotice(st: StoryStatus): HiredNotice? {
         val m = HireDetect.match(st, false, view.hiredNotices, daily.hireNoticeBinds(), System.currentTimeMillis()) ?: return null
         daily.bindHireNotice(HireDetect.noticeKey(m), st.storyId)
-        daily.markConfirmedHired(st.storyId, m.employer)
+        daily.markConfirmedHired(st.storyId, m.employer, m.employerUin)
         return m
+    }
+
+    /** 解析已确认被雇打工的雇主 QQ 号（优先持久化表，回退已绑定的 0x994a 通知 f1）。 */
+    internal fun resolveEmployerUin(story: StoryStatus, source: Source?): String {
+        if (source != Source.NOTICE) return ""
+        val saved = daily.confirmedHiredEmployerUin(story.storyId)
+        if (saved.isNotEmpty()) return saved
+        val binds = daily.hireNoticeBinds()
+        val matched = view.hiredNotices.firstOrNull { binds[HireDetect.noticeKey(it)] == story.storyId }
+        val uin = matched?.employerUin.orEmpty()
+        if (uin.isNotEmpty()) {
+            daily.markConfirmedHired(story.storyId, matched?.employer.orEmpty(), uin)
+        }
+        return uin
+    }
+
+    /** 依据大小号联动伙伴表计算本趟被雇的实际召回策略（冲榜模式仍沿用冲榜护栏）。 */
+    internal fun effectiveRecallFor(story: StoryStatus?, source: Source?): AccountLinkPolicy.EffectiveRecall {
+        if (story == null || source == null || config.rankMode) {
+            return AccountLinkPolicy.EffectiveRecall(config.effectiveRecallEnabled, config.effectiveRecallMode, isPartner = false)
+        }
+        val empUin = resolveEmployerUin(story, source)
+        val selfUin = runCatching { service.selfUin() }.getOrDefault("")
+        return AccountLinkPolicy.resolveEffectiveRecall(
+            config = config.linkConfig,
+            selfUin = selfUin,
+            employerUin = empUin,
+            globalRecallEnabled = config.effectiveRecallEnabled,
+            globalRecallMode = config.effectiveRecallMode,
+        )
     }
 
     /**
@@ -144,6 +176,7 @@ class RecallGuard(
         if (story != null && story.remainingSeconds > 0) lastStory = story
         val source = story?.takeIf { !daily.isSettled(it.storyId) }?.let { confirmSource(it) }
         val isHired = source != null
+        val effRecall = effectiveRecallFor(story, source)
         view.hiredNow = isHired
         if (isHired && story != null) {
             view.hiredEmployer = if (source == Source.NOTICE) {
@@ -152,8 +185,8 @@ class RecallGuard(
                     view.hiredNotices.firstOrNull { binds[HireDetect.noticeKey(it)] == story.storyId }?.employer.orEmpty()
                 }
             } else ""
-            val mode = config.effectiveRecallMode
-            view.hiredRecallAt = if (config.effectiveRecallEnabled && mode != "immediate" && story.durationSeconds > 0) {
+            val mode = effRecall.mode
+            view.hiredRecallAt = if (effRecall.enabled && mode != "immediate" && story.durationSeconds > 0) {
                 if (story.startedAt > 1_000_000_000L) {
                     story.startedAt * 1000L + (story.durationSeconds * StoryStatus.RECALL_AT_PROGRESS * 1000.0).toLong()
                 } else {
@@ -165,10 +198,19 @@ class RecallGuard(
             view.hiredEmployer = ""
             view.hiredRecallAt = 0L
         }
-        remind(story, source)
-        if (story == null || !isHired || !config.effectiveRecallEnabled) return Outcome.None
+        remind(story, source, effRecall)
+        if (story == null || !isHired || !effRecall.enabled) {
+            if (story != null && isHired && effRecall.isPartner && effRecall.mode == AccountLinkPolicy.PARTNER_RECALL_NONE &&
+                partnerNoRecallLogged.add(story.storyId)
+            ) {
+                val who = view.hiredEmployer.ifBlank { effRecall.matchedPartnerUin }
+                log("🤝 被联动伙伴「$who」雇佣打工 ${story.storyId}，按联动策略「不召回」让对方完整干完")
+            }
+            return Outcome.None
+        }
         val label = if (source == Source.EXTERNAL) "外部打工" else "被雇打工"
-        val mode = config.effectiveRecallMode
+        val mode = effRecall.mode
+        val partnerNote = if (effRecall.isPartner) "·联动伙伴保护" else ""
         if (TaskManager.shouldRecall(story, mode)) {
             val r = PetResult.write { service.story.recall(story.storyId) }
             val o = r.getOrNull()
@@ -181,19 +223,20 @@ class RecallGuard(
                 daily.clearPending(); daily.increment("recall"); alerts.clear(Alerts.RECALL)
                 if ((o?.gold ?: 0) > 0) daily.setCount("recall_gold", daily.count("recall_gold") + (o?.gold ?: 0).toInt())
             }
-            log(if (ok) "🔄 $label 召回 ${story.storyId}（策略=$mode 进度=${pct(story)}%）→ 到账 ${o?.gold ?: "?"} 金币${if (o?.partial == true) "（${o.notice}）" else ""}"
+            log(if (ok) "🔄 $label 召回 ${story.storyId}（策略=$mode$partnerNote 进度=${pct(story)}%）→ 到账 ${o?.gold ?: "?"} 金币${if (o?.partial == true) "（${o.notice}）" else ""}"
             else "⚠️ 召回未确认生效：${r.describe()}，不再重试该 storyId")
             return Outcome.Recalled(story.storyId, ok)
         }
         val toSplit = (story.durationSeconds * StoryStatus.RECALL_AT_PROGRESS - story.elapsedSeconds).coerceAtLeast(1.0)
         val waitMs = if (story.durationSeconds > 0) toSplit.toLong() * 1000 + 5_000 else 60_000L
-        log("⏳ $label ${story.storyId} 进度=${pct(story)}%，${waitMs / 1000}s 后到 71% 再召回")
+        log("⏳ $label ${story.storyId}（策略=$mode$partnerNote）进度=${pct(story)}%，${waitMs / 1000}s 后到 71% 再召回")
         return Outcome.WaitUntil(story.storyId, System.currentTimeMillis() + waitMs)
     }
 
-    /** 提醒（开关 hire_alert_on）：已确认（被雇，或外部打工开关下的外部工）、自动召回没开、进度到 71% 时提醒去 QQ 点召回。 */
-    private fun remind(story: StoryStatus?, source: Source?) {
-        val want = story != null && source != null && config.hireReminder && !config.effectiveRecallEnabled
+    /** 提醒（开关 hire_alert_on）：已确认（被雇，或外部打工开关下的外部工）、自动召回没开且非联动伙伴不召回模式、进度到 71% 时提醒去 QQ 点召回。 */
+    private fun remind(story: StoryStatus?, source: Source?, effRecall: AccountLinkPolicy.EffectiveRecall) {
+        val suppressedByPartner = effRecall.isPartner && effRecall.mode == AccountLinkPolicy.PARTNER_RECALL_NONE
+        val want = story != null && source != null && config.hireReminder && !effRecall.enabled && !suppressedByPartner
         if (!want || story == null) {
             if (daily.recallNotifiedFor().isNotEmpty()) daily.markRecallNotified("")
             alerts.clear(Alerts.RECALL)

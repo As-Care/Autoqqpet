@@ -19,15 +19,16 @@ import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
  */
 class StoryApi(private val s: PetSession) {
 
-    /** STORY_STATUS(0x975a_1)：f1=petId, f100=2。 */
-    fun status(): StoryStatus = Parsers.storyStatus(s.read(Commands.STORY_STATUS, pb { str(1, s.ensurePetId()); num(100, Proto.OUTDOOR_V) }))
+    /** STORY_STATUS(0x975a_1)：f1=petId, f2=0, f100=4（`pet_home.apk` `b8/w2.java:1045` 实证，同时兼容旧账号回包）。 */
+    fun status(outdoorVersion: Long = Proto.OUTDOOR_V2701): StoryStatus =
+        Parsers.storyStatus(s.read(Commands.STORY_STATUS, statusBody(s.ensurePetId(), outdoorVersion)))
 
     /**
-     * 进度轮询原始回包 STORY_PROGRESS(0x975f_1)：`{1:storyId, 2:petId, 100:2}`。
-     * 回包 `Lv5/p` 既包含叙事流水，也在 `f16` (`storeItems`) 中携带当前故事真实可用的背包道具与库存。
+     * 进度轮询原始回包 STORY_PROGRESS(0x975f_1)：`{1:storyId, 2:petId, 100:version}`。
+     * 对含 `_10_` 的 v2701 故事自动携带 `f100 = 4`；回包 `f16` 携带加成道具与加速沙漏、`f19` 携带加速扣减计时。
      */
-    fun progressRaw(storyId: String): ByteArray =
-        s.read(Commands.STORY_PROGRESS, pb { str(1, storyId); str(2, s.ensurePetId()); num(100, Proto.OUTDOOR_V) })
+    fun progressRaw(storyId: String, version: Long = versionFor(storyId)): ByteArray =
+        s.read(Commands.STORY_PROGRESS, progressBody(storyId, s.ensurePetId(), version))
 
     /**
      * 进度轮询 STORY_PROGRESS(0x975f_1)：`{1:storyId, 2:petId, 100:2}`（抓包实测 2026-10-14，打工中客户端每 7s 一次）。
@@ -37,13 +38,11 @@ class StoryApi(private val s: PetSession) {
         Parsers.storyProgress(storyId, progressRaw(storyId))
 
     /**
-     * 结算展示页 SETTLE_VIEW(0x9874_1)：`{1:petId, 2:storyId, 3:结算时间戳ms, 4:2, 100:2}`（抓包实测 2026-10-14 19:33:12，
-     * 600s 打工到期那一秒）。回包带奖励明细（名称/数量/图标），是“这条任务实际拿到多少”的唯一直接来源。
+     * 结算展示页 SETTLE_VIEW(0x9874_1)：`{1:petId, 2:storyId, 3:结算时间戳ms, 4:2, 100:version}`。
+     * 对 v2701 故事（含 `_10_`）自动携带 `f100=4`，旧版维持 `f100=2`，防止服务端回退到上一趟旧版打工详情造成串条。
      */
     fun settlementView(storyId: String, settledAtMs: Long): Settlement =
-        Parsers.settlement(storyId, s.read(Commands.SETTLE_VIEW, pb {
-            str(1, s.ensurePetId()); str(2, storyId); num(3, settledAtMs); num(4, 2); num(100, Proto.OUTDOOR_V)
-        }))
+        Parsers.settlement(storyId, s.read(Commands.SETTLE_VIEW, settleViewBody(s.ensurePetId(), storyId, settledAtMs)))
 
     /**
      * 出门记录 OUTING_HISTORY(0x9876_1)：`{[1:游标 ms], 2:每页条数, 3:petId, 100:2}`（2026-10-16 抓包）。
@@ -57,12 +56,10 @@ class StoryApi(private val s: PetSession) {
 
     /**
      * 单条详情（0x9874_1，传任意 storyId 都行，进行中/已结束都能读）：结果枚举、属性奖励块、开始时间戳、场景、课程、PK 每日上限文案。
-     * 请求体与结算展示页同形（时间戳传当前时刻即可）。
+     * 请求体与结算展示页同形（按 storyId 自动分流 `f100=4/2`，解决 v2701 `6100_10_*` 学习对账误判为打工串条）。
      */
     fun detail(storyId: String): io.github.juwanhwang.autoqqpet.pet.StoryDetail =
-        Parsers.storyDetail(storyId, s.read(Commands.SETTLE_VIEW, pb {
-            str(1, s.ensurePetId()); str(2, storyId); num(3, System.currentTimeMillis()); num(4, 2); num(100, Proto.OUTDOOR_V)
-        }))
+        Parsers.storyDetail(storyId, s.read(Commands.SETTLE_VIEW, settleViewBody(s.ensurePetId(), storyId, System.currentTimeMillis())))
 
     /** 学园阶段 OUTDOOR_OVERVIEW(0x9b60_1)：f1=6100,f2=petId,f100=2 → f4。 */
     fun schoolStage(): Long = Parsers.schoolStage(s.read(Commands.OUTDOOR_OVERVIEW, pb {
@@ -122,41 +119,100 @@ class StoryApi(private val s: PetSession) {
         num(100, Proto.OUTDOOR_V)
     } })
 
-    /** PK：f1=6900,f2=petId,f4={1:对手petId,2:对手uin},f6={10:75},f7=6901,f100=2。 */
-    fun startPk(oppUin: String, oppPetId: String): StartedStory = Parsers.startedStory(s.write(Commands.STORY_START) { pb {
-        num(1, Proto.SCENE_PK); str(2, s.ensurePetId()); partner(oppUin to oppPetId)
-        msg(6) { num(10, 75) }; num(7, Proto.PK_SUB_EVENT); num(100, Proto.OUTDOOR_V)
-    } })
-
     /**
-     * 到期领奖 STORY_SETTLE(0x9760_1)：`{1:storyId, 2:1000, 3:petId, 100:2}`。
-     * 三个样本（交接 §9.13）：人不在页面/人在页面都**不发也到账** → 这一发不是到账前提，只是页面顺手做的；
-     * 由设置 `settle_claim_on` 决定发不发（默认发，与人在页面时的客户端一致）。回包同 0x9874 形状，可读结局。
+     * PK：f1=6900, f2=petId, [f3=""], f4={1:对手petId, 2:对手uin}, [f5=bodyguardPetId(原始 String，非子消息！)],
+     * f6={10:75}("PK"), f7=6901, f100=2。
+     * 真机 pet_pk.apk o5/l.java:56,82 + b6/w.java:81-94 实锤：
+     *  - `f5` 是原始字符串 `str(5, bodyguardPetId)`，绝不是子消息；
+     *  - PK 保镖与打工雇佣完全独立不共用槽位，切打工前绝对不要调用 0x9bb3_0！
      */
-    fun settle(storyId: String): StoryOutcome = Parsers.storyOutcome(s.write(Commands.STORY_SETTLE) { pb {
-        str(1, storyId); num(2, Proto.SETTLE_ACTION_CLAIM); str(3, s.ensurePetId()); num(100, Proto.OUTDOOR_V)
-    } })
+    fun startPk(oppUin: String, oppPetId: String, bodyguardPetId: String = ""): StartedStory =
+        Parsers.startedStory(s.write(Commands.STORY_START) { startPkBody(s.ensurePetId(), oppUin, oppPetId, bodyguardPetId) })
 
     /**
-     * 召回/提前结束/PK 结算 = 同一条 0x9760_1 换 action=6000：`{1:storyId, 2:6000, 3:petId, 4:3, 100:2}`。
+     * 到期领奖 STORY_SETTLE(0x9760_1)：
+     * - 旧版故事：`{1:storyId, 2:1000, 3:petId, 100:2}`；
+     * - v2701 故事（含 `_10_`）：`{1:storyId, 2:6000, 3:petId, 4:0, 100:4}`（`pet_outdoor.apk` `i6/o0.java:296` 实证）。
+     */
+    fun settle(storyId: String): StoryOutcome =
+        Parsers.storyOutcome(s.write(Commands.STORY_SETTLE) { settleBody(storyId, s.ensurePetId()) })
+
+    /**
+     * 召回/提前结束/PK 结算 = 同一条 0x9760_1 换 action=6000：
+     * - 旧版故事：`{1:storyId, 2:6000, 3:petId, 4:3, 100:2}`；
+     * - v2701 故事（含 `_10_`）：`{1:storyId, 2:6000, 3:petId, 4:3, 100:4}`（`pet_outdoor.apk` `i6/a0.java:258` 实证）。
      * **不看 recallable**：被雇召回实测（2026-10-15 01:52）`.5` 缺省照样成功。
-     * f4 必须发 3（见 [Proto.SETTLE_RECALL_F4]）：旧版发 0，打工召回能过、冒险召回被 135004 拒（2026-10-19 实测钉死）。
-     * 回包 `.1.16.7` = 到账金币、`.1.12`“未获得完整收益”；PK 场景 `.1.18.8` = 大获全胜/惜败。
      */
     fun recall(storyId: String): StoryOutcome = Parsers.storyOutcome(s.write(Commands.STORY_SETTLE) { recallBody(storyId, s.ensurePetId()) })
 
     companion object {
-        /** 召回包体（0x9760_1）：全仓召回都经 [recall] 拼这一份，包形只在这里出现一次。 */
+        /** 按 storyId 自动判定协议版本：含 `_10_` 走 v2701(`4`)，其余沿用旧版(`2`)。 */
+        fun versionFor(storyId: String): Long =
+            if (storyId.contains("_10_")) Proto.OUTDOOR_V2701 else Proto.OUTDOOR_V
+
+        internal fun statusBody(petId: String, outdoorVersion: Long = Proto.OUTDOOR_V2701): ByteArray = pb {
+            str(1, petId); num(2, 0); num(100, outdoorVersion)
+        }
+
+        internal fun progressBody(storyId: String, petId: String, version: Long = versionFor(storyId)): ByteArray = pb {
+            str(1, storyId); str(2, petId); num(100, version)
+        }
+
+        /** 结算展示页 / 单条详情包体（0x9874_1）：按 storyId 自动分流 `f100=4`（`_10_` v2701）或 `f100=2`（旧版）。 */
+        internal fun settleViewBody(petId: String, storyId: String, atMs: Long, version: Long = versionFor(storyId)): ByteArray = pb {
+            str(1, petId); str(2, storyId); num(3, atMs); num(4, 2); num(100, version)
+        }
+
+        /** PK 启动包体（0x975e_1, f1=6900）：f5 为原始字符串 bodyguardPetId（非空时写入），便于协议单测验证。 */
+        internal fun startPkBody(
+            selfPetId: String,
+            oppUin: String,
+            oppPetId: String,
+            bodyguardPetId: String = "",
+        ): ByteArray = pb {
+            num(1, Proto.SCENE_PK)
+            str(2, selfPetId)
+            val guard = bodyguardPetId.trim()
+            if (guard.isNotEmpty()) str(3, "")
+            msg(4) { str(1, oppPetId); str(2, oppUin) }
+            if (guard.isNotEmpty()) str(5, guard)
+            msg(6) { num(10, 75) }
+            num(7, Proto.PK_SUB_EVENT)
+            num(100, Proto.OUTDOOR_V)
+        }
+
+        /** 自然到期结算包体（0x9760_1）：v2701 `_10_` 走 `f2=6000, f4=0, f100=4`，旧版维持 `f2=1000, f100=2`。 */
+        internal fun settleBody(storyId: String, petId: String): ByteArray =
+            if (storyId.contains("_10_")) {
+                pb {
+                    str(1, storyId)
+                    num(2, Proto.SETTLE_ACTION_RECALL)
+                    str(3, petId)
+                    num(4, 0L)
+                    num(100, Proto.OUTDOOR_V2701)
+                }
+            } else {
+                pb {
+                    str(1, storyId)
+                    num(2, Proto.SETTLE_ACTION_CLAIM)
+                    str(3, petId)
+                    num(100, Proto.OUTDOOR_V)
+                }
+            }
+
+        /** 召回包体（0x9760_1）：全仓召回都经 [recall] 拼这一份，包形只在这里出现一次（v2701 `_10_` 自动升 `f100=4`）。 */
         internal fun recallBody(storyId: String, petId: String): ByteArray = pb {
-            str(1, storyId); num(2, Proto.SETTLE_ACTION_RECALL); str(3, petId); num(4, Proto.SETTLE_RECALL_F4); num(100, Proto.OUTDOOR_V)
+            str(1, storyId)
+            num(2, Proto.SETTLE_ACTION_RECALL)
+            str(3, petId)
+            num(4, Proto.SETTLE_RECALL_F4)
+            num(100, versionFor(storyId))
         }
     }
 
     /** 结算展示页原始回包 → 结局（PK 输赢、雇佣名、召回金币都在这）。 */
     fun settlementOutcome(storyId: String, settledAtMs: Long): StoryOutcome =
-        Parsers.storyOutcome(s.read(Commands.SETTLE_VIEW, pb {
-            str(1, s.ensurePetId()); str(2, storyId); num(3, settledAtMs); num(4, 2); num(100, Proto.OUTDOOR_V)
-        }))
+        Parsers.storyOutcome(s.read(Commands.SETTLE_VIEW, settleViewBody(s.ensurePetId(), storyId, settledAtMs)))
 
     /** 鼓励 STORY_ENCOURAGE(0x9c44_1)：f1=petId,f2=storyId（仅学工）。 */
     fun encourage(storyId: String): String = Parsers.describe(s.write(Commands.STORY_ENCOURAGE) { pb { str(1, s.ensurePetId()); str(2, storyId) } })

@@ -31,25 +31,54 @@ object CoreCommands {
         }
     }
 
-    internal fun handleRefresh(c: CmdContext, gatewayOverride: JobTreeGateway? = null) {
+    internal fun handleRefresh(
+        c: CmdContext,
+        gatewayOverride: JobTreeGateway? = null,
+        triggerTick: Boolean = true,
+    ) {
         val s = c.service()
         val d = HostRuntime.daily
+        var confirmedIdle = false
         if (s != null) {
             PetResult.read { s.readValues() }.getOrNull()?.let { HostRuntime.view.noteValues(it); d?.noteGold(it.gold.toInt()) }
-            val st = PetResult.read { s.story.status() }.getOrNull()
-            val live = st?.takeIf { it.storyId.isNotEmpty() || it.remainingSeconds > 0 }
-                ?.let { io.github.juwanhwang.autoqqpet.pet.StoryStatus.fillStoryId(it, d?.pendingId().orEmpty(), d?.pendingKind().orEmpty()) }
-            if (live != null && live.remainingSeconds > 0) {
-                HostRuntime.view.noteStory(live, d?.isMine(live.storyId))
-            } else {
-                // 服务器已无进行中任务：立刻撤掉可能残留的旧“正在打工”展示
-                HostRuntime.view.noteStory(null, null)
+            val statusRes = PetResult.read { s.story.status() }
+            if (statusRes is PetResult.Ok) {
+                val st = statusRes.value
+                val live = st.takeIf { it.storyId.isNotEmpty() || it.remainingSeconds > 0 }
+                    ?.let { io.github.juwanhwang.autoqqpet.pet.StoryStatus.fillStoryId(it, d?.pendingId().orEmpty(), d?.pendingKind().orEmpty()) }
+                if (live != null && live.remainingSeconds > 0) {
+                    HostRuntime.view.noteStory(live, d?.isMine(live.storyId))
+                } else {
+                    // 服务器明确返回无进行中任务：立刻标记确认空闲，阻断快照用旧 pending 复活假倒计时
+                    confirmedIdle = true
+                    HostRuntime.view.noteStoryIdleConfirmed()
+                    HostRuntime.view.noteActivity("idle", "待命")
+                    if (!HostRuntime.autoEnabled && d != null && d.pendingId().isNotEmpty()) {
+                        val nowMs = System.currentTimeMillis()
+                        val pendId = d.pendingId()
+                        val dur = io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.resolveSettleDuration(
+                            nominalSec = d.pendingDurationSec(),
+                            pendEndMs = d.pendingEnd(),
+                            startMs = d.pendingDispatchedAt(),
+                            nowMs = nowMs,
+                            isPending = true,
+                        )
+                        if (dur.earlyEnd) {
+                            d.markEarlyRecalled(pendId, dur.actualSec, markAborted = dur.abortedEarly)
+                            // 标记已结算，防止用户稍后恢复自动托管时 settlePhase 把 0x975a 残余 storyId 按标称时长覆写回台账
+                            d.markSettled(pendId)
+                        }
+                        d.clearPending()
+                        d.syncUpNow()
+                    }
+                }
             }
         }
         // 开职业模式下同步只读拉一次 0x9b62_1（即使托管关闭或宠物 BUSY 也能立即展示真实三隐藏/宗师进度）
         HostRuntime.refreshCareerPreview(forceFetch = true, sync = true, pushStatus = false, gatewayOverride = gatewayOverride)
-        HostRuntime.sendStatus(HostRuntime.lastState)
-        if (HostRuntime.autoEnabled) {
+        val stateToSend = if (confirmedIdle) (if (HostRuntime.autoEnabled) "待命" else "已暂停") else HostRuntime.lastState
+        HostRuntime.sendStatus(stateToSend)
+        if (triggerTick && HostRuntime.autoEnabled) {
             TickDriver.request("refresh", force = true)
         }
     }
@@ -328,6 +357,7 @@ object CoreCommands {
             val valueChanged = prevVal == null || curVal == null || !io.github.juwanhwang.autoqqpet.store.Store.sameValue(prevVal, curVal)
             if (key == SettingKeys.HIRE_ALERT_ON.key && value.lowercase() in setOf("false", "0", "off")) HostRuntime.alerts.clear(Alerts.RECALL)
             if (key == SettingKeys.PRESET_SCHEDULE.key) HostRuntime.daily?.setSchedule(0, 0)
+            if (key == SettingKeys.PK_MARGIN.key) HostRuntime.friends?.clearPkCooldown()
             HostRuntime.rebuildRunner()
             val previewRebuilt = refreshCareerPreviewAfterSetOpt(key)
             if (key in HostRuntime.rankPreviewKeys) HostRuntime.rebuildRankPreview()

@@ -31,6 +31,8 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     @Volatile var storyAt: Long = 0
     /** 当前任务是不是本模块开的（null=不知道/没任务）。 */
     @Volatile var storyMine: Boolean? = null
+    /** 服务器已明确确认当前无进行中任务（阻止 StatusSnapshot 回退复用尚未清理的旧 pending 倒计时）。 */
+    @Volatile var storyConfirmedIdle: Boolean = false
     /** 不是本模块开的任务的真名（0x9874 详情里读的；读不到为空）。 */
     @Volatile var externalName: String = ""
     /** 0x975f 最新一行叙事（“宠物正在…”）。 */
@@ -101,6 +103,31 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     @Volatile var cachedCourses: List<io.github.juwanhwang.autoqqpet.pet.CourseInfo> = emptyList()
     @Volatile var cachedCourseStage: Long = -1L
     @Volatile var cachedCoursesFullRate: Boolean = false
+    // —— v2701 运行时库存与状态观测（仅供快照与诊断展示，切号自动清空）——
+    @Volatile var v2701Enabled: Boolean = false
+    @Volatile var v2701FreeRefreshLeft: Int = -1
+    @Volatile var v2701RefreshTickets: Long = -1L
+    @Volatile var v2701HourglassCount: Long = -1L
+    @Volatile var v2701HourglassSpeedupSec: Int = 0
+    @Volatile var v2701HourglassRecoverAt: Long = 0L
+    @Volatile var v2701HourglassName: String = ""
+
+    fun noteV2701Catalog(freeRefreshLeft: Int, refreshTicketCount: Long) {
+        v2701Enabled = true
+        v2701FreeRefreshLeft = freeRefreshLeft.coerceAtLeast(0)
+        v2701RefreshTickets = refreshTicketCount.coerceAtLeast(0L)
+    }
+
+    fun noteV2701Hourglasses(stocks: List<io.github.juwanhwang.autoqqpet.pet.V2701HourglassStock>) {
+        if (stocks.isEmpty()) return
+        v2701Enabled = true
+        val primary = stocks.firstOrNull { it.canUseNow } ?: stocks.first()
+        v2701HourglassCount = stocks.sumOf { it.count.coerceAtLeast(0L) }
+        v2701HourglassSpeedupSec = primary.speedupSec
+        v2701HourglassRecoverAt = primary.recoverEndTsSec
+        v2701HourglassName = primary.name
+    }
+
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
 
     /**
@@ -177,6 +204,7 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         story = null
         storyAt = 0L
         storyMine = null
+        storyConfirmedIdle = false
         externalName = ""
         narrative = ""
         activity = "idle"
@@ -209,6 +237,13 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         cachedCourses = emptyList()
         cachedCourseStage = -1L
         cachedCoursesFullRate = false
+        v2701Enabled = false
+        v2701FreeRefreshLeft = -1
+        v2701RefreshTickets = -1L
+        v2701HourglassCount = -1L
+        v2701HourglassSpeedupSec = 0
+        v2701HourglassRecoverAt = 0L
+        v2701HourglassName = ""
         if (jobTreeOwner.isNotEmpty() && jobTreeOwner != newOwner.trim()) {
             onCareerOwnerChanged()
         }
@@ -228,8 +263,32 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     }
 
     fun noteStory(st: StoryStatus?, mine: Boolean?) {
-        story = st; storyMine = mine; storyAt = System.currentTimeMillis()
-        if (st == null || st.remainingSeconds <= 0) { narrative = ""; externalName = "" }
+        val active = st?.takeIf { it.remainingSeconds > 0 }
+        story = active
+        storyMine = if (active != null) mine else null
+        storyAt = System.currentTimeMillis()
+        if (active != null) {
+            storyConfirmedIdle = false
+        } else {
+            narrative = ""
+            externalName = ""
+            hiredNow = false
+            hiredEmployer = ""
+            hiredRecallAt = 0L
+        }
+    }
+
+    /** 服务器已明确返回当前无进行中任务（如手动召回后）：清空视图并阻断旧 pending 复活倒计时。 */
+    fun noteStoryIdleConfirmed() {
+        story = null
+        storyMine = null
+        storyAt = System.currentTimeMillis()
+        storyConfirmedIdle = true
+        narrative = ""
+        externalName = ""
+        hiredNow = false
+        hiredEmployer = ""
+        hiredRecallAt = 0L
     }
 
     /**
@@ -239,7 +298,9 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
      */
     fun noteRecalled(text: String) {
         story = null; storyMine = null; storyAt = System.currentTimeMillis()
-        narrative = ""; externalName = ""; hiredNow = false
+        storyConfirmedIdle = true
+        narrative = ""; externalName = ""
+        hiredNow = false; hiredEmployer = ""; hiredRecallAt = 0L
         noteActivity("idle", text)
     }
 

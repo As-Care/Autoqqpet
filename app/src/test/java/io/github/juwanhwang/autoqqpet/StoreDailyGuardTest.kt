@@ -114,4 +114,41 @@ class StoreDailyGuardTest {
         assertFalse(late.has(spent))
         assertTrue(JSONObject(late.getString(key)).getJSONObject("5_100").getBoolean("closed"))
     }
+
+    @Test fun sameDaySparseIncomingDoesNotWipeRichLocalBackup() {
+        val rich = JSONObject()
+            .put("__uin", "235703780")
+            .put("day", 20815)
+            .put("counts", "coinbag:8;friend_care:5")
+            .put("settled", "6400_a,6400_b,6400_c")
+            .put("started_ids", "6400_a,6400_b,6400_c")
+            .put(
+                "ledger",
+                "00:05:18|work|45m|6400_a|结|赏=金币:484,工分:54\n00:50:44|work|45m|6400_b|结|赏=金币:484,工分:54",
+            )
+            .put("gold_curve", "100:82000;200:83000")
+        val sparse = JSONObject()
+            .put("__uin", "235703780")
+            .put("day", 20815)
+            .put("counts", "coinbag:2;hourglass_used:10")
+            .put("settled", "6400_a")
+            .put("started_ids", "6400_a,6400_d")
+            .put("ledger", "00:05:18|work|45m|6400_a\n12:35:45|work|240m|6400_d")
+            .put("gold_curve", "300:89000")
+
+        val merged = JSONObject(Store.mergeDailyBackup(sparse.toString(), rich.toString()))
+        val mergedLedger = merged.getString("ledger")
+        assertTrue(mergedLedger.contains("6400_a"))
+        assertTrue(mergedLedger.contains("赏=金币:484,工分:54"))
+        assertTrue(mergedLedger.contains("6400_b"))
+        assertTrue(mergedLedger.contains("6400_d"))
+        assertTrue(merged.getString("settled").contains("6400_c"))
+        assertTrue(merged.getString("started_ids").contains("6400_b"))
+        assertTrue(merged.getString("started_ids").contains("6400_d"))
+        val countMap = merged.getString("counts").split(";").associate { it.substringBefore(':') to it.substringAfter(':').toInt() }
+        assertEquals(8, countMap["coinbag"])
+        assertEquals(5, countMap["friend_care"])
+        assertEquals(10, countMap["hourglass_used"])
+        assertEquals("100:82000;200:83000;300:89000", merged.getString("gold_curve"))
+    }
 }

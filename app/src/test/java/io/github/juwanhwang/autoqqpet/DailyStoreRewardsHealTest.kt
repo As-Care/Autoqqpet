@@ -82,4 +82,18 @@ class DailyStoreRewardsHealTest {
         st.addRewards(listOf(Reward("工分", 7)))
         assertEquals(7, st.rewards()["工分"])
     }
+
+    @Test fun multiAccountSwitchDoesNotLeakOtherAccountLogRewards() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        ctx.getSharedPreferences("autoqqpet_daily_1603088717", Context.MODE_PRIVATE).edit().clear().commit()
+        java.io.File(ctx.filesDir, "autoqqpet-logs").deleteRecursively()
+        val st = DailyStore(ctx, accountUin = { "1603088717" })
+        st.counts() // 定住 day
+        // 共享日志里有主号 235703780 的结算行，以及切号日志
+        st.pushEvent(settleLine("6400_other_1", "金币:484,工分:54"))
+        st.pushEvent("🔄 检测到 QQ 切换账号（广播:mqq.intent.action.ACCOUNT_CHANGED）：235703780 → 1603088717，已切换独立日账本并重置运行态")
+        // 小号 1603088717 自己没有任何结算记录，绝不能把主号的 484 金币 / 54 工分吃进自己的 rewards
+        assertEquals(null, st.rewards()["金币"])
+        assertEquals(null, st.rewards()["工分"])
+    }
 }

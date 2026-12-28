@@ -164,6 +164,9 @@ class FriendPolicy(context: Context) {
         ed.apply(); syncUp()
     }
 
+    /** PK 名单是否处于“白名单模式且已指定至少 1 位好友”状态（空白名单语义为不限所有人，仍需受战力上限约束）。 */
+    fun isPkDesignatedWhitelist(): Boolean = pkListMode() == MODE_WL && pkList().isNotEmpty()
+
     /** 照顾名单（默认黑名单模式；未迁移前无缝回退旧 friend_list）。 */
     fun careList(): Set<String> =
         if (prefs.contains(KEY_CARE_LIST_MODE) || prefs.contains(KEY_CARE_LIST)) csv(prefs.getString(KEY_CARE_LIST, "") ?: "")
@@ -387,9 +390,8 @@ class FriendPolicy(context: Context) {
             }
         } else {
             val map = LinkedHashMap<String, RosterItem>(existing.size + items.size)
-            if (existing.size > items.size) {
-                existing.forEach { map[it.uin] = it }
-            }
+            // 部分数据源拉取（source=1 或 source=6 短池）无条件先保留已有全量/他源好友，避免任一源覆盖导致缩表丢人
+            existing.forEach { map[it.uin] = it }
             items.forEach { inc ->
                 val prev = map[inc.uin] ?: existingByUin[inc.uin]
                 map[inc.uin] = RosterItem(

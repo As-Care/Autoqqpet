@@ -266,6 +266,25 @@ fun DiagnosticsScreen(live: LiveState, onBack: () -> Unit) {
                     }
                 }
             }
+            snap.full?.v2701?.let { v27 ->
+                item(key = "v2701_label") { SectionLabel("v2701 委托与沙漏") }
+                item(key = "v2701_card") {
+                    val rows = formatV2701Summary(v27, now)
+                    AevumCard(contentPadding = PaddingValues(Space.lg)) {
+                        rows.forEachIndexed { idx, (k, value) ->
+                            if (idx > 0) {
+                                Spacer(Modifier.height(Space.xs))
+                                Hairline()
+                                Spacer(Modifier.height(Space.xs))
+                            }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(k, style = AevumType.caption, color = c.inkMuted, modifier = Modifier.width(88.dp))
+                                Text(value, style = AevumType.bodyStrong, color = c.ink, modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
             item(key = "snapshot_label") { SectionLabel("运行快照") }
             item(key = "snapshot") {
                 val age = Diagnostics.snapshotAge(context)
@@ -601,6 +620,44 @@ private fun checks(
  * true = 不受限制（OK）；false = 受限（WARN）；null = 查询本身失败、拿不到值（UNKNOWN）。
  * 没有手动确认：查到什么就是什么。
  */
+/** 格式化诊断页「v2701 委托与沙漏」卡片条目（纯函数，零网络请求，可单测）。 */
+internal fun formatV2701Summary(
+    v: io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot.V2701Snap,
+    nowMs: Long,
+): List<Pair<String, String>> {
+    val statusText = if (v.enabled) "已启用（v2701 协议分支）" else "待探测（首次同步状态后更新）"
+    val freeText = if (v.freeRefreshLeft >= 0) "免费剩 ${v.freeRefreshLeft} 次" else "免费待读"
+    val ticketText = if (v.refreshTickets >= 0L) "刷新券 ${v.refreshTickets} 张" else "刷新券待读"
+    val refreshToday = if (v.todayRefreshFree > 0 || v.todayRefreshTicket > 0) {
+        " · 今日已刷 免费${v.todayRefreshFree}/券${v.todayRefreshTicket}"
+    } else ""
+    val hgStock = if (v.hourglassCount >= 0L) {
+        val unitText = when {
+            v.hourglassSpeedupSec >= 60 && v.hourglassSpeedupSec % 60 == 0 -> "（-${v.hourglassSpeedupSec / 60}分钟/颗）"
+            v.hourglassSpeedupSec > 0 -> "（-${v.hourglassSpeedupSec}秒/颗）"
+            else -> ""
+        }
+        "${v.hourglassCount} 颗$unitText"
+    } else "待读取"
+    val recoverText = if (v.hourglassRecoverAt > 0L && v.hourglassRecoverAt * 1000L > nowMs) {
+        " · 下次恢复 ${Copy.clock(v.hourglassRecoverAt * 1000L)}"
+    } else ""
+    val savedMin = v.todayHourglassSavedSec / 60
+    val savedRemSec = v.todayHourglassSavedSec % 60
+    val savedText = when {
+        v.todayHourglassUsed <= 0 -> "今日未使用"
+        savedMin > 0 && savedRemSec > 0 -> "今日已用 ${v.todayHourglassUsed} 颗 · 省时 ${savedMin}分${savedRemSec}秒"
+        savedMin > 0 -> "今日已用 ${v.todayHourglassUsed} 颗 · 省时 ${savedMin}分钟"
+        else -> "今日已用 ${v.todayHourglassUsed} 颗 · 省时 ${v.todayHourglassSavedSec}秒"
+    }
+    return listOf(
+        "协议状态" to statusText,
+        "委托刷新" to "$freeText · $ticketText$refreshToday",
+        "加速沙漏" to "$hgStock$recoverText",
+        "今日省时" to savedText,
+    )
+}
+
 internal fun qqBatteryCheck(state: Boolean?, openBattery: () -> Unit): Check = when (state) {
     true -> Check(
         "QQ 的后台限制",

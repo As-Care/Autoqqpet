@@ -446,6 +446,8 @@ class RankPlannerTest {
             recallMode = "best_split",
             autoHireFriend = true,
             pkOn = true,
+            adCoinOn = true,
+            alarmClockOn = false,
             settleBufferMs = 8_000L,
             taskGapSec = 15,
             workItemOn = false,
@@ -461,6 +463,8 @@ class RankPlannerTest {
         assertEquals("best_split", daily.effectiveRecallMode)
         assertTrue(daily.effectiveAutoHireFriend)
         assertTrue(daily.effectivePkOn)
+        assertTrue(daily.effectiveAdCoinOn)
+        assertFalse(daily.effectiveAlarmClockOn)
         assertEquals(8_000L, daily.effectiveSettleBufferMs)
         assertEquals(15, daily.effectiveTaskGapSec)
         assertFalse(daily.effectiveWorkItemOn)
@@ -468,6 +472,7 @@ class RankPlannerTest {
 
         val rankWork = daily.copy(rankMode = true, rankTrack = RankPlanner.Track.WORK)
         assertEquals("rank", rankWork.mode)
+        assertFalse(rankWork.effectiveRankTurbo)
         assertEquals(60, rankWork.effectiveStaminaFloor)
         assertEquals(60, rankWork.effectiveCleanFloor)
         assertEquals(75, rankWork.copy(staminaFloor = 75).effectiveStaminaFloor)
@@ -477,11 +482,19 @@ class RankPlannerTest {
         assertEquals("immediate", rankWork.effectiveRecallMode)
         assertFalse(rankWork.effectiveAutoHireFriend)
         assertFalse(rankWork.effectivePkOn)
-        assertEquals(2_000L, rankWork.effectiveSettleBufferMs)
+        assertTrue(rankWork.effectiveAdCoinOn)
+        assertFalse(rankWork.effectiveAlarmClockOn)
+        assertEquals(RunnerConfig.RANK_SETTLE_BUFFER_MS, rankWork.effectiveSettleBufferMs)
         assertEquals(0, rankWork.effectiveTaskGapSec)
         assertTrue(rankWork.effectiveWorkItemOn)
         assertFalse(rankWork.effectiveStudyItemOn)
         assertTrue(rankWork.effectiveHiredPollOn)
+
+        val rankTurboWork = rankWork.copy(rankTurboOn = true)
+        assertTrue(rankTurboWork.effectiveRankTurbo)
+        assertFalse(rankTurboWork.effectiveAdCoinOn)
+        assertTrue(rankTurboWork.effectiveAlarmClockOn)
+        assertEquals(RunnerConfig.RANK_TURBO_SETTLE_BUFFER_MS, rankTurboWork.effectiveSettleBufferMs)
 
         val rankStudyWithPk = daily.copy(rankMode = true, rankTrack = RankPlanner.Track.STUDY, rankPkOn = true)
         assertTrue(rankStudyWithPk.effectivePkOn)

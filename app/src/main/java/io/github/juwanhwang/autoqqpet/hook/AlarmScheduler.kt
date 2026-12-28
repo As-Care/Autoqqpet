@@ -52,10 +52,24 @@ class AlarmScheduler(private val context: Context, private val actionCmd: String
     companion object {
         private const val TAG = "Alarm"
         private const val FAST_MAX_MS = 5 * 60_000L
-        private const val FAST_GRACE_MS = 3_000L
+        internal const val FAST_GRACE_MS = 3_000L
+        /** 冲榜关键唤醒（rank-exact / rank-settle）的短兜底容差（1s），缩短 Doze 冻住 Handler 时的衔接损失。 */
+        internal const val FAST_GRACE_RANK_MS = 1_000L
         const val EXTRA_SRC = "src"
         const val EXTRA_GEN = "gen"
         const val SRC_ALARM = "alarm"
+
+        /** 冲榜关键唤醒标签（精确卡分起跑 / 冲榜到期结算）：需压缩兜底容差并自动升级为强力闹钟抗 Doze 节流。 */
+        internal fun isRankCriticalTag(tag: String): Boolean {
+            val base = tag.substringBefore('+')
+            return base == "rank-exact" || base == "rank-settle"
+        }
+
+        internal fun fastGraceForTag(tag: String): Long =
+            if (isRankCriticalTag(tag)) FAST_GRACE_RANK_MS else FAST_GRACE_MS
+
+        internal fun shouldUseAlarmClock(alarmClockEnabled: Boolean, tag: String): Boolean =
+            alarmClockEnabled || isRankCriticalTag(tag)
     }
 
     private fun tickIntent(gen: Int): Intent = Intent(actionCmd).setPackage(context.packageName)
@@ -82,16 +96,17 @@ class AlarmScheduler(private val context: Context, private val actionCmd: String
         val my = ++generation
         if (delay <= FAST_MAX_MS) handler.postDelayed({ if (my == generation) fireTick(my) }, delay)
         // 系统闹钟兜底（短延时也挂：Doze 冻住进程时 Handler 不走）。快路径先到时 tick 会排新一代并替换掉这个闹钟。
-        // 短延时的系统闹钟晚 3s：正常情况 Handler 先跑，闹钟到点时已是旧代 → 丢弃，不双跑。
-        val alarmAt = if (delay <= FAST_MAX_MS) at + FAST_GRACE_MS else at
-        lastAlarmKind = setAlarm(alarmAt, pi(my))
+        // 短延时的系统闹钟常规晚 3s、冲榜关键唤醒仅晚 1s：正常情况 Handler 先跑，闹钟到点时已是旧代 → 丢弃，不双跑。
+        val graceMs = fastGraceForTag(tag)
+        val alarmAt = if (delay <= FAST_MAX_MS) at + graceMs else at
+        lastAlarmKind = setAlarm(alarmAt, pi(my), shouldUseAlarmClock(alarmClock, tag))
         PLog.d(TAG, "已排 tick @$tag 于 +${delay / 1000}s（gen=$my，${if (delay <= FAST_MAX_MS) "快路径+" else ""}$lastAlarmKind）")
     }
 
     /** @return 实际用的闹钟种类。 */
-    private fun setAlarm(at: Long, op: PendingIntent): String {
+    private fun setAlarm(at: Long, op: PendingIntent, useAlarmClock: Boolean): String {
         try {
-            if (alarmClock && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && canExact()) {
+            if (useAlarmClock && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && canExact()) {
                 am.setAlarmClock(AlarmManager.AlarmClockInfo(at, null), op); return "alarmClock"
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && canExact()) {

@@ -17,6 +17,7 @@ import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 import io.github.juwanhwang.autoqqpet.pet.service.FriendApi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -311,6 +312,28 @@ class ProtocolFactsTest {
         val seen = (1..300).map { FriendManager.choose(c, 8914, 90, rnd)!!.uin }.toSet()
         // 合格的两个都抽得到（打散）；不合格的（a 太强、d 未知）永远抽不到
         assertEquals(setOf("b", "c"), seen)
+    }
+
+    @Test fun pkOpponentSupportsHighMarginUpTo10000AndWhitelistBypass() {
+        fun f(u: String) = FriendApi.Friend(u, "P$u", 0, 0)
+        val c = listOf(
+            f("weak") to 5_000L,
+            f("strong") to 500_000L,
+            f("huge") to 999_999L,
+            f("unknown") to 0L,
+        )
+        // 10000% = 100 倍我方战力：mine=10_000 -> 上限 1_000_000，weak/strong/huge 全部入选（不因 Int 溢出误判）
+        assertEquals(listOf("weak", "strong", "huge"), FriendManager.qualified(c, 10_000L, 10_000).map { it.uin })
+        // 超过 10000% 上限仍被筛掉
+        val over = listOf(f("tooStrong") to 1_000_001L)
+        assertTrue(FriendManager.qualified(over, 10_000L, 10_000).isEmpty())
+        // 大数值 Long 乘法不溢出：mine=50_000_000 * 10_000 = 500_000_000_000 > Int.MAX_VALUE
+        val big = listOf(f("bigBoss") to 5_000_000_000L)
+        assertEquals(listOf("bigBoss"), FriendManager.qualified(big, 50_000_000L, 10_000).map { it.uin })
+        // 白名单指定好友（ignorePowerLimit=true）：无视战力上限，连战力未知和远超 10000% 的对手都保留
+        val all = listOf(f("tooStrong") to 9_999_999L, f("unknown") to 0L)
+        assertEquals(listOf("tooStrong", "unknown"), FriendManager.qualified(all, 100L, 50, ignorePowerLimit = true).map { it.uin })
+        assertNotNull(FriendManager.choose(all, 100L, 50, ignorePowerLimit = true))
     }
 
     // ———— A1 / C10：签到、洗澡回包即新值 ————

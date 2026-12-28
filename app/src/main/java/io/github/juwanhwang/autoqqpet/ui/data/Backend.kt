@@ -316,6 +316,39 @@ class Backend(context: Context) {
         setOpt(SettingKeys.COINBAG_SHARE_TARGET_NAME.key, cleanName)
     }
 
+    /** 保存大小号联动目标大号（写界面 prefs + 合并主存 + 下发给在线的 QQ）。 */
+    fun setLinkMainTarget(uin: String, name: String) = guard {
+        val cleanUin = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(uin)
+        val cleanName = if (cleanUin.isEmpty()) "" else name.trim()
+        prefs.edit()
+            .putString(SettingKeys.LINK_MAIN_UIN.key, cleanUin)
+            .putString(SettingKeys.LINK_MAIN_NAME.key, cleanName)
+            .apply()
+        touched()
+        Store.mergeSettingsLocal(
+            ctx,
+            mapOf(
+                SettingKeys.LINK_MAIN_UIN.key to cleanUin,
+                SettingKeys.LINK_MAIN_NAME.key to cleanName,
+            ),
+        )
+        setOpt(SettingKeys.LINK_MAIN_UIN.key, cleanUin)
+        setOpt(SettingKeys.LINK_MAIN_NAME.key, cleanName)
+    }
+
+    /** 保存大小号联动信任伙伴名单（大号侧召回保护用，逗号分隔 QQ 号）。 */
+    fun setLinkPartnerUins(uins: Collection<String>) = guard {
+        val cleanCsv = uins.mapNotNull {
+            io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(it).takeIf { u -> u.isNotEmpty() }
+        }.distinct().joinToString(",")
+        prefs.edit()
+            .putString(SettingKeys.LINK_PARTNER_UINS.key, cleanCsv)
+            .apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.LINK_PARTNER_UINS.key to cleanCsv))
+        setOpt(SettingKeys.LINK_PARTNER_UINS.key, cleanCsv)
+    }
+
     // ── 主页 ─────────────────────────────────────────
 
     val autoOn: Boolean get() = prefs.getBoolean(ModulePrefs.KEY_AUTO_ON, false)
@@ -508,6 +541,9 @@ class Backend(context: Context) {
     val rankPkOn: Boolean
         get() = SettingKeys.bool(prefs, SettingKeys.RANK_PK_ON)
 
+    val rankTurboOn: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.RANK_TURBO_ON)
+
     val rankTargetWeek: Int
         get() = SettingKeys.int(prefs, SettingKeys.RANK_TARGET_WEEK)
 
@@ -532,6 +568,13 @@ class Backend(context: Context) {
         touched()
         Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RANK_PK_ON.key to value))
         setOpt(SettingKeys.RANK_PK_ON.key, value)
+    }
+
+    fun setRankTurboOn(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.RANK_TURBO_ON.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RANK_TURBO_ON.key to value))
+        setOpt(SettingKeys.RANK_TURBO_ON.key, value)
     }
 
     /** 到点定时自动切回设置（冲榜 / 自定义排班共用）。 */

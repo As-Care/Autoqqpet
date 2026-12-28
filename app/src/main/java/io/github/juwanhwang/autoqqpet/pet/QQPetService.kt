@@ -6,6 +6,7 @@ import io.github.juwanhwang.autoqqpet.pet.service.FriendApi
 import io.github.juwanhwang.autoqqpet.pet.service.InventoryApi
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeApi
 import io.github.juwanhwang.autoqqpet.pet.service.MailApi
+import io.github.juwanhwang.autoqqpet.pet.service.OutdoorV2701Api
 import io.github.juwanhwang.autoqqpet.pet.service.PetSession
 import io.github.juwanhwang.autoqqpet.pet.service.ProfileApi
 import io.github.juwanhwang.autoqqpet.pet.service.StoryApi
@@ -37,6 +38,8 @@ class QQPetService(bridge: QQPetBridge) {
     val vip = VipApi(session)
     val diary = DiaryApi(session)
     val item = ItemApi(session)
+    /** v2701 新版出门协议（0x9fc1/0x9fc2 目录与委托刷新、0x975e f100=4 启动）。 */
+    val outdoorV2701 = OutdoorV2701Api(session)
     /** 每日分享（0x9f34/0x9ef4/0x9ef5/0x9ef6 + QQNT 后台发 Ark 卡片）。 */
     val dailyShare = DailyShareApi(session, bridge.classLoader())
     /** 激励视频（daily gift / 结算加金币）；宿主版本不匹配时内部静默降级。 */

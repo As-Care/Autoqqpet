@@ -22,6 +22,7 @@ object FriendCommands {
                 val next = when (c.op) { "add" -> p.pkList() + c.uins; "rm" -> p.pkList() - c.uins.toSet(); else -> c.uins.toSet() }
                 p.setPkList(next)
                 c.str("mode").takeIf { it.isNotEmpty() }?.let { p.setPkListMode(it) }
+                HostRuntime.friends?.clearPkCooldown()
                 c.log("PK 名单=$next 模式=${p.pkListMode()}")
             }
         },
@@ -44,19 +45,20 @@ object FriendCommands {
                     p.setPkListMode(m)
                     p.setCareListMode(m)
                 }
+                HostRuntime.friends?.clearPkCooldown()
                 c.log("互动/PK/照顾名单=$next 模式=${p.friendListMode()}")
             }
         },
         CommandSpec("wl", Lane.CMD, "（旧）白名单 = 互动名单 + 白名单模式 op=set|add|rm --es uins a,b") { c ->
             HostRuntime.policy?.let { p ->
                 val next = when (c.op) { "add" -> p.friendList() + c.uins; "rm" -> p.friendList() - c.uins.toSet(); else -> c.uins.toSet() }
-                p.setFriendList(next); p.setFriendListMode("wl"); c.log("互动名单（白名单模式）=$next")
+                p.setFriendList(next); p.setFriendListMode("wl"); HostRuntime.friends?.clearPkCooldown(); c.log("互动名单（白名单模式）=$next")
             }
         },
         CommandSpec("bl", Lane.CMD, "（旧）黑名单 = 互动名单 + 黑名单模式 op=set|add|rm --es uins a,b") { c ->
             HostRuntime.policy?.let { p ->
                 val next = when (c.op) { "add" -> p.friendList() + c.uins; "rm" -> p.friendList() - c.uins.toSet(); else -> c.uins.toSet() }
-                p.setFriendList(next); p.setFriendListMode("bl"); c.log("互动名单（黑名单模式）=$next")
+                p.setFriendList(next); p.setFriendListMode("bl"); HostRuntime.friends?.clearPkCooldown(); c.log("互动名单（黑名单模式）=$next")
             }
         },
         CommandSpec("hire", Lane.CMD, "雇佣名单 op=set|add|rm --es uins a,b --es mode wl|bl（空=不限）") { c ->

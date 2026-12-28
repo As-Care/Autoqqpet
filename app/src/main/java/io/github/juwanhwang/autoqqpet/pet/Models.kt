@@ -41,7 +41,15 @@ data class StoryStatus(
     val durationSeconds: Long,
     val startedAt: Long,
     val recallable: Boolean,
+    /** 加速沙漏已扣减秒数（`f1.f7`，`pet_home.apk` `n6/w0` / `pet_outdoor.apk` `z5/z1` 实证）。 */
+    val deductedSeconds: Long = 0L,
+    /** 户外故事版本号（`f1.f30`，v2701 为 4）。 */
+    val outdoorVersion: Int = 0,
+    /** 服务端声明版本（`f101.f1`，>=4 表示账号已切 v2701）。 */
+    val serverVersion: Int = 0,
 ) {
+    /** 当前账号或故事是否已切至 v2701 协议分支。 */
+    val isV2701: Boolean get() = outdoorVersion >= 4 || serverVersion >= 4 || storyId.contains("_10_")
     /** 已进行秒数（服务器没给总时长时为 0）。 */
     val elapsedSeconds: Long get() = (durationSeconds - remainingSeconds).coerceAtLeast(0)
 
@@ -287,7 +295,21 @@ data class ItemStack(
     val desc: String,
     val itemId: Long = 0L,
     val usable: Boolean = true,
-)
+    /** 单个道具加速秒数（`0x975f_1` `f6.f3.f1`；>0 即加速沙漏，与普通加成道具严格隔离）。 */
+    val speedupSec: Int = 0,
+    /** 是否支持定时自动恢复（`f6.f1`）。 */
+    val hasRecover: Boolean = false,
+    /** 下次自动恢复时间戳秒（`f6.f2`，<=0 表示已满仓或无倒计时）。 */
+    val recoverEndTsSec: Long = 0L,
+    /** 本趟最大可用个数（`f4`）。 */
+    val useLimit: Long = 0L,
+    /** 本趟已用个数（`f5`）。 */
+    val usedCount: Long = 0L,
+    /** 不可用原因码（`f3`：`1`=隐藏、`3`=当前状态不可用）。 */
+    val unusableReason: Int = 0,
+) {
+    val isHourglass: Boolean get() = speedupSec > 0
+}
 
 /**
  * SVIP/VIP 每日礼包（0x9bd4）：[state] 1=可领取、2=已领取；[subActId] 领取时交给 WebSSO 0x9377；
@@ -328,8 +350,13 @@ sealed interface TianXuanClaimResult {
     data class Transport(val reason: String) : TianXuanClaimResult
 }
 
-/** 0x994a 通知里的“被雇佣”一条：雇主昵名 + 通知时刻（毫秒）。 */
-data class HiredNotice(val employer: String, val atMillis: Long, val scene: Long)
+/** 0x994a 通知里的“被雇佣”一条：雇主昵名 + 通知时刻（毫秒）+ 场景 + 雇主 QQ（f1，用于大号侧精准识别联动小号）。 */
+data class HiredNotice(
+    val employer: String,
+    val atMillis: Long,
+    val scene: Long,
+    val employerUin: String = "",
+)
 
 /** 信箱一封（0x9c11_0 body.f1）：只收界面/日志需要的部分；邮件 id 与领取 token 是账号数据，不外传。 */
 data class Mail(val title: String, val items: List<Reward>, val hasAttachment: Boolean)

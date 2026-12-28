@@ -11,10 +11,11 @@ import io.github.juwanhwang.autoqqpet.pet.QQPetService
 import kotlin.random.Random
 
 /**
- * 历史结算广告奖励补领（rewardType 60）。
+ * 历史结算广告奖励补领（打工 rewardType 60 / v2701 学习 `6100_10_*` rewardType 63）。
  *
- * 读《出门记录》0x9876_1（游标 = 上一页最后一条时间戳），挑已完成的打工，跳过本地已处理集合，
- * 再逐条走 [QQPetService.rewardAd] 领取结算页的广告奖励。
+ * 读《出门记录》0x9876_1（游标 = 上一页最后一条时间戳），挑已完成的打工（含 v2701 `6400_10_*`；
+ * 非 `workOnly` 时同时兼容 `6100_10_*` 学习单，跳过无广告的旧版 `6100_<uuid>` / 冒险 / PK），
+ * 跳过本地已处理集合，再逐条走 [QQPetService.rewardAd] 按 `storyId` 分流领取结算页广告奖励。
  *
  * 同一条 story 只发一次奖；已领过的 report 会回 remoteCode=1000360，计入“已领过”并落盘，
  * 下一轮不再碰。加载阶段失败的条目不落盘，留到下次再试；连续 [FAIL_STREAK_LIMIT] 条失败就停手。
@@ -33,7 +34,7 @@ class AdHistorySweeper internal constructor(
         context: Context,
         log: (String) -> Unit,
         onProgress: (AdSweepState.Progress) -> Unit = {},
-    ) : this(context, log, onProgress, service::ensurePetId, service.story::history, service.rewardAd::watchStoryCoin)
+    ) : this(context, log, onProgress, service::ensurePetId, service.story::history, service.rewardAd::watchStoryReward)
 
     companion object {
         private const val PREFS = "autoqqpet_ad_history"
@@ -45,6 +46,21 @@ class AdHistorySweeper internal constructor(
         private const val PAGE = 20
         private const val FAIL_STREAK_LIMIT = 4
         const val DEFAULT_MAX_SCAN = 500
+
+        /**
+         * 判断某条出门记录是否具备结算激励广告资格（兼容 v2701 `_10_` 故事 ID）：
+         * - `workOnly = true`：仅补打工（`6400_*` / `6400_10_*` / `6500_*`）；
+         * - `workOnly = false`：打工（含 `_10_`）+ v2701 新版学习（`6100_10_*`）；
+         *   自动跳过无结算广告的旧版学习（`6100_<uuid>`）、冒险（`6700_*`）与 PK（`6900_*`）。
+         */
+        internal fun isEligibleStoryId(storyId: String, workOnly: Boolean): Boolean {
+            val id = storyId.trim()
+            if (id.isEmpty()) return false
+            val kind = OutingKind.ofStoryId(id)
+            if (kind == OutingKind.WORK) return true
+            if (workOnly) return false
+            return kind == OutingKind.STUDY && id.startsWith("6100_10_")
+        }
 
         data class Outcome(
             val scanned: Int = 0,
@@ -149,7 +165,7 @@ class AdHistorySweeper internal constructor(
                     if (!seen.add(r.storyId)) continue
                     scanned++
                     if (r.atMs > 0) lastScannedAt = r.atMs
-                    if (workOnly && r.kind != OutingKind.WORK) continue
+                    if (!isEligibleStoryId(r.storyId, workOnly)) continue
                     work++
                     if (r.result <= 0) continue
                     if (r.storyId in done) { skippedDone++; continue }

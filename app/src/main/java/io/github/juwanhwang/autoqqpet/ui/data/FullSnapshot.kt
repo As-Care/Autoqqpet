@@ -31,7 +31,48 @@ data class FullSnapshot(
     val rank: RankSnap? = null,
     /** 近 30 天归档战报（按日期降序，兼容旧快照自动回退 [yesterday]）。 */
     val reportHistory: List<DayReport> = emptyList(),
+    /** 大小号联动实时进度快照（可选，兼容旧快照）。 */
+    val link: LinkSnap? = null,
+    /** v2701 委托刷新与加速沙漏状态快照（可选，兼容旧快照）。 */
+    val v2701: V2701Snap? = null,
 ) {
+    @Immutable
+    data class V2701Snap(
+        val enabled: Boolean = false,
+        val freeRefreshLeft: Int = -1,
+        val refreshTickets: Long = -1L,
+        val hourglassCount: Long = -1L,
+        val hourglassSpeedupSec: Int = 0,
+        val hourglassRecoverAt: Long = 0L,
+        val todayRefreshFree: Int = 0,
+        val todayRefreshTicket: Int = 0,
+        val todayHourglassUsed: Int = 0,
+        val todayHourglassSavedSec: Int = 0,
+    )
+    @Immutable
+    data class LinkSnap(
+        val enabled: Boolean,
+        val mainUin: String,
+        val mainName: String,
+        val selfRef: Boolean,
+        val pkHireOn: Boolean,
+        val pkHireDone: Int,
+        val pkHireTarget: Int,
+        val pkHireCapped: Boolean,
+        val workHireOn: Boolean,
+        val workHireSuspendedByRank: Boolean,
+        val workWaitPolicy: String,
+        val workHireDone: Int,
+        val workMainCapped: Boolean,
+        val pkLoseOn: Boolean,
+        val pkLoseLosses: Int,
+        val pkLoseTarget: Int,
+        val pkLoseAttempts: Int,
+        val pkLoseWinStreak: Int,
+        val pkLoseCapped: Boolean,
+        val partnerCount: Int,
+        val partnerRecallMode: String,
+    )
     @Immutable
     data class PetValues(
         val name: String?,
@@ -75,6 +116,8 @@ data class FullSnapshot(
         val hiredBy: String? = null,
         /** 预计 71% 自动召回的墙钟时刻（毫秒；null=无定时召回）。 */
         val recallAt: Long? = null,
+        /** 加速沙漏已扣减秒数（0=未加速或旧快照缺失）。 */
+        val deductedSec: Long = 0L,
     )
 
     /** 快照 config 里与召回有关的设置原值（缺字段 = null，界面据此决定文案，不猜摘要）。 */
@@ -235,8 +278,52 @@ data class FullSnapshot(
                 career = o.optJSONObject("career")?.let(::career),
                 rank = o.optJSONObject("rank")?.let(::rank),
                 reportHistory = hist,
+                link = o.optJSONObject("link")?.let(::link),
+                v2701 = o.optJSONObject("v2701")?.let(::v2701),
             )
         }
+
+        private fun v2701(o: JSONObject): V2701Snap? = runCatching {
+            V2701Snap(
+                enabled = o.optBoolean("enabled", false),
+                freeRefreshLeft = o.optInt("free_refresh_left", -1),
+                refreshTickets = o.optLong("refresh_tickets", -1L),
+                hourglassCount = o.optLong("hourglass_count", -1L),
+                hourglassSpeedupSec = o.optInt("hourglass_speedup_sec", 0).coerceAtLeast(0),
+                hourglassRecoverAt = o.optLong("hourglass_recover_at", 0L).coerceAtLeast(0L),
+                todayRefreshFree = o.optInt("today_refresh_free", 0).coerceAtLeast(0),
+                todayRefreshTicket = o.optInt("today_refresh_ticket", 0).coerceAtLeast(0),
+                todayHourglassUsed = o.optInt("today_hourglass_used", 0).coerceAtLeast(0),
+                todayHourglassSavedSec = o.optInt("today_hourglass_saved_sec", 0).coerceAtLeast(0),
+            )
+        }.getOrNull()
+
+        private fun link(o: JSONObject): LinkSnap? = runCatching {
+            if (!o.optBoolean("enabled", false)) return@runCatching null
+            LinkSnap(
+                enabled = true,
+                mainUin = o.strOrEmpty("main_uin"),
+                mainName = o.strOrEmpty("main_name"),
+                selfRef = o.optBoolean("self_ref", false),
+                pkHireOn = o.optBoolean("pk_hire_on", false),
+                pkHireDone = o.optInt("pk_hire_done", 0),
+                pkHireTarget = o.optInt("pk_hire_target", 5),
+                pkHireCapped = o.optBoolean("pk_hire_capped", false),
+                workHireOn = o.optBoolean("work_hire_on", false),
+                workHireSuspendedByRank = o.optBoolean("work_hire_suspended_by_rank", false),
+                workWaitPolicy = o.strOrEmpty("work_wait_policy").ifEmpty { "wait" },
+                workHireDone = o.optInt("work_hire_done", 0),
+                workMainCapped = o.optBoolean("work_main_capped", false),
+                pkLoseOn = o.optBoolean("pk_lose_on", false),
+                pkLoseLosses = o.optInt("pk_lose_losses", 0),
+                pkLoseTarget = o.optInt("pk_lose_target", 3),
+                pkLoseAttempts = o.optInt("pk_lose_attempts", 0),
+                pkLoseWinStreak = o.optInt("pk_lose_win_streak", 0),
+                pkLoseCapped = o.optBoolean("pk_lose_capped", false),
+                partnerCount = o.optInt("partner_count", 0),
+                partnerRecallMode = o.strOrEmpty("partner_recall_mode").ifEmpty { "best_split" },
+            )
+        }.getOrNull()
 
         private fun rank(o: JSONObject): RankSnap? = runCatching {
             val track = o.strOrEmpty("track")
@@ -384,6 +471,7 @@ data class FullSnapshot(
                 hired = o.optBoolean("hired", false),
                 hiredBy = o.str("hired_by"),
                 recallAt = o.optLong("recall_at", 0L).takeIf { it > 0L },
+                deductedSec = o.optLong("deducted_sec", 0L).coerceAtLeast(0L),
             )
         }
 

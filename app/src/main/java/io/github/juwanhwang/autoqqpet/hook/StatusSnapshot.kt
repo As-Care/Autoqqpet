@@ -56,10 +56,21 @@ object StatusSnapshot {
         val st = v.story
         // v2.1.1 修“开工后主页显示稍作休息”：view.story 只在每轮开头读一次（开工前那次 = 空闲），
         // 开工后到期前不再有新的一轮，快照就一直报 task=null，而快照新鲜时界面以它为准 → 显示空闲。
-        // 现在：服务器读数没有在跑的任务时，用开工时登记的 pending（storyId/种类/服务器开始时间推出的到期时刻/名字）补上。
-        val serverLive = st != null && st.storyId.isNotEmpty() && st.storyId.length >= 4 &&
-            io.github.juwanhwang.autoqqpet.optimizer.TaskClock.endAt(st.startedAt, st.durationSeconds, v.storyAt, st.remainingSeconds) > now
-        val pend = if (!serverLive && d != null) pendingTask(d.pendingId(), d.pendingKind(), d.pendingEnd(), d.pendingDurationSec(), d.pendingName(), now) else null
+        // 现在：服务器读数没有在跑的任务且尚未明确确认空闲（storyConfirmedIdle）时，用开工时登记的 pending 补上；
+        // 严禁对 remainingSeconds <= 0 的已结束/已召回故事继续按 startedAt + duration 复活倒计时。
+        val serverDeducted = if (st != null) {
+            maxOf(st.deductedSeconds, if (d != null && d.pendingId() == st.storyId) d.pendingDeductedSec() else 0L)
+        } else 0L
+        val serverEndsAt = if (st != null && st.remainingSeconds > 0) {
+            io.github.juwanhwang.autoqqpet.optimizer.TaskClock.endAt(
+                st.startedAt, st.durationSeconds, v.storyAt, st.remainingSeconds, deductedSec = serverDeducted,
+            )
+        } else 0L
+        val serverHasActive = st != null && st.remainingSeconds > 0 && serverEndsAt > now
+        val serverLive = st != null && serverHasActive && st.storyId.length >= 4
+        val pend = if (!serverLive && !v.storyConfirmedIdle && d != null) {
+            pendingTask(d.pendingId(), d.pendingKind(), d.pendingEnd(), d.pendingDurationSec(), d.pendingName(), now, d.pendingDeductedSec())
+        } else null
         if (pend != null) {
             o.put(
                 "task",
@@ -69,28 +80,33 @@ object StatusSnapshot {
                     .put("recall_at", if (v.hiredNow) v.hiredRecallAt else 0L)
                     .put("narrative", v.narrative),
             )
-        } else if (st != null && (st.storyId.isNotEmpty() || st.remainingSeconds > 0)) {
+        } else if (st != null && serverHasActive) {
             val elapsed = ((now - v.storyAt) / 1000).coerceAtLeast(0)
             val total = st.durationSeconds
-            // 以服务器开始时间戳为准（B7）：endsAt = 开始秒 + 总时长；没有开始时间戳才退回“读到时的剩余秒 − 读后流逝”
-            val endsAt = io.github.juwanhwang.autoqqpet.optimizer.TaskClock.endAt(st.startedAt, total, v.storyAt, st.remainingSeconds)
+            // 以服务器开始时间戳与加速扣减秒数为准（B7 + v2701）：endsAt = 开始秒 + (总时长 - deductedSec)
+            val endsAt = serverEndsAt
             val remaining = if (st.startedAt > 1_000_000_000L && total > 0) ((endsAt - now) / 1000).coerceAtLeast(0) else (st.remainingSeconds - elapsed).coerceAtLeast(0)
-            o.put("task", JSONObject()
-                .put("story_id", st.storyId)
-                .put("kind", kindOf(st.kindPrefix).let { k -> if (k == "unknown" && st.workingState) "work" else k })
-                .put("name", (if (d != null && d.pendingId() == st.storyId) d.pendingName() else "").ifEmpty { v.externalName })
-                .put("state", st.stateCode)
-                .put("total_sec", total)
-                .put("remaining_sec", remaining)
-                .put("progress", if (total > 0) round3(((total - remaining).toDouble() / total).coerceIn(0.0, 1.0)) else -1.0)
-                .put("started_at", st.startedAt * 1000)
-                .put("ends_at", if (remaining > 0) endsAt else 0L)
-                .put("mine", v.storyMine ?: JSONObject.NULL)
-                .put("recallable", st.recallable)
-                .put("hired", v.hiredNow)
-                .put("hired_by", if (v.hiredNow) v.hiredEmployer else "")
-                .put("recall_at", if (v.hiredNow) v.hiredRecallAt else 0L)
-                .put("narrative", v.narrative))
+            if (remaining > 0) {
+                o.put("task", JSONObject()
+                    .put("story_id", st.storyId)
+                    .put("kind", kindOf(st.kindPrefix).let { k -> if (k == "unknown" && st.workingState) "work" else k })
+                    .put("name", (if (d != null && d.pendingId() == st.storyId) d.pendingName() else "").ifEmpty { v.externalName })
+                    .put("state", st.stateCode)
+                    .put("total_sec", total)
+                    .put("remaining_sec", remaining)
+                    .put("deducted_sec", serverDeducted)
+                    .put("progress", if (total > 0) round3(((total - remaining).toDouble() / total).coerceIn(0.0, 1.0)) else -1.0)
+                    .put("started_at", st.startedAt * 1000)
+                    .put("ends_at", endsAt)
+                    .put("mine", v.storyMine ?: JSONObject.NULL)
+                    .put("recallable", st.recallable)
+                    .put("hired", v.hiredNow)
+                    .put("hired_by", if (v.hiredNow) v.hiredEmployer else "")
+                    .put("recall_at", if (v.hiredNow) v.hiredRecallAt else 0L)
+                    .put("narrative", v.narrative))
+            } else {
+                o.put("task", JSONObject.NULL)
+            }
         } else o.put("task", JSONObject.NULL)
 
         if (d != null) {
@@ -172,7 +188,70 @@ object StatusSnapshot {
             .put("settings_at", rt.settings()?.getLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, 0L) ?: 0L))
         buildCareerJson(cfg, v, d, now, currentOwner = owner)?.let { o.put("career", it) }
         buildRankJson(cfg, v, d, now)?.let { o.put("rank", it) }
+        buildLinkJson(cfg, d, rt.selfUin)?.let { o.put("link", it) }
+        buildV2701Json(cfg, v, d)?.let { o.put("v2701", it) }
         return o.toString()
+    }
+
+    /** 拼装可选顶层 `"v2701"` JSON（仅在检测到 v2701 或启用相关功能/有当日统计时输出，旧 UI 自动忽略）。 */
+    internal fun buildV2701Json(
+        cfg: RunnerConfig?,
+        v: RunnerView,
+        d: DailyStore?,
+    ): JSONObject? {
+        val enabled = v.v2701Enabled || v.story?.isV2701 == true
+        val todayFree = d?.count(DailyStore.COUNT_WORK_REFRESH_FREE) ?: 0
+        val todayTicket = d?.count(DailyStore.COUNT_WORK_REFRESH_TICKET) ?: 0
+        val todayHgUsed = d?.count(DailyStore.COUNT_HOURGLASS_USED) ?: 0
+        val todayHgSaved = d?.count(DailyStore.COUNT_HOURGLASS_SAVED_SEC) ?: 0
+        val anyConfig = cfg?.workRefreshOn == true || cfg?.hourglassOn == true || cfg?.adStudyOn == true
+        val anyData = enabled || v.v2701FreeRefreshLeft >= 0 || v.v2701RefreshTickets >= 0L ||
+            v.v2701HourglassCount >= 0L || todayFree > 0 || todayTicket > 0 || todayHgUsed > 0
+        if (!anyData && !anyConfig) return null
+        return JSONObject()
+            .put("enabled", enabled)
+            .put("free_refresh_left", v.v2701FreeRefreshLeft)
+            .put("refresh_tickets", v.v2701RefreshTickets)
+            .put("hourglass_count", v.v2701HourglassCount)
+            .put("hourglass_speedup_sec", v.v2701HourglassSpeedupSec)
+            .put("hourglass_recover_at", v.v2701HourglassRecoverAt)
+            .put("today_refresh_free", todayFree)
+            .put("today_refresh_ticket", todayTicket)
+            .put("today_hourglass_used", todayHgUsed)
+            .put("today_hourglass_saved_sec", todayHgSaved)
+    }
+
+    /** 拼装可选顶层 `"link"` JSON（仅在开启大小号联动时输出，向后兼容旧 UI）。 */
+    internal fun buildLinkJson(
+        cfg: RunnerConfig?,
+        d: DailyStore?,
+        selfUin: String? = null,
+    ): JSONObject? {
+        if (cfg?.linkOn != true) return null
+        val lc = cfg.linkConfig
+        val selfRef = lc.isSelfReferencing(selfUin)
+        return JSONObject()
+            .put("enabled", true)
+            .put("main_uin", lc.cleanMainUin)
+            .put("main_name", lc.displayMainName)
+            .put("self_ref", selfRef)
+            .put("pk_hire_on", lc.pkHireOn)
+            .put("pk_hire_done", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_HIRE_DONE) ?: 0)
+            .put("pk_hire_target", lc.pkHireTarget)
+            .put("pk_hire_capped", (d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_HIRE_CAPPED) ?: 0) > 0)
+            .put("work_hire_on", cfg.effectiveLinkWorkHireOn && !selfRef)
+            .put("work_hire_suspended_by_rank", cfg.rankMode && lc.workHireOn && lc.cleanMainUin.isNotEmpty())
+            .put("work_wait_policy", lc.workWaitPolicy)
+            .put("work_hire_done", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_HIRE_DONE) ?: 0)
+            .put("work_main_capped", (d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) ?: 0) > 0)
+            .put("pk_lose_on", lc.pkLoseOn)
+            .put("pk_lose_losses", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_LOSE_LOSSES) ?: 0)
+            .put("pk_lose_target", lc.pkLoseTarget)
+            .put("pk_lose_attempts", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_LOSE_ATTEMPTS) ?: 0)
+            .put("pk_lose_win_streak", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_LOSE_WIN_STREAK) ?: 0)
+            .put("pk_lose_capped", (d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_LOSE_CAPPED) ?: 0) > 0)
+            .put("partner_count", lc.partnerUinSet().size)
+            .put("partner_recall_mode", lc.partnerRecallMode)
     }
 
     /** 汇总当前职业自动解锁统计（零网络请求，只读 DailyStore 与配置）。 */
@@ -302,12 +381,21 @@ object StatusSnapshot {
      * 开工登记（pending）→ 快照 task。到期了/没登记/种类认不出返回 null。纯函数（单测）。
      * 到期时刻 [end] 开工时已按服务器开始时间戳算好（TaskClock.endAt）。
      */
-    fun pendingTask(id: String, kind: String, end: Long, durSec: Long, name: String, now: Long): JSONObject? {
+    fun pendingTask(
+        id: String,
+        kind: String,
+        end: Long,
+        durSec: Long,
+        name: String,
+        now: Long,
+        deductedSec: Long = 0L,
+    ): JSONObject? {
         if (id.isEmpty() || end <= now) return null
         val main = setOf("study", "work", "adventure")
         val k = kind.takeIf { it in main } ?: kindOf(id.take(4)).takeIf { kind.isEmpty() && it in main } ?: return null
         val remaining = ((end - now) / 1000).coerceAtLeast(0)
-        val total = durSec.coerceAtLeast(remaining)
+        val deducted = deductedSec.coerceAtLeast(0L)
+        val total = durSec.coerceAtLeast(remaining + deducted)
         return JSONObject()
             .put("story_id", id)
             .put("kind", k)
@@ -315,8 +403,9 @@ object StatusSnapshot {
             .put("state", 0)
             .put("total_sec", total)
             .put("remaining_sec", remaining)
+            .put("deducted_sec", deducted)
             .put("progress", if (total > 0) round3(((total - remaining).toDouble() / total).coerceIn(0.0, 1.0)) else -1.0)
-            .put("started_at", if (total > 0) end - total * 1000 else 0L)
+            .put("started_at", if (total > 0) end - (total - deducted).coerceAtLeast(0L) * 1000L else 0L)
             .put("ends_at", end)
             .put("recallable", true)
             .put("source", "pending")

@@ -87,7 +87,7 @@ object Parsers {
     fun bathInventory(body: ByteArray): Map<String, Long> =
         ProtoBuf.repeated(ProtoBuf.sub(parse(body), 1), 1).associate { ProtoBuf.firstString(it, 1) to ProtoBuf.firstVarint(it, 2) }
 
-    /** 0x975a：root.f2=storyId；root.f1={1:状态,2:剩余,3:总,4:开始,5:recallable}。 */
+    /** 0x975a：root.f2=storyId；root.f1={1:状态,2:剩余,3:总,4:开始,5:recallable,7:deductedSec,30:outdoorVersion}；root.f101.f1=serverVersion。 */
     fun storyStatus(body: ByteArray): StoryStatus {
         val root = parse(body)
         val d = ProtoBuf.sub(root, 1)
@@ -98,6 +98,9 @@ object Parsers {
             durationSeconds = ProtoBuf.firstVarint(d, 3),
             startedAt = ProtoBuf.firstVarint(d, 4),
             recallable = ProtoBuf.firstVarint(d, 5) != 0L,
+            deductedSeconds = ProtoBuf.firstVarint(d, 7).coerceAtLeast(0L),
+            outdoorVersion = ProtoBuf.firstVarint(d, 30).toInt().coerceAtLeast(0),
+            serverVersion = ProtoBuf.firstVarint(ProtoBuf.sub(root, 101), 1).toInt().coerceAtLeast(0),
         )
     }
 
@@ -181,6 +184,14 @@ object Parsers {
         val bagId: String = "",
         val isStranger: Boolean = false,
         val petName: String = "",
+        /** 0x985d_0(source=7) f7：不可雇状态文案（非空时服务端禁止雇为保镖）。 */
+        val statusDesc: String = "",
+        /** 0x985d_0(source=7) f15：服务端下发的 PK 保镖雇佣费用（金币）。 */
+        val pkGuardHireGold: Long = 0L,
+        /** 0x985d_0(source=7) f17：当前保镖契约剩余秒数（>0 表示正被聘为保镖）。 */
+        val pkGuardLeftTs: Long = 0L,
+        /** 0x985d_0(source=7) f22：当前保镖雇主 UIN（等于自己时可免费复用）。 */
+        val pkGuardHirerUin: String = "",
     )
 
     /**
@@ -218,6 +229,10 @@ object Parsers {
                 bagId = bagIdOf(ProtoBuf.firstBytes(it, 21)),
                 isStranger = isStranger,
                 petName = ProtoBuf.firstString(profile, 1).trim(),
+                statusDesc = ProtoBuf.firstString(it, 7).trim(),
+                pkGuardHireGold = ProtoBuf.firstVarint(it, 15),
+                pkGuardLeftTs = ProtoBuf.firstVarint(it, 17),
+                pkGuardHirerUin = uinOf(it, 22),
             )
         }
         return PkPage(items, root[2]?.firstOrNull(), ProtoBuf.firstVarint(root, 3) > 0, filteredStrangers)
@@ -381,9 +396,36 @@ object Parsers {
         }.distinctBy { it.text }
     }
 
-    /** 0x975f 进度轮询：收全部可读文本当叙事（字段号未定；昵称、流水都在里面）。 */
-    fun storyProgress(storyId: String, body: ByteArray): StoryProgress =
-        StoryProgress(storyId, RichText.narrativeLines(ProtoBuf.strings(body).map { it.second.trim() }.filter { it != storyId }))
+    /** 非叙事纯标签短词（v2701 0x975f_1 的 f19 奖励预览/道具栏等），绝不充当主页实时叙事。 */
+    private val PROGRESS_NON_NARRATIVE_LABELS = setOf(
+        "金币", "工分", "学分", "经验", "体力", "清洁", "心情",
+        "体力值", "清洁值", "心情值", "力量", "智力", "魅力",
+        "刷新券", "加速沙漏", "晨光沙漏",
+    )
+
+    /**
+     * 0x975f 进度轮询：收叙事文本（昵称、流水、坏天气提示等）。
+     * 跳过顶层 `f16`（背包加成/沙漏道具）与 `f19`（v2701 计时与奖励预览，含「金币」「工分」短标签），
+     * 防止 v2701 进行中主页实时叙事被末尾的「工分」覆盖（2026-12-28 实机快照复盘修复）。
+     */
+    fun storyProgress(storyId: String, body: ByteArray): StoryProgress {
+        if (body.isEmpty()) return StoryProgress(storyId, emptyList())
+        val root = parse(body)
+        val rawTexts = ArrayList<String>()
+        for ((field, values) in root.entries.sortedBy { it.key }) {
+            if (field == 16 || field == 19) continue
+            for (v in values) {
+                if (v.wireType != ProtoBuf.WIRE_LEN) continue
+                val raw = v.value as ByteArray
+                for (t in textsOf(raw)) {
+                    val trimmed = t.trim()
+                    if (trimmed.isNotEmpty() && trimmed != storyId) rawTexts += trimmed
+                }
+            }
+        }
+        val lines = RichText.narrativeLines(rawTexts).filterNot { it in PROGRESS_NON_NARRATIVE_LABELS }
+        return StoryProgress(storyId, lines)
+    }
 
     /**
      * 0x9d71_0 拆袋 / 0x9d70_0 详情：
@@ -633,45 +675,98 @@ object Parsers {
     }
 
     /**
-     * 0x975f_1 故事进度回包（`Lv5/p`）里的真实可用背包（反编译 `pet_play.apk` `Ld6/j0` + `Lv5/p` + `Lv5/m0` + `Lv5/d` + `Lo5/b` 定案）：
-     *  - `root.f16` = `repeated Lv5/m0`（`storeItems` 分组）
-     *  - `m0.f2` = `repeated Lv5/d`（`BagItem`）
-     *    - `d.f1` = `Lo5/b`：`f1 = itemId`、`f7 = name`、`f8.f2.f5 = ownedCount`、`f9 = desc`、`f11 = appId(可选)`
-     *    - `d.f2` = `usable`（当前故事是否可用，缺省按 true）
-     * 返回所有持有量 > 0 的道具，优先排 `usable == true` 且库存更多的 SKU。
+     * 判定某背包条目是否属于非加成饮料道具（加速沙漏 / 打工委托刷新券），
+     * 绝不可进入高钙奶/元气美式自动喝饮料候选（防 0x9bd5_1 把 357/6 刷新券当饮料连拒 3 次触发当日熔断）。
      */
-    fun storyBagItems(body: ByteArray, family: Long): List<ItemStack> {
+    fun isNonBoostItem(item: ItemStack): Boolean {
+        if (item.isHourglass) return true
+        if (item.family == io.github.juwanhwang.autoqqpet.pet.V2701Proto.REFRESH_TICKET_FAMILY &&
+            item.itemId == io.github.juwanhwang.autoqqpet.pet.V2701Proto.REFRESH_TICKET_ITEM_ID
+        ) return true
+        val n = item.name.trim()
+        return n.contains("刷新券") || n.contains("刷新卡") || n.contains("沙漏")
+    }
+
+    /**
+     * 0x975f_1 故事进度回包（`Lv5/p`）里的真实可用背包（反编译 `pet_play.apk` + `pet_outdoor.apk` 定案）：
+     *  - `root.f16` = `repeated Lv5/m0`（`storeItems` 分组，全量遍历绝不漏分组）
+     *  - `m0.f2` = `repeated Lv5/d`（`BagItemWrapper`）：
+     *    - `d.f1` = `Lo5/b`：`f1 = itemId`、`f7 = name`、`f8.f2.f5`（兜底 `f2.f5`）= `ownedCount`、`f9 = desc`、`f11 = appId(可选)`
+     *    - `d.f2` = `usable`、`d.f3` = `unusableReason`（1=隐藏）、`d.f4` = `useLimit`、`d.f5` = `usedCount`
+     *    - `d.f6` = `BagItemExtraInfo`：`f1=hasRecover, f2=recoverEndTsSec, f3.f1=speedupSec`
+     *    - `d.f7` = `familyId`
+     *
+     * **严格隔离**：[includeHourglass]=false（默认）时自动过滤掉 `speedupSec > 0` 的加速沙漏，
+     * 防止普通加成道具流程误把沙漏当高钙奶/美式消耗。
+     */
+    fun storyBagItems(body: ByteArray, family: Long, includeHourglass: Boolean = false): List<ItemStack> {
         if (body.isEmpty()) return emptyList()
         val root = parse(body)
-        val byItemId = LinkedHashMap<Long, ItemStack>()
+        val byKey = LinkedHashMap<Pair<Long, Long>, ItemStack>()
         for (block in ProtoBuf.repeated(root, 16)) {
             for (entry in ProtoBuf.repeated(block, 2)) {
                 val bagItem = ProtoBuf.sub(entry, 1)
                 val itemId = ProtoBuf.firstVarint(bagItem, 1)
                 if (itemId <= 0L) continue
+                val f6 = ProtoBuf.sub(entry, 6)
+                val speedupSec = ProtoBuf.firstVarint(ProtoBuf.sub(f6, 3), 1, 0L).toInt().coerceAtLeast(0)
+                val isHourglass = speedupSec > 0
+                if (!includeHourglass && isHourglass) continue
+                val wrapperFamily = ProtoBuf.firstVarint(entry, 7, 0L)
                 val itemAppId = ProtoBuf.firstVarint(bagItem, 11)
-                if ((itemAppId == 356L || itemAppId == 357L) && itemAppId != family) continue
-                val count = ProtoBuf.firstVarint(ProtoBuf.sub(ProtoBuf.sub(bagItem, 8), 2), 5)
+                if (!isHourglass && family > 0L) {
+                    if ((itemAppId == 356L || itemAppId == 357L) && itemAppId != family) continue
+                    if ((wrapperFamily == 356L || wrapperFamily == 357L) && wrapperFamily != family) continue
+                }
+                val count = OutdoorV2701Parser.extractBagItemCount(bagItem)
                 if (count <= 0L) continue
-                val usable = !entry.containsKey(2) || ProtoBuf.firstVarint(entry, 2) != 0L
+                val unusableReason = ProtoBuf.firstVarint(entry, 3, 0L).toInt()
+                val usable = if (entry.containsKey(2)) {
+                    ProtoBuf.firstVarint(entry, 2) != 0L
+                } else {
+                    unusableReason == 0
+                }
+                val resolvedFamily = if (isHourglass) wrapperFamily.takeIf { it > 0L } ?: family else family
                 val stack = ItemStack(
-                    family = family,
+                    family = resolvedFamily,
                     count = count,
                     name = ProtoBuf.firstString(bagItem, 7).trim(),
                     desc = ProtoBuf.firstString(bagItem, 9).trim(),
                     itemId = itemId,
                     usable = usable,
+                    speedupSec = speedupSec,
+                    hasRecover = ProtoBuf.firstVarint(f6, 1, 0L) != 0L,
+                    recoverEndTsSec = ProtoBuf.firstVarint(f6, 2, 0L).coerceAtLeast(0L),
+                    useLimit = ProtoBuf.firstVarint(entry, 4, 0L).coerceAtLeast(0L),
+                    usedCount = ProtoBuf.firstVarint(entry, 5, 0L).coerceAtLeast(0L),
+                    unusableReason = unusableReason,
                 )
-                val prev = byItemId[itemId]
+                if (!includeHourglass && isNonBoostItem(stack)) continue
+                val key = resolvedFamily to itemId
+                val prev = byKey[key]
                 if (prev == null || (stack.usable && !prev.usable) || stack.count > prev.count) {
-                    byItemId[itemId] = stack
+                    byKey[key] = stack
                 }
             }
         }
-        return byItemId.values.sortedWith(
-            compareByDescending<ItemStack> { it.usable }.thenByDescending { it.count }.thenBy { it.itemId },
+        return byKey.values.sortedWith(
+            compareByDescending<ItemStack> { it.usable }
+                .thenByDescending { it.speedupSec }
+                .thenByDescending { it.count }
+                .thenBy { it.itemId },
         )
     }
+
+    /**
+     * 0x975f_1 动态识别加速沙漏列表（绝不硬编码 itemId，严格基于 `speedupSec > 0 && unusableReason != 1 && count > 0`）。
+     */
+    fun storyHourglasses(body: ByteArray, family: Long = 0L): List<ItemStack> =
+        storyBagItems(body, family, includeHourglass = true)
+            .filter { it.isHourglass && it.unusableReason != 1 && it.count > 0L }
+
+    /** 0x975f_1 `f19` (`z5/x1`) v2701 计时与加速扣减信息。 */
+    fun storyProgressTiming(body: ByteArray): io.github.juwanhwang.autoqqpet.pet.V2701ProgressTiming? =
+        OutdoorV2701Parser.progressTiming(body)
 
     /**
      * 0x9bd4 VIP/SVIP 礼包：{1=领取状态(1可领/2已领), 2=重复{2:奖励文案}, 3=SubActId}。
@@ -780,7 +875,34 @@ object Parsers {
             rawTs > 0L -> rawTs
             else -> timestampMs(r, skip = setOf(1, 6))
         }
-        HiredNotice(nick, atMs, ProtoBuf.firstVarint(r, 6))
+        HiredNotice(nick, atMs, ProtoBuf.firstVarint(r, 6), employerUin = uinOf(r, 1))
+    }
+
+    /**
+     * 0x976c_0 好友资料兜底解析好友 petId（递归查找含 f8=petId 的 profile 子消息，优先匹配 f5==targetUin）。
+     */
+    fun friendPetId(body: ByteArray, targetUin: String = ""): String {
+        if (body.isEmpty()) return ""
+        val cleanTarget = targetUin.trim()
+        var fallback = ""
+        fun walk(msg: Msg, depth: Int): String? {
+            if (depth > 8) return null
+            val petId = ProtoBuf.firstString(msg, 8).trim()
+            val uin = uinOf(msg, 5)
+            if (petId.length >= 6 && !petId.contains(' ') && (uin.isNotEmpty() || msg.containsKey(1))) {
+                if (cleanTarget.isNotEmpty() && uin == cleanTarget) return petId
+                if (fallback.isEmpty() && uin.isNotEmpty()) fallback = petId
+            }
+            for (v in msg.values.flatten()) {
+                if (v.wireType != ProtoBuf.WIRE_LEN) continue
+                val raw = v.value as ByteArray
+                if (raw.size < 4) continue
+                val sub = runCatching { ProtoBuf.parseMessage(raw) }.getOrNull() ?: continue
+                walk(sub, depth + 1)?.let { return it }
+            }
+            return null
+        }
+        return walk(parse(body), 0) ?: fallback
     }
 
     /** 0x9c6d 签到回包：f1 = 操作后的现有库存；**空回包 = 今天已领**（返回 null）。 */
@@ -842,7 +964,7 @@ object Parsers {
     }
     // ———————————————— 出门记录 / 单条详情（2026-10-16）————————————————
 
-    private val STORY_ID = Regex("^\\d{4}_[0-9A-Za-z-]{6,}$")
+    private val STORY_ID = Regex("^\\d{4}_(?:10_)?[0-9A-Za-z-]{6,}$")
     /** 毫秒时间戳的合理区间（2020-09 ~ 2040）：记录里认时间戳只认这个范围的 varint。 */
     private val MS_RANGE = 1_600_000_000_000L..2_200_000_000_000L
     private val SEC_RANGE = 1_600_000_000L..2_200_000_000L

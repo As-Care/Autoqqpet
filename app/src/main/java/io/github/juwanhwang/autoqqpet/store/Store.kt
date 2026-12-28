@@ -67,7 +67,7 @@ object Store {
      * （真机 2026-10-11 模拟重装验证：`work_career` 没恢复成 type=5）。设置部分由登记表派生，`pend.end` 是当日进度里的。
      */
     val LONG_KEYS: Set<String> = SettingKeys.ALL.filter { it.type == SettingKeys.Type.LONG }.map { it.key }.toSet() +
-        setOf("pend.end", "pend.sub", "gold.start.at")
+        setOf("pend.end", "pend.sub", "pend.deducted_sec", "gold.start.at")
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -86,7 +86,8 @@ object Store {
             }
             merged
         } else json
-        ed.putString(slot, data).apply()
+        if (slot == EXTRACT_DAILY) ed.putString(slot, data).commit()
+        else ed.putString(slot, data).apply()
         PLog.d(TAG, "已收下主存备份 $slot（${data.length} 字节）")
     }
 
@@ -108,6 +109,36 @@ object Store {
         )
         val target = if (keepLocal) local else inc
         val other = if (keepLocal) inc else local
+        // 同号同日备份做单调合并：防止 QQ 因异常重启加载了较旧本地 prefs 后，把主存里当天已经记下的多趟台账/计数/实收盖丢
+        if (day >= 0 && day == oldDay) {
+            for (k in listOf("counts", "rewards", "dec_stats")) {
+                val a = target.optString(k, "")
+                val b = other.optString(k, "")
+                if (a.isNotEmpty() || b.isNotEmpty()) {
+                    target.put(k, io.github.juwanhwang.autoqqpet.pet.DailyStore.mergePairsMax(a, b))
+                }
+            }
+            if (target.has("adv_minutes") || other.has("adv_minutes")) {
+                target.put("adv_minutes", maxOf(target.optInt("adv_minutes", 0), other.optInt("adv_minutes", 0)))
+            }
+            for (k in listOf("ledger_ids", "done_ids", "settled", "counted_ids", "started_ids", "confirmed_hired_ids")) {
+                val a = target.optString(k, "")
+                val b = other.optString(k, "")
+                if (a.isNotEmpty() || b.isNotEmpty()) {
+                    target.put(k, io.github.juwanhwang.autoqqpet.pet.DailyStore.unionCsv(a, b))
+                }
+            }
+            val ledA = target.optString("ledger", "")
+            val ledB = other.optString("ledger", "")
+            if (ledA.isNotEmpty() || ledB.isNotEmpty()) {
+                target.put("ledger", io.github.juwanhwang.autoqqpet.pet.DailyStore.mergeLedger(ledA, ledB))
+            }
+            val curveA = target.optString("gold_curve", "")
+            val curveB = other.optString("gold_curve", "")
+            if (curveA.isNotEmpty() || curveB.isNotEmpty()) {
+                target.put("gold_curve", io.github.juwanhwang.autoqqpet.pet.DailyStore.mergeCurve(curveA, curveB))
+            }
+        }
         JobUnlockBackup.mergeInto(target, other, includeToday = day == oldDay)
         val histA = other.optString("report_history", "")
         val histB = target.optString("report_history", "")

@@ -372,29 +372,42 @@ private fun BlacklistSheet(model: SparkModel, onDismiss: () -> Unit, onApply: (L
         SearchField(query, "搜昵称、宠物名或 QQ 号") { query = it }
         Spacer(Modifier.height(Space.xs))
         Text("已选 ${chosen.size} / ${pool.size}", style = AevumType.label, color = c.inkMuted, modifier = Modifier.padding(Space.xs))
-        // 列表高度钉死：条数多到会滚动时用固定 380dp，不用“最高 380”让高度随内容测量漂移
-        // （高度一漂，半屏面板的停靠锚点就跟着重算，大力上滑到顶后会持续抽搐）。
-        LazyColumn(Modifier.fillMaxWidth().then(if (pool.size >= 6) Modifier.height(380.dp) else Modifier.heightIn(max = 380.dp))) {
-            items(pool, key = { it.uin }) { r ->
-                val on = r.uin in chosen
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(Radius.sm))
-                        .toggleable(value = on, role = Role.Checkbox, onValueChange = { haptics.tick(); chosen = if (it) chosen + r.uin else chosen - r.uin })
-                        .padding(horizontal = Space.sm, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(r.displayLabel, style = AevumType.bodyStrong, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(r.uin, style = AevumType.caption, color = c.inkMuted)
+        // 面板已关闭手势（sheetGesturesEnabled=false），列表按剩余空间自适应权重高度，保证底部按钮永不被裁切或挤扁。
+        if (pool.isEmpty()) {
+            Text(
+                if (query.isNotBlank()) "没有匹配的好友" else if (view == "list") "名单里还没有好友" else "没有可添加的好友",
+                style = AevumType.caption,
+                color = c.inkMuted,
+                modifier = Modifier.padding(vertical = Space.md),
+            )
+        } else {
+            LazyColumn(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                contentPadding = PaddingValues(bottom = Space.sm),
+            ) {
+                items(pool, key = { it.uin }) { r ->
+                    val on = r.uin in chosen
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(Radius.sm))
+                            .toggleable(value = on, role = Role.Checkbox, onValueChange = { haptics.tick(); chosen = if (it) chosen + r.uin else chosen - r.uin })
+                            .padding(horizontal = Space.sm, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(r.displayLabel, style = AevumType.bodyStrong, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(r.uin, style = AevumType.caption, color = c.inkMuted)
+                        }
+                        Box(
+                            Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)).background(if (on) c.accent else c.sunken),
+                            contentAlignment = Alignment.Center,
+                        ) { if (on) Icon(Glyphs.Check, null, tint = c.onAccent, modifier = Modifier.size(15.dp)) }
                     }
-                    Box(
-                        Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)).background(if (on) c.accent else c.sunken),
-                        contentAlignment = Alignment.Center,
-                    ) { if (on) Icon(Glyphs.Check, null, tint = c.onAccent, modifier = Modifier.size(15.dp)) }
                 }
             }
         }
-        Spacer(Modifier.height(Space.lg))
+        Spacer(Modifier.height(Space.md))
         if (view == "list") AevumButton("移出所选（${chosen.size}）", onClick = { if (chosen.isNotEmpty()) onApply(chosen.toList(), false) }, tone = ButtonTone.SECONDARY)
         else AevumButton("加入所选（${chosen.size}）", onClick = { if (chosen.isNotEmpty()) onApply(chosen.toList(), true) })
     }

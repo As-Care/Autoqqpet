@@ -2,6 +2,8 @@ package io.github.juwanhwang.autoqqpet.pet
 
 import io.github.juwanhwang.autoqqpet.log.PLog
 import io.github.juwanhwang.autoqqpet.net.Proto
+import io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy
+import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 import io.github.juwanhwang.autoqqpet.pet.service.FriendApi
 import kotlin.random.Random
 
@@ -41,14 +43,23 @@ class FriendManager(
         private const val PK_NO_OPP_COOLDOWN_MS = 30 * 60_000L
 
         /**
-         * PK 对手资格集合（纯函数，可单测）：战力已知时只留 ≤ 我方 [marginPct]% 的（资格口径不变）；
-         * 我方战力未知、或没人战力已知时资格无从判，整批候选都算（名单 + 输一次拉黑兜底）。
+         * PK 对手资格集合（纯函数，可单测）：
+         *  - [ignorePowerLimit] 为真（PK 白名单指定好友）时跳过战力上限筛选，保留全部候选；
+         *  - 战力已知时只留 ≤ 我方 [marginPct]% 的（使用 Long 防高倍率溢出）；
+         *  - 我方战力未知、或没人战力已知时资格无从判，整批候选都算（名单 + 输一次拉黑兜底）。
          */
-        fun qualified(cands: List<Pair<FriendApi.Friend, Long>>, mine: Long, marginPct: Int): List<FriendApi.Friend> {
+        fun qualified(
+            cands: List<Pair<FriendApi.Friend, Long>>,
+            mine: Long,
+            marginPct: Int,
+            ignorePowerLimit: Boolean = false,
+        ): List<FriendApi.Friend> {
             if (cands.isEmpty()) return emptyList()
+            if (ignorePowerLimit) return cands.map { it.first }
             val known = cands.filter { it.second > 0 }
             if (mine <= 0 || known.isEmpty()) return cands.map { it.first }
-            return known.filter { it.second * 100 <= mine * marginPct }.map { it.first }
+            val limitPct = marginPct.toLong()
+            return known.filter { it.second * 100L <= mine * limitPct }.map { it.first }
         }
 
         private val POKE_REPEAT_HINTS = listOf("今天已", "今日已", "已踩过", "已经踩", "重复踩", "已赞过", "已经赞")
@@ -84,8 +95,14 @@ class FriendManager(
          * 以前固定挑最弱的那个，2026-10-18 全天 10 场全打在同一个人身上，用户要求打散；
          * 有人知道战力而没人够弱 → 集合为空 → 不打（与原口径一致）。
          */
-        fun choose(cands: List<Pair<FriendApi.Friend, Long>>, mine: Long, marginPct: Int, random: Random = Random.Default): FriendApi.Friend? =
-            qualified(cands, mine, marginPct).randomOrNull(random)
+        fun choose(
+            cands: List<Pair<FriendApi.Friend, Long>>,
+            mine: Long,
+            marginPct: Int,
+            random: Random = Random.Default,
+            ignorePowerLimit: Boolean = false,
+        ): FriendApi.Friend? =
+            qualified(cands, mine, marginPct, ignorePowerLimit).randomOrNull(random)
     }
 
     private var selfPowerCache = -1L
@@ -96,7 +113,12 @@ class FriendManager(
     private var selfPowerAt = 0L
     private val powerCache = HashMap<String, Pair<Long, Long>>()   // petId → (战力, 读取时刻)
     private var shortPoolCache: Pair<Long, List<FriendApi.Friend>>? = null
+    private val friendPetIdCache = HashMap<String, String>()       // uin → petId（账号级缓存，切号清空）
     @Volatile private var cachedAccountUin: String = selfUin.orEmpty()
+    /** 大小号联动受保护的 QQ 集合（目标大号 ∪ 信任伙伴）：输局或失败绝不允许自动拉黑。 */
+    @Volatile var protectedPkUins: Set<String> = emptySet()
+    /** PK 8.5~10.5s 结算等待钩子（生产走 sleepRandom；单测可注入空实现加速）。 */
+    @Volatile internal var pkSettleSleep: (Int, Int) -> Unit = ::sleepRandom
 
     /** 检测运行中是否切换了 QQ 账号；若已切号则清空内存级好友/战力缓存，防止拿上一账号缓存跨号操作。 */
     private fun ensureAccountCachesFresh(): String {
@@ -107,10 +129,47 @@ class FriendManager(
             selfPowerCache = -1L
             selfPowerAt = 0L
             powerCache.clear()
+            friendPetIdCache.clear()
             log("🔄 好友缓存检测到 QQ 切号（$cachedAccountUin → $cur），已清空旧账号内存缓存")
         }
         if (cur.isNotEmpty()) cachedAccountUin = cur
         return cur
+    }
+
+    /**
+     * 稳定解析目标好友的 petId（账号级内存缓存）：
+     * `activeHire`（匹配 uin）→ 短池 `pool()` → 火花缓存 → 全量名册 `rosterWithStatus()` → 兜底 `0x976c_0`（直接用 UIN 查）。
+     */
+    fun resolveFriendPetId(targetUin: String, forceRefresh: Boolean = false): String {
+        val clean = AccountLinkPolicy.normalizeUin(targetUin)
+        if (clean.isEmpty()) return ""
+        val self = ensureAccountCachesFresh()
+        if (!forceRefresh) {
+            friendPetIdCache[clean]?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        policy.activeHire()?.takeIf { it.first == clean && it.second.isNotEmpty() }?.let {
+            friendPetIdCache[clean] = it.second
+            return it.second
+        }
+        pool(forceFresh = forceRefresh).firstOrNull { it.uin == clean && it.petId.isNotEmpty() }?.let {
+            friendPetIdCache[clean] = it.petId
+            return it.petId
+        }
+        policy.sparks(self).firstOrNull { it.uin == clean && it.petId.isNotEmpty() }?.let {
+            friendPetIdCache[clean] = it.petId
+            return it.petId
+        }
+        PetResult.read { service.friend.rosterWithStatus(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull()
+            ?.friends?.firstOrNull { it.uin == clean && it.petId.isNotEmpty() }?.let {
+                friendPetIdCache[clean] = it.petId
+                return it.petId
+            }
+        val fromProfile = PetResult.read { service.profile.friendProfileRaw(clean) }.getOrNull()
+            ?.let { Parsers.friendPetId(it, clean) }.orEmpty()
+        if (fromProfile.isNotEmpty()) {
+            friendPetIdCache[clean] = fromProfile
+        }
+        return fromProfile
     }
 
     /** 我方战力：三属性之和（0x9b62）优先，读不到退回 0x9ad4。 */
@@ -186,11 +245,27 @@ class FriendManager(
         return refreshRoster()
     }
 
-    internal fun pickOpponent(pool: List<FriendApi.Friend>, marginPct: Int = 90): FriendApi.Friend? {
-        val el = pool.filter { policy.isPkEligible(it.uin, liveSelfUin()) }.take(PK_PROBE)
+    internal fun pickOpponent(
+        pool: List<FriendApi.Friend>,
+        marginPct: Int = 90,
+        fallbackPool: (() -> List<FriendApi.Friend>)? = null,
+        random: Random = Random.Default,
+    ): FriendApi.Friend? {
+        val self = liveSelfUin()
+        if (policy.isPkDesignatedWhitelist()) {
+            // 白名单指定好友：不受超战力限制、不截断 PK_PROBE，且跳过批量探测战力；短池未命中时可退回全量名册兜底
+            var el = pool.filter { it.petId.isNotEmpty() && policy.isPkEligible(it.uin, self) }
+            if (el.isEmpty() && fallbackPool != null) {
+                el = fallbackPool().filter { it.petId.isNotEmpty() && policy.isPkEligible(it.uin, self) }
+            }
+            val pick = el.randomOrNull(random)
+            if (pick == null) log("⚔️ PK 白名单指定的 ${policy.pkList().size} 位好友在可用好友池中未命中，本轮不打 PK")
+            return pick
+        }
+        val el = pool.filter { policy.isPkEligible(it.uin, self) }.take(PK_PROBE)
         val mine = selfPower()
         val cands = el.map { it to friendPower(it) }
-        val pick = choose(cands, mine, marginPct)
+        val pick = choose(cands, mine, marginPct, random)
         if (pick == null) log("⚔️ 看了 ${cands.size} 个好友，没人战力 ≤ 我方 $mine 的 $marginPct%，本轮不打 PK")
         return pick
     }
@@ -205,14 +280,39 @@ class FriendManager(
      * **输赢只读结算称号 `.1.18.8`（大获全胜/惜败）**，回包没有就读 0x9874 结算页；绝不拿金币差判（输局也给 15 金币）。
      * 省包：不再前后各读一次数值。输了拉黑（「PK 输了拉黑对方」开着时，用户定的）；读不出输赢不拉黑。
      */
-    @Volatile private var pkNoOppUntilMs: Long = 0L
+    @Volatile internal var pkNoOppUntilMs: Long = 0L
 
-    fun pkOnce(cap: Int = FriendPolicy.DAY_CAP_PK, marginPct: Int = 90): Boolean {
+    /** 清除“无合格 PK 对手”的 30 分钟冷却（修改 pk_margin 或调整 PK 名单后立即生效）。 */
+    fun clearPkCooldown() {
+        pkNoOppUntilMs = 0L
+    }
+
+    fun pkOnce(
+        cap: Int = FriendPolicy.DAY_CAP_PK,
+        marginPct: Int = 90,
+        protectedUins: Set<String> = emptySet(),
+    ): Boolean {
         if (!Caps.allows(policy.dayCount("pk"), cap)) return false
         val now = System.currentTimeMillis()
         if (now < pkNoOppUntilMs) return false
+        val allProtected = this.protectedPkUins + protectedUins
         service.ensurePetId()
-        val opp = pickOpponent(pool(), marginPct) ?: run {
+        val opp = pickOpponent(
+            pool(),
+            marginPct,
+            fallbackPool = {
+                val res = PetResult.read { service.friend.rosterWithStatus(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull()
+                res?.friends.orEmpty().also { list ->
+                    if (list.isNotEmpty()) {
+                        policy.rememberRosterItems(
+                            list.map { FriendPolicy.RosterItem(it.uin, it.displayName, it.petName) },
+                            full = res?.complete == true,
+                            accountUin = liveSelfUin(),
+                        )
+                    }
+                }
+            },
+        ) ?: run {
             pkNoOppUntilMs = now + PK_NO_OPP_COOLDOWN_MS
             log("无通过名单的可用对手（30 分钟内不再重复探测）")
             return false
@@ -221,9 +321,12 @@ class FriendManager(
         val power = friendPower(opp)
         val sid = PetResult.write { service.story.startPk(opp.uin, opp.petId) }.getOrNull()?.storyId.orEmpty()
         if (!sid.startsWith("6900_")) {
-            log("⚔️ PK 未开成 uin=${opp.uin} sid='$sid'"); policy.noteFailure(opp.uin); policy.rememberPk(opp.uin, false, power); return false
+            log("⚔️ PK 未开成 uin=${opp.uin} sid='$sid'")
+            if (opp.uin !in allProtected) policy.noteFailure(opp.uin)
+            policy.rememberPk(opp.uin, false, power)
+            return false
         }
-        sleepRandom(8_500, 10_500)
+        pkSettleSleep(8_500, 10_500)
         var r: PetResult<StoryOutcome> = PetResult.write { service.story.recall(sid) }
         if (r is PetResult.Rejected) r = PetResult.write { service.story.settle(sid) }
         var o = r.getOrNull() ?: StoryOutcome()
@@ -238,7 +341,9 @@ class FriendManager(
             }
             false -> {
                 policy.rememberPk(opp.uin, false, power)
-                if (pkBlacklistOnLoss()) {
+                if (opp.uin in allProtected) {
+                    log("⚔️ PK「${o.title}」输给联动账号 ${opp.displayName}（战力 $power）$loot → 受大小号联动保护，绝不拉黑")
+                } else if (pkBlacklistOnLoss()) {
                     val how = policy.excludeForPkLoss(opp.uin)
                     val note = when (how) {
                         "bl" -> "已加入 PK 名单（黑名单模式，不再与其 PK，不影响照顾与雇佣）"
@@ -253,6 +358,275 @@ class FriendManager(
             }
             null -> {
                 log("⚔️ PK ${opp.displayName} 结算 ${r.describe()}：读不出输赢（无结算称号），不拉黑"); r.ok
+            }
+        }
+    }
+
+    /** 雇佣大号当 PK 保镖的结果（供联动调度决策是否退避、记当日上限或继续）。 */
+    sealed interface BodyguardPkResult {
+        data class Played(val won: Boolean?, val oppName: String, val oppUin: String, val rewardText: String, val hireGold: Long) : BodyguardPkResult
+        data class CappedToday(val reason: String) : BodyguardPkResult
+        data class Busy(val reason: String, val retryAfterMs: Long = AccountLinkPolicy.PK_GUARD_BUSY_BACKOFF_MS) : BodyguardPkResult
+        data class Skipped(val reason: String) : BodyguardPkResult
+    }
+
+    /** 向大号送败 PK 的结果。 */
+    sealed interface LosePkResult {
+        data class Lost(val title: String, val rewardText: String) : LosePkResult
+        data class UnexpectedWin(val title: String, val rewardText: String) : LosePkResult
+        data class UnknownOutcome(val detail: String) : LosePkResult
+        data class CappedToday(val reason: String) : LosePkResult
+        data class Busy(val reason: String) : LosePkResult
+    }
+
+    /**
+     * 雇大号 PK 选敌（纯过滤逻辑，严格排除 selfUin 与 mainUin）：
+     *  - 战力阈值按 `effectivePower = maxOf(selfPower, mainPower)` + `marginPct`；
+     *  - 遵循 PK 名单；若用户把白名单只勾了大号一人导致零对手，自动放宽到“非大号好友池”并记日志避免死锁。
+     */
+    internal fun pickBodyguardOpponent(
+        pool: List<FriendApi.Friend>,
+        mainUin: String,
+        effectivePower: Long,
+        marginPct: Int,
+        fallbackPool: (() -> List<FriendApi.Friend>)? = null,
+        random: Random = Random.Default,
+    ): FriendApi.Friend? {
+        val self = liveSelfUin()
+        val cleanMain = AccountLinkPolicy.normalizeUin(mainUin)
+        fun nonSelfOrMain(list: List<FriendApi.Friend>) =
+            list.filter { it.petId.isNotEmpty() && it.uin != self && it.uin != cleanMain }
+
+        if (policy.isPkDesignatedWhitelist()) {
+            val wlNonMain = policy.pkList().filter { it != cleanMain && it != self }
+            if (wlNonMain.isNotEmpty()) {
+                var el = nonSelfOrMain(pool).filter { policy.isPkEligible(it.uin, self) }
+                if (el.isEmpty() && fallbackPool != null) {
+                    el = nonSelfOrMain(fallbackPool()).filter { policy.isPkEligible(it.uin, self) }
+                }
+                return el.randomOrNull(random)
+            }
+            log("🛡️ 联动雇大号 PK：PK 白名单仅含大号，自动放宽为非大号好友池按战力阈值选敌避免死锁")
+            val relaxed = nonSelfOrMain(pool).take(PK_PROBE)
+            val cands = relaxed.map { it to friendPower(it) }
+            return choose(cands, effectivePower, marginPct, random)
+        }
+        val el = nonSelfOrMain(pool).filter { policy.isPkEligible(it.uin, self) }.take(PK_PROBE)
+        val cands = el.map { it to friendPower(it) }
+        return choose(cands, effectivePower, marginPct, random)
+    }
+
+    /**
+     * 动作一：雇佣指定大号当保镖打 1 场 PK（严格对齐 #17 真机协议实证）：
+     *  1. 先查 `0x985d_0(source=7)` 的 `f7(statusDesc)` / `f15(pkGuardHireGold)` / `f17(pkGuardLeftTs)` / `f22(pkGuardHirerUin)`；
+     *  2. 发 `0x975e_1(6900)` 带原始字符串 `str(5, mainPetId)`（绝非子消息），**绝不调用 `0x9bb3_0`**；
+     *  3. 识别业务拒码 `135030..135099` 并记入当日上限/退避避免死循环；
+     *  4. 独立于 `pk_on`，同步计入 `daily.increment("pk")`、`policy.tryAcquire("pk", -1)`、`link_pk_hire_done`。
+     */
+    fun pkWithBodyguard(
+        mainUin: String,
+        marginPct: Int = 83,
+        currentGold: Int = Int.MAX_VALUE,
+        protectedUins: Set<String> = emptySet(),
+    ): BodyguardPkResult {
+        val cleanMain = AccountLinkPolicy.normalizeUin(mainUin)
+        val self = ensureAccountCachesFresh()
+        if (cleanMain.isEmpty() || cleanMain == self) {
+            return BodyguardPkResult.Skipped("目标大号无效或与当前账号相同")
+        }
+        service.ensurePetId()
+        val guardPool = PetResult.read { service.friend.pkGuardPool() }.getOrNull().orEmpty()
+        val guardEntry = guardPool.firstOrNull { it.uin == cleanMain }
+        var hireGold = 0L
+        var alreadyContracted = false
+        val guardPetId: String
+        if (guardEntry != null) {
+            if (guardEntry.petId.isNotEmpty()) friendPetIdCache[cleanMain] = guardEntry.petId
+            when (val avail = AccountLinkPolicy.evaluatePkGuardAvailability(
+                statusDesc = guardEntry.statusDesc,
+                pkGuardHireGold = guardEntry.pkGuardHireGold,
+                pkGuardLeftTs = guardEntry.pkGuardLeftTs,
+                pkGuardHirerUin = guardEntry.pkGuardHirerUin,
+                selfUin = self,
+                currentGold = currentGold,
+            )) {
+                is AccountLinkPolicy.PkGuardAvailability.CappedToday -> {
+                    daily?.setCount(AccountLinkPolicy.KEY_PK_HIRE_CAPPED, 1)
+                    log("🛡️ 雇大号($cleanMain) PK 今日已不可雇（${avail.reason}），当日停止雇佣大号 PK")
+                    return BodyguardPkResult.CappedToday(avail.reason)
+                }
+                is AccountLinkPolicy.PkGuardAvailability.Busy -> {
+                    log("🛡️ 大号($cleanMain) PK 保镖暂忙（${avail.reason}），5 分钟后重试")
+                    return BodyguardPkResult.Busy(avail.reason)
+                }
+                is AccountLinkPolicy.PkGuardAvailability.InsufficientGold -> {
+                    val reason = "金币不足雇佣大号保镖（需 ${avail.needGold}，当前 ${avail.haveGold}）"
+                    log("🛡️ $reason")
+                    return BodyguardPkResult.Skipped(reason)
+                }
+                is AccountLinkPolicy.PkGuardAvailability.Available -> {
+                    hireGold = avail.hireGold
+                    alreadyContracted = avail.alreadyContracted
+                }
+            }
+            guardPetId = guardEntry.petId
+        } else {
+            guardPetId = resolveFriendPetId(cleanMain)
+        }
+        if (guardPetId.isEmpty()) {
+            log("🛡️ 暂未查到大号($cleanMain)的宠物 ID，稍后重试雇大号 PK")
+            return BodyguardPkResult.Busy("暂未找到大号($cleanMain)的宠物 ID")
+        }
+        val mainPower = guardEntry?.power?.takeIf { it > 0L }
+            ?: friendPower(FriendApi.Friend(cleanMain, guardPetId, 0L, 0L))
+        val effectivePower = maxOf(selfPower(), mainPower)
+        val opp = pickBodyguardOpponent(
+            pool = pool(),
+            mainUin = cleanMain,
+            effectivePower = effectivePower,
+            marginPct = marginPct,
+            fallbackPool = {
+                PetResult.read { service.friend.rosterWithStatus(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull()?.friends.orEmpty()
+            },
+        ) ?: run {
+            log("🛡️ 雇大号 PK 未找到符合战力阈值($effectivePower × $marginPct%)的非大号对手，本轮跳过")
+            return BodyguardPkResult.Skipped("暂无符合条件的非大号对手")
+        }
+
+        daily?.increment(AccountLinkPolicy.KEY_PK_HIRE_ATTEMPTS)
+        val startRes = PetResult.write { service.story.startPk(opp.uin, opp.petId, bodyguardPetId = guardPetId) }
+        if (startRes is PetResult.Rejected) {
+            return when (AccountLinkPolicy.classifyPkGuardReject(startRes.code, startRes.message)) {
+                AccountLinkPolicy.PkGuardRejectAction.CAPPED_TODAY -> {
+                    daily?.setCount(AccountLinkPolicy.KEY_PK_HIRE_CAPPED, 1)
+                    val why = "code=${startRes.code} ${startRes.message}".trim()
+                    log("🛡️ 雇大号($cleanMain) PK 触发业务拒码（$why），记为今日上限避免死循环")
+                    BodyguardPkResult.CappedToday(why)
+                }
+                AccountLinkPolicy.PkGuardRejectAction.INSUFFICIENT_GOLD -> {
+                    val why = "金币不足（${startRes.describe()}）"
+                    log("🛡️ 雇大号($cleanMain) PK 失败：$why")
+                    BodyguardPkResult.Skipped(why)
+                }
+                AccountLinkPolicy.PkGuardRejectAction.BUSY_RETRY -> {
+                    val why = startRes.describe()
+                    log("🛡️ 雇大号($cleanMain) PK 暂被拒（$why），5 分钟后重试")
+                    BodyguardPkResult.Busy(why)
+                }
+            }
+        }
+        val sid = startRes.getOrNull()?.storyId.orEmpty()
+        if (!sid.startsWith("6900_")) {
+            log("🛡️ 雇大号($cleanMain) PK 未确认开成 sid='$sid'（${startRes.describe()}）")
+            return BodyguardPkResult.Busy("未收到有效 PK storyId")
+        }
+        if (!alreadyContracted && hireGold > 0L) {
+            daily?.noteModuleGoldSpend(hireGold.toInt())
+        }
+        policy.tryAcquire("pk", -1)
+        daily?.increment("pk")
+        daily?.increment(AccountLinkPolicy.KEY_PK_HIRE_DONE)
+
+        pkSettleSleep(8_500, 10_500)
+        var r: PetResult<StoryOutcome> = PetResult.write { service.story.recall(sid) }
+        if (r is PetResult.Rejected) r = PetResult.write { service.story.settle(sid) }
+        var o = r.getOrNull() ?: StoryOutcome()
+        if (o.pkWon == null) {
+            PetResult.read { service.story.settlementOutcome(sid, System.currentTimeMillis()) }.getOrNull()
+                ?.let { v -> if (!v.empty) o = v }
+        }
+        if (o.rewards.isNotEmpty()) daily?.addRewards(o.rewards)
+        val loot = o.rewards.joinToString(" ") { "${it.name}${if (it.amount >= 0) "+" else ""}${it.amount}" }
+        val allProtected = this.protectedPkUins + protectedUins + cleanMain
+        val oppPower = friendPower(opp)
+        when (o.pkWon) {
+            true -> {
+                policy.noteSuccess(opp.uin); policy.rememberPk(opp.uin, true, oppPower); daily?.increment("pk_win")
+                log("🛡️ 雇大号($cleanMain) PK「${o.title}」赢 ${opp.displayName}（有效战力 $effectivePower）$loot")
+            }
+            false -> {
+                policy.rememberPk(opp.uin, false, oppPower)
+                if (opp.uin !in allProtected && pkBlacklistOnLoss()) {
+                    policy.excludeForPkLoss(opp.uin)
+                }
+                log("🛡️ 雇大号($cleanMain) PK「${o.title}」输给 ${opp.displayName} $loot")
+            }
+            null -> {
+                log("🛡️ 雇大号($cleanMain) PK 对阵 ${opp.displayName} 结算 ${r.describe()}（未读出胜负称号）")
+            }
+        }
+        return BodyguardPkResult.Played(o.pkWon, opp.displayName, opp.uin, loot, if (alreadyContracted) 0L else hireGold)
+    }
+
+    /**
+     * 动作三：主动向大号发起 1 场送败 PK（不带保镖）：
+     *  - 绕过 `pk_max` / `pk_margin` / `pk_list` / 自动拉黑；
+     *  - **第一层防拉黑保护**：绝不调用 `policy.excludeForPkLoss` 与 `policy.noteFailure`；
+     *  - 胜负严格只认结算称号 `.1.18.8`（`o.pkWon`），绝不看金币；
+     *  - 仅确认 `pkWon == false` 时递增 `link_pk_lose_losses` 并清零连赢计数；
+     *    意外打赢（`pkWon == true`）不计送败次数，递增 `link_pk_lose_win_streak` 交由上层触发熔断。
+     */
+    fun pkToLoseToMain(mainUin: String, mainName: String = ""): LosePkResult {
+        val cleanMain = AccountLinkPolicy.normalizeUin(mainUin)
+        val self = ensureAccountCachesFresh()
+        if (cleanMain.isEmpty() || cleanMain == self) {
+            return LosePkResult.Busy("目标大号无效或与当前账号相同")
+        }
+        service.ensurePetId()
+        val mainPetId = resolveFriendPetId(cleanMain)
+        if (mainPetId.isEmpty()) {
+            log("🏳️ 送败 PK：暂未查到大号($cleanMain)的宠物 ID，稍后重试")
+            return LosePkResult.Busy("暂未找到大号($cleanMain)的宠物 ID")
+        }
+        val label = mainName.trim().ifEmpty { cleanMain }
+        daily?.increment(AccountLinkPolicy.KEY_PK_LOSE_ATTEMPTS)
+        val startRes = PetResult.write { service.story.startPk(cleanMain, mainPetId) }
+        if (startRes is PetResult.Rejected) {
+            val capped = startRes.code in AccountLinkPolicy.PK_GUARD_BUSINESS_CODE_RANGE ||
+                listOf("上限", "次数", "已满", "明日", "明天").any { startRes.message.contains(it) }
+            if (capped) {
+                daily?.setCount(AccountLinkPolicy.KEY_PK_LOSE_CAPPED, 1)
+                log("🏳️ 送败 PK 被服务端拒绝达上限（${startRes.describe()}），今日停止送败")
+                return LosePkResult.CappedToday(startRes.describe())
+            }
+            log("🏳️ 送败 PK 暂被拒（${startRes.describe()}），不拉黑大号，稍后重试")
+            return LosePkResult.Busy(startRes.describe())
+        }
+        val sid = startRes.getOrNull()?.storyId.orEmpty()
+        if (!sid.startsWith("6900_")) {
+            log("🏳️ 送败 PK 未开成 sid='$sid'（${startRes.describe()}），不拉黑大号")
+            return LosePkResult.Busy("未收到有效 PK storyId")
+        }
+        policy.tryAcquire("pk", -1)
+        daily?.increment("pk")
+
+        pkSettleSleep(8_500, 10_500)
+        var r: PetResult<StoryOutcome> = PetResult.write { service.story.recall(sid) }
+        if (r is PetResult.Rejected) r = PetResult.write { service.story.settle(sid) }
+        var o = r.getOrNull() ?: StoryOutcome()
+        if (o.pkWon == null) {
+            PetResult.read { service.story.settlementOutcome(sid, System.currentTimeMillis()) }.getOrNull()
+                ?.let { v -> if (!v.empty) o = v }
+        }
+        if (o.rewards.isNotEmpty()) daily?.addRewards(o.rewards)
+        val loot = o.rewards.joinToString(" ") { "${it.name}${if (it.amount >= 0) "+" else ""}${it.amount}" }
+        return when (o.pkWon) {
+            false -> {
+                daily?.increment(AccountLinkPolicy.KEY_PK_LOSE_LOSSES)
+                daily?.setCount(AccountLinkPolicy.KEY_PK_LOSE_WIN_STREAK, 0)
+                log("🏳️ 送败 PK「${o.title}」已确认输给大号 $label（今日送败 ${daily?.count(AccountLinkPolicy.KEY_PK_LOSE_LOSSES) ?: 1} 场，不拉黑）$loot")
+                LosePkResult.Lost(o.title, loot)
+            }
+            true -> {
+                daily?.increment("pk_win")
+                daily?.increment(AccountLinkPolicy.KEY_PK_LOSE_WIN_STREAK)
+                val streak = daily?.count(AccountLinkPolicy.KEY_PK_LOSE_WIN_STREAK) ?: 1
+                log("⚠️ 送败 PK「${o.title}」意外打赢了大号 $label（不计送败次数，已连赢 $streak 场）$loot")
+                LosePkResult.UnexpectedWin(o.title, loot)
+            }
+            null -> {
+                log("⚠️ 送败 PK 对阵大号 $label 结算未读出胜负称号（${r.describe()}），不计送败且绝不拉黑")
+                LosePkResult.UnknownOutcome(r.describe())
             }
         }
     }
@@ -283,16 +657,22 @@ class FriendManager(
     /** 好友三属性（0x96f2 f1=好友 petId，抓包实测；取代旧 0x976c 递归找字段）。 */
     fun friendValues(petId: String): PetValues? = PetResult.read { service.profile.friendValues(petId) }.getOrNull()
 
-    /** 仅喂这趟实际雇到的好友。与 careRound 独立，不读写 fcare 额度，也不走一键照顾。 */
-    fun feedAfterHire(hired: Pair<String, String>, owner: String, plan: HireFeedPlan) {
+    /** 仅喂这趟实际雇到的好友。与 careRound 独立，不读写 fcare 额度，也不走一键照顾；联动雇大号时经 [allowUnlistedUin] 放行大号。 */
+    fun feedAfterHire(hired: Pair<String, String>, owner: String, plan: HireFeedPlan, allowUnlistedUin: String = "") {
         if (!plan.enabled) return
         val (uin, petId) = hired
+        val cleanAllowed = AccountLinkPolicy.normalizeUin(allowUnlistedUin)
         val prefix = "🍪 雇佣后喂食 $uin"
         runCatching {
-            fun allowed(): Boolean = !Thread.currentThread().isInterrupted &&
-                owner.isNotBlank() && service.session.boundCareerOwner() == owner &&
-                uin.isNotBlank() && uin != "0" && petId.isNotBlank() && petId != service.petId &&
-                policy.hireReuseAllowed(uin, owner.substringBefore(':')) && hireFeedCurrent(plan)
+            fun allowed(): Boolean {
+                val ownerUin = owner.substringBefore(':')
+                val listOk = (cleanAllowed.isNotEmpty() && uin == cleanAllowed) || policy.hireReuseAllowed(uin, ownerUin)
+                return !Thread.currentThread().isInterrupted &&
+                    owner.isNotBlank() && service.session.boundCareerOwner() == owner &&
+                    uin.isNotBlank() && uin != "0" && uin != ownerUin &&
+                    petId.isNotBlank() && petId != service.petId &&
+                    listOk && hireFeedCurrent(plan)
+            }
 
             if (!allowed()) {
                 log("$prefix 跳过，账号、宠物、名单或喂食设置不符")

@@ -35,6 +35,18 @@ class DailyStoreMergeTest {
         assertEquals(listOf("6400_a", "6400_b", "6100_c"), ids)
     }
 
+    @Test fun mergeLedgerPreservesRicherSettledAndRewardMarks() {
+        val local = "00:05:18|work|45m|6400_a|步=g1@0\n08:45:00|work|240m|6400_b"
+        val backup = "00:05:18|work|45m|6400_a|结|赏=金币:484,工分:54\n08:45:00|work|120s|6400_b|提前召回"
+        val merged = DailyStore.mergeLedger(local, backup).split("\n")
+        assertEquals(2, merged.size)
+        assertTrue(merged[0].contains("|步=g1@0"))
+        assertTrue(merged[0].contains("|结"))
+        assertTrue(merged[0].contains("|赏=金币:484,工分:54"))
+        assertTrue(merged[1].startsWith("08:45:00|work|120s|6400_b"))
+        assertTrue(merged[1].contains("|提前召回"))
+    }
+
     @Test fun mergeCurveUnionsAndSorts() {
         val merged = DailyStore.mergeCurve("100:500;300:700", "200:600;300:700")
         assertEquals("100:500;200:600;300:700", merged)

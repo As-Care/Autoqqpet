@@ -41,6 +41,7 @@ import io.github.juwanhwang.autoqqpet.optimizer.RankPlanner
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
 import io.github.juwanhwang.autoqqpet.ui.components.AevumSwitch
+import io.github.juwanhwang.autoqqpet.ui.components.DialogSpec
 import io.github.juwanhwang.autoqqpet.ui.components.FadingText
 import io.github.juwanhwang.autoqqpet.ui.components.Glyphs
 import io.github.juwanhwang.autoqqpet.ui.components.Hairline
@@ -71,6 +72,7 @@ internal fun RankModePanel(
     dataVersion: Int,
     backend: Backend,
     onRefresh: () -> Unit,
+    onShowDialog: (DialogSpec) -> Unit = {},
 ) {
     val c = Aevum.colors
     val haptics = rememberHaptics()
@@ -137,7 +139,11 @@ internal fun RankModePanel(
             Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
                 GuardrailLine("24h 连轴冲刺", "自动无视停课线、息屏暂停与夜间暂停")
                 GuardrailLine("防被雇秒召回", "被好友雇佣立刻召回，且自动暂停主动雇人")
-                GuardrailLine("紧凑节奏加成", "零任务间隔、2 秒结算缓冲，自动用加成道具")
+                GuardrailLine(
+                    if (snap.rankTurboOn) "极致冲榜已开启" else "紧凑节奏加成",
+                    if (snap.rankTurboOn) "1.2 秒缓冲、强力唤醒、90s 静默禁区与杂事后置，每轮衔接约 3~5 秒"
+                    else "零任务间隔、2 秒结算缓冲，自动用加成道具",
+                )
                 GuardrailLine("日常杂事照常", "保留喂食洗澡、福袋、踩一踩、摸好友与签到")
             }
         }
@@ -186,7 +192,7 @@ internal fun RankModePanel(
             }
         }
 
-        // 6. 可选：冲榜期间是否打 PK（默认关）
+        // 6. 可选：冲榜期间是否打 PK（默认关）+ 极致冲榜（默认关，风险自担）
         Spacer(Modifier.height(Space.md))
         AevumCard(contentPadding = PaddingValues(0.dp)) {
             val pkSource = remember { MutableInteractionSource() }
@@ -218,6 +224,59 @@ internal fun RankModePanel(
                 }
                 Spacer(Modifier.width(Space.sm))
                 AevumSwitch(snap.rankPkOn)
+            }
+            Hairline(inset = Space.lg)
+            val turboSource = remember { MutableInteractionSource() }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 64.dp)
+                    .toggleable(
+                        value = snap.rankTurboOn,
+                        interactionSource = turboSource,
+                        indication = LocalIndication.current,
+                        role = Role.Switch,
+                        onValueChange = { on ->
+                            if (on) {
+                                haptics.tick()
+                                onShowDialog(
+                                    DialogSpec(
+                                        title = "开启极致冲榜？",
+                                        message = "开启后将启用全部冲榜速度专项优化，每轮衔接压缩至约 3～5 秒：\n" +
+                                            "• 1.2 秒结算缓冲、强力闹钟唤醒与最后 10 分钟 Doze 配额保护\n" +
+                                            "• 结算前 90 秒禁跑杂事/PK，空闲衔接跳过杂事与历史同步（延至新单启动后执行）\n" +
+                                            "• 合并照顾并精简读包、跳过结算广告（可事后在历史广告补领）\n\n" +
+                                            "⚠️ 风险提示：极致缩短衔接间隔与连续紧凑发包可能提高触发账号风控或异常限制的概率，开启风险请自行判断并承担。",
+                                        confirm = "我已知晓，开启",
+                                        dismiss = "暂不开启",
+                                        danger = true,
+                                        onConfirm = {
+                                            haptics.toggleOn()
+                                            backend.setRankTurboOn(true)
+                                            onRefresh()
+                                        },
+                                    ),
+                                )
+                            } else {
+                                haptics.toggleOff()
+                                backend.setRankTurboOn(false)
+                                onRefresh()
+                            }
+                        },
+                    )
+                    .padding(horizontal = Space.lg, vertical = Space.sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("极致冲榜", style = AevumType.bodyStrong, color = c.ink)
+                    Text(
+                        "默认关闭。每轮衔接压至 3~5s（1.2s 缓冲/强力唤醒/90s 禁区/杂事后置/跳结算广告），开启风险自担",
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                    )
+                }
+                Spacer(Modifier.width(Space.sm))
+                AevumSwitch(snap.rankTurboOn)
             }
         }
 

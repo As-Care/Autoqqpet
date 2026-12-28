@@ -112,7 +112,7 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `settle_claim_on` | bool | true | 到期发 0x9760 action=1000（实测不发也到账；回包有奖励就不再读 0x9874） | U,Q / R |
 | `attr_read_on` | bool | true | 每小时读 0x9b62 三属性（快照 `pet.attrs`），PK 选敌也用 | U,Q / R |
 | `exp_read_on` | bool | true | 每小时读 0x9abe 今日经验（快照 `pet.exp`） | U,Q / R |
-| `pk_margin` | int 50..100 | 83 | PK 只挑战力 ≤ 我方 N% 的对手（好友战力 = 0x9b62 三属性和，缓存 6h） | U,Q / R |
+| `pk_margin` | int 50..10000 | 83 | PK 只挑战力 ≤ 我方 N% 的对手（默认 83%，上限 10000%；好友战力 = 0x9b62 三属性和，缓存 6h）；PK 名单处于白名单模式且已指定好友时，名单内好友不受此战力上限约束 | U,Q / R |
 | `spark_on` | bool | false | 每天踩**所有 QQ 宠物好友**（0x985d 名册，不含陌生人）各一次（0x985b），火花名单按模式排除（黑名单模式：名单内不踩；白名单模式：只踩名单内，名单为空 = 踩所有）；待重燃优先 → 在燃按天数 → 其余按最近互动；5 分钟一轮，每轮最多 `spark_per_round` 人（请求间隔 1.5~4s 随机）；136202=今天踩过也算完成 | U,Q / R |
 | `spark_max` | int -1.. | **-1** | 每日踩踩总上限（火花 + 回踩）；-1=不限（默认）。schema 4 迁移：旧默认 20 → -1，旧 0 → 关 `spark_on` | U,Q / R |
 | `spark_per_round` | int 1..30 | 6 | 每轮最多踩几人（≈ 每小时 72 人） | U,Q / R |
@@ -134,6 +134,34 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `short_adv_gap_s` | int 0..3600 | 10 | 任务间隔（键名沿用旧名，2026-10-16 起语义推广）：每件主任务（学习/打工/冒险）结束后隔多少秒再开下一件；0=连着跑。短冒险连续失败/未确认的指数退避另算 | U,Q / R |
 | `settle_buffer_s` | int 0..300 | 5 | 结算等待：主任务（学习/打工）到期后等多少秒再发结算（RunnerConfig.settleBufferMs = 本值 ×1000）；冒险另用固定 3 秒缓冲，不随本项 | U,Q / R |
 | `log_keep_days` | int | 3 | v2.1：QQ 侧按天日志保留天数（含今天，1..14），跨天时清理 | U,Q / DailyStore |
+| `rank_turbo_on` | bool | false | 极致冲榜总开关（默认关闭，开启弹窗风险自担）：1.2s 缓冲、强力唤醒、最后 10 分钟 Doze 配额保护、90s 禁区、杂事后置、合并照顾并跳过结算广告，每轮衔接约 3~5s | U,Q / R |
+| `link_on` | bool | false | 大小号联动总开关；关闭时不执行任何联动保镖 PK、强雇打工、送败与伙伴召回覆写 | U,Q / R |
+| `link_main_uin` | string | `""` | 联动目标大号 QQ 号；运行时等于当前账号自动熔断防自指，配置导入冲突自动清空 | U,Q / R |
+| `link_main_name` | string | `""` | 联动目标大号保存昵称（展示用） | U,Q / R |
+| `link_pk_hire_on` | bool | true | 每天雇佣大号当保镖打 PK（`0x975e_1 f1=6900` 原始字符串 `f5=bodyguardPetId`，先查 `0x985d_0 source=7` `f7/f15/f17/f22`，绝不调 `0x9bb3_0`；独立于 `pk_on`，优先于普通 PK 和送败 PK，同步计入每日 PK 次数） | U,Q / R |
+| `link_pk_hire_target` | int 1..20 | 5 | 每天雇佣大号 PK 场次上限（默认 5）；命中 `135030..135099` 业务拒码记入当日上限/退避防死循环 | U,Q / R |
+| `link_work_hire_on` | bool | true | 强约束雇佣大号打工：双道硬闸（派单前强制读 `0x9875_1` 明确 `st!=null && st.hireable`；`startWorkWalking` 带 `strictHireTarget` 被拒绝不换人、绝不降级独自开工）；冲榜模式自动挂起防卡死；`feedAfterHire` 放行大号 | U,Q / R |
+| `link_work_wait_policy` | string | `wait` | 大号不可雇时策略：`wait`=严格等待大号空闲（阶梯退避 2→3→5 分钟）；`other_task`=等待期间剥离 jobs 改做学习或冒险，绝不独自打工 | U,Q / R |
+| `link_pk_lose_on` | bool | true | 每天主动向大号发起 PK 送败（绕过 `pk_max`/`pk_margin`/`pk_list`/自动拉黑，双层防拉黑保护绝不拉黑大号；连赢 3 场或总尝试达上限自动熔断） | U,Q / R |
+| `link_pk_lose_target` | int 1..10 | 3 | 每天确认输给大号的 PK 场次（仅认 `.1.18.8` 结算称号，不看金币） | U,Q / R |
+| `link_pk_lose_timing` | string | `after_reward` | 送败时机：`after_reward`=默认在 10 次收益 PK 后触发（未开普通 PK 或 `pk_max<10` 时自动下调门槛防死锁）；`anytime`=雇大号 PK 完成后即可送败 | U,Q / R |
+| `link_partner_uins` | string | `""` | 大号侧/互雇保护名单（逗号分隔 QQ 号）；与 `{link_main_uin}` 取并集，被名单内伙伴雇佣打工时走伙伴召回策略 | U,Q / R |
+| `link_partner_recall_mode` | string | `best_split` | 被信任联动伙伴雇佣时的召回策略：`best_split`=进度到 71% 再召回（默认，防大号秒召回毁小号打工）；`none`=不召回也不提醒；`follow`=跟随全局召回设置 | U,Q / R |
+| `work_refresh_on` | bool | false | v2701 打工委托自动刷新总开关（关闭时仍可在当前 4 张委托中择优，不消耗刷新） | U,Q / R |
+| `work_refresh_free_on` | bool | true | v2701 打工委托优先消耗每日免费刷新次数 | U,Q / R |
+| `work_refresh_ticket_on` | bool | false | 免费次数用完后允许消耗委托刷新券（`357/6`，疲劳期除工分策略外禁用，绝不自动买券） | U,Q / R |
+| `work_offer_strategy` | string | `net_gold_hr` | v2701 打工委托选单策略：`net_gold_hr` 净时薪金币 / `max_gold` 单次总金币 / `points_hr` 时薪工分 / `balanced` 品质+净时薪均衡 | U,Q / R |
+| `work_refresh_min_quality` | string | `gold` | 达标停刷品质阈值：`any`(0) / `blue`(2) / `purple`(3) / `gold`(4) / `red`(5) | U,Q / R |
+| `work_refresh_max_tickets` | int 0..20 | 3 | 单轮开工最多消耗刷新券张数 | U,Q / R |
+| `work_refresh_ticket_reserve` | int 0..999 | 5 | 刷新券保留底线（库存 `<= reserve` 停用刷新券） | U,Q / R |
+| `work_allow_mood_cost` | bool | false | 允许选择扣心情（-10）的 240 分钟长单（默认过滤；全耗心情时优先刷新，无刷新则兜底） | U,Q / R |
+| `ad_study_on` | bool | false | v2701 新版学习（`6100_10_*`）结算后自动领激励广告奖励（`rewardType=63`；冲榜期间跳过） | U,Q / R |
+| `hourglass_on` | bool | false | 自动使用加速沙漏总开关（仅自家非被雇学工，与普通加成道具严格隔离，不增疲劳） | U,Q / R |
+| `hourglass_scope` | string | `work` | 沙漏适用范围：`work` 仅打工 / `study` 仅学习 / `both` 打工和学习（冒险不支持） | U,Q / R |
+| `hourglass_strategy` | string | `min_remain` | 沙漏触发策略：`anti_overflow` 防恢复溢出 / `min_remain` 剩余达阈值 / `rank_only` 仅冲榜 / `burn_all` 有库存就用 | U,Q / R |
+| `hourglass_min_remain_min` | int 5..240 | 30 | `min_remain` 策略触发的最短剩余时长（分钟） | U,Q / R |
+| `hourglass_reserve` | int 0..999 | 0 | 沙漏保留底线（可用数 `<= reserve` 停止使用） | U,Q / R |
+| `hourglass_max_per_task` | int 0..50 | 10 | 单趟任务最多使用沙漏个数（0=不限，仍受服务端单趟上限约束） | U,Q / R |
 
 迁移（`SettingKeys.migrate`，每次 QQ 启动幂等执行；有改动就盖 `__at` 并上交）：旧 `adv_on` → `adv_mode`；`adv_mode=off` → `mix`；类型不对的键按登记类型重写，写不回就删回默认；
 schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关掉对应开关；`spark_max` 旧默认 20、`coinbag_max` 旧默认 10 → -1。`settings_schema`=4。
@@ -196,7 +224,7 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
   "task": {                                   // 没任务时为 null
     "story_id": "6400_ab…", "kind": "work",   // study|work|adventure|pk|unknown（按 storyId 前缀）
     "name": "街角占卜摊",                        // 本模块开的才有；外来任务为空
-    "state": 51, "total_sec": 2700, "remaining_sec": 1200,   // remaining 已按快照时刻折算
+    "state": 51, "total_sec": 2700, "remaining_sec": 1200, "deducted_sec": 0,   // remaining 已按快照时刻折算；deducted_sec 为沙漏累计加速扣减秒数（可选）
     "progress": 0.556, "started_at": 1760448500000, "ends_at": 1760451200000,
     "mine": true,                             // 是否本模块开的；null=不知道。开工时先记认领，开工登记丢失后在 10 分钟内按认领领回的也算本模块开的
     "recallable": false,                      // 服务器 detail#5（仅展示；召回不看它）
@@ -239,7 +267,19 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
   "alerts": [ { "id": "recall", "level": "action", "text": "…", "at": 1760449000000,
                 "incident": "6400_ab…",   // 事件键：划掉时回传（默认 "d<日号>"=当天；recall=storyId；spark_tonight=当天事件键）
                 "src": "" } ],             // 来源；mail 只认 "mailclaim"
-  "config": { "mode": "mix", "attr": "STRENGTH", "work_career": 0, "recall_on": true, "recall_mode": "best_split", "hire_alert_on": false, "summary": "目标=… 模式=…", "settings_at": 1760448000000 }   // recall_on/recall_mode/hire_alert_on 是召回设置原值，界面据此选文案、不许解析 summary 猜；settings_at=QQ 侧设置的 __at
+  "config": { "mode": "mix", "attr": "STRENGTH", "work_career": 0, "recall_on": true, "recall_mode": "best_split", "hire_alert_on": false, "summary": "目标=… 模式=…", "settings_at": 1760448000000 },   // recall_on/recall_mode/hire_alert_on 是召回设置原值，界面据此选文案、不许解析 summary 猜；settings_at=QQ 侧设置的 __at
+  "link": {                                   // 可选顶层块：开启大小号联动时输出，旧 UI 自动忽略
+    "enabled": true, "main_uin": "12345678", "main_name": "大号", "self_ref": false,
+    "pk_hire_on": true, "pk_hire_done": 5, "pk_hire_target": 5, "pk_hire_capped": false,
+    "work_hire_on": true, "work_hire_suspended_by_rank": false, "work_wait_policy": "wait", "work_hire_done": 3, "work_main_capped": false,
+    "pk_lose_on": true, "pk_lose_losses": 3, "pk_lose_target": 3, "pk_lose_attempts": 3, "pk_lose_win_streak": 0, "pk_lose_capped": false,
+    "partner_count": 2, "partner_recall_mode": "best_split"
+  },
+  "v2701": {                                  // 可选顶层块：检测到 v2701 或启用委托刷新/加速沙漏/学习广告时输出，旧 UI 自动忽略
+    "enabled": true, "free_refresh_left": 1, "refresh_tickets": 8,
+    "hourglass_count": 42, "hourglass_speedup_sec": 60, "hourglass_recover_at": 1798261809,
+    "today_refresh_free": 1, "today_refresh_ticket": 2, "today_hourglass_used": 10, "today_hourglass_saved_sec": 600
+  }
 }
 ```
 
@@ -256,6 +296,7 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
 | `pay_tired` | info | 今日学工降效 | 知道了 |
 | `mail` | info | 一键领取说有东西但自动领不了（src=`mailclaim`；无 src 的旧提醒界面丢弃） | 去 QQ 领 + 知道了 |
 | `spark` / `spark_tonight` | info | 火花快清零 / 今晚会熄 | 去火花页 |
+| `link_wait` / `link_warn` | info | 大小号联动等待提示（大号达上限）或自指/送败熔断告警（仅 INFO 级，绝不推系统通知） | 去设置 · 大小号联动 + 知道了 |
 | 其它（`manual`、`hired`…） | — | — | 去诊断 |
 
 每条都可划掉（没有“知道了”按钮的在右上角有 ×）：界面先本地藏（`alert_dismissed`），再发 `alert op=dismiss id incident`；

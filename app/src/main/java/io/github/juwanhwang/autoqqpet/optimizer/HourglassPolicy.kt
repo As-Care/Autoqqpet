@@ -1,0 +1,387 @@
+package io.github.juwanhwang.autoqqpet.optimizer
+
+import io.github.juwanhwang.autoqqpet.pet.V2701HourglassStock
+import io.github.juwanhwang.autoqqpet.pet.V2701Proto
+import kotlin.random.Random
+
+/**
+ * v2701 加速沙漏批量规划与安全执行引擎（纯逻辑、零 Android/网络依赖）。
+ *
+ * 硬性安全约束：
+ * 1. 仅限自家开启且未被好友雇佣的打工/学习任务（冒险/PK、外部任务、被雇打工一律硬拒）；
+ * 2. 绝不硬编码 itemId，动态按 `speedupSec > 0` 降序规划并规避尾部浪费；
+ * 3. 四种策略：`anti_overflow` / `min_remain` / `rank_only` / `burn_all`，严格遵守保留底线、单趟上限与服务端 `useLimit`；
+ * 4. 发包节流严格 `>= 600ms`（默认 `750..1150ms`），遇 `135105` / `133111` 指数退避 `1500ms -> 3000ms` 最多重试 2 次，
+ *    且与普通加成道具熔断桶严格隔离（绝不污染 `item_reject_$family`）。
+ */
+object HourglassPolicy {
+
+    /** 官方客户端最低节流门槛（`i6/i0.java:781`）。 */
+    const val MIN_THROTTLE_MS = 600L
+    const val DEFAULT_THROTTLE_MIN_MS = 750L
+    const val DEFAULT_THROTTLE_MAX_MS = 1_150L
+
+    /** 加速沙漏可重试瞬态冲突码，绝不写入普通加成道具熔断桶。 */
+    val RETRYABLE_CODES: Set<Int> = setOf(
+        V2701Proto.CODE_ITEM_BUSY,
+        V2701Proto.CODE_ITEM_CONFLICT,
+    )
+
+    /** 遇 `135105` / `133111` 时的指数退避阶梯（毫秒），最多重试 2 次。 */
+    val BACKOFF_SCHEDULE_MS: List<Long> = listOf(1_500L, 3_000L)
+
+    /** `burn_all` 尾部补最后一颗的最小剩余秒数门槛。 */
+    const val BURN_ALL_TAIL_MIN_SEC = 60L
+
+    enum class Scope(val key: String, val label: String) {
+        WORK("work", "仅打工"),
+        STUDY("study", "仅学习"),
+        BOTH("both", "打工和学习"),
+        ;
+
+        fun matches(taskKind: String): Boolean = when (taskKind.trim().lowercase()) {
+            "work" -> this == WORK || this == BOTH
+            "study" -> this == STUDY || this == BOTH
+            else -> false
+        }
+
+        companion object {
+            fun of(raw: String?): Scope = when (raw?.trim()?.lowercase()) {
+                STUDY.key -> STUDY
+                BOTH.key -> BOTH
+                else -> WORK
+            }
+        }
+    }
+
+    enum class Strategy(val key: String, val label: String) {
+        ANTI_OVERFLOW("anti_overflow", "防恢复溢出"),
+        MIN_REMAIN("min_remain", "按剩余时长"),
+        RANK_ONLY("rank_only", "仅冲榜模式"),
+        BURN_ALL("burn_all", "有库存就用"),
+        ;
+
+        companion object {
+            fun of(raw: String?): Strategy = when (raw?.trim()?.lowercase()) {
+                ANTI_OVERFLOW.key -> ANTI_OVERFLOW
+                RANK_ONLY.key -> RANK_ONLY
+                BURN_ALL.key -> BURN_ALL
+                else -> MIN_REMAIN
+            }
+        }
+    }
+
+    data class Config(
+        val enabled: Boolean = false,
+        val scope: Scope = Scope.WORK,
+        val strategy: Strategy = Strategy.MIN_REMAIN,
+        val minRemainMin: Int = 30,
+        val reserve: Int = 0,
+        /** 单趟最多使用个数；`0` 表示不限。 */
+        val maxPerTask: Int = 10,
+    )
+
+    data class TaskContext(
+        val taskKind: String,
+        val isMine: Boolean,
+        val hiredNow: Boolean,
+        val remainingSec: Long,
+        val usedInTask: Int = 0,
+        val inRankMode: Boolean = false,
+    )
+
+    data class PlanStep(
+        val stock: V2701HourglassStock,
+        val count: Int,
+        val expectedSavedSec: Long,
+        val reason: String,
+    )
+
+    data class PlanResult(
+        val steps: List<PlanStep>,
+        val skippedReason: String = "",
+    ) {
+        val totalCount: Int get() = steps.sumOf { it.count }
+        val totalSavedSec: Long get() = steps.sumOf { it.expectedSavedSec }
+        val isEmpty: Boolean get() = steps.isEmpty()
+    }
+
+    sealed interface UseOutcome {
+        object Ok : UseOutcome
+        data class Rejected(
+            val code: Int,
+            val message: String = "",
+            val splitSuggested: Boolean = false,
+        ) : UseOutcome
+        data class Failed(val reason: String) : UseOutcome
+    }
+
+    data class ExecutionResult(
+        val usedCount: Int,
+        val expectedSavedSec: Long,
+        val retryCount: Int,
+        val lastRejectedCode: Int = 0,
+        val lastError: String = "",
+        val lastSentAtMs: Long = 0L,
+        /** 恒为 `false`：沙漏失败/退避与普通加成道具熔断桶严格隔离。 */
+        val pollutesBoostBucket: Boolean = false,
+    )
+
+    // ———————————————— 准入检查与批量规划 ————————————————
+
+    /** 准入闸门：返回 `null` 表示允许加速，否则返回拒因文案。 */
+    fun admissionBlockReason(cfg: Config, ctx: TaskContext): String? = when {
+        !cfg.enabled -> "未开启自动加速沙漏"
+        !cfg.scope.matches(ctx.taskKind) -> "任务类型(${ctx.taskKind})不在沙漏适用范围(${cfg.scope.key})内"
+        !ctx.isMine -> "非本模块开启的任务，禁止自动消耗沙漏"
+        ctx.hiredNow -> "当前处于被好友雇佣打工状态，禁止加速以保护分成"
+        ctx.remainingSec <= 0L -> "任务已无剩余时长"
+        else -> null
+    }
+
+    /**
+     * 计算单种沙漏的本次建议消耗个数（纯函数）。
+     *
+     * @param thresholdAlreadyMet 多档位联合规划时，外层已通过初始 `remainingSec` 满足触发门限时传 `true`。
+     */
+    fun planBatch(
+        stock: V2701HourglassStock,
+        remainingSec: Long,
+        usedInTask: Int,
+        cfg: Config,
+        inRankMode: Boolean,
+        thresholdAlreadyMet: Boolean = false,
+    ): Int {
+        if (!stock.canUseNow || remainingSec <= 0L) return 0
+        val avail = (stock.count - cfg.reserve.coerceAtLeast(0).toLong()).coerceAtLeast(0L)
+        if (avail <= 0L) return 0
+
+        val limitLeft = stock.remainingUseLimit
+        if (limitLeft <= 0L) return 0
+
+        val taskBudget = if (cfg.maxPerTask > 0) {
+            (cfg.maxPerTask - usedInTask.coerceAtLeast(0)).coerceAtLeast(0).toLong()
+        } else {
+            avail
+        }
+        val cap = minOf(avail, limitLeft, taskBudget)
+        if (cap <= 0L) return 0
+
+        val sp = stock.speedupSec.toLong()
+        val want: Long = when (cfg.strategy) {
+            Strategy.ANTI_OVERFLOW -> {
+                if (!stock.isRecoverPausedFull) {
+                    0L
+                } else {
+                    // 避免在最后寥寥几秒浪费一整颗沙漏
+                    val minUseful = (sp / 3L).coerceAtLeast(10L)
+                    if (remainingSec >= minUseful) 1L else 0L
+                }
+            }
+            Strategy.RANK_ONLY -> {
+                if (!inRankMode) 0L else (remainingSec + sp - 1L) / sp
+            }
+            Strategy.MIN_REMAIN -> {
+                val thresholdSec = cfg.minRemainMin.coerceAtLeast(1).toLong() * 60L
+                if (!thresholdAlreadyMet && remainingSec < thresholdSec) {
+                    0L
+                } else {
+                    val floor = remainingSec / sp
+                    val rem = remainingSec % sp
+                    if (inRankMode && rem >= sp / 2L) floor + 1L else floor
+                }
+            }
+            Strategy.BURN_ALL -> {
+                val floor = remainingSec / sp
+                val rem = remainingSec % sp
+                val addTail = rem > BURN_ALL_TAIL_MIN_SEC && rem >= (sp / 3L).coerceAtLeast(1L)
+                if (addTail) floor + 1L else floor
+            }
+        }
+
+        return minOf(cap, want.coerceAtLeast(0L)).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    /**
+     * 对当前可用沙漏集合做多档位批量规划（按 `speedupSec` 降序，大档消化主体、小档收尾防浪费）。
+     */
+    fun plan(
+        stocks: List<V2701HourglassStock>,
+        cfg: Config,
+        ctx: TaskContext,
+    ): PlanResult {
+        admissionBlockReason(cfg, ctx)?.let { return PlanResult(emptyList(), it) }
+
+        val usable = stocks.filter { it.canUseNow }
+            .sortedWith(
+                compareByDescending<V2701HourglassStock> { it.speedupSec }
+                    .thenByDescending { it.count }
+                    .thenBy { it.itemId },
+            )
+        if (usable.isEmpty()) return PlanResult(emptyList(), "当前无可用加速沙漏")
+
+        if (cfg.strategy == Strategy.RANK_ONLY && !ctx.inRankMode) {
+            return PlanResult(emptyList(), "当前非冲榜模式（rank_only）")
+        }
+        val minRemainThresholdMet = cfg.strategy == Strategy.MIN_REMAIN &&
+            ctx.remainingSec >= cfg.minRemainMin.coerceAtLeast(1).toLong() * 60L
+        if (cfg.strategy == Strategy.MIN_REMAIN && !minRemainThresholdMet) {
+            return PlanResult(emptyList(), "剩余时长(${ctx.remainingSec}s)未达触发阈值(${cfg.minRemainMin}分钟)")
+        }
+
+        val steps = ArrayList<PlanStep>()
+        var remSec = ctx.remainingSec
+        var usedSoFar = ctx.usedInTask.coerceAtLeast(0)
+
+        for (stock in usable) {
+            if (remSec <= 0L) break
+            val count = planBatch(
+                stock = stock,
+                remainingSec = remSec,
+                usedInTask = usedSoFar,
+                cfg = cfg,
+                inRankMode = ctx.inRankMode,
+                thresholdAlreadyMet = minRemainThresholdMet,
+            )
+            if (count <= 0) continue
+
+            val rawSaved = count.toLong() * stock.speedupSec.toLong()
+            val effectiveSaved = minOf(remSec, rawSaved)
+            steps.add(
+                PlanStep(
+                    stock = stock,
+                    count = count,
+                    expectedSavedSec = effectiveSaved,
+                    reason = "${cfg.strategy.label}：使用「${stock.name.ifEmpty { "沙漏" }}」×$count（预计省${effectiveSaved}s）",
+                ),
+            )
+            remSec = (remSec - rawSaved).coerceAtLeast(0L)
+            usedSoFar += count
+
+            // anti_overflow 每次只需消耗 1 颗重启自动恢复计时
+            if (cfg.strategy == Strategy.ANTI_OVERFLOW) break
+        }
+
+        val skipReason = if (steps.isEmpty()) "满足保留底线/上限/防浪费约束，本次不使用沙漏" else ""
+        return PlanResult(steps, skipReason)
+    }
+
+    // ———————————————— 节流、退避与批量/降级执行 ————————————————
+
+    fun isRetryableCode(code: Int): Boolean = code in RETRYABLE_CODES
+
+    /** 指数退避等待时长：`attempt=0 → 1500ms`，`attempt=1 → 3000ms`，超过重试上限返回 `0L`。 */
+    fun backoffDelayMs(attempt: Int): Long = BACKOFF_SCHEDULE_MS.getOrElse(attempt) { 0L }
+
+    /** 随机节流间隔，严格保证 `>= 600ms`。 */
+    fun throttleDelayMs(rng: Random = Random.Default): Long =
+        rng.nextLong(DEFAULT_THROTTLE_MIN_MS, DEFAULT_THROTTLE_MAX_MS + 1L).coerceAtLeast(MIN_THROTTLE_MS)
+
+    /** 判断服务端拒绝是否提示超出单次批量上限（可降级为逐颗发送）。 */
+    fun shouldSplitBatch(rejected: UseOutcome.Rejected, batchCount: Int): Boolean {
+        if (batchCount <= 1) return false
+        if (rejected.splitSuggested) return true
+        val msg = rejected.message
+        return msg.contains("上限") || msg.contains("单次") || msg.contains("超过")
+    }
+
+    /**
+     * 执行单个沙漏档位的批量消耗：
+     * - 严格遵守 `>= 600ms` 调用节流；
+     * - 优先单包批量发送 `count`，若遇单次上限拒绝自动降级为逐颗 `count = 1`；
+     * - 遇 `135105` / `133111` 按 `1500ms → 3000ms` 退避重试（最多 2 次），且永不污染普通加成道具熔断桶。
+     */
+    fun executeBatch(
+        stock: V2701HourglassStock,
+        count: Int,
+        send: (familyId: Long, itemId: Long, count: Int) -> UseOutcome,
+        sleepMs: (Long) -> Unit,
+        nowMs: () -> Long,
+        lastSendAtMs: Long = 0L,
+        throttleMs: () -> Long = { throttleDelayMs() },
+    ): ExecutionResult {
+        if (count <= 0 || !stock.canUseNow) {
+            return ExecutionResult(
+                usedCount = 0,
+                expectedSavedSec = 0L,
+                retryCount = 0,
+                lastSentAtMs = lastSendAtMs,
+                pollutesBoostBucket = false,
+            )
+        }
+
+        var sentAt = lastSendAtMs
+        var totalUsed = 0
+        var totalRetries = 0
+        var lastCode = 0
+        var lastErr = ""
+
+        fun enforceThrottle() {
+            if (sentAt <= 0L) return
+            val targetGap = throttleMs().coerceAtLeast(MIN_THROTTLE_MS)
+            val elapsed = (nowMs() - sentAt).coerceAtLeast(0L)
+            if (elapsed < targetGap) {
+                sleepMs(targetGap - elapsed)
+            }
+        }
+
+        fun sendWithRetry(n: Int): UseOutcome {
+            var attempt = 0
+            while (true) {
+                enforceThrottle()
+                sentAt = nowMs()
+                val outcome = send(stock.familyId, stock.itemId, n)
+                if (outcome is UseOutcome.Rejected && isRetryableCode(outcome.code)) {
+                    val delay = backoffDelayMs(attempt)
+                    if (delay > 0L) {
+                        totalRetries++
+                        attempt++
+                        sleepMs(delay)
+                        continue
+                    }
+                }
+                return outcome
+            }
+        }
+
+        when (val first = sendWithRetry(count)) {
+            is UseOutcome.Ok -> {
+                totalUsed = count
+            }
+            is UseOutcome.Rejected -> {
+                if (shouldSplitBatch(first, count)) {
+                    for (i in 0 until count) {
+                        when (val unit = sendWithRetry(1)) {
+                            is UseOutcome.Ok -> totalUsed++
+                            is UseOutcome.Rejected -> {
+                                lastCode = unit.code
+                                lastErr = unit.message
+                                break
+                            }
+                            is UseOutcome.Failed -> {
+                                lastErr = unit.reason
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    lastCode = first.code
+                    lastErr = first.message
+                }
+            }
+            is UseOutcome.Failed -> {
+                lastErr = first.reason
+            }
+        }
+
+        return ExecutionResult(
+            usedCount = totalUsed,
+            expectedSavedSec = totalUsed.toLong() * stock.speedupSec.toLong(),
+            retryCount = totalRetries,
+            lastRejectedCode = lastCode,
+            lastError = lastErr,
+            lastSentAtMs = sentAt,
+            pollutesBoostBucket = false,
+        )
+    }
+}

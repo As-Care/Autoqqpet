@@ -35,11 +35,25 @@ class ShortAdventurePace {
     }
 }
 
-/** 任务到期时刻（B7）：有服务器开始时间戳（秒）+ 总时长时以它为准；否则退回“剩余秒/总时长 + 现在”。 */
+/**
+ * 任务到期时刻（B7 + v2701 沙漏加速兼容）：
+ * 服务器已明确报剩余 0 秒即立即视为结束；其次优先服务端真实结束秒 `realEndAtSec`（`0x975f_1 f19.f13`），
+ * 再按 `startSec + (durationSec - deductedSec)`，最后退回“剩余秒 / 总时长 + 现在”。
+ */
 object TaskClock {
-    fun endAt(startSec: Long, durationSec: Long, now: Long, remainingSec: Long = -1): Long = when {
-        startSec > 1_000_000_000L && durationSec > 0 -> startSec * 1000 + durationSec * 1000
-        remainingSec >= 0 -> now + remainingSec * 1000
-        else -> now + durationSec.coerceAtLeast(0) * 1000
+    fun endAt(
+        startSec: Long,
+        durationSec: Long,
+        now: Long,
+        remainingSec: Long = -1L,
+        deductedSec: Long = 0L,
+        realEndAtSec: Long = 0L,
+    ): Long = when {
+        remainingSec == 0L -> now
+        realEndAtSec > 1_000_000_000L -> realEndAtSec * 1000L
+        startSec > 1_000_000_000L && durationSec > 0L ->
+            (startSec + (durationSec - deductedSec.coerceAtLeast(0L)).coerceAtLeast(0L)) * 1000L
+        remainingSec > 0L -> now + remainingSec * 1000L
+        else -> now + durationSec.coerceAtLeast(0L) * 1000L
     }
 }

@@ -49,6 +49,8 @@ data class CurrentTask(
     val hiredBy: String? = null,
     /** 预计 71% 自动召回时刻（毫秒）。 */
     val recallAt: Long? = null,
+    /** 加速沙漏已扣减秒数（>0 时首页展示「已加速 Xm」轻量标签）。 */
+    val deductedSec: Long = 0L,
 ) {
     fun progress(now: Long): Float? {
         val s = startAt ?: return null
@@ -261,6 +263,8 @@ data class PetSnapshot(
     val rankPrevMode: String = "auto",
     /** 冲榜期间是否顺便打 PK（默认关）。 */
     val rankPkOn: Boolean = false,
+    /** 极致冲榜开关（默认关）：开启后启用冲榜速度专项优化，风险由用户自行判断。 */
+    val rankTurboOn: Boolean = false,
     /** 锁定的冲榜目标周周一纪元日号（0=自动）。 */
     val rankTargetWeek: Int = 0,
     /** 到点定时自动切回时刻（毫秒；0=关闭）。 */

@@ -1,0 +1,488 @@
+package io.github.juwanhwang.autoqqpet.pet.parse
+
+import io.github.juwanhwang.autoqqpet.net.Msg
+import io.github.juwanhwang.autoqqpet.net.ProtoBuf
+import io.github.juwanhwang.autoqqpet.net.pb
+import io.github.juwanhwang.autoqqpet.pet.V2701CostItem
+import io.github.juwanhwang.autoqqpet.pet.V2701HourglassStock
+import io.github.juwanhwang.autoqqpet.pet.V2701PrereqCourse
+import io.github.juwanhwang.autoqqpet.pet.V2701ProgressTiming
+import io.github.juwanhwang.autoqqpet.pet.V2701Proto
+import io.github.juwanhwang.autoqqpet.pet.V2701RewardItem
+import io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade
+import io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog
+import io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer
+import io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog
+import io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer
+import kotlin.math.abs
+
+/**
+ * 新版出门协议（v2701，`f100 = 4`）纯函数编解码器（零 Android / 网络依赖）。
+ *
+ * 严格按 QQ 9.3.95 真机反编译结论实现，重点规避外部资料的编码与解析缺陷：
+ * 1. `0x9fc2_0` 刷新请求：免费 `f30=1, f31=0`；刷新券 `f30=1, f31=357L, f32=[{1:{1:6L}, 2:1L}]`；
+ * 2. `0x9fc2_0` 回包 `f20` 为 `repeated BagItemWrapper`，遍历匹配 `f1.f1 == 6L`，取 `f1.f8.f2.f5`（兜底 `f1.f2.f5`）；
+ * 3. `0x975f_1` `f16` 为 `repeated StoreItems`，完整遍历全部分组，按 `f6.f3.f1 > 0` 动态识别沙漏并读取 `wrapper.f7` 作为 `familyId`。
+ */
+object OutdoorV2701Parser {
+
+    private val HOURS_RE = Regex("(\\d+)\\s*小时")
+    private val MINS_RE = Regex("(\\d+)\\s*分(?:钟)?")
+    private val SECS_RE = Regex("(\\d+)\\s*秒")
+
+    private fun parseSafe(body: ByteArray): Msg =
+        if (body.isEmpty()) emptyMap() else runCatching { ProtoBuf.parseMessage(body) }.getOrDefault(emptyMap())
+
+    // ———————————————— 纯函数请求编码 ————————————————
+
+    /**
+     * 编码 `0x9fc2_0`（打工委托列表 / 刷新请求体，`z5/b0` + `z5/p2` + `d7/a.java:2486`）。
+     *
+     * - 仅查询：`refresh=false, useTicket=false` → `f30=0, f31=0, f100=4`；
+     * - 免费刷新：`refresh=true, useTicket=false` → `f30=1, f31=0, f100=4`（不带 `f32`）；
+     * - 用刷新券：`useTicket=true` → `f30=1, f31=357L, f32=[{1:{1:6L}, 2:1L}], f100=4`。
+     */
+    fun workCatalogReqBody(
+        petId: String,
+        careerType: Long,
+        hiredPetId: String = "",
+        refresh: Boolean = false,
+        useTicket: Boolean = false,
+        ticketFamily: Long = V2701Proto.REFRESH_TICKET_FAMILY,
+        ticketItemId: Long = V2701Proto.REFRESH_TICKET_ITEM_ID,
+        ticketCount: Long = 1L,
+        passThrough: String = "",
+    ): ByteArray {
+        val doRefresh = refresh || useTicket
+        return pb {
+            str(2, petId)
+            if (hiredPetId.isNotEmpty()) str(3, hiredPetId)
+            if (careerType > 0L) num(10, careerType)
+            if (doRefresh) {
+                num(30, 1L)
+                if (useTicket) {
+                    num(31, ticketFamily)
+                    msg(32) {
+                        msg(1) { num(1, ticketItemId) }
+                        num(2, ticketCount.coerceAtLeast(1L))
+                    }
+                } else {
+                    num(31, 0L)
+                }
+            } else {
+                num(30, 0L)
+                num(31, 0L)
+            }
+            num(100, V2701Proto.OUTDOOR_V2701)
+            if (passThrough.isNotEmpty()) str(101, passThrough)
+        }
+    }
+
+    /** 编码 `0x9fc1_0`（v2701 学习课程目录请求体，`z5/z`）。 */
+    fun studyCatalogReqBody(
+        petId: String,
+        stage: Int = 0,
+        grade: Int = 0,
+        forceHighest: Boolean = false,
+        passThrough: String = "",
+    ): ByteArray = pb {
+        str(2, petId)
+        if (stage > 0) num(11, stage)
+        if (grade > 0) num(12, grade)
+        if (forceHighest) num(13, 1L)
+        num(100, V2701Proto.OUTDOOR_V2701)
+        if (passThrough.isNotEmpty()) str(101, passThrough)
+    }
+
+    /**
+     * 编码 `0x975e_1`（v2701 开课 / 开工请求体）：
+     * `f1=scene(6100/6400)`, `f2=petId`, `f3=""`, `[f4={1:hiredPetId, 2:hiredUin}]`, `[f6=name]`, `f8=eventId`, `f100=4`。
+     * 注意 `f4.f1` 必须是 `hiredPetId`、`f4.f2` 必须是 `hiredUin`（写反会报 1000002）。
+     */
+    fun startEventReqBody(
+        scene: Long,
+        petId: String,
+        eventId: String,
+        name: String = "",
+        hiredPetId: String = "",
+        hiredUin: String = "",
+        passThrough: String = "",
+    ): ByteArray = pb {
+        num(1, scene)
+        str(2, petId)
+        str(3, "")
+        if (hiredPetId.isNotEmpty() || hiredUin.isNotEmpty()) {
+            msg(4) {
+                if (hiredPetId.isNotEmpty()) str(1, hiredPetId)
+                if (hiredUin.isNotEmpty()) str(2, hiredUin)
+            }
+        }
+        if (name.isNotEmpty()) str(6, name)
+        str(8, eventId)
+        num(100, V2701Proto.OUTDOOR_V2701)
+        if (passThrough.isNotEmpty()) str(101, passThrough)
+    }
+
+    /** 编码 `0x975f_1`（v2701 进度轮询请求体）：`f1=storyId, f2=petId, f100=4`。 */
+    fun progressReqBody(storyId: String, petId: String): ByteArray = pb {
+        str(1, storyId)
+        str(2, petId)
+        num(100, V2701Proto.OUTDOOR_V2701)
+    }
+
+    /** 编码 `0x9760_1`（v2701 结算 / 召回请求体）：自然到期 `f2=6000, f4=0, f100=4`；召回 `f2=6000, f4=3, f100=4`。 */
+    fun settleReqBody(storyId: String, petId: String, recall: Boolean = false): ByteArray = pb {
+        str(1, storyId)
+        num(2, V2701Proto.SETTLE_ACTION_V2701)
+        str(3, petId)
+        num(4, if (recall) V2701Proto.SETTLE_F4_RECALL else V2701Proto.SETTLE_F4_NATURAL)
+        num(100, V2701Proto.OUTDOOR_V2701)
+    }
+
+    /** 编码 `0x9d9e_0`（使用加速沙漏请求体，支持单包批量 `count`）。 */
+    fun useHourglassReqBody(
+        petId: String,
+        storyId: String,
+        familyId: Long,
+        itemId: Long,
+        count: Int = 1,
+        traceId: String,
+    ): ByteArray = pb {
+        str(1, petId)
+        str(2, storyId)
+        num(3, familyId)
+        msg(4) {
+            num(1, familyId)
+            num(2, itemId)
+            num(3, count.coerceAtLeast(1).toLong())
+        }
+        str(5, traceId)
+    }
+
+    // ———————————————— 响应解析 ————————————————
+
+    /**
+     * 解析 `0x9fc2_0`（打工委托目录回包 `z5/c0`）：
+     * - `f1`=职业名、`f2`=星级、`f8`=careerType、`f9`=careerLevel、`f21`=免费刷新次数；
+     * - `repeated f20`（`z5/f`）：遍历匹配 `f1.f1 == 6L`，取 `f1.f8.f2.f5`（兜底 `f1.f2.f5`）作为刷新券真实库存；
+     * - `f10[]`：打工委托列表（补码负数消耗 `abs()`、`f4` 总收益与 `f12` 雇佣加成）。
+     */
+    fun workCatalog(body: ByteArray): V2701WorkCatalog {
+        if (body.isEmpty()) return V2701WorkCatalog()
+        val root = parseSafe(body)
+        if (root.isEmpty()) return V2701WorkCatalog()
+
+        var ticketCount = 0L
+        var ticketFamily = V2701Proto.REFRESH_TICKET_FAMILY
+        for (wrapper in ProtoBuf.repeated(root, 20)) {
+            val bagItem = ProtoBuf.sub(wrapper, 1)
+            val itemId = ProtoBuf.firstVarint(bagItem, 1, 0L)
+            if (itemId != V2701Proto.REFRESH_TICKET_ITEM_ID) continue
+            val count = extractBagItemCount(bagItem)
+            if (count > ticketCount) ticketCount = count
+            val fam = ProtoBuf.firstVarint(wrapper, 7, 0L)
+            if (fam > 0L) ticketFamily = fam
+        }
+
+        val freeLeft = ProtoBuf.firstVarint(root, 21, 0L).toInt().coerceAtLeast(0)
+        val offers = ProtoBuf.repeated(root, 10).mapNotNull { parseWorkOffer(it) }
+
+        return V2701WorkCatalog(
+            careerName = ProtoBuf.firstString(root, 1).trim(),
+            starText = ProtoBuf.firstString(root, 2).trim(),
+            careerType = ProtoBuf.firstVarint(root, 8, 0L),
+            careerLevel = ProtoBuf.firstVarint(root, 9, 0L).toInt(),
+            freeRefreshLeft = freeLeft,
+            refreshTicketCount = ticketCount,
+            offers = offers,
+            refreshTicketFamily = ticketFamily,
+            refreshTicketItemId = V2701Proto.REFRESH_TICKET_ITEM_ID,
+        )
+    }
+
+    /** 解析 `0x9fc1_0`（学习课程目录回包 `z5/a0`）。 */
+    fun studyCatalog(body: ByteArray): V2701StudyCatalog {
+        if (body.isEmpty()) return V2701StudyCatalog()
+        val root = parseSafe(body)
+        if (root.isEmpty()) return V2701StudyCatalog()
+
+        val school = ProtoBuf.sub(root, 1)
+        val grades = ProtoBuf.repeated(school, 2).map { parseGrade(it) }
+        val currentGrade = ProtoBuf.sub(school, 3).takeIf { it.isNotEmpty() }?.let { parseGrade(it) }
+        val offers = ProtoBuf.repeated(root, 10).mapNotNull { parseStudyOffer(it) }
+
+        return V2701StudyCatalog(
+            schoolName = ProtoBuf.firstString(school, 1).trim(),
+            stage = ProtoBuf.firstVarint(school, 6, 0L).toInt(),
+            currentGrade = currentGrade,
+            grades = grades,
+            forceHighest = ProtoBuf.firstVarint(school, 8, 0L) != 0L,
+            offers = offers,
+        )
+    }
+
+    /**
+     * 解析 `0x975f_1` 进度回包中的 `f19`（`z5/x1`：`f10..f14` 计时与加速扣减信息）。
+     * 回包为空或 `f19` 不含任何计时字段时返回 `null`。
+     */
+    fun progressTiming(body: ByteArray): V2701ProgressTiming? {
+        if (body.isEmpty()) return null
+        val root = parseSafe(body)
+        val detail = ProtoBuf.sub(root, 19)
+        if (detail.isEmpty()) return null
+        val hasAny = detail.containsKey(10) || detail.containsKey(11) || detail.containsKey(12) ||
+            detail.containsKey(13) || detail.containsKey(14)
+        if (!hasAny) return null
+        return V2701ProgressTiming(
+            startedAtSec = ProtoBuf.firstVarint(detail, 10, 0L),
+            expectedEndAtSec = ProtoBuf.firstVarint(detail, 11, 0L),
+            deductedSec = ProtoBuf.firstVarint(detail, 12, 0L).coerceAtLeast(0L),
+            realEndAtSec = ProtoBuf.firstVarint(detail, 13, 0L),
+            remainingSec = ProtoBuf.firstVarint(detail, 14, 0L).coerceAtLeast(0L),
+            hasRemainingField = detail.containsKey(14),
+        )
+    }
+
+    /**
+     * 遍历 `0x975f_1` **`repeated f16`**，动态识别全部加速沙漏：
+     * - 识别条件：`f6.f3.f1 (speedupSec) > 0` 且 `f3 (unusableReason) != 1`（非隐藏）且库存 `> 0`；
+     * - 绝不硬编码 `itemId` / `familyId`，优先读取 `wrapper.f7` 作为真实 `familyId`（缺省兜底 [family]）；
+     * - 仅保留 `unusableReason == 3` 等非隐藏不可用项（`usable = false`）供展示库存/恢复时间，实际使用时由策略层判 `canUseNow`。
+     */
+    fun progressHourglasses(body: ByteArray, family: Long = 0L): List<V2701HourglassStock> {
+        if (body.isEmpty()) return emptyList()
+        val root = parseSafe(body)
+        if (root.isEmpty()) return emptyList()
+
+        val byKey = LinkedHashMap<Pair<Long, Long>, V2701HourglassStock>()
+        for (block in ProtoBuf.repeated(root, 16)) {
+            for (wrapper in ProtoBuf.repeated(block, 2)) {
+                val f6 = ProtoBuf.sub(wrapper, 6)
+                val speedupSec = ProtoBuf.firstVarint(ProtoBuf.sub(f6, 3), 1, 0L).toInt()
+                if (speedupSec <= 0) continue
+
+                val unusableReason = ProtoBuf.firstVarint(wrapper, 3, 0L).toInt()
+                if (unusableReason == 1) continue
+
+                val bagItem = ProtoBuf.sub(wrapper, 1)
+                val itemId = ProtoBuf.firstVarint(bagItem, 1, 0L)
+                if (itemId <= 0L) continue
+
+                val count = extractBagItemCount(bagItem)
+                if (count <= 0L) continue
+
+                val resolvedFamily = ProtoBuf.firstVarint(wrapper, 7, 0L).takeIf { it > 0L } ?: family
+                val usable = if (wrapper.containsKey(2)) {
+                    ProtoBuf.firstVarint(wrapper, 2, 0L) != 0L
+                } else {
+                    unusableReason == 0
+                }
+                val stock = V2701HourglassStock(
+                    familyId = resolvedFamily,
+                    itemId = itemId,
+                    name = ProtoBuf.firstString(bagItem, 7).trim(),
+                    desc = ProtoBuf.firstString(bagItem, 9).trim(),
+                    effectLabel = ProtoBuf.firstString(wrapper, 8).trim(),
+                    count = count,
+                    usable = usable,
+                    unusableReason = unusableReason,
+                    useLimit = ProtoBuf.firstVarint(wrapper, 4, 0L).coerceAtLeast(0L),
+                    usedCount = ProtoBuf.firstVarint(wrapper, 5, 0L).coerceAtLeast(0L),
+                    speedupSec = speedupSec,
+                    hasRecover = ProtoBuf.firstVarint(f6, 1, 0L) != 0L,
+                    recoverEndTsSec = ProtoBuf.firstVarint(f6, 2, 0L).coerceAtLeast(0L),
+                )
+                val key = resolvedFamily to itemId
+                val prev = byKey[key]
+                if (prev == null || (stock.canUseNow && !prev.canUseNow) || stock.count > prev.count) {
+                    byKey[key] = stock
+                }
+            }
+        }
+        return byKey.values.sortedWith(
+            compareByDescending<V2701HourglassStock> { it.canUseNow }
+                .thenByDescending { it.speedupSec }
+                .thenByDescending { it.count }
+                .thenBy { it.itemId },
+        )
+    }
+
+    // ———————————————— 内部解析辅助 ————————————————
+
+    /**
+     * 统一读取 `BagItem`（`r5/b` / `o5/b`）持有数量：
+     * 优先 `f8.f2.f5`（`MarketingEntries.Ownership.inBagCount`），兜底 `f2.f5`（非商城直挂 `Ownership.inBagCount`）。
+     */
+    internal fun extractBagItemCount(bagItem: Msg): Long {
+        val shopCount = ProtoBuf.firstVarint(ProtoBuf.sub(ProtoBuf.sub(bagItem, 8), 2), 5, 0L)
+        if (shopCount > 0L) return shopCount
+        val directCount = ProtoBuf.firstVarint(ProtoBuf.sub(bagItem, 2), 5, 0L)
+        return directCount.coerceAtLeast(0L)
+    }
+
+    private fun parseWorkOffer(msg: Msg): V2701WorkOffer? {
+        val name = ProtoBuf.firstString(msg, 1).trim()
+        val eventId = ProtoBuf.firstString(msg, 3).trim()
+        if (eventId.isEmpty() && name.isEmpty()) return null
+
+        val detail = ProtoBuf.sub(msg, 10)
+        val btn = ProtoBuf.sub(detail, 30)
+        val durationText = ProtoBuf.firstString(detail, 13).trim()
+        val rawDurationSec = ProtoBuf.firstVarint(msg, 7, 0L)
+        val durationSec = if (rawDurationSec > 0L) rawDurationSec else parseDurationSec(durationText)
+
+        val isFatigue = ProtoBuf.firstVarint(detail, 20, 0L) != 0L
+        val isSick = ProtoBuf.firstVarint(detail, 21, 0L) != 0L
+        val fatigueDesc = ProtoBuf.firstString(detail, 22).trim()
+
+        val ownerNeedCare = ProtoBuf.firstVarint(btn, 20, 0L) != 0L
+        val hireeNeedCare = ProtoBuf.firstVarint(btn, 21, 0L) != 0L
+        val toastMsg = ProtoBuf.firstString(btn, 23).trim()
+        val buttonText = ProtoBuf.firstString(btn, 24).trim()
+        val canDo = if (btn.containsKey(22)) {
+            ProtoBuf.firstVarint(btn, 22, 0L) != 0L
+        } else {
+            !isSick && !ownerNeedCare && !hireeNeedCare && toastMsg.isEmpty() && buttonText != "未解锁"
+        }
+
+        return V2701WorkOffer(
+            eventId = eventId,
+            name = name,
+            quality = ProtoBuf.firstVarint(msg, 6, 0L).toInt(),
+            durationText = durationText,
+            durationSec = durationSec,
+            costs = parseCosts(ProtoBuf.sub(detail, 11)),
+            rewards = parseRewards(ProtoBuf.sub(detail, 12)),
+            isFatigue = isFatigue,
+            isSick = isSick,
+            fatigueDesc = fatigueDesc,
+            canDo = canDo,
+            ownerNeedCare = ownerNeedCare,
+            hireeNeedCare = hireeNeedCare,
+            toastMsg = toastMsg,
+            buttonText = buttonText,
+            uiTheme = ProtoBuf.firstString(msg, 8).trim(),
+            progressText = ProtoBuf.firstString(detail, 10).trim(),
+        )
+    }
+
+    private fun parseGrade(msg: Msg): V2701SchoolGrade = V2701SchoolGrade(
+        name = ProtoBuf.firstString(msg, 1).trim(),
+        locked = ProtoBuf.firstVarint(msg, 2, 0L) != 0L,
+        currentCredit = ProtoBuf.firstVarint(msg, 4, 0L),
+        targetCredit = ProtoBuf.firstVarint(msg, 5, 0L),
+        grade = ProtoBuf.firstVarint(msg, 6, 0L).toInt(),
+    )
+
+    private fun parseStudyOffer(msg: Msg): V2701StudyOffer? {
+        val name = ProtoBuf.firstString(msg, 1).trim()
+        val eventId = ProtoBuf.firstString(msg, 3).trim()
+        if (eventId.isEmpty() && name.isEmpty()) return null
+
+        val locked = ProtoBuf.firstVarint(msg, 4, 0L) != 0L
+        val detail = ProtoBuf.sub(msg, 10)
+        val btn = ProtoBuf.sub(detail, 30)
+        val durationText = ProtoBuf.firstString(detail, 13).trim()
+        val rawDurationSec = ProtoBuf.firstVarint(msg, 7, 0L)
+        val durationSec = if (rawDurationSec > 0L) rawDurationSec else parseDurationSec(durationText)
+
+        val prereqMsg = ProtoBuf.sub(ProtoBuf.sub(detail, 16), 11)
+        val prereq = if (prereqMsg.isNotEmpty()) {
+            V2701PrereqCourse(
+                eventId = ProtoBuf.firstString(prereqMsg, 1).trim(),
+                stage = ProtoBuf.firstVarint(prereqMsg, 2, 0L).toInt(),
+                grade = ProtoBuf.firstVarint(prereqMsg, 3, 0L).toInt(),
+                name = ProtoBuf.firstString(prereqMsg, 4).trim(),
+            )
+        } else {
+            null
+        }
+
+        val ownerNeedCare = ProtoBuf.firstVarint(btn, 20, 0L) != 0L
+        val toastMsg = ProtoBuf.firstString(btn, 23).trim()
+        val buttonText = ProtoBuf.firstString(btn, 24).trim()
+        val canDo = if (btn.containsKey(22)) {
+            ProtoBuf.firstVarint(btn, 22, 0L) != 0L
+        } else {
+            !locked && !ownerNeedCare && toastMsg.isEmpty() && buttonText != "未解锁"
+        }
+
+        return V2701StudyOffer(
+            eventId = eventId,
+            name = name,
+            locked = locked,
+            attrTagIds = parsePackedVarints(msg, 5),
+            durationText = durationText,
+            durationSec = durationSec,
+            costs = parseCosts(ProtoBuf.sub(detail, 11)),
+            rewards = parseRewards(ProtoBuf.sub(detail, 12)),
+            totalLessons = ProtoBuf.firstVarint(ProtoBuf.sub(detail, 14), 2, 0L).toInt(),
+            prereq = prereq,
+            canDo = canDo,
+            ownerNeedCare = ownerNeedCare,
+            toastMsg = toastMsg,
+            buttonText = buttonText,
+            recommended = ProtoBuf.firstVarint(msg, 6, 0L) != 0L,
+            uiTheme = ProtoBuf.firstString(msg, 7).trim(),
+            careerHint = ProtoBuf.firstString(msg, 8).trim(),
+            progressText = ProtoBuf.firstString(detail, 10).trim(),
+        )
+    }
+
+    private fun parseCosts(group: Msg): List<V2701CostItem> =
+        ProtoBuf.repeated(group, 2).map { item ->
+            val raw = ProtoBuf.firstVarint(item, 3, 0L)
+            V2701CostItem(
+                name = ProtoBuf.firstString(item, 1).trim(),
+                amount = if (raw == Long.MIN_VALUE) Long.MAX_VALUE else abs(raw),
+            )
+        }
+
+    private fun parseRewards(group: Msg): List<V2701RewardItem> =
+        ProtoBuf.repeated(group, 2).map { item ->
+            V2701RewardItem(
+                code = ProtoBuf.firstString(item, 1).trim(),
+                name = ProtoBuf.firstString(item, 2).trim(),
+                totalAmount = ProtoBuf.firstVarint(item, 4, 0L).coerceAtLeast(0L),
+                hireBonusAmount = ProtoBuf.firstVarint(item, 12, 0L).coerceAtLeast(0L),
+                rewardType = ProtoBuf.firstVarint(item, 10, 0L).toInt(),
+                label = ProtoBuf.firstString(item, 7).trim(),
+            )
+        }
+
+    private fun parsePackedVarints(msg: Msg, field: Int): List<Int> {
+        val values = msg[field] ?: return emptyList()
+        val out = ArrayList<Int>()
+        for (wv in values) {
+            when (wv.wireType) {
+                ProtoBuf.WIRE_VARINT -> out.add((wv.value as Long).toInt())
+                ProtoBuf.WIRE_LEN -> {
+                    val bytes = wv.value as? ByteArray ?: continue
+                    var pos = 0
+                    while (pos < bytes.size) {
+                        var v = 0L
+                        var shift = 0
+                        while (pos < bytes.size) {
+                            val b = bytes[pos++].toInt() and 0xFF
+                            v = v or ((b and 0x7F).toLong() shl shift)
+                            if ((b and 0x80) == 0) break
+                            shift += 7
+                            if (shift > 63) break
+                        }
+                        out.add(v.toInt())
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /** 解析时长文本为秒数（兼容 `"45分钟"`、`"240分钟"`、`"2小时"`、`"1小时30分钟"`、`"90秒"`）。 */
+    internal fun parseDurationSec(text: String): Long {
+        if (text.isBlank()) return 0L
+        val hours = HOURS_RE.find(text)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+        val mins = MINS_RE.find(text)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+        val secs = SECS_RE.find(text)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+        return hours * 3600L + mins * 60L + secs
+    }
+}

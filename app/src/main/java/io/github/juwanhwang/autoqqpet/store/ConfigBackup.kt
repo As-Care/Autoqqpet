@@ -62,7 +62,59 @@ object ConfigBackup {
         val settingsCount: Int,
         val friendsCount: Int,
         val uiPrefsCount: Int,
+        /** 导入配置里的联动目标大号与当前登录账号相同，已自动清空防自指。 */
+        val clearedSelfLinkMain: Boolean = false,
     )
+
+    /**
+     * 导入前自指防呆清洗（纯函数，可单测）：
+     * 若导入配置里的 `link_main_uin` 与当前账号 [selfUin] 一致（例如误把小号备份导入大号），
+     * 自动清空 `link_main_uin` 与 `link_main_name`（且若未配其他联动伙伴则同步关闭 `link_on`），
+     * 并从 `link_partner_uins` 中剔除自己，防止导入后误触发自指联动。
+     */
+    fun sanitizeForSelf(backup: ParsedBackup, selfUin: String?): Pair<ParsedBackup, Boolean> {
+        val self = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(selfUin)
+        if (self.isEmpty() || backup.settings.isEmpty()) return backup to false
+        val out = LinkedHashMap(backup.settings)
+        var clearedSelfMain = false
+        val rawMain = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(
+            out[SettingKeys.LINK_MAIN_UIN.key] as? String,
+        )
+        val rawPartners = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.parseUinCsv(
+            out[SettingKeys.LINK_PARTNER_UINS.key] as? String,
+        )
+        val cleanedPartners = rawPartners - self
+        if (rawPartners != cleanedPartners) {
+            out[SettingKeys.LINK_PARTNER_UINS.key] = cleanedPartners.joinToString(",")
+        }
+        if (rawMain.isNotEmpty() && rawMain == self) {
+            out[SettingKeys.LINK_MAIN_UIN.key] = ""
+            out[SettingKeys.LINK_MAIN_NAME.key] = ""
+            if (cleanedPartners.isEmpty()) {
+                out[SettingKeys.LINK_ON.key] = false
+            }
+            clearedSelfMain = true
+        }
+        return if (clearedSelfMain || rawPartners != cleanedPartners) {
+            backup.copy(settings = out) to clearedSelfMain
+        } else {
+            backup to false
+        }
+    }
+
+    private fun detectLocalSelfUin(context: Context): String {
+        val friendsJson = runCatching {
+            JSONObject(Store.read(context, Store.EXTRACT_FRIENDS) ?: "{}")
+        }.getOrNull()
+        val fromFriends = friendsJson?.optString(io.github.juwanhwang.autoqqpet.pet.FriendPolicy.KEY_SPARK_SELF_UIN, "").orEmpty()
+            .ifBlank { friendsJson?.optString("self_uin", "").orEmpty() }
+        val cleanFriends = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(fromFriends)
+        if (cleanFriends.isNotEmpty()) return cleanFriends
+        val uiSp = context.applicationContext.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        return io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(
+            uiSp.getString("profile_like_last_uin", ""),
+        )
+    }
 
     fun exportFileName(nowMs: Long = System.currentTimeMillis()): String {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.CHINA).format(Date(nowMs))
@@ -217,29 +269,33 @@ object ConfigBackup {
         backup: ParsedBackup,
         includeFriends: Boolean = true,
         includeUiPrefs: Boolean = true,
+        currentSelfUin: String = "",
     ): ApplyResult {
+        val effectiveSelf = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(currentSelfUin)
+            .ifEmpty { detectLocalSelfUin(context) }
+        val (safeBackup, clearedSelfMain) = sanitizeForSelf(backup, effectiveSelf)
         val now = System.currentTimeMillis()
-        if (backup.settings.isNotEmpty()) {
-            Store.mergeSettingsLocal(context, backup.settings, forceTouch = true, now = now)
+        if (safeBackup.settings.isNotEmpty()) {
+            Store.mergeSettingsLocal(context, safeBackup.settings, forceTouch = true, now = now)
             Store.applyStoreToUi(context)
         }
 
         var appliedFriends = 0
         var friendsPayload: String? = null
-        if (includeFriends && backup.friends.isNotEmpty()) {
-            Store.mergeFriendsLocal(context, backup.friends)
-            appliedFriends = backup.friends.size
+        if (includeFriends && safeBackup.friends.isNotEmpty()) {
+            Store.mergeFriendsLocal(context, safeBackup.friends)
+            appliedFriends = safeBackup.friends.size
             val out = JSONObject()
-            backup.friends.forEach { (k, v) -> out.put(k, v) }
+            safeBackup.friends.forEach { (k, v) -> out.put(k, v) }
             out.put("__at", now)
             friendsPayload = out.toString()
         }
 
         var appliedUi = 0
-        if (includeUiPrefs && backup.uiPrefs.isNotEmpty()) {
+        if (includeUiPrefs && safeBackup.uiPrefs.isNotEmpty()) {
             val sp = context.applicationContext.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
             val ed = sp.edit()
-            backup.uiPrefs.forEach { (k, v) ->
+            safeBackup.uiPrefs.forEach { (k, v) ->
                 when (v) {
                     is String -> { ed.putString(k, v); appliedUi++ }
                     is Boolean -> { ed.putBoolean(k, v); appliedUi++ }
@@ -248,14 +304,15 @@ object ConfigBackup {
             Store.runApplyingFromHost { ed.commit() }
         }
 
-        val settingsPayload = if (backup.settings.isNotEmpty()) Store.settingsJson(context).toString() else null
+        val settingsPayload = if (safeBackup.settings.isNotEmpty()) Store.settingsJson(context).toString() else null
         if (settingsPayload != null || friendsPayload != null) {
             Store.sendToHost(context, settingsJson = settingsPayload, dailyJson = null, friendsJson = friendsPayload)
         }
         return ApplyResult(
-            settingsCount = backup.settings.size,
+            settingsCount = safeBackup.settings.size,
             friendsCount = appliedFriends,
             uiPrefsCount = appliedUi,
+            clearedSelfLinkMain = clearedSelfMain,
         )
     }
 

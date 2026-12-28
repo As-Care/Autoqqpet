@@ -54,8 +54,18 @@ class RewardAdApi internal constructor(
     companion object {
         const val TYPE_STORY_COIN = 60
         const val TYPE_GIFT_BUNDLE = 61
+        /** v2701 新版学习（`6100_10_*`）结算激励广告（`pet_outdoor_study_settle.apk` `o6/v.java:520-620` 实锤）。 */
+        const val TYPE_STUDY_V2701 = 63
         const val DAILY_GIFT_ID = "10002"
         const val CODE_CANCELLED = -3
+
+        /**
+         * 按 `storyId` 前缀分流结算激励广告 `rewardType`：
+         * 仅 v2701 新版学习（`6100_10_`）返回 `63`（`TYPE_STUDY_V2701`），
+         * 打工（旧版 `6400_` 与 v2701 `6400_10_`）及其他兜底返回 `60`（`TYPE_STORY_COIN`），绝不误伤旧版 `6100_<uuid>`。
+         */
+        fun storyRewardType(storyId: String): Int =
+            if (storyId.startsWith("6100_10_")) TYPE_STUDY_V2701 else TYPE_STORY_COIN
 
         private const val TAG = "RewardAd"
         private const val MODULE_CLASS = "com.tencent.mobileqq.vas.adv.kuikly.reward.QQKuiklyRewardVideoModule"
@@ -363,9 +373,13 @@ class RewardAdApi internal constructor(
     fun watchDailyGift(petId: String, background: Boolean = false, cancelled: () -> Boolean = { false }): AdResult =
         watch(TYPE_GIFT_BUNDLE, dailyGiftItem(petId), background = background, cancelled = cancelled)
 
-    /** 结算页看视频加金币（rewardType 60）。 */
+    /** 结算页看视频加金币（rewardType 60，保留兼容旧调用方）。 */
     fun watchStoryCoin(petId: String, storyId: String, background: Boolean = false, cancelled: () -> Boolean = { false }): AdResult =
         watch(TYPE_STORY_COIN, storyCoinItem(petId, storyId), background = background, cancelled = cancelled)
+
+    /** 结算页看视频领奖励：自动按 `storyId` 分流（v2701 学习 `6100_10_*` → 63；打工 `6400_*` → 60）。 */
+    fun watchStoryReward(petId: String, storyId: String, background: Boolean = false, cancelled: () -> Boolean = { false }): AdResult =
+        watch(storyRewardType(storyId), storyCoinItem(petId, storyId), background = background, cancelled = cancelled)
 
     private fun load(m: Meta, rewardType: Int, rewardItem: String, cancelled: () -> Boolean): Long {
         val params = buildLoadParamsJson(rewardType, rewardItem)

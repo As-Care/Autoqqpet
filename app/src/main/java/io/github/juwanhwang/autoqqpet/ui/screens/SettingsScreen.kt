@@ -284,24 +284,42 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = 
             note("已保存")
             changed()
         }
-        is SheetReq.Friends -> FriendListSheet(env, req.which, onDismiss = { close() }) { chosen, mode ->
+        is SheetReq.Friends -> FriendListSheet(env, req.which, dataVersion = live?.dataVersion ?: 0, onDismiss = { close() }) { chosen, mode ->
             close()
-            env.backend.setList(req.which, chosen, mode)
-            note(
-                when (req.which) {
-                    "hire" -> "雇佣名单已保存"
-                    "pk" -> "PK 名单已保存"
-                    "care" -> "照顾名单已保存"
-                    else -> "名单已保存"
-                },
-            )
+            if (req.which == "link_partners") {
+                env.backend.setLinkPartnerUins(chosen)
+                note("联动伙伴名单已保存")
+            } else {
+                env.backend.setList(req.which, chosen, mode)
+                note(
+                    when (req.which) {
+                        "hire" -> "雇佣名单已保存"
+                        "pk" -> "PK 名单已保存"
+                        "care" -> "照顾名单已保存"
+                        else -> "名单已保存"
+                    },
+                )
+            }
             changed()
         }
-        is SheetReq.SingleFriend -> SingleFriendPickerSheet(env, req.which, onDismiss = { close() }) { uin, name ->
+        is SheetReq.SingleFriend -> SingleFriendPickerSheet(env, req.which, dataVersion = live?.dataVersion ?: 0, onDismiss = { close() }) { uin, name ->
             close()
-            if (req.which == "coinbag_share") {
-                env.backend.setCoinBagShareTarget(uin, name)
-                note(if (uin.isEmpty()) "已清除福袋分享对象" else "已保存福袋分享对象：${name.ifBlank { uin }}")
+            when (req.which) {
+                "coinbag_share" -> {
+                    env.backend.setCoinBagShareTarget(uin, name)
+                    note(if (uin.isEmpty()) "已清除福袋分享对象" else "已保存福袋分享对象：${name.ifBlank { uin }}")
+                }
+                "link_main" -> {
+                    env.backend.setLinkMainTarget(uin, name)
+                    val self = SettingsRegistry.currentSelfUin(env)
+                    note(
+                        when {
+                            uin.isEmpty() -> "已清除目标大号"
+                            self.isNotEmpty() && uin == self -> "⚠️ 该 QQ 与当前账号相同，运行时会自动熔断，请改为大号 QQ"
+                            else -> "已保存目标大号：${name.ifBlank { uin }}"
+                        },
+                    )
+                }
             }
             changed()
         }
@@ -397,7 +415,7 @@ fun SettingsCard(live: LiveState, rows: List<Setting>, note: (String) -> Unit, o
         }
     }
     AevumDialogHost(dialog) { dialog = null }
-    SettingsSheets(sheet, env, close = { sheet = null }, note = note, changed = { bump++; onChanged() })
+    SettingsSheets(sheet, env, live = live, close = { sheet = null }, note = note, changed = { bump++; onChanged() })
 }
 
 @Composable
@@ -633,19 +651,26 @@ private fun NumberSheet(s: NumberSetting, initial: Int, onDismiss: () -> Unit, o
 
 /** 名单编辑：可搜索的多选列表 + 黑/白模式切换。初始勾选与模式来自当前名单；保存是整份写回。 */
 @Composable
-private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Unit, onSave: (List<String>, String) -> Unit) {
+private fun FriendListSheet(env: SettingsEnv, which: String, dataVersion: Int = 0, onDismiss: () -> Unit, onSave: (List<String>, String) -> Unit) {
     val c = Aevum.colors
     val haptics = rememberHaptics()
-    val roster = remember { SettingsRegistry.rosterFriends(env) }
+    val roster = remember(dataVersion) { SettingsRegistry.rosterFriends(env) }
     val friendsJson = remember { SettingsRegistry.friends(env) }
+    val isLinkPartners = which == "link_partners"
     val current = remember {
-        val raw = when (which) {
-            "hire" -> friendsJson.optString("hire_list")
-            "pk" -> if (friendsJson.has("pk_list") || friendsJson.has("pk_list_mode")) friendsJson.optString("pk_list") else friendsJson.optString("friend_list")
-            "care" -> if (friendsJson.has("care_list") || friendsJson.has("care_list_mode")) friendsJson.optString("care_list") else friendsJson.optString("friend_list")
-            else -> friendsJson.optString("friend_list")
+        if (isLinkPartners) {
+            io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.parseUinCsv(
+                env.string(io.github.juwanhwang.autoqqpet.store.SettingKeys.LINK_PARTNER_UINS.key, ""),
+            )
+        } else {
+            val raw = when (which) {
+                "hire" -> friendsJson.optString("hire_list")
+                "pk" -> if (friendsJson.has("pk_list") || friendsJson.has("pk_list_mode")) friendsJson.optString("pk_list") else friendsJson.optString("friend_list")
+                "care" -> if (friendsJson.has("care_list") || friendsJson.has("care_list_mode")) friendsJson.optString("care_list") else friendsJson.optString("friend_list")
+                else -> friendsJson.optString("friend_list")
+            }
+            SettingsRegistry.csv(raw).toSet()
         }
-        SettingsRegistry.csv(raw).toSet()
     }
     var mode by remember {
         val rawMode = when (which) {
@@ -661,6 +686,9 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
     val shown = remember(query, roster) {
         if (query.isBlank()) roster else roster.filter { it.matchesQuery(query) }
     }
+    val manualPartnerUin = if (isLinkPartners) {
+        io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(query).takeIf { it.length in 5..13 }
+    } else null
     AevumSheet(
         onDismiss = onDismiss,
         sheetGesturesEnabled = false,
@@ -668,12 +696,14 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
             "hire" -> "雇佣名单"
             "pk" -> "PK 名单"
             "care" -> "照顾名单"
+            "link_partners" -> "信任的联动伙伴"
             else -> "互动名单"
         },
         subtitle = when {
+            isLinkPartners -> "勾选自家联动小号（或直接搜 QQ 号手动加入）：被名单里的伙伴雇去打工时，改用联动伙伴召回策略。"
             which == "hire" && mode == "wl" -> "白名单模式：开工雇人时只从勾选的好友里挑（与 PK/照顾独立）；一个都不勾 = 不限。"
             which == "hire" -> "黑名单模式：开工雇人时不雇勾选的好友（与 PK/照顾独立）；一个都不勾 = 不限。"
-            which == "pk" && mode == "wl" -> "白名单模式：只向勾选的好友发起 PK（不影响照顾与雇佣）；一个都不勾 = 不限。"
+            which == "pk" && mode == "wl" -> "白名单模式：只向勾选的好友发起 PK（不受战力上限限制，不影响照顾与雇佣）；一个都不勾 = 不限。"
             which == "pk" -> "黑名单模式：不向勾选的好友发起 PK（输掉的对手也会自动加到这里，不影响照顾与雇佣）。"
             which == "care" && mode == "wl" -> "白名单模式：只帮勾选的好友喂食、洗澡或一键照顾（不影响 PK 与雇佣）；一个都不勾 = 不限。"
             which == "care" -> "黑名单模式：不帮勾选的好友喂食、洗澡或一键照顾（不影响 PK 与雇佣）。"
@@ -681,16 +711,18 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
             else -> "黑名单模式：勾选的好友不会被互动。"
         },
     ) {
-        // 名单模式：白名单 = 只认名单内，黑名单 = 排除名单内；名单为空时两种都不限
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            AevumButton("白名单", onClick = { haptics.tick(); mode = "wl" }, tone = if (mode == "wl") ButtonTone.PRIMARY else ButtonTone.SECONDARY, modifier = Modifier.weight(1f))
-            Spacer(Modifier.width(Space.sm))
-            AevumButton("黑名单", onClick = { haptics.tick(); mode = "bl" }, tone = if (mode == "bl") ButtonTone.PRIMARY else ButtonTone.SECONDARY, modifier = Modifier.weight(1f))
+        if (!isLinkPartners) {
+            // 名单模式：白名单 = 只认名单内，黑名单 = 排除名单内；名单为空时两种都不限
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                AevumButton("白名单", onClick = { haptics.tick(); mode = "wl" }, tone = if (mode == "wl") ButtonTone.PRIMARY else ButtonTone.SECONDARY, modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(Space.sm))
+                AevumButton("黑名单", onClick = { haptics.tick(); mode = "bl" }, tone = if (mode == "bl") ButtonTone.PRIMARY else ButtonTone.SECONDARY, modifier = Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(Space.sm))
+            Text(if (mode == "wl") "白名单：只对名单里的好友生效。" else "黑名单：名单里的好友会被排除。", style = AevumType.caption, color = c.inkMuted)
+            Spacer(Modifier.height(Space.md))
         }
-        Spacer(Modifier.height(Space.sm))
-        Text(if (mode == "wl") "白名单：只对名单里的好友生效。" else "黑名单：名单里的好友会被排除。", style = AevumType.caption, color = c.inkMuted)
-        Spacer(Modifier.height(Space.md))
-        if (roster.isEmpty()) {
+        if (roster.isEmpty() && !isLinkPartners) {
             Text("还没有好友列表。QQ 在运行时，几秒后再打开这里。", style = AevumType.body, color = c.inkMuted)
             Spacer(Modifier.height(Space.lg))
             AevumButton("刷新好友列表", onClick = { env.backend.requestRoster(); onDismiss() }, tone = ButtonTone.SECONDARY, glyph = Glyphs.Refresh)
@@ -707,7 +739,7 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
             Icon(Glyphs.Search, null, tint = c.inkMuted, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(Space.sm))
             Box(Modifier.weight(1f)) {
-                if (query.isEmpty()) Text("搜昵称、宠物名或 QQ 号", style = AevumType.body, color = c.inkMuted)
+                if (query.isEmpty()) Text(if (isLinkPartners) "搜好友或直接输入小号 QQ 号" else "搜昵称、宠物名或 QQ 号", style = AevumType.body, color = c.inkMuted)
                 BasicTextField(
                     value = query,
                     onValueChange = { query = it },
@@ -720,41 +752,67 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
                 )
             }
         }
+        if (manualPartnerUin != null && manualPartnerUin !in chosen) {
+            Spacer(Modifier.height(Space.xs))
+            AevumButton(
+                "添加 QQ 号 $manualPartnerUin",
+                onClick = { haptics.tick(); chosen = chosen + manualPartnerUin; query = "" },
+                tone = ButtonTone.SECONDARY,
+            )
+        }
         Spacer(Modifier.height(Space.sm))
-        Text("已选 ${chosen.size} / ${roster.size}", style = AevumType.label, color = c.inkMuted, modifier = Modifier.padding(Space.xs))
-        // 列表高度钉死：条数多到会滚动时用固定 380dp，不用“最高 380”让高度随内容测量漂移
-        // （高度一漂，半屏面板的停靠锚点就跟着重算，大力上滑到顶后会持续抽搐）。
-        LazyColumn(Modifier.fillMaxWidth().then(if (shown.size >= 6) Modifier.height(380.dp) else Modifier.heightIn(max = 380.dp))) {
-            items(shown, key = { it.uin }) { item ->
-                val uin = item.uin
-                val on = uin in chosen
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 52.dp)
-                        .clip(RoundedCornerShape(Radius.sm))
-                        .toggleable(value = on, role = Role.Checkbox, onValueChange = {
-                            haptics.tick()
-                            chosen = if (it) chosen + uin else chosen - uin
-                        })
-                        .padding(horizontal = Space.sm, vertical = Space.sm)
-                        .animateItem(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(item.displayName.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
-                        val sub = if (item.displayPetName.isNotEmpty()) "宠物：${item.displayPetName} · $uin" else uin
-                        Text(sub, style = AevumType.caption, color = c.inkMuted)
+        Text(
+            if (isLinkPartners && roster.isEmpty()) "已选 ${chosen.size} 位伙伴（${chosen.joinToString("、").ifEmpty { "空" }}）"
+            else "已选 ${chosen.size} / ${roster.size}",
+            style = AevumType.label, color = c.inkMuted, modifier = Modifier.padding(Space.xs),
+        )
+        // 面板已关闭手势（sheetGesturesEnabled=false），列表按剩余空间自适应权重高度，保证底部按钮永不被裁切或挤扁。
+        if (shown.isEmpty()) {
+            Text(
+                if (isLinkPartners && roster.isEmpty()) "好友列表尚未同步，可直接输入 QQ 号添加，或点保存。" else "没有匹配的好友",
+                style = AevumType.caption, color = c.inkMuted, modifier = Modifier.padding(vertical = Space.md),
+            )
+        } else {
+            LazyColumn(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = Space.sm),
+            ) {
+                items(shown, key = { it.uin }) { item ->
+                    val uin = item.uin
+                    val on = uin in chosen
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(Radius.sm))
+                            .toggleable(value = on, role = Role.Checkbox, onValueChange = {
+                                haptics.tick()
+                                chosen = if (it) chosen + uin else chosen - uin
+                            })
+                            .padding(horizontal = Space.sm, vertical = Space.sm)
+                            .animateItem(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(item.displayName.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
+                            val sub = if (item.displayPetName.isNotEmpty()) "宠物：${item.displayPetName} · $uin" else uin
+                            Text(sub, style = AevumType.caption, color = c.inkMuted)
+                        }
+                        CheckBoxDot(on)
                     }
-                    CheckBoxDot(on)
                 }
             }
         }
-        Spacer(Modifier.height(Space.lg))
-        AevumButton("保存", onClick = { haptics.confirm(); onSave(chosen.toList(), mode) })
+        Spacer(Modifier.height(Space.md))
         if (chosen.isNotEmpty()) {
-            Spacer(Modifier.height(Space.xs))
-            AevumButton("清空", onClick = { haptics.tick(); chosen = emptySet() }, tone = ButtonTone.GHOST)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                AevumButton("清空", onClick = { haptics.tick(); chosen = emptySet() }, tone = ButtonTone.SECONDARY, modifier = Modifier.weight(1f))
+                AevumButton("保存", onClick = { haptics.confirm(); onSave(chosen.toList(), mode) }, modifier = Modifier.weight(2f))
+            }
+        } else {
+            AevumButton("保存", onClick = { haptics.confirm(); onSave(chosen.toList(), mode) })
         }
         }
     }
@@ -765,15 +823,18 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
 private fun SingleFriendPickerSheet(
     env: SettingsEnv,
     which: String,
+    dataVersion: Int = 0,
     onDismiss: () -> Unit,
     onSelect: (uin: String, name: String) -> Unit,
 ) {
     val c = Aevum.colors
     val haptics = rememberHaptics()
-    val roster = remember { SettingsRegistry.rosterFriends(env) }
+    val roster = remember(dataVersion) { SettingsRegistry.rosterFriends(env) }
+    val isLinkMain = which == "link_main"
     val currentUin = remember {
         when (which) {
             "coinbag_share" -> env.string(io.github.juwanhwang.autoqqpet.store.SettingKeys.COINBAG_SHARE_TARGET_UIN.key, "").trim()
+            "link_main" -> env.string(io.github.juwanhwang.autoqqpet.store.SettingKeys.LINK_MAIN_UIN.key, "").trim()
             else -> ""
         }
     }
@@ -781,16 +842,23 @@ private fun SingleFriendPickerSheet(
     val shown = remember(query, roster) {
         if (query.isBlank()) roster else roster.filter { it.matchesQuery(query) }
     }
+    val manualMainUin = if (isLinkMain) {
+        io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(query).takeIf { it.length in 5..13 }
+    } else null
     AevumSheet(
         onDismiss = onDismiss,
         sheetGesturesEnabled = false,
         title = when (which) {
             "coinbag_share" -> "选择福袋分享对象"
+            "link_main" -> "选择目标大号"
             else -> "选择好友"
         },
-        subtitle = "领完支持翻倍的福袋后，后台静默向该好友发送分享卡片并领取翻倍金币。",
+        subtitle = when (which) {
+            "link_main" -> "雇佣 PK 保镖、强约束雇佣打工与送败 PK 的目标大号（支持从好友列表选择，也可直接输入 QQ 号保存）。"
+            else -> "领完支持翻倍的福袋后，后台静默向该好友发送分享卡片并领取翻倍金币。"
+        },
     ) {
-        if (roster.isEmpty()) {
+        if (roster.isEmpty() && !isLinkMain) {
             Text("还没有好友列表。QQ 在运行时，点下面刷新后再选。", style = AevumType.body, color = c.inkMuted)
             Spacer(Modifier.height(Space.lg))
             AevumButton("刷新好友列表", onClick = { env.backend.requestRoster(); onDismiss() }, tone = ButtonTone.SECONDARY, glyph = Glyphs.Refresh)
@@ -806,7 +874,7 @@ private fun SingleFriendPickerSheet(
                 Icon(Glyphs.Search, null, tint = c.inkMuted, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(Space.sm))
                 Box(Modifier.weight(1f)) {
-                    if (query.isEmpty()) Text("搜昵称、宠物名或 QQ 号", style = AevumType.body, color = c.inkMuted)
+                    if (query.isEmpty()) Text(if (isLinkMain) "搜昵称、宠物名或直接输入大号 QQ 号" else "搜昵称、宠物名或 QQ 号", style = AevumType.body, color = c.inkMuted)
                     BasicTextField(
                         value = query,
                         onValueChange = { query = it },
@@ -819,34 +887,57 @@ private fun SingleFriendPickerSheet(
                     )
                 }
             }
+            if (manualMainUin != null) {
+                Spacer(Modifier.height(Space.xs))
+                AevumButton(
+                    "使用 QQ 号 $manualMainUin 作为目标大号",
+                    onClick = { haptics.confirm(); onSelect(manualMainUin, manualMainUin) },
+                    tone = ButtonTone.SECONDARY,
+                )
+            }
             Spacer(Modifier.height(Space.sm))
-            LazyColumn(Modifier.fillMaxWidth().then(if (shown.size >= 6) Modifier.height(380.dp) else Modifier.heightIn(max = 380.dp))) {
-                items(shown, key = { it.uin }) { item ->
-                    val selected = item.uin == currentUin
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .clip(RoundedCornerShape(Radius.sm))
-                            .background(if (selected) c.accentSoft else androidx.compose.ui.graphics.Color.Transparent)
-                            .selectable(selected = selected, role = Role.RadioButton, onClick = {
-                                haptics.confirm()
-                                onSelect(item.uin, item.displayName.ifBlank { item.uin })
-                            })
-                            .padding(horizontal = Space.sm, vertical = Space.sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(item.displayName.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
-                            val sub = if (item.displayPetName.isNotEmpty()) "宠物：${item.displayPetName} · ${item.uin}" else item.uin
-                            Text(sub, style = AevumType.caption, color = c.inkMuted)
+            if (shown.isEmpty()) {
+                Text(
+                    if (isLinkMain && roster.isEmpty()) "好友列表尚未同步，可直接输入大号 QQ 号并点击上方按钮保存。" else "没有匹配的好友",
+                    style = AevumType.caption, color = c.inkMuted, modifier = Modifier.padding(vertical = Space.md),
+                )
+                if (isLinkMain && roster.isEmpty()) {
+                    AevumButton("刷新好友列表", onClick = { env.backend.requestRoster(); onDismiss() }, tone = ButtonTone.SECONDARY, glyph = Glyphs.Refresh)
+                }
+            } else {
+                LazyColumn(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = Space.sm),
+                ) {
+                    items(shown, key = { it.uin }) { item ->
+                        val selected = item.uin == currentUin
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clip(RoundedCornerShape(Radius.sm))
+                                .background(if (selected) c.accentSoft else androidx.compose.ui.graphics.Color.Transparent)
+                                .selectable(selected = selected, role = Role.RadioButton, onClick = {
+                                    haptics.confirm()
+                                    onSelect(item.uin, item.displayName.ifBlank { item.uin })
+                                })
+                                .padding(horizontal = Space.sm, vertical = Space.sm),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(item.displayName.ifBlank { "（无昵称）" }, style = AevumType.bodyStrong, color = c.ink)
+                                val sub = if (item.displayPetName.isNotEmpty()) "宠物：${item.displayPetName} · ${item.uin}" else item.uin
+                                Text(sub, style = AevumType.caption, color = c.inkMuted)
+                            }
+                            if (selected) Icon(Glyphs.Check, null, tint = c.accent, modifier = Modifier.size(18.dp))
                         }
-                        if (selected) Icon(Glyphs.Check, null, tint = c.accent, modifier = Modifier.size(18.dp))
                     }
                 }
             }
             if (currentUin.isNotEmpty()) {
-                Spacer(Modifier.height(Space.sm))
+                Spacer(Modifier.height(Space.md))
                 AevumButton("清除已选好友", onClick = { haptics.tick(); onSelect("", "") }, tone = ButtonTone.GHOST)
             }
         }
@@ -1125,11 +1216,13 @@ private fun ConfigBackupSheet(
                             context = env.context,
                             backup = parsed,
                             includeFriends = includeFriends,
+                            currentSelfUin = SettingsRegistry.currentSelfUin(env),
                         )
                         haptics.confirm()
                         live?.refresh()
                         changed()
-                        note("已导入 ${r.settingsCount} 项设置" + if (r.friendsCount > 0) "与好友名单" else "")
+                        val selfWarn = if (r.clearedSelfLinkMain) "（检测到联动目标与当前账号相同，已自动清空防自指）" else ""
+                        note("已导入 ${r.settingsCount} 项设置" + (if (r.friendsCount > 0) "与好友名单" else "") + selfWarn)
                         onDismiss()
                     },
                     modifier = Modifier.weight(1.4f),

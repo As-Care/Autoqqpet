@@ -34,8 +34,8 @@ object Redactor {
     /** petId：显式键值写法，或是不透明串字段值。 */
     private val PET_ID = Regex("(?i)(petId|pet_id|宠物ID|pid)\\s*[=:]\\s*([A-Za-z0-9%_+/=\\-]{6,})")
 
-    /** storyId：6100_/6400_/6700_ + UUID。 */
-    private val STORY = Regex("\\b(\\d{4})_[0-9a-fA-F]{8}-[0-9a-fA-F\\-]{8,}\\b")
+    /** storyId：6100_/6400_/6700_ 及 v2701 6100_10_/6400_10_ + UUID。 */
+    private val STORY = Regex("\\b(\\d{4}_(?:10_)?)[0-9a-fA-F]{8}-[0-9a-fA-F\\-]{8,}\\b")
 
     /** 昵称：出现在 nick= / 昵名: 后面，到分隔符为止。 */
     private val NICK = Regex("(?i)(nick|昵称|备注)\\s*[=:]\\s*([^,;\\s⋄|\\n]{1,32})")
@@ -53,7 +53,7 @@ object Redactor {
         t = SECRET.replace(t) { "${it.groupValues[1]}=***(已脱敏)" }
         t = PET_ID.replace(t) { "${it.groupValues[1]}=宠物#${tag(it.groupValues[2])}" }
         t = NICK.replace(t) { "${it.groupValues[1]}=#${tag(it.groupValues[2]).take(4)}" }
-        t = STORY.replace(t) { "${it.groupValues[1]}_${tag(it.value).take(8)}" }
+        t = STORY.replace(t) { "${it.groupValues[1]}${tag(it.value).take(8)}" }
         t = UIN.replace(t) { maskDigits(it.value) }
         // 最后兜一遍长串：petId 有时不带键名直接出现在文本里
         t = BLOB.replace(t) { m -> if (m.value.any { it.isDigit() } && m.value.any { it.isLetter() }) "«${tag(m.value)}»" else m.value }

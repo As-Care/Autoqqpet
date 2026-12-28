@@ -264,6 +264,7 @@ class LiveState(context: Context) {
             rankAfterDone = backend.rankAfterDone,
             rankPrevMode = backend.rankPrevMode,
             rankPkOn = backend.rankPkOn,
+            rankTurboOn = backend.rankTurboOn,
             rankTargetWeek = rankTargetWeek,
             modeReturnAt = backend.modeReturnAt,
             modeReturnTo = backend.modeReturnTo,
@@ -319,6 +320,7 @@ class LiveState(context: Context) {
             mine = t.mine,
             hiredBy = t.hiredBy,
             recallAt = t.recallAt,
+            deductedSec = t.deductedSec,
         )
     }
 

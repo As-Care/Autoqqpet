@@ -581,6 +581,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                 dataVersion = live.dataVersion,
                                 backend = backend,
                                 onRefresh = { live.refresh() },
+                                onShowDialog = { spec -> dialog = spec },
                             )
                         }
                         AnimatedVisibility(
@@ -703,7 +704,16 @@ private data class StageLook(
     val narrative: String? = null,
     /** 叙事暂时没有（或洗完只剩垃圾）时的占位，灰字、不加引号。 */
     val narrativePlaceholder: String? = null,
+    /** 轻量加速标签（如「已加速 10m」，未加速为 null）。 */
+    val acceleratedBadge: String? = null,
 )
+
+/** 生成首页任务卡加速沙漏轻量标签（纯函数，可单测）。 */
+internal fun acceleratedBadgeText(deductedSec: Long): String? = when {
+    deductedSec <= 0L -> null
+    deductedSec < 60L -> "已加速 ${deductedSec}s"
+    else -> "已加速 ${deductedSec / 60L}m"
+}
 
 private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
     val task = s.task
@@ -766,6 +776,7 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
                 remain?.let { Copy.countdown(it) }, remain?.let { Copy.countdownSpoken(it) },
                 narrative = t.narrative?.takeIf { io.github.juwanhwang.autoqqpet.pet.parse.RichText.isNarrative(it) },
                 narrativePlaceholder = if (t.mine != false) "叙事稍后更新…" else null,
+                acceleratedBadge = acceleratedBadgeText(t.deductedSec),
             )
         }
         Phase.IDLE -> {
@@ -946,6 +957,20 @@ private fun Stage(
             FadingText(l.title, AevumType.hero, c.ink)
             Spacer(Modifier.height(Space.xs))
             FadingText(l.subtitle, AevumType.body, c.inkMuted, maxLines = 2)
+            l.acceleratedBadge?.let { badge ->
+                Spacer(Modifier.height(Space.xs))
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(c.accentSoft)
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Glyphs.Bolt, contentDescription = null, tint = c.accent, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(badge, style = AevumType.micro, color = c.accent)
+                }
+            }
             val story = l.narrative
             val placeholder = story == null && l.narrativePlaceholder != null
             AnimatedVisibility(visible = story != null || placeholder, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {

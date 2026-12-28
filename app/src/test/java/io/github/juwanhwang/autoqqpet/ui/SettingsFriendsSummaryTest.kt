@@ -2,14 +2,15 @@ package io.github.juwanhwang.autoqqpet.ui
 
 import android.content.Context
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.store.Store
@@ -65,7 +66,7 @@ class SettingsFriendsSummaryTest {
         }
         compose.waitForIdle()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("PK 名单"))
-        compose.onNodeWithText("白名单 · 只和勾选的 2 位好友 PK").assertExists()
+        compose.onNodeWithText("白名单 · 只和勾选的 2 位好友 PK（不受战力上限限制）").assertExists()
     }
 
     @Test fun whitelistSummaryRefreshesAfterSave() {
@@ -80,9 +81,8 @@ class SettingsFriendsSummaryTest {
         scrollNodes[scrollNodes.fetchSemanticsNodes().size - 1].performScrollToNode(hasText("小红"))
         compose.onNodeWithText("小红").performClick()
         compose.waitForIdle()
-        // 保存按钮在测试小屏里被面板高度顶出窗口、触摸注入会落到遮罩上把面板关掉（真机面板高度没这问题）；
-        // 这里要验的是保存落盘本身，直接走语义点击
-        compose.onNodeWithText("保存").performSemanticsAction(SemanticsActions.OnClick)
+        // 列表自适应权重高度后，保存按钮即使在小屏也不会被顶出或压扁，直接走真实点击
+        compose.onNodeWithText("保存").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
         compose.waitForIdle()
         val saved = Store.prefs(ctx).getString(Store.EXTRACT_FRIENDS, "") ?: ""
         assertTrue("PK 名单没存进主存：$saved", saved.contains("\"pk_list\":\"\""))
@@ -90,7 +90,7 @@ class SettingsFriendsSummaryTest {
         compose.waitForIdle()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("PK 名单"))
         compose.onNodeWithText("不限 · 所有好友都可作为 PK 对手").assertExists()
-        compose.onNodeWithText("白名单 · 只和勾选的 2 位好友 PK").assertDoesNotExist()
+        compose.onNodeWithText("白名单 · 只和勾选的 2 位好友 PK（不受战力上限限制）").assertDoesNotExist()
         // 照顾名单与 PK 名单彻底独立：清空 PK 名单不影响照顾名单继承的 2 人白名单
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("照顾名单"))
         compose.onNodeWithText("白名单 · 只帮勾选的 2 位好友照顾").assertExists()

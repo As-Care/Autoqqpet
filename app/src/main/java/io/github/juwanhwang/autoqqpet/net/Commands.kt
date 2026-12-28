@@ -41,8 +41,14 @@ object Commands {
     val BATH_INVENTORY = op("OidbSvcTrpcTcp.0x9bf2_1")
     /** 页面规则（服务端当日剩余次数 + 可执行路径）。实测 2026-10-06。 */
     val PAGE_RULES = op("OidbSvcTrpcTcp.0x96a4_1")
-    /** 户外任务状态（剩余/总时长/可召回）。必须 f100=2。 */
+    /** 户外任务状态（剩余/总时长/可召回）。旧版 f100=2，v2701 升级 f100=4。 */
     val STORY_STATUS = op("OidbSvcTrpcTcp.0x975a_1")
+    /** 户外任务状态 v2（备查；`pet_outdoor.apk` `z5/z1` 含 `f7=deductedSec` 与 `f30=outdoorVersion`）。 */
+    val STORY_STATUS_V2 = op("OidbSvcTrpcTcp.0x975c_1")
+    /** v2701 学习课程目录（QQ 9.3.95 `pet_outdoor.apk` `z5/z` + `z5/a0` 实证）。 */
+    val STUDY_V2701_CATALOG = op("OidbSvcTrpcTcp.0x9fc1_0")
+    /** v2701 打工委托目录与刷新（QQ 9.3.95 `pet_outdoor.apk` `z5/b0` + `z5/c0` 实证）。 */
+    val WORK_V2701_CATALOG = op("OidbSvcTrpcTcp.0x9fc2_0")
     /** 进行中故事的通用进度轮询（打工中客户端每 7s 一次；PK 只是复用）。抓包实测 2026-10-14 19:16。 */
     val STORY_PROGRESS = op("OidbSvcTrpcTcp.0x975f_1")
     /** 到期结算展示页（含奖励明细）。抓包实测 2026-10-14 19:33:12。 */
@@ -168,6 +174,12 @@ object Commands {
     val FLEX_SUBS = listOf(0, 1)
     /** sub 错时服务器回的固定码（150 no privilege，真机 2026-10-09 枚举召回时观察到）。 */
     const val CODE_WRONG_SUB = 150
+    /** `0x9d9e_0` 道具使用繁忙/频控码（沙漏需指数退避重试，不污染普通加成道具桶）。 */
+    const val CODE_ITEM_BUSY = 135105
+    /** `0x9d9e_0` 道具使用状态冲突码（沙漏需指数退避重试，不污染普通加成道具桶）。 */
+    const val CODE_ITEM_CONFLICT = 133111
+    /** `0x9d9e_0` 普通加成道具同趟次数上限码（学习每趟限 1 杯）。 */
+    const val CODE_BOOST_LIMIT = 135109
 }
 
 /** 场景号/页面号/版本号等协议常量（同样只在这里出现一次）。 */
@@ -183,9 +195,19 @@ object Proto {
     const val PAGE_OUTDOOR = 6000L
     const val PAGE_FRIEND_HOME = 1000L
 
-    /** 户外协议版本：绝大多数命令 2；只有冒险目录（0x9ab2, f1=6700）用 3（抓包实锤）。 */
+    /** 户外协议版本：绝大多数命令 2；冒险目录（0x9ab2, f1=6700）用 3；v2701 新版学工用 4。 */
     const val OUTDOOR_V = 2L
     const val ADVENTURE_CATALOG_V = 3L
+    const val OUTDOOR_V2701 = 4L
+
+    /** v2701 打工委托刷新券固定道具族与 SKU ID（`pet_outdoor.apk` `d7/a.java:768,2486` 实锤）。 */
+    const val REFRESH_TICKET_FAMILY = 357L
+    const val REFRESH_TICKET_ITEM_ID = 6L
+
+    /** `0x9d9e_0` 道具使用业务码（同 [Commands] 常量）。 */
+    const val CODE_ITEM_BUSY = Commands.CODE_ITEM_BUSY
+    const val CODE_ITEM_CONFLICT = Commands.CODE_ITEM_CONFLICT
+    const val CODE_BOOST_LIMIT = Commands.CODE_BOOST_LIMIT
 
     const val SETTLE_ACTION_CLAIM = 1000L
     const val SETTLE_ACTION_RECALL = 6000L

@@ -113,12 +113,32 @@ object TaskCommands {
             c.service()?.let {
                 val r = TaskManager(it).recall(c.str("mode", "best_split"))
                 c.log("🔄 召回结果: $r")
-                // 界面“立即召回”走这里：成功就撤提醒、记账并推一帧，主页当场变
+                // 界面“立即召回”走这里：成功就撤提醒、记提前召回与已结算并推一帧，主页当场变
                 if (r.startsWith("ok")) {
-                    HostRuntime.daily?.increment("recall")
+                    HostRuntime.daily?.let { d ->
+                        val pendId = d.pendingId()
+                        if (pendId.isNotEmpty()) {
+                            val dur = io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.resolveSettleDuration(
+                                d.pendingDurationSec(),
+                                d.pendingEnd(),
+                                d.pendingDispatchedAt(),
+                                System.currentTimeMillis(),
+                                isPending = true,
+                            )
+                            if (dur.earlyEnd) {
+                                d.markEarlyRecalled(pendId, dur.actualSec, markAborted = dur.abortedEarly)
+                            }
+                            d.markSettled(pendId)
+                            d.clearPending()
+                        } else {
+                            HostRuntime.view.story?.storyId?.takeIf { it.isNotEmpty() }?.let { d.markSettled(it) }
+                        }
+                        d.increment("recall")
+                        d.syncUpNow()
+                    }
                     HostRuntime.alerts.clear(io.github.juwanhwang.autoqqpet.optimizer.Alerts.RECALL)
-                    // 推帧前先把 runner 视图里的旧趟切走，不然这一帧仍按旧趟的开始+时长推倒计时
-                    HostRuntime.runner?.view?.noteRecalled("🔄 已召回，重新出发")
+                    // 推帧前先把视图里的旧趟切走，不然这一帧仍按旧趟的开始+时长推倒计时
+                    HostRuntime.view.noteRecalled("🔄 已召回，重新出发")
                 }
                 HostRuntime.sendStatus(if (r.startsWith("ok")) "已召回" else HostRuntime.lastState)
             }

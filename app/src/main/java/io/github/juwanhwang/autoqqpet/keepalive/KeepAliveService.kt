@@ -459,7 +459,13 @@ class KeepAliveService : Service() {
     /** 同步“需用户动手”的提醒（如被好友雇佣该召回了）：有文本就挂通知，没文本就收掉。 */
     private fun syncReminder(nm: NotificationManager) {
         val text = StatusStore.alertText
-        if (text.isEmpty()) { nm.cancel(REMINDER_NOTIF_ID); lastReminder = ""; return }
+        if (text.isEmpty()) {
+            if (lastReminder.isNotEmpty() || runCatching { nm.activeNotifications.any { it.id == REMINDER_NOTIF_ID } }.getOrDefault(false)) {
+                nm.cancel(REMINDER_NOTIF_ID)
+            }
+            lastReminder = ""
+            return
+        }
         // 文本没变就不重发：高优先级通道每 15 秒重发会被部分 ROM 反复响铃/置顶
         if (text == lastReminder) return
         lastReminder = text

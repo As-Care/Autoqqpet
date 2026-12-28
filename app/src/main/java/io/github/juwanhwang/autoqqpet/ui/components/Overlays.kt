@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -184,7 +185,7 @@ fun AevumSheet(
             )
         },
     ) {
-        // 高度口径必须确定：面板最高到可用高度的 94%，停靠锚点不随内容测量漂移。
+        // 高度口径必须确定：面板最高到可用高度的 92%，停靠锚点不随内容测量漂移。
         // 抽搐史：内容含可滚动列表时，大力上滑顶到屏幕顶端后锚点反复重算、面板持续抽搐（2026-10-23
         // 先以高度封顶 + 调用方把列表高度钉死处理）；真机上仍有残余——面板被拖/甩到顶锚点后，内层列表的
         // 嵌套滚动继续喂位移、和锚点弹簧反复抢夺。2026-11-03 起名单类面板（内容是长列表）直接关面板手势
@@ -193,8 +194,9 @@ fun AevumSheet(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(max = maxHeight * 0.94f)
+                    .heightIn(max = maxHeight * 0.92f)
                     .navigationBarsPadding()
+                    .imePadding()
                     .padding(horizontal = Space.xl)
                     .padding(bottom = Space.xl),
                 verticalArrangement = Arrangement.Top,

@@ -91,7 +91,7 @@ object HostRuntime {
     internal val rankPreviewKeys = setOf(
         SettingKeys.ADV_MODE.key, SettingKeys.RANK_TRACK.key,
         SettingKeys.RANK_AFTER_DONE.key, SettingKeys.RANK_PK_ON.key,
-        SettingKeys.RANK_TARGET_WEEK.key,
+        SettingKeys.RANK_TURBO_ON.key, SettingKeys.RANK_TARGET_WEEK.key,
     )
     private val careerPreviewLock = Any()
     private val accountSwitchLock = Any()
@@ -280,9 +280,9 @@ object HostRuntime {
         val svip = api.isSvip()
         val merged = LinkedHashMap<String, io.github.juwanhwang.autoqqpet.pet.service.ProfileFriend>()
         api.fetchAllFriends().forEach { merged[it.uin] = it }
-        // 若 QQNT 接口返回偏少或异常，顺手补齐宠物名册中已知好友（不覆盖已有备注名）
+        // 若 QQNT 接口返回偏少或异常，顺手补齐当前账号宠物名册中已知好友（不覆盖已有备注名）
         runCatching {
-            policy?.roster().orEmpty().forEach { (fuin, name) ->
+            policy?.roster(uin).orEmpty().forEach { (fuin, name) ->
                 if (fuin != uin && fuin.all(Char::isDigit) && fuin !in merged) {
                     merged[fuin] = io.github.juwanhwang.autoqqpet.pet.service.ProfileFriend(fuin, name.ifBlank { fuin })
                 }

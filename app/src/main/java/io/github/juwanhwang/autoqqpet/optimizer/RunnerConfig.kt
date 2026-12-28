@@ -100,6 +100,8 @@ data class RunnerConfig(
     val adCoinOn: Boolean = false,
     /** 广告奖励后台领取：领取时不打开播放页。 */
     val adBackgroundClaimOn: Boolean = false,
+    /** 强力唤醒（系统闹钟级别，Doze 下不节流）。 */
+    val alarmClockOn: Boolean = false,
     /** 开工后自动用任务加成道具（0x9bd5 查背包 + 0x9d9e 使用）：打工族 357。 */
     val workItemOn: Boolean = false,
     /** 开工后自动用任务加成道具：学习族 356（每趟限 1 杯）。 */
@@ -153,6 +155,8 @@ data class RunnerConfig(
     val rankPrevMode: String = "auto",
     /** 冲榜期间是否顺便打 PK（默认关，避免分心或被反雇影响节奏）。 */
     val rankPkOn: Boolean = false,
+    /** 极致冲榜开关（默认关）：开启后启用全部冲榜衔接提速优化，风险由用户自行判断。 */
+    val rankTurboOn: Boolean = false,
     /** 本轮冲榜锁定的目标周周一（本地纪元日号；0=按当前日期自动判定）。 */
     val rankTargetWeekMonday: Int = 0,
     /** 定时自动切回触发时刻（毫秒；0=未开启）。 */
@@ -161,7 +165,52 @@ data class RunnerConfig(
     val modeReturnTo: String = "",
     /** 定时自动切回绑定的发起模式（如 rank / custom），提前手动切换其它模式后自动失效。 */
     val modeReturnFrom: String = "",
+    // —— 大小号联动配置 ——
+    val linkOn: Boolean = false,
+    val linkMainUin: String = "",
+    val linkMainName: String = "",
+    val linkPkHireOn: Boolean = true,
+    val linkPkHireTarget: Int = 5,
+    val linkWorkHireOn: Boolean = true,
+    val linkWorkWaitPolicy: String = AccountLinkPolicy.WAIT_POLICY_WAIT,
+    val linkPkLoseOn: Boolean = true,
+    val linkPkLoseTarget: Int = 3,
+    val linkPkLoseTiming: String = AccountLinkPolicy.LOSE_TIMING_AFTER_REWARD,
+    val linkPartnerUins: String = "",
+    val linkPartnerRecallMode: String = AccountLinkPolicy.PARTNER_RECALL_BEST_SPLIT,
+    // —— v2701 打工委托刷新 & 加速沙漏 & 学习结算广告 ——
+    val workRefreshOn: Boolean = false,
+    val workRefreshFreeOn: Boolean = true,
+    val workRefreshTicketOn: Boolean = false,
+    val workOfferStrategy: String = WorkOfferPolicy.Strategy.NET_GOLD_HR.key,
+    val workRefreshMinQuality: String = WorkOfferPolicy.MinQuality.GOLD.key,
+    val workRefreshMaxTickets: Int = 3,
+    val workRefreshTicketReserve: Int = 5,
+    val workAllowMoodCost: Boolean = false,
+    val adStudyOn: Boolean = false,
+    val hourglassOn: Boolean = false,
+    val hourglassScope: String = HourglassPolicy.Scope.WORK.key,
+    val hourglassStrategy: String = HourglassPolicy.Strategy.MIN_REMAIN.key,
+    val hourglassMinRemainMin: Int = 30,
+    val hourglassReserve: Int = 0,
+    val hourglassMaxPerTask: Int = 10,
 ) {
+    /** 聚合后的大小号联动策略配置快照。 */
+    val linkConfig: AccountLinkPolicy.Config
+        get() = AccountLinkPolicy.Config(
+            enabled = linkOn,
+            mainUin = linkMainUin,
+            mainName = linkMainName,
+            pkHireOn = linkPkHireOn,
+            pkHireTarget = linkPkHireTarget,
+            workHireOn = linkWorkHireOn,
+            workWaitPolicy = linkWorkWaitPolicy,
+            pkLoseOn = linkPkLoseOn,
+            pkLoseTarget = linkPkLoseTarget,
+            pkLoseTiming = linkPkLoseTiming,
+            partnerUinsCsv = linkPartnerUins,
+            partnerRecallMode = linkPartnerRecallMode,
+        )
     /** 当前是否已到「定时自动切回」触发时刻：命中返回目标模式键，否则 null。 */
     fun timedModeReturnDue(nowMs: Long): String? {
         if (modeReturnAt <= 0L || nowMs < modeReturnAt) return null
@@ -209,8 +258,47 @@ data class RunnerConfig(
     val effectiveRecallEnabled: Boolean get() = rankMode || recallEnabled
     val effectiveRecallMode: String get() = if (rankMode) "immediate" else recallMode
     val effectiveAutoHireFriend: Boolean get() = !rankMode && autoHireFriend
+    /** 强约束雇大号打工在冲榜模式自动挂起防卡死（与 effectiveAutoHireFriend 口径一致）。 */
+    val effectiveLinkWorkHireOn: Boolean get() = !rankMode && linkOn && linkWorkHireOn && linkConfig.cleanMainUin.isNotEmpty()
+    /** 当前是否处于「极致冲榜」（仅冲榜模式且用户显式打开极致冲榜开关时生效）。 */
+    val effectiveRankTurbo: Boolean get() = rankMode && rankTurboOn
     val effectivePkOn: Boolean get() = if (rankMode) rankPkOn else pkOn
-    val effectiveSettleBufferMs: Long get() = if (rankMode) 2_000L else settleBufferMs
+    /** 极致冲榜期间屏蔽结算广告（避免每轮 15~45s 阻塞；事后可通过「历史广告补领」补回金币）。 */
+    val effectiveAdCoinOn: Boolean get() = !effectiveRankTurbo && adCoinOn
+    /** 极致冲榜期间同步屏蔽 v2701 学习结算广告，保持冲刺衔接节奏。 */
+    val effectiveAdStudyOn: Boolean get() = !effectiveRankTurbo && adStudyOn
+    /** 聚合后的 v2701 打工委托刷新与选单策略配置。 */
+    val workOfferConfig: WorkOfferPolicy.Config
+        get() = WorkOfferPolicy.Config(
+            refreshEnabled = workRefreshOn,
+            freeRefreshEnabled = workRefreshFreeOn,
+            ticketRefreshEnabled = workRefreshTicketOn,
+            strategy = WorkOfferPolicy.Strategy.of(workOfferStrategy),
+            minQuality = WorkOfferPolicy.MinQuality.of(workRefreshMinQuality),
+            maxTicketsPerRound = workRefreshMaxTickets,
+            ticketReserve = workRefreshTicketReserve,
+            allowMoodCost = workAllowMoodCost,
+            biscuitPrice = biscuitPrice,
+            soapPrice = soapPrice,
+        )
+    /** 聚合后的 v2701 加速沙漏策略配置。 */
+    val hourglassConfig: HourglassPolicy.Config
+        get() = HourglassPolicy.Config(
+            enabled = hourglassOn,
+            scope = HourglassPolicy.Scope.of(hourglassScope),
+            strategy = HourglassPolicy.Strategy.of(hourglassStrategy),
+            minRemainMin = hourglassMinRemainMin,
+            reserve = hourglassReserve,
+            maxPerTask = hourglassMaxPerTask,
+        )
+    /** 极致冲榜期间关键唤醒升级为强力闹钟，抵抗息屏 Doze 节流。 */
+    val effectiveAlarmClockOn: Boolean get() = effectiveRankTurbo || alarmClockOn
+    val effectiveSettleBufferMs: Long
+        get() = when {
+            effectiveRankTurbo -> RANK_TURBO_SETTLE_BUFFER_MS
+            rankMode -> RANK_SETTLE_BUFFER_MS
+            else -> settleBufferMs
+        }
     val effectiveTaskGapSec: Int get() = if (rankMode) 0 else taskGapSec
     val effectiveWorkItemOn: Boolean get() = workItemOn || (rankMode && rankTrack == RankPlanner.Track.WORK)
     val effectiveStudyItemOn: Boolean get() = studyItemOn || (rankMode && rankTrack == RankPlanner.Track.STUDY)
@@ -221,6 +309,11 @@ data class RunnerConfig(
         jobAutoUnlockOn && (jobAutoUnlockScope == JobAutoUnlocker.SCOPE_ALL || careerMode)
 
     companion object {
+        /** 常规冲榜模式结算缓冲（ms）。 */
+        const val RANK_SETTLE_BUFFER_MS: Long = 2_000L
+        /** 极致冲榜模式结算缓冲（ms）：配合 135004 短重试将每轮衔接压缩至 3~5s。 */
+        const val RANK_TURBO_SETTLE_BUFFER_MS: Long = 1_200L
+
         fun attrOf(name: String): Attr = when (name) { "智力" -> Attr.INTEL; "魅力" -> Attr.CHARM; else -> Attr.STRENGTH }
 
         fun hireFeedFromPrefs(sp: SharedPreferences) = HireFeedPlan(
@@ -283,6 +376,7 @@ data class RunnerConfig(
                 adGiftOn = K.bool(sp, K.AD_GIFT_ON),
                 adCoinOn = K.bool(sp, K.AD_COIN_ON),
                 adBackgroundClaimOn = K.bool(sp, K.AD_BACKGROUND_CLAIM_ON),
+                alarmClockOn = K.bool(sp, K.ALARM_CLOCK_ON),
                 workItemOn = K.bool(sp, K.WORK_ITEM_ON),
                 studyItemOn = K.bool(sp, K.STUDY_ITEM_ON),
                 patOn = K.bool(sp, K.PAT_ON),
@@ -328,10 +422,38 @@ data class RunnerConfig(
                 rankAfterDone = K.string(sp, K.RANK_AFTER_DONE),
                 rankPrevMode = K.string(sp, K.RANK_PREV_MODE),
                 rankPkOn = K.bool(sp, K.RANK_PK_ON),
+                rankTurboOn = K.bool(sp, K.RANK_TURBO_ON),
                 rankTargetWeekMonday = K.int(sp, K.RANK_TARGET_WEEK),
                 modeReturnAt = K.long(sp, K.MODE_RETURN_AT),
                 modeReturnTo = K.string(sp, K.MODE_RETURN_TO),
                 modeReturnFrom = K.string(sp, K.MODE_RETURN_FROM),
+                linkOn = K.bool(sp, K.LINK_ON),
+                linkMainUin = K.string(sp, K.LINK_MAIN_UIN),
+                linkMainName = K.string(sp, K.LINK_MAIN_NAME),
+                linkPkHireOn = K.bool(sp, K.LINK_PK_HIRE_ON),
+                linkPkHireTarget = K.int(sp, K.LINK_PK_HIRE_TARGET),
+                linkWorkHireOn = K.bool(sp, K.LINK_WORK_HIRE_ON),
+                linkWorkWaitPolicy = K.string(sp, K.LINK_WORK_WAIT_POLICY),
+                linkPkLoseOn = K.bool(sp, K.LINK_PK_LOSE_ON),
+                linkPkLoseTarget = K.int(sp, K.LINK_PK_LOSE_TARGET),
+                linkPkLoseTiming = K.string(sp, K.LINK_PK_LOSE_TIMING),
+                linkPartnerUins = K.string(sp, K.LINK_PARTNER_UINS),
+                linkPartnerRecallMode = K.string(sp, K.LINK_PARTNER_RECALL_MODE),
+                workRefreshOn = K.bool(sp, K.WORK_REFRESH_ON),
+                workRefreshFreeOn = K.bool(sp, K.WORK_REFRESH_FREE_ON),
+                workRefreshTicketOn = K.bool(sp, K.WORK_REFRESH_TICKET_ON),
+                workOfferStrategy = K.string(sp, K.WORK_OFFER_STRATEGY),
+                workRefreshMinQuality = K.string(sp, K.WORK_REFRESH_MIN_QUALITY),
+                workRefreshMaxTickets = K.int(sp, K.WORK_REFRESH_MAX_TICKETS),
+                workRefreshTicketReserve = K.int(sp, K.WORK_REFRESH_TICKET_RESERVE),
+                workAllowMoodCost = K.bool(sp, K.WORK_ALLOW_MOOD_COST),
+                adStudyOn = K.bool(sp, K.AD_STUDY_ON),
+                hourglassOn = K.bool(sp, K.HOURGLASS_ON),
+                hourglassScope = K.string(sp, K.HOURGLASS_SCOPE),
+                hourglassStrategy = K.string(sp, K.HOURGLASS_STRATEGY),
+                hourglassMinRemainMin = K.int(sp, K.HOURGLASS_MIN_REMAIN_MIN),
+                hourglassReserve = K.int(sp, K.HOURGLASS_RESERVE),
+                hourglassMaxPerTask = K.int(sp, K.HOURGLASS_MAX_PER_TASK),
             )
         }
     }
@@ -340,10 +462,12 @@ data class RunnerConfig(
     fun summary(): String =
         "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode${if (solverMode && autoAdvName.isNotBlank()) " 最优冒险=$autoAdvName" else ""} 打工方向=${if (activeWorkCareer > 0) "type=$activeWorkCareer" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
             "召回=${if (effectiveRecallEnabled) effectiveRecallMode else "关"}${if (recallExternalOn) "+外部" else ""} 雇佣=${if (!effectiveAutoHireFriend) "关" else if (hireMaxPerDay < 0) "开·不限" else "开≤$hireMaxPerDay 次/天"} PK=${if (effectivePkOn) "≤$pkMaxPerDay/天" else "关"} " +
-            "结算明细=$settleViewOn 实收校准=$learnRewardsOn 信箱=${if (mailClaimOn) "领" else if (mailCheckOn) "提醒" else "关"} 签到=$checkinFoodOn 福袋=$coinBagOn SVIP礼包=$svipGiftOn 日记点赞=$diaryLikeOn 每日道具=$dailyItemOn 广告福利=$adGiftOn 结算广告=$adCoinOn 打工道具=$effectiveWorkItemOn 学习道具=$effectiveStudyItemOn 代照顾=$friendCareOn 一键照顾=$friendOneClickOn " +
+            "结算明细=$settleViewOn 实收校准=$learnRewardsOn 信箱=${if (mailClaimOn) "领" else if (mailCheckOn) "提醒" else "关"} 签到=$checkinFoodOn 福袋=$coinBagOn SVIP礼包=$svipGiftOn 日记点赞=$diaryLikeOn 每日道具=$dailyItemOn 广告福利=$adGiftOn 结算广告=$effectiveAdCoinOn 打工道具=$effectiveWorkItemOn 学习道具=$effectiveStudyItemOn 代照顾=$friendCareOn 一键照顾=$friendOneClickOn " +
             "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$effectiveHiredPollOn 鼓励=${encourageTimes}次/趟 " +
             "雇佣喂食=${hireFeed.summary()} " +
             "开职业=${careerTarget.key}/${careerAfterDone}/${careerPrevMode}${if (careerHiddenPushTired) "/疲惫强推" else ""} " +
-            "冲榜=${rankTrack.key}/${rankAfterDone}/${rankPrevMode}${if (rankPkOn) "/带PK" else ""}${if (rankTargetWeekMonday > 0) "/周=$rankTargetWeekMonday" else ""} " +
-            "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"}"
+            "冲榜=${rankTrack.key}/${rankAfterDone}/${rankPrevMode}${if (rankPkOn) "/带PK" else ""}${if (rankTurboOn) "/极致" else ""}${if (rankTargetWeekMonday > 0) "/周=$rankTargetWeekMonday" else ""} " +
+            "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"} " +
+            "大小号联动=${if (!linkOn) "关" else "开(大号=${linkConfig.cleanMainUin.ifEmpty { "无" }} 保镖PK=${if (linkPkHireOn) linkPkHireTarget else 0} 强雇打工=${if (effectiveLinkWorkHireOn) linkWorkWaitPolicy else "关"} 送败=${if (linkPkLoseOn) "$linkPkLoseTarget/$linkPkLoseTiming" else "关"} 伙伴=${linkConfig.partnerUinSet().size}/$linkPartnerRecallMode)"} " +
+            "v2701=(刷单=${if (workRefreshOn) "$workOfferStrategy/$workRefreshMinQuality/券=${if (workRefreshTicketOn) "≤$workRefreshMaxTickets(留$workRefreshTicketReserve)" else "关"}" else "关"} 沙漏=${if (hourglassOn) "$hourglassScope/$hourglassStrategy(留$hourglassReserve/趟≤$hourglassMaxPerTask)" else "关"} 学广告=$effectiveAdStudyOn)"
 }

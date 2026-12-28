@@ -16,7 +16,7 @@ import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 /** 好友族：好友池、踩踩、访问、好友状态(能否雇佣)、一键照顾、福袋、取消雇佣。 */
 class FriendApi(private val s: PetSession) {
 
-    /** PK 好友池一项（也是雇佣/互动候选）。 */
+    /** PK 好友池一项（也是雇佣/互动/PK保镖候选）。 */
     data class Friend(
         val uin: String,
         val petId: String,
@@ -25,6 +25,10 @@ class FriendApi(private val s: PetSession) {
         val nick: String = "",
         val bagId: String = "",
         val petName: String = "",
+        val statusDesc: String = "",
+        val pkGuardHireGold: Long = 0L,
+        val pkGuardLeftTs: Long = 0L,
+        val pkGuardHirerUin: String = "",
     ) {
         /** 取非零的那个；两个都有值时信 f4（与自身 PK_POWER 一致）。 */
         val power: Long get() = if (powerF4 > 0) powerF4 else powerF3
@@ -138,6 +142,22 @@ class FriendApi(private val s: PetSession) {
         ).friends
     }
 
+    /**
+     * PK 保镖选择列表（0x985d_0, source=7；真机 pet_pk.apk w5/k.java:251 实锤）：
+     * 携带 `FriendPet.f7(statusDesc)`、`f15(pkGuardHireGold)`、`f17(pkGuardLeftTs)`、`f22(pkGuardHirerUin)`，
+     * 用于判断目标大号当前保镖可用状态与雇佣费用（区别于只管打工雇佣的 0x9875_1）。
+     */
+    fun pkGuardPool(maxPages: Int = 30): List<Friend> = poolWithStatus(
+        source = SOURCE_PK_GUARD,
+        maxPages = maxPages,
+        requireComplete = false,
+        pageRetries = 2,
+        retryDelayMs = 250L,
+        extraField6 = null,
+        requirePetId = true,
+        excludeStrangers = true,
+    ).friends
+
     companion object {
         /** 0x985d_0 主页底部好友栏数据源（反编译 `pet_home.apk` `FriendsSelectController` 定案：`f2=1`，仅真实好友）。 */
         const val SOURCE_FRIEND_BAR = 1
@@ -145,6 +165,8 @@ class FriendApi(private val s: PetSession) {
         const val SOURCE_FRIEND_TAB = 3
         /** 0x985d_0 PK 好友池数据源（实测 `{2:6}`）。 */
         const val SOURCE_PK_POOL = 6
+        /** 0x985d_0 PK 保镖选择列表数据源（真机 `pet_pk.apk` `w5/k.java:251` 实锤：`f2=7`）。 */
+        const val SOURCE_PK_GUARD = 7
 
         private val POKE_REPEAT_KEYWORDS = listOf("今天已", "今日已", "已踩过", "已经踩", "重复踩", "已赞过", "已经赞")
         private val POKE_ERROR_KEYWORDS = listOf(
@@ -152,7 +174,7 @@ class FriendApi(private val s: PetSession) {
             "不存在", "未开通", "无权限", "权限", "禁止", "不可", "拒绝", "黑名单", "拉黑", "异常", "错误",
         )
 
-        /** 合并同一 uin 的两条好友记录，保留更丰富的 petId/nick/bagId/power。 */
+        /** 合并同一 uin 的两条好友记录，保留更丰富的 petId/nick/bagId/power/保镖字段。 */
         internal fun mergeFriend(old: Friend, incoming: Friend): Friend = Friend(
             uin = old.uin,
             petId = old.petId.ifEmpty { incoming.petId },
@@ -161,6 +183,10 @@ class FriendApi(private val s: PetSession) {
             nick = old.nick.ifBlank { incoming.nick },
             bagId = old.bagId.ifEmpty { incoming.bagId },
             petName = old.petName.ifBlank { incoming.petName },
+            statusDesc = old.statusDesc.ifBlank { incoming.statusDesc },
+            pkGuardHireGold = if (old.pkGuardHireGold > 0L) old.pkGuardHireGold else incoming.pkGuardHireGold,
+            pkGuardLeftTs = if (old.pkGuardLeftTs > 0L) old.pkGuardLeftTs else incoming.pkGuardLeftTs,
+            pkGuardHirerUin = old.pkGuardHirerUin.ifEmpty { incoming.pkGuardHirerUin },
         )
 
         /**
@@ -259,7 +285,13 @@ class FriendApi(private val s: PetSession) {
                 ) ?: break
                 val before = out.size
                 p.items.forEach { item ->
-                    val f = Friend(item.uin, item.petId, item.powerF3, item.powerF4, item.nick, item.bagId, item.petName)
+                    val f = Friend(
+                        item.uin, item.petId, item.powerF3, item.powerF4, item.nick, item.bagId, item.petName,
+                        statusDesc = item.statusDesc,
+                        pkGuardHireGold = item.pkGuardHireGold,
+                        pkGuardLeftTs = item.pkGuardLeftTs,
+                        pkGuardHirerUin = item.pkGuardHirerUin,
+                    )
                     val prev = out[item.uin]
                     out[item.uin] = if (prev == null) f else mergeFriend(prev, f)
                 }
