@@ -123,6 +123,8 @@ class StrictLinkedWorkHireTest {
                 "net_error" -> cb.onResult(-1, null, Bundle().apply { putString("data_error_msg", "timeout") })
                 "busy" -> cb.onResult(0, pb { msg(1) { num(1, 20); str(6, "对方宠物正在打工，稍后再来吧") } }, null)
                 "capped" -> cb.onResult(0, pb { msg(1) { num(1, 20); str(6, "对方宠物今天被雇佣次数已达上限") } }, null)
+                "capped_time" -> cb.onResult(0, pb { msg(1) { num(1, 20); str(6, "对方宠物今日被雇时间已达上限") } }, null)
+                "capped_duration_full" -> cb.onResult(0, pb { msg(1) { num(1, 20); str(6, "对方宠物今日被雇时长已满") } }, null)
                 else -> cb.onResult(0, pb { msg(1) { num(1, 20) } }, null)
             }
             Commands.STORY_STATUS.name -> cb.onResult(0, pb { msg(1) { num(1, 0); num(2, 0) } }, null)
@@ -220,6 +222,7 @@ class StrictLinkedWorkHireTest {
             linkPkLoseOn = false,
             linkWorkHireOn = true,
             linkWorkWaitPolicy = AccountLinkPolicy.WAIT_POLICY_WAIT,
+            linkWorkCapFallback = false,
         )
         val view = RunnerView()
         val alerts = Alerts()
@@ -280,6 +283,7 @@ class StrictLinkedWorkHireTest {
             linkPkLoseOn = false,
             linkWorkHireOn = true,
             linkWorkWaitPolicy = AccountLinkPolicy.WAIT_POLICY_WAIT,
+            linkWorkCapFallback = false,
         )
         val runner = AutoRunner(service, daily, friends, policy, testScheduler(), cfg, {}, Alerts(), RunnerView())
         statusMode = "hireable"
@@ -370,5 +374,111 @@ class StrictLinkedWorkHireTest {
         assertEquals(0, cancelHireCalls.get())
         assertEquals(1, daily.count(AccountLinkPolicy.KEY_WORK_HIRE_DONE))
         assertEquals(listOf("88888"), feedCalls)
+    }
+
+    @Test
+    fun mainCapFallbackAllowsNormalPlanOnTimeOrCountCapWhileBusyStillBlocksStrictly() {
+        val cfg = RunnerConfig(
+            workFirst = true,
+            autoHireFriend = false,
+            pkOn = false,
+            sparkOn = false,
+            sparkTonightOn = false,
+            coinBagOn = false,
+            encourageTimes = 0,
+            linkOn = true,
+            linkMainUin = "88888",
+            linkMainName = "大号",
+            linkPkHireOn = false,
+            linkPkLoseOn = false,
+            linkWorkHireOn = true,
+            linkWorkWaitPolicy = AccountLinkPolicy.WAIT_POLICY_WAIT,
+            linkWorkCapFallback = true, // 默认开启
+        )
+        val alerts = Alerts()
+        val runner = AutoRunner(service, daily, friends, policy, testScheduler(), cfg, {}, alerts, RunnerView())
+        val snap = sampleSnapshot()
+        val dec = Decision(Kind.WORK, "高级打工", "test", sub = 101L)
+
+        // 1. 大号只是暂忙：即使开启「大号达上限后按原计划跑」，仍必须严格拦截等待，绝不独自打工
+        statusMode = "busy"
+        val rBusy = runner.startMain(dec, snap)
+        assertTrue("大号暂忙时必须仍严格等待，实际=$rBusy", rBusy.startsWith("link-work-wait:"))
+        assertTrue(workStartPartners.isEmpty())
+        assertEquals("88888", runner.effectiveStrictWorkMainUin())
+
+        // 2. 大号因被雇时间上限不可雇（闸门 1）：记上限 UIN、挂 INFO 提醒，立刻放行小号按原计划跑
+        statusMode = "capped_time"
+        val rCap = runner.startMain(dec, snap)
+        assertTrue("大号达时间上限应立即按原计划开工，实际=$rCap", rCap.startsWith("started:work:"))
+        assertEquals(listOf(Proto.SCENE_WORK to ""), workStartPartners)
+        assertEquals("88888", daily.workMainCappedUin())
+        assertTrue(alerts.get(Alerts.LINK_WAIT)?.level == Alerts.Level.INFO)
+        assertNull("上限放行提示绝不升为 ACTION 系统通知", alerts.legacyText())
+        // 后续同日内 effectiveStrictWorkMainUin 直接返回 null（不再反复探查已上限大号）
+        assertNull(runner.effectiveStrictWorkMainUin())
+
+        // 3. 盘中把目标大号换成 22222：不会误把新大号当成已上限
+        val cfgSwitched = cfg.copy(linkMainUin = "22222", linkMainName = "二号大号")
+        val runner2 = AutoRunner(service, daily, friends, policy, testScheduler(), cfgSwitched, {}, Alerts(), RunnerView())
+        assertEquals("22222", runner2.effectiveStrictWorkMainUin())
+    }
+
+    @Test
+    fun gate2DurationCapRejectFallsBackToNormalPlanWhileTransientRejectStillBlocks() {
+        val cfg = RunnerConfig(
+            workFirst = true,
+            autoHireFriend = false,
+            pkOn = false,
+            sparkOn = false,
+            sparkTonightOn = false,
+            coinBagOn = false,
+            encourageTimes = 0,
+            linkOn = true,
+            linkMainUin = "88888",
+            linkMainName = "大号",
+            linkPkHireOn = false,
+            linkPkLoseOn = false,
+            linkWorkHireOn = true,
+            linkWorkWaitPolicy = AccountLinkPolicy.WAIT_POLICY_WAIT,
+            linkWorkCapFallback = true,
+        )
+        val runner = AutoRunner(service, daily, friends, policy, testScheduler(), cfg, {}, Alerts(), RunnerView())
+        val snap = sampleSnapshot()
+        val dec = Decision(Kind.WORK, "高级打工", "test", sub = 101L)
+
+        // 1. 闸门 2 瞬态忙碌拒单：必须拦截，绝不降级独自开工
+        statusMode = "hireable"
+        rejectWorkStart = true
+        rejectWorkMsg = "对方宠物正在打工中"
+        val rBusy = runner.startMain(dec, snap)
+        assertTrue("闸门 2 瞬态忙拒单绝不可放行独自打工，实际=$rBusy", rBusy.startsWith("link-work-wait:"))
+        assertEquals(listOf(Proto.SCENE_WORK to "88888"), workStartPartners)
+
+        // 2. 闸门 2 返回时间/时长上限拒单：标记大号今日已上限并立即改走小号原计划开工
+        workStartPartners.clear()
+        rejectWorkStart = true
+        rejectWorkMsg = "对方今日被雇时长已满，明天再来"
+        // 仅雇大号这一发会被拒，重走原计划（partnerUin 为空）模拟服务端放行
+        FakeDelegate.reply = { name, body, cb ->
+            if (name == Commands.STORY_START.name) {
+                val req = ProtoBuf.parseMessage(body)
+                val scene = ProtoBuf.firstVarint(req, 1)
+                val partnerUin = ProtoBuf.firstString(ProtoBuf.sub(req, 4), 2)
+                workStartPartners += scene to partnerUin
+                if (partnerUin == "88888") {
+                    cb.onResult(135042, null, Bundle().apply { putString("data_error_msg", rejectWorkMsg) })
+                } else {
+                    cb.onResult(0, pb { str(1, "6400_fallback_ok") }, null)
+                }
+            } else {
+                handlePacket(name, body, cb)
+            }
+        }
+        val rCap = runner.startMain(dec, snap)
+        assertTrue("闸门 2 确认大号达时长上限后应立即按原计划开工，实际=$rCap", rCap.startsWith("started:work:"))
+        assertEquals(listOf(Proto.SCENE_WORK to "88888", Proto.SCENE_WORK to ""), workStartPartners)
+        assertEquals("88888", daily.workMainCappedUin())
+        assertNull(runner.effectiveStrictWorkMainUin())
     }
 }

@@ -165,13 +165,21 @@ data class FriendStatus(
     val hireDailyCap: Int,
     val notices: List<String>,
 ) {
-    /** 被雇佣次数已达上限（服务器原文判定，不是我们猜）。 */
-    val hireCapReached: Boolean get() = notices.any { it.contains("上限") && it.contains("雇佣") }
+    /** 被雇佣次数/时长已达今日上限（服务器原文判定，覆盖次数上限与时间/时长上限文案）。 */
+    val hireCapReached: Boolean
+        get() = notices.any { s ->
+            val hasCap = listOf("上限", "已满", "无法继续", "不能再", "明天", "明日").any { s.contains(it) }
+            val hasHireScope = listOf("雇", "时间", "时长", "次数", "今日", "今天", "明天", "明日").any { s.contains(it) }
+            hasCap && hasHireScope
+        }
     /** 好友宠物正忙（文案判定）。 */
-    val busy: Boolean get() = notices.any { it.contains("稍后再来") || it.contains("正在") }
+    val busy: Boolean get() = !hireCapReached && notices.any { it.contains("稍后再来") || it.contains("正在") }
     /** 能不能雇：没有任何阻断文案。 */
     val hireable: Boolean get() = !hireCapReached && !busy
-    val reason: String get() = notices.firstOrNull { it.contains("上限") || it.contains("稍后") || it.contains("正在") }.orEmpty()
+    val reason: String
+        get() = notices.firstOrNull { s ->
+            listOf("上限", "已满", "无法继续", "不能再", "稍后", "正在", "明天", "明日").any { s.contains(it) }
+        }.orEmpty()
 }
 
 /** 结算展示页（0x9874_1）里的一条奖励，如“工分 +3”“金币 +120”。 */

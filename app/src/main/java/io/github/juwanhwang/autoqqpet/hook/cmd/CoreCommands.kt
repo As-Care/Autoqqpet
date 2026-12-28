@@ -299,6 +299,66 @@ object CoreCommands {
                 reply(true, "已加载账号 ${snap.selfUin}（$vipTag）好友 ${snap.friends.size} 人", snap.encode())
             }
         },
+        CommandSpec("red_packet_contacts", Lane.CMD, "读取当前登录 QQ 的群聊与全量好友名单供抢红包勾选（通过 reply Messenger 回传）") { c ->
+            @Suppress("DEPRECATION")
+            val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
+            fun reply(ok: Boolean, text: String, payload: String = "") {
+                runCatching {
+                    receiver?.send(android.os.Message.obtain().apply {
+                        arg1 = if (ok) 1 else 0
+                        data = android.os.Bundle().apply {
+                            putString("text", text)
+                            if (payload.isNotEmpty()) putString("payload", payload)
+                        }
+                    })
+                }
+            }
+            val snap = io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.fetchContacts()
+            if (snap == null) {
+                reply(false, "QQ 当前未登录或群聊/好友服务未就绪，请先登录 QQ")
+            } else {
+                reply(true, "已加载账号 ${snap.selfUin}：群聊 ${snap.groups.size} 个、好友 ${snap.friends.size} 人", snap.encode())
+            }
+        },
+        CommandSpec("red_packet_records_sync", Lane.CMD, "回传 QQ 本地缓冲的最近抢红包记录（补偿模块曾被冻结时漏收的记录）") { c ->
+            @Suppress("DEPRECATION")
+            val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
+            val payload = io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.readLocalRecordsJson()
+            runCatching {
+                receiver?.send(android.os.Message.obtain().apply {
+                    arg1 = 1
+                    data = android.os.Bundle().apply { putString("payload", payload) }
+                })
+            }
+        },
+        CommandSpec("red_packet_records_clear", Lane.CMD, "清空 QQ 本地抢红包记录缓冲") { _ ->
+            io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.clearLocalRecords()
+        },
+        CommandSpec("red_packet_sweep", Lane.CMD, "手动一键补领 24 小时内历史未领红包（op=start|cancel，通过 reply Messenger 回传进度）") { c ->
+            @Suppress("DEPRECATION")
+            val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
+            fun push(p: io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.SweepProgress) {
+                runCatching {
+                    receiver?.send(android.os.Message.obtain().apply {
+                        arg1 = if (p.running) 1 else 0
+                        data = android.os.Bundle().apply {
+                            putString("text", p.text)
+                            putInt("scanned", p.scannedChats)
+                            putInt("total", p.totalChats)
+                            putInt("found", p.foundCount)
+                            putInt("grabbed", p.grabbedCount)
+                            putLong("fen", p.grabbedFen)
+                            putInt("missed", p.missedCount)
+                        }
+                    })
+                }
+            }
+            if (c.op == "cancel") {
+                io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.cancelHistoricalSweep()
+            } else {
+                io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.startHistoricalSweep(::push)
+            }
+        },
         CommandSpec("refresh", Lane.TICK, "立即同步状态：先从 QQ 现读数值/任务并立刻推快照，托管开着时跳过冷却补跑一轮") { c ->
             handleRefresh(c)
         },
@@ -373,6 +433,9 @@ object CoreCommands {
             }
             if (key == SettingKeys.QQ_QUICK_ENTRY_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.QQQuickEntry.refreshAll()
+            }
+            if (key.startsWith("red_packet_")) {
+                io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.sync()
             }
             HostRuntime.sendStatus(HostRuntime.lastState)
             maybeFetchCareerPreviewAfterSetOpt(key, previewRebuilt)

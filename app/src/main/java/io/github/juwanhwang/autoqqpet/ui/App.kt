@@ -34,18 +34,21 @@ import io.github.juwanhwang.autoqqpet.ui.screens.DiagnosticsScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.HomeScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.ManualScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.ProfileLikeScreen
+import io.github.juwanhwang.autoqqpet.ui.screens.RedPacketScreen
+import io.github.juwanhwang.autoqqpet.ui.screens.RedPacketStatsScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.LicenseScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.OnboardingScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.ScheduleScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.SettingsScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.SparkScreen
+import io.github.juwanhwang.autoqqpet.ui.screens.SpecialFeaturesScreen
 import io.github.juwanhwang.autoqqpet.ui.theme.Aevum
 import io.github.juwanhwang.autoqqpet.ui.theme.AevumTheme
 import io.github.juwanhwang.autoqqpet.ui.theme.Motion
 import io.github.juwanhwang.autoqqpet.ui.theme.reducedMotion
 
 /** 页面。单 Activity + 自管返回栈：页面切换才能做连续的空间动效，且不必为每页登记 Activity。 */
-enum class Route { HOME, SETTINGS, SCHEDULE, DIAGNOSTICS, ABOUT, LICENSE, SPARK, AD_SWEEP, MANUAL, PROFILE_LIKE, REPORTS }
+enum class Route { HOME, SETTINGS, SCHEDULE, DIAGNOSTICS, ABOUT, LICENSE, SPARK, AD_SWEEP, MANUAL, PROFILE_LIKE, REPORTS, SPECIAL_FEATURES, RED_PACKET, RED_PACKET_STATS }
 
 class Navigator {
     val stack = mutableStateListOf(Route.HOME)
@@ -151,6 +154,9 @@ private fun MainHost(live: LiveState, nav: Navigator) {
                 Route.REPORTS -> io.github.juwanhwang.autoqqpet.ui.screens.ReportHistoryScreen(live, onBack = back)
                 Route.PROFILE_LIKE -> ProfileLikeScreen(live, onBack = back)
                 Route.AD_SWEEP -> AdSweepScreen(live, onBack = back)
+                Route.SPECIAL_FEATURES -> SpecialFeaturesScreen(live, onBack = back, onOpen = { nav.push(it) })
+                Route.RED_PACKET -> RedPacketScreen(live, onBack = back, onOpen = { nav.push(it) })
+                Route.RED_PACKET_STATS -> RedPacketStatsScreen(live, onBack = back)
             }
         }
     }

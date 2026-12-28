@@ -364,9 +364,17 @@ class FriendManager(
 
     /** 雇佣大号当 PK 保镖的结果（供联动调度决策是否退避、记当日上限或继续）。 */
     sealed interface BodyguardPkResult {
-        data class Played(val won: Boolean?, val oppName: String, val oppUin: String, val rewardText: String, val hireGold: Long) : BodyguardPkResult
+        data class Played(
+            val won: Boolean?,
+            val oppName: String,
+            val oppUin: String,
+            val rewardText: String,
+            val hireGold: Long,
+            val cancelledAfter: Boolean = false,
+        ) : BodyguardPkResult
         data class CappedToday(val reason: String) : BodyguardPkResult
         data class Busy(val reason: String, val retryAfterMs: Long = AccountLinkPolicy.PK_GUARD_BUSY_BACKOFF_MS) : BodyguardPkResult
+        data class InsufficientGold(val needGold: Long, val haveGold: Int) : BodyguardPkResult
         data class Skipped(val reason: String) : BodyguardPkResult
     }
 
@@ -417,17 +425,67 @@ class FriendManager(
     }
 
     /**
+     * 取消大号 PK 保镖雇佣（`0x9bb3_0`，仅在刷佣金模式开启后主动调用，绝不影响打工雇佣槽位）。
+     * 若服务端明确返回“未雇佣/不存在”类提示也同步清掉待取消标记防死循环。
+     */
+    fun cancelPkBodyguard(mainUin: String): Pair<Boolean, String> {
+        val cleanMain = AccountLinkPolicy.normalizeUin(mainUin)
+        if (cleanMain.isEmpty()) {
+            daily?.setCount(AccountLinkPolicy.KEY_PK_GUARD_NEED_CANCEL, 0)
+            return true to "大号为空"
+        }
+        service.ensurePetId()
+        var guardPetId = resolveFriendPetId(cleanMain)
+        if (guardPetId.isEmpty()) {
+            val guardPool = PetResult.read { service.friend.pkGuardPool() }.getOrNull().orEmpty()
+            guardPetId = guardPool.firstOrNull { it.uin == cleanMain }?.petId.orEmpty()
+            if (guardPetId.isNotEmpty()) friendPetIdCache[cleanMain] = guardPetId
+        }
+        if (guardPetId.isEmpty()) {
+            return false to "暂未找到大号($cleanMain)的宠物 ID"
+        }
+        return when (val r = PetResult.write { service.friend.cancelHire(guardPetId) }) {
+            is PetResult.Ok -> {
+                daily?.setCount(AccountLinkPolicy.KEY_PK_GUARD_NEED_CANCEL, 0)
+                val desc = r.value.ifBlank { "成功" }
+                log("🔓 已取消大号($cleanMain) PK 保镖雇佣（$desc）")
+                true to desc
+            }
+            is PetResult.Rejected -> {
+                val msg = r.message.ifBlank { r.describe() }
+                if (listOf("未雇佣", "没有雇佣", "不存在", "已取消", "未找到").any { msg.contains(it) }) {
+                    daily?.setCount(AccountLinkPolicy.KEY_PK_GUARD_NEED_CANCEL, 0)
+                    log("🔓 大号($cleanMain) PK 保镖当前无在约合约（$msg），已清除待取消标记")
+                    true to msg
+                } else {
+                    log("⚠️ 取消大号($cleanMain) PK 保镖雇佣被拒（${r.describe()}）")
+                    false to r.describe()
+                }
+            }
+            else -> {
+                log("⚠️ 取消大号($cleanMain) PK 保镖雇佣未确认（${r.describe()}）")
+                false to r.describe()
+            }
+        }
+    }
+
+    /**
      * 动作一：雇佣指定大号当保镖打 1 场 PK（严格对齐 #17 真机协议实证）：
      *  1. 先查 `0x985d_0(source=7)` 的 `f7(statusDesc)` / `f15(pkGuardHireGold)` / `f17(pkGuardLeftTs)` / `f22(pkGuardHirerUin)`；
-     *  2. 发 `0x975e_1(6900)` 带原始字符串 `str(5, mainPetId)`（绝非子消息），**绝不调用 `0x9bb3_0`**；
+     *  2. 发 `0x975e_1(6900)` 带原始字符串 `str(5, mainPetId)`（绝非子消息）；常规模式绝不调用 `0x9bb3_0`，
+     *     仅当用户显式开启刷佣金模式（`cancelAfterMatch` / `requireFreshContract`）时才按周期调用 `0x9bb3_0`；
      *  3. 识别业务拒码 `135030..135099` 并记入当日上限/退避避免死循环；
-     *  4. 独立于 `pk_on`，同步计入 `daily.increment("pk")`、`policy.tryAcquire("pk", -1)`、`link_pk_hire_done`。
+     *  4. 独立于 `pk_on`，同步计入 `daily.increment("pk")`、`policy.tryAcquire("pk", -1)`、`link_pk_hire_done`
+     *     （新付费建约时同步计入 `link_pk_hire_contracts`）。
      */
     fun pkWithBodyguard(
         mainUin: String,
         marginPct: Int = 83,
         currentGold: Int = Int.MAX_VALUE,
         protectedUins: Set<String> = emptySet(),
+        cancelAfterMatch: Boolean = false,
+        requireFreshContract: Boolean = false,
+        reuseFinalContract: Boolean = false,
     ): BodyguardPkResult {
         val cleanMain = AccountLinkPolicy.normalizeUin(mainUin)
         val self = ensureAccountCachesFresh()
@@ -435,11 +493,11 @@ class FriendManager(
             return BodyguardPkResult.Skipped("目标大号无效或与当前账号相同")
         }
         service.ensurePetId()
-        val guardPool = PetResult.read { service.friend.pkGuardPool() }.getOrNull().orEmpty()
-        val guardEntry = guardPool.firstOrNull { it.uin == cleanMain }
+        var guardPool = PetResult.read { service.friend.pkGuardPool() }.getOrNull().orEmpty()
+        var guardEntry = guardPool.firstOrNull { it.uin == cleanMain }
         var hireGold = 0L
         var alreadyContracted = false
-        val guardPetId: String
+        var guardPetId: String
         if (guardEntry != null) {
             if (guardEntry.petId.isNotEmpty()) friendPetIdCache[cleanMain] = guardEntry.petId
             when (val avail = AccountLinkPolicy.evaluatePkGuardAvailability(
@@ -461,8 +519,8 @@ class FriendManager(
                 }
                 is AccountLinkPolicy.PkGuardAvailability.InsufficientGold -> {
                     val reason = "金币不足雇佣大号保镖（需 ${avail.needGold}，当前 ${avail.haveGold}）"
-                    log("🛡️ $reason")
-                    return BodyguardPkResult.Skipped(reason)
+                    log("🛡️ $reason，暂缓 PK 等打工攒够金币后再继续")
+                    return BodyguardPkResult.InsufficientGold(avail.needGold, avail.haveGold)
                 }
                 is AccountLinkPolicy.PkGuardAvailability.Available -> {
                     hireGold = avail.hireGold
@@ -476,6 +534,45 @@ class FriendManager(
         if (guardPetId.isEmpty()) {
             log("🛡️ 暂未查到大号($cleanMain)的宠物 ID，稍后重试雇大号 PK")
             return BodyguardPkResult.Busy("暂未找到大号($cleanMain)的宠物 ID")
+        }
+        // 刷佣金模式新开付费合约前，若大号上还挂着上次残留的在约保镖合约，先 0x9bb3_0 解雇再重读实价
+        if (requireFreshContract && alreadyContracted) {
+            log("🔓 刷佣金模式：检测到与大号($cleanMain)仍有旧保镖合约，先取消雇佣再重新付费建约")
+            val (okCancel, cancelDesc) = cancelPkBodyguard(cleanMain)
+            if (!okCancel) {
+                return BodyguardPkResult.Busy("取消旧保镖合约失败（$cancelDesc），稍后重试", retryAfterMs = 60_000L)
+            }
+            alreadyContracted = false
+            guardPool = PetResult.read { service.friend.pkGuardPool() }.getOrNull().orEmpty()
+            guardEntry = guardPool.firstOrNull { it.uin == cleanMain }
+            if (guardEntry != null) {
+                when (val avail2 = AccountLinkPolicy.evaluatePkGuardAvailability(
+                    statusDesc = guardEntry.statusDesc,
+                    pkGuardHireGold = guardEntry.pkGuardHireGold,
+                    pkGuardLeftTs = guardEntry.pkGuardLeftTs,
+                    pkGuardHirerUin = guardEntry.pkGuardHirerUin,
+                    selfUin = self,
+                    currentGold = currentGold,
+                )) {
+                    is AccountLinkPolicy.PkGuardAvailability.CappedToday -> {
+                        daily?.setCount(AccountLinkPolicy.KEY_PK_HIRE_CAPPED, 1)
+                        log("🛡️ 取消旧合约后查得大号($cleanMain)今日已不可再雇（${avail2.reason}）")
+                        return BodyguardPkResult.CappedToday(avail2.reason)
+                    }
+                    is AccountLinkPolicy.PkGuardAvailability.Busy -> {
+                        return BodyguardPkResult.Busy(avail2.reason)
+                    }
+                    is AccountLinkPolicy.PkGuardAvailability.InsufficientGold -> {
+                        val reason = "金币不足重新雇佣大号保镖（需 ${avail2.needGold}，当前 ${avail2.haveGold}）"
+                        log("🛡️ $reason，暂缓 PK 等打工攒够金币后再继续")
+                        return BodyguardPkResult.InsufficientGold(avail2.needGold, avail2.haveGold)
+                    }
+                    is AccountLinkPolicy.PkGuardAvailability.Available -> {
+                        hireGold = avail2.hireGold
+                        alreadyContracted = avail2.alreadyContracted
+                    }
+                }
+            }
         }
         val mainPower = guardEntry?.power?.takeIf { it > 0L }
             ?: friendPower(FriendApi.Friend(cleanMain, guardPetId, 0L, 0L))
@@ -505,8 +602,8 @@ class FriendManager(
                 }
                 AccountLinkPolicy.PkGuardRejectAction.INSUFFICIENT_GOLD -> {
                     val why = "金币不足（${startRes.describe()}）"
-                    log("🛡️ 雇大号($cleanMain) PK 失败：$why")
-                    BodyguardPkResult.Skipped(why)
+                    log("🛡️ 雇大号($cleanMain) PK 失败：$why，暂缓 PK 等打工攒够金币后再继续")
+                    BodyguardPkResult.InsufficientGold(hireGold.coerceAtLeast(250L), currentGold)
                 }
                 AccountLinkPolicy.PkGuardRejectAction.BUSY_RETRY -> {
                     val why = startRes.describe()
@@ -526,6 +623,12 @@ class FriendManager(
         policy.tryAcquire("pk", -1)
         daily?.increment("pk")
         daily?.increment(AccountLinkPolicy.KEY_PK_HIRE_DONE)
+        if (!alreadyContracted && !reuseFinalContract) {
+            daily?.increment(AccountLinkPolicy.KEY_PK_HIRE_CONTRACTS)
+        }
+        if (cancelAfterMatch || requireFreshContract || reuseFinalContract) {
+            daily?.setCount(AccountLinkPolicy.KEY_PK_GUARD_NEED_CANCEL, 1)
+        }
 
         pkSettleSleep(8_500, 10_500)
         var r: PetResult<StoryOutcome> = PetResult.write { service.story.recall(sid) }
@@ -555,7 +658,19 @@ class FriendManager(
                 log("🛡️ 雇大号($cleanMain) PK 对阵 ${opp.displayName} 结算 ${r.describe()}（未读出胜负称号）")
             }
         }
-        return BodyguardPkResult.Played(o.pkWon, opp.displayName, opp.uin, loot, if (alreadyContracted) 0L else hireGold)
+        var cancelledAfter = false
+        if (cancelAfterMatch) {
+            val (okCancel, _) = cancelPkBodyguard(cleanMain)
+            cancelledAfter = okCancel
+        }
+        return BodyguardPkResult.Played(
+            won = o.pkWon,
+            oppName = opp.displayName,
+            oppUin = opp.uin,
+            rewardText = loot,
+            hireGold = if (alreadyContracted) 0L else hireGold,
+            cancelledAfter = cancelledAfter,
+        )
     }
 
     /**

@@ -231,6 +231,9 @@ object SettingsRegistry {
             },
             run = { env -> env.openFatigueAlign() },
         ),
+        Link(
+            "special_features", Group.MANUAL, "特殊功能（非QQ宠物）", Glyphs.Sparkle, Route.SPECIAL_FEATURES,
+        ),
         // ── 干活 ──
         // “去哪打工”（work_career）已移到主页（打工优先时显示）；这里只显示目录状态，手动刷新在「运行诊断」里
         Link(
@@ -397,7 +400,7 @@ object SettingsRegistry {
                 DialogSpec(
                     title = "开启自动使用加速沙漏？",
                     message = "开启后，将按策略自动消耗背包中的加速沙漏缩短任务剩余时长，并拿满全额奖励、不增加额外工作疲劳。\n\n" +
-                        "安全保护：仅作用于本模块开启且未被好友雇佣的打工/学习；遵守保留底线（$res 颗）与单趟上限（$capText），自动避开尾部浪费。",
+                        "收益与安全保护：仅作用于本模块开启且未被好友雇佣的打工/学习；默认在未疲劳满档期全力加速，进入疲劳期后自动转为仅防满仓溢出（可下方调整，冲榜模式豁免）；遵守保留底线（$res 颗）与单趟上限（$capText），自动避开尾部浪费。",
                     confirm = "确认开启",
                     dismiss = "先不用",
                 )
@@ -423,6 +426,21 @@ object SettingsRegistry {
             ),
             default = sd(K.HOURGLASS_STRATEGY), action = Backend.SETOPT,
             visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
+        ),
+        Choice(
+            K.HOURGLASS_FATIGUE_MODE.key, Group.PLAN, "疲劳期沙漏策略", Glyphs.Shield,
+            options = listOf(
+                Option("anti_overflow", "仅防满仓溢出（推荐）", "未疲劳满档期全力加速；疲劳期停用批量消耗，仅满仓暂停恢复时用 1 颗重启倒计时（冲榜豁免）"),
+                Option("pause", "疲劳期完全停用", "进入疲劳期后停止消耗沙漏，全部留给次日未疲劳满档期（冲榜豁免）"),
+                Option("allow", "疲劳期照常使用", "不区分是否疲劳，始终按上方沙漏策略消耗"),
+            ),
+            default = sd(K.HOURGLASS_FATIGUE_MODE), action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) &&
+                    env.string(K.HOURGLASS_STRATEGY.key, sd(K.HOURGLASS_STRATEGY)).let {
+                        it != "anti_overflow" && it != "rank_only"
+                    }
+            },
         ),
         NumberSetting(
             K.HOURGLASS_MIN_REMAIN_MIN.key, Group.PLAN, "触发最短剩余时长", Glyphs.Clock,
@@ -778,6 +796,27 @@ object SettingsRegistry {
             },
         ),
         Toggle(
+            K.LINK_PK_CYCLE_REHIRE_ON.key, Group.ACCOUNT_LINK, "每次打完自动解雇重雇（刷佣金）", Glyphs.Refresh,
+            on = "前 N-1 次每打完 1 场立刻取消雇佣再重新付费雇佣，给大号刷满佣金；金币暂不足时先等打工攒够再续雇（晚间 22:30 仍不足则兜底放行送败）。",
+            off = "保持原有逻辑：建立一次雇佣合约后免费复用打完，不主动取消雇佣。",
+            action = Backend.SETOPT, default = bd(K.LINK_PK_CYCLE_REHIRE_ON),
+            visible = { env ->
+                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                    env.bool(K.LINK_PK_HIRE_ON.key, bd(K.LINK_PK_HIRE_ON))
+            },
+        ),
+        Toggle(
+            K.LINK_PK_FILL_TEN_ON.key, Group.ACCOUNT_LINK, "末次雇佣打满 10 场收益 PK", Glyphs.Target,
+            on = "第 N 次付费雇佣后暂不解雇，免费复用连打到今日满 10 场收益 PK（如第 5 次连打 6 场），满 10 场后再取消雇佣并进入送败。",
+            off = "第 N 次同样只打 1 场后就立刻取消雇佣。",
+            action = Backend.SETOPT, default = bd(K.LINK_PK_FILL_TEN_ON),
+            visible = { env ->
+                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                    env.bool(K.LINK_PK_HIRE_ON.key, bd(K.LINK_PK_HIRE_ON)) &&
+                    env.bool(K.LINK_PK_CYCLE_REHIRE_ON.key, bd(K.LINK_PK_CYCLE_REHIRE_ON))
+            },
+        ),
+        Toggle(
             K.LINK_WORK_HIRE_ON.key, Group.ACCOUNT_LINK, "雇大号打工（强约束）", Glyphs.Briefcase,
             on = "打工必须雇到指定大号才开工；大号不可雇或被拒时绝不换人、绝不独自开工（冲榜期间自动挂起防卡死）。",
             off = "打工不强制绑定大号。",
@@ -791,6 +830,16 @@ object SettingsRegistry {
                 Option("other_task", "先做学习或冒险", "等待大号期间可改做学习或冒险，仍绝不独自打工"),
             ),
             default = sd(K.LINK_WORK_WAIT_POLICY), action = Backend.SETOPT,
+            visible = { env ->
+                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                    env.bool(K.LINK_WORK_HIRE_ON.key, bd(K.LINK_WORK_HIRE_ON))
+            },
+        ),
+        Toggle(
+            K.LINK_WORK_CAP_FALLBACK.key, Group.ACCOUNT_LINK, "大号达上限后按原计划跑", Glyphs.Refresh,
+            on = "仅当大号达到今日被雇时间或次数上限时，当天放行小号按原本计划正常打工，次日零点自动恢复强约束；大号仅暂忙时仍严格等待。",
+            off = "即使大号达到今日被雇上限，当天也继续按上方策略等待或改做学习与冒险，绝不自己打工。",
+            action = Backend.SETOPT, default = bd(K.LINK_WORK_CAP_FALLBACK),
             visible = { env ->
                 env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
                     env.bool(K.LINK_WORK_HIRE_ON.key, bd(K.LINK_WORK_HIRE_ON))
@@ -1411,7 +1460,10 @@ object SettingsRegistry {
                 runCatching { s.options(env) }.getOrDefault(emptyList()).forEach { o -> out += o.label; o.detail?.let { out += it } }
             }
             is Action -> safe { s.summary(env) }
-            is Link -> safe { s.summary(env) }
+            is Link -> {
+                safe { s.summary(env) }
+                if (s.id == "special_features") out += "自动抢红包"
+            }
             is AccentPicker -> out += "主题色"
         }
         return out

@@ -22,6 +22,7 @@ import io.github.juwanhwang.autoqqpet.pet.service.ItemFamily
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import io.github.juwanhwang.autoqqpet.pet.StoryStatus
 import io.github.juwanhwang.autoqqpet.pet.TaskManager
+import io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer
 import io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer
 import io.github.juwanhwang.autoqqpet.pet.parse.OutdoorV2701Parser
 import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
@@ -138,6 +139,8 @@ class AutoRunner(
     /** 大小号联动运行时状态：强雇大号忙退避连段、保镖 PK 退避截止、场间节流戳与动态节流间隔。 */
     private var linkWorkBusyStreak = 0
     private var linkPkHireBackoffUntilMs = 0L
+    private var linkPkGoldBackoffUntilMs = 0L
+    private var linkPkGoldNeeded = 0L
     private var lastLinkPkHireAtMs = 0L
     private var lastLinkPkLoseAtMs = 0L
     internal var linkPkHireThrottleMs: Long = AccountLinkPolicy.PK_HIRE_THROTTLE_MIN_MS
@@ -167,19 +170,32 @@ class AutoRunner(
         return true
     }
 
-    /** 当前是否应启用强约束雇佣大号打工（冲榜模式与自指配置均自动挂起/熔断）。 */
+    /** 判断指定目标大号今天是否已被确认达到被雇打工上限（跨天自动清零，盘中切换其他目标大号不串判）。 */
+    internal fun isStrictWorkMainCappedToday(mainUin: String): Boolean =
+        AccountLinkPolicy.isMainCappedToday(
+            mainUin = mainUin,
+            cappedMainUin = daily.workMainCappedUin(),
+            legacyCappedFlag = daily.count(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) > 0,
+        )
+
+    /** 当前是否应启用强约束雇佣大号打工（冲榜模式、自指配置、及「大号达上限后按原计划跑」放行态均返回 null）。 */
     internal fun effectiveStrictWorkMainUin(): String? {
         val self = runCatching { service.selfUin() }.getOrDefault("")
         if (config.linkConfig.isSelfReferencing(self)) {
             checkLinkSelfReference()
             return null
         }
-        return if (config.linkConfig.effectiveWorkHireOn(config.rankMode, self)) config.linkConfig.cleanMainUin else null
+        if (!config.linkConfig.effectiveWorkHireOn(config.rankMode, self)) return null
+        val mainUin = config.linkConfig.cleanMainUin
+        if (config.linkConfig.workCapFallback && isStrictWorkMainCappedToday(mainUin)) return null
+        return mainUin
     }
 
     internal fun linkCounters(): AccountLinkPolicy.DailyCounters = AccountLinkPolicy.DailyCounters(
         pkTotalToday = maxOf(policy?.dayCount("pk") ?: 0, daily.count("pk")),
         pkHireDone = daily.count(AccountLinkPolicy.KEY_PK_HIRE_DONE),
+        pkHireContracts = daily.count(AccountLinkPolicy.KEY_PK_HIRE_CONTRACTS),
+        pkGuardNeedCancel = daily.count(AccountLinkPolicy.KEY_PK_GUARD_NEED_CANCEL) > 0,
         pkHireAttempts = daily.count(AccountLinkPolicy.KEY_PK_HIRE_ATTEMPTS),
         pkHireCapped = daily.count(AccountLinkPolicy.KEY_PK_HIRE_CAPPED) > 0,
         pkLoseLosses = daily.count(AccountLinkPolicy.KEY_PK_LOSE_LOSSES),
@@ -187,7 +203,7 @@ class AutoRunner(
         pkLoseWinStreak = daily.count(AccountLinkPolicy.KEY_PK_LOSE_WIN_STREAK),
         pkLoseCapped = daily.count(AccountLinkPolicy.KEY_PK_LOSE_CAPPED) > 0,
         workHireDone = daily.count(AccountLinkPolicy.KEY_WORK_HIRE_DONE),
-        workMainCapped = daily.count(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) > 0,
+        workMainCapped = isStrictWorkMainCappedToday(config.linkConfig.cleanMainUin),
     )
 
     /** 距下一次联动 PK（雇大号 PK 或送败 PK）还需等待多少毫秒（Long.MAX_VALUE 表示今日无需唤醒）。 */
@@ -195,6 +211,12 @@ class AutoRunner(
         if (friends == null || !config.linkOn) return Long.MAX_VALUE
         if (config.rankMode && !config.rankPkOn) return Long.MAX_VALUE
         val self = runCatching { service.selfUin() }.getOrDefault("")
+        val curGold = view.values?.gold?.toInt()
+        if (linkPkGoldBackoffUntilMs > 0L && curGold != null && linkPkGoldNeeded > 0L && curGold >= linkPkGoldNeeded) {
+            linkPkGoldBackoffUntilMs = 0L
+            linkPkGoldNeeded = 0L
+        }
+        val localNow = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).toLocalTime()
         val act = AccountLinkPolicy.decidePkAction(
             config = config.linkConfig,
             selfUin = self,
@@ -209,8 +231,12 @@ class AutoRunner(
             lastPkLoseAtMs = lastLinkPkLoseAtMs,
             pkHireThrottleMs = linkPkHireThrottleMs,
             pkLoseThrottleMs = linkPkLoseThrottleMs,
+            pkGoldBackoffUntilMs = linkPkGoldBackoffUntilMs,
+            localHour = localNow.hour,
+            localMinute = localNow.minute,
         )
         return when (act) {
+            is AccountLinkPolicy.PkAction.CancelMainPkGuard,
             is AccountLinkPolicy.PkAction.HireMainPk,
             is AccountLinkPolicy.PkAction.LoseToMainPk,
             -> 0L
@@ -514,6 +540,7 @@ class AutoRunner(
         }
     }
     private var lastHourglassSendAtMs: Long = 0L
+    private var lastHourglassFatigueLogSid: String = ""
     private val catalogReader = CatalogReader(service, daily, config, log, jobCache)
     private val recall = RecallGuard(service, daily, config, alerts, view, log)
     internal val jobUnlocker = JobAutoUnlocker(
@@ -965,6 +992,7 @@ class AutoRunner(
                         startSec = curStory.startedAt,
                         baseDeductedSec = maxOf(curStory.deductedSeconds, if (daily.pendingId() == curStory.storyId) daily.pendingDeductedSec() else 0L),
                         initialProgressRaw = rawProgress,
+                        offerFatigued = daily.pendingId() == curStory.storyId && daily.pendingFatigued(),
                     )
                     if (hgRes != null && hgRes.usedCount > 0) {
                         val updatedStory = curStory.copy(
@@ -975,6 +1003,7 @@ class AutoRunner(
                         if (hgRes.finished) {
                             settlePhase(updatedStory)
                             view.noteStoryIdleConfirmed()
+                            view.noteActivity("waiting", "沙漏加速已结算，即将自动刷新并重开下一轮")
                             armAt(System.currentTimeMillis() + 1_000L, "after-hourglass")
                             return "hourglass-finished:${curStory.storyId}"
                         }
@@ -1029,7 +1058,7 @@ class AutoRunner(
         val rawLinkPkWaitMs = linkPkWaitMs(afterChoresMs)
         val effLinkPkWaitMs = if (rawLinkPkWaitMs == Long.MAX_VALUE || config.rankMode) {
             Long.MAX_VALUE
-        } else rawLinkPkWaitMs.coerceAtLeast(60_000L)
+        } else rawLinkPkWaitMs.coerceAtLeast(AccountLinkPolicy.PK_REUSE_THROTTLE_MIN_MS)
         val rankUnconfirmedHireWaitMs = if (config.rankMode && !isMine && curStory.workingState && curStory.elapsedSeconds in 0..30 * 60L) {
             60_000L
         } else {
@@ -1203,10 +1232,25 @@ class AutoRunner(
             ?: if (isPending) daily.pendingDurationSec() else 0L
         val startMs = story?.takeIf { it.storyId == target && it.startedAt > 0 }?.startedAt?.times(1000L)
             ?: if (isPending) daily.pendingDispatchedAt() else 0L
-        val deductedForSettle = maxOf(
+        var deductedForSettle = maxOf(
             story?.takeIf { it.storyId == target }?.deductedSeconds ?: 0L,
             if (isPending) daily.pendingDeductedSec() else 0L,
         )
+        // 用户在 QQ 里手动用沙漏加速并直接点结算时，状态可能已清空且本地未记 deductedSec：
+        // 仅当距预期到期仍超过 60s 且属于 v2701 任务时补查一次 0x975f_1 计时字段，避免把沙漏加速完成误判为手动召回早退
+        if (deductedForSettle == 0L && isPending && daily.pendingEnd() > 0L && nowMs < daily.pendingEnd() - 60_000L &&
+            (target.contains("_10_") || view.v2701Enabled)
+        ) {
+            val probedDeducted = PetResult.read { service.story.progressRaw(target) }.getOrNull()
+                ?.let { OutdoorV2701Parser.progressTiming(it) }
+                ?.deductedSec
+                ?: 0L
+            if (probedDeducted > 0L) {
+                deductedForSettle = probedDeducted
+                daily.updatePendingAcceleration(nowMs, probedDeducted)
+                log("⏳ 结算补读 0x975f_1 确认已加速 ${probedDeducted}s，豁免早退误判")
+            }
+        }
         val dur = resolveSettleDuration(
             nominalSec, if (isPending) daily.pendingEnd() else 0L, startMs, nowMs, isPending,
             deductedSec = deductedForSettle,
@@ -2743,12 +2787,12 @@ class AutoRunner(
             ?: return StrictHireCheck.NetworkError("查询大号状态失败（${stRes.describe()}）")
         if (!st.hireable) {
             if (st.hireCapReached) {
-                daily.setCount(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED, 1)
+                daily.markWorkMainCapped(mainUin)
                 return StrictHireCheck.Busy(st.reason.ifBlank { "大号今日被雇佣打工已达上限" }, isCappedToday = true)
             }
             return StrictHireCheck.Busy(st.reason.ifBlank { "大号当前正在忙，暂不可雇佣" }, isCappedToday = false)
         }
-        daily.setCount(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED, 0)
+        daily.clearWorkMainCapped()
         val caps = if (target != null && target.careerType > 0L) {
             PetResult.read { service.story.jobs(target.careerType, petId) }.getOrNull()
                 ?.map { SceneEconomics.parseJob(it, target.careerType) }
@@ -2780,7 +2824,7 @@ class AutoRunner(
         val (waitMs, reason) = when (check) {
             is StrictHireCheck.NetworkError -> AccountLinkPolicy.WORK_NET_RETRY_MS to check.reason
             is StrictHireCheck.Busy -> if (check.isCappedToday) {
-                daily.setCount(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED, 1)
+                daily.markWorkMainCapped(mainUin)
                 val alertText = "大号「$mainLabel」今日被雇佣打工已达上限（${check.reason}），已按强约束暂停独自打工，30 分钟探查一次，明天自动恢复。"
                 alerts.set(Alerts.LINK_WAIT, alertText, Alerts.Level.INFO, incident = "work_cap_${io.github.juwanhwang.autoqqpet.pet.Day.today()}")
                 AccountLinkPolicy.WORK_CAP_RETRY_MS to check.reason
@@ -2810,6 +2854,20 @@ class AutoRunner(
         return "link-work-wait:$shortReason"
     }
 
+    private fun noteStrictWorkCapFallback(mainUin: String, reason: String) {
+        daily.markWorkMainCapped(mainUin)
+        val mainLabel = config.linkConfig.displayMainName.ifEmpty { mainUin }
+        val shortWhy = reason.ifBlank { "今日被雇佣打工已达上限" }
+        val alertText = "大号「$mainLabel」$shortWhy，今日已按「大号达上限后按原计划跑」放行小号正常打工，次日零点自动恢复强约束。"
+        alerts.set(
+            Alerts.LINK_WAIT,
+            alertText,
+            Alerts.Level.INFO,
+            incident = "work_cap_fallback_${io.github.juwanhwang.autoqqpet.pet.Day.today()}_$mainUin",
+        )
+        log("🤝 $alertText")
+    }
+
     private fun executeWorkWithLinkPolicy(d: Decision, snap: Snapshot): String {
         val strictMain = effectiveStrictWorkMainUin() ?: return startMain(d, snap)
         val target = snap.jobs.firstOrNull { d.sub > 0 && it.subEventType == d.sub }
@@ -2817,7 +2875,13 @@ class AutoRunner(
         return when (val check = resolveStrictLinkedHire(strictMain, target)) {
             is StrictHireCheck.Ready ->
                 startMain(d, snap, strictHireTarget = check.uin to check.petId, strictBonusCaps = check.bonusCaps)
-            is StrictHireCheck.Busy, is StrictHireCheck.NetworkError ->
+            is StrictHireCheck.Busy -> if (check.isCappedToday && config.linkConfig.workCapFallback) {
+                noteStrictWorkCapFallback(strictMain, check.reason)
+                startMain(d, snap)
+            } else {
+                handleStrictWorkUnavailable(strictMain, check, snap)
+            }
+            is StrictHireCheck.NetworkError ->
                 handleStrictWorkUnavailable(strictMain, check, snap)
         }
     }
@@ -2962,7 +3026,12 @@ class AutoRunner(
                         effStrictTarget = chk.uin to chk.petId
                         effStrictCaps = chk.bonusCaps
                     }
-                    is StrictHireCheck.Busy, is StrictHireCheck.NetworkError -> {
+                    is StrictHireCheck.Busy -> if (chk.isCappedToday && config.linkConfig.workCapFallback) {
+                        noteStrictWorkCapFallback(strictMain, chk.reason)
+                    } else {
+                        return handleStrictWorkUnavailable(strictMain, chk, snap)
+                    }
+                    is StrictHireCheck.NetworkError -> {
                         return handleStrictWorkUnavailable(strictMain, chk, snap)
                     }
                 }
@@ -2978,10 +3047,21 @@ class AutoRunner(
             val firstHiredPetId = effStrictTarget?.second ?: hire?.candidates?.firstOrNull()?.petId.orEmpty()
             if (targetCareer > 0L) resolveV2701WorkOffer(targetCareer, firstHiredPetId, snap) else null
         } else null
-        val effTaskName = v2701Offer?.name?.ifBlank { raw.name } ?: raw.name
-        val effDurSec = v2701Offer?.durationSec?.takeIf { it > 0L } ?: durSec
-        val effExpected = v2701Offer?.workCredit?.takeIf { it > 0L }?.toInt() ?: expected
-        // 若 v2701 实际选中的委托耗时/消耗高于此前预估（如原估 45m 耗 10/4、实选 240m 耗 40/16），发包前按真实消耗补齐体力/清洁
+        // v2701 新版学习开课（0x9fc1_0 + 0x975e_1 f100=4）：v2701 账号（含冲榜/开职业/日常/排班）优先走新版开课，
+        // 解锁 6100_10_* 加速沙漏完整字段与学习结算广告（rewardType=63）；非 v2701 或目录无可用项时平稳回退旧版 startSchool
+        val v2701Study: V2701StudyOffer? = if (kind == Kind.STUDY && view.v2701Enabled) {
+            resolveV2701StudyOffer(raw, snap)
+        } else null
+        val effTaskName = v2701Offer?.name?.ifBlank { raw.name }
+            ?: v2701Study?.name?.ifBlank { raw.name }
+            ?: raw.name
+        val effDurSec = v2701Offer?.durationSec?.takeIf { it > 0L }
+            ?: v2701Study?.durationSec?.takeIf { it > 0L }
+            ?: durSec
+        val effExpected = v2701Offer?.workCredit?.takeIf { it > 0L }?.toInt()
+            ?: v2701Study?.studyCredit?.takeIf { it > 0L }?.toInt()
+            ?: expected
+        // 若 v2701 实际选中的委托/课程耗时/消耗高于此前预估（如原估 45m 耗 10/4、实选 240m 耗 40/16），发包前按真实消耗补齐体力/清洁
         if (v2701Offer != null) {
             val offerStaminaCost = v2701Offer.staminaCost.toInt().takeIf { it > 0 } ?: estStaminaCost
             val offerCleanCost = v2701Offer.cleanCost.toInt().takeIf { it > 0 } ?: estCleanCost
@@ -2991,6 +3071,19 @@ class AutoRunner(
                     snap = snap,
                     estStaminaCost = offerStaminaCost,
                     estCleanCost = offerCleanCost,
+                    currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                    currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                )?.let { return it }
+            }
+        } else if (v2701Study != null) {
+            val studyStaminaCost = v2701Study.staminaCost.toInt().takeIf { it > 0 } ?: estStaminaCost
+            val studyCleanCost = v2701Study.cleanCost.toInt().takeIf { it > 0 } ?: estCleanCost
+            if (studyStaminaCost > estStaminaCost || studyCleanCost > estCleanCost || v2701Study.ownerNeedCare) {
+                ensurePreTaskCare(
+                    taskName = effTaskName,
+                    snap = snap,
+                    estStaminaCost = studyStaminaCost,
+                    estCleanCost = studyCleanCost,
                     currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                     currentClean = view.values?.clean?.toInt() ?: snap.clean,
                 )?.let { return it }
@@ -3020,8 +3113,8 @@ class AutoRunner(
         if (config.rankMode && (kind == Kind.STUDY || kind == Kind.WORK) &&
             !RankPlanner.canStillStart(
                 sentAt, config.rankTargetWeekMonday,
-                v2701Offer?.durationMin ?: SceneEconomics.durationMinutes(raw.duration),
-                v2701Offer?.durationSec ?: SceneEconomics.durationSecondsOf(raw.duration),
+                v2701Offer?.durationMin ?: v2701Study?.durationMin?.takeIf { it > 0 } ?: SceneEconomics.durationMinutes(raw.duration),
+                v2701Offer?.durationSec ?: v2701Study?.durationSec?.takeIf { it > 0L } ?: SceneEconomics.durationSecondsOf(raw.duration),
             )
         ) {
             log("⏳ 冲榜任务「$effTaskName」已赶不上本周结算，重新选择剩余时间内可完成的任务")
@@ -3034,15 +3127,34 @@ class AutoRunner(
         // 下一轮就把自家任务误判成外人开的。先把种类/目录名/发出时刻记进 DailyStore（不依赖回包）；
         // 登记成功（下方统一登记处）与服务器明确拒绝时清掉，只有“未确认”路径留着它等认领领回。
         daily.noteStartClaim(when (kind) { Kind.STUDY -> "study"; Kind.WORK -> "work"; else -> "adventure" }, effTaskName, sentAt)
-        // 派单：打工带强约束大号时走双闸门绝不换人/绝不独自开工；否则按排名顺延（见 startWorkWalking）
-        val outcome = if (kind == Kind.WORK) startWorkWalking(raw, hire, hireTarget, effStrictTarget, effStrictCaps, v2701Offer)
-            else StartOutcome(PetResult.write { if (kind == Kind.STUDY) service.story.startSchool(raw) else service.story.startAdventure(raw) }, null, false)
+        // 派单：打工带强约束大号时走双闸门绝不换人/绝不独自开工；v2701 学习走 0x975e_1(f100=4) 生成 6100_10_*；其余走原有通道
+        val outcome = when {
+            kind == Kind.WORK -> startWorkWalking(raw, hire, hireTarget, effStrictTarget, effStrictCaps, v2701Offer)
+            kind == Kind.STUDY && v2701Study != null -> StartOutcome(
+                PetResult.write {
+                    service.outdoorV2701.startEvent(
+                        scene = Proto.SCENE_SCHOOL,
+                        eventId = v2701Study.eventId,
+                        name = v2701Study.name,
+                    )
+                },
+                null,
+                false,
+            )
+            else -> StartOutcome(PetResult.write { if (kind == Kind.STUDY) service.story.startSchool(raw) else service.story.startAdventure(raw) }, null, false)
+        }
         if (outcome.strictHireRejected && effStrictTarget != null) {
             daily.clearStartClaim()
             val rej = outcome.result as? PetResult.Rejected
             val msg = rej?.message.orEmpty().ifBlank { rej?.describe().orEmpty() }
             val capped = AccountLinkPolicy.isWorkMainCappedReject(msg)
-            if (capped) daily.setCount(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED, 1)
+            if (capped) {
+                daily.markWorkMainCapped(effStrictTarget.first)
+                if (config.linkConfig.workCapFallback) {
+                    noteStrictWorkCapFallback(effStrictTarget.first, msg)
+                    return startMain(d, snap)
+                }
+            }
             val chk = StrictHireCheck.Busy(msg.ifBlank { "大号暂不可雇佣" }, isCappedToday = capped)
             return handleStrictWorkUnavailable(effStrictTarget.first, chk, snap)
         }
@@ -3133,25 +3245,35 @@ class AutoRunner(
         daily.noteStarted(sid)
         // 均衡学习轮转：真正派出一趟学习（自动模式或最优排班的「均衡」属性步、非重复登记）后，指针跳到所派课程属性的下一个
         if (counted && config.balancedStudy && effKind == Kind.STUDY && (activeStep == null || activeStep?.attr == "均衡")) {
-            val used = snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }?.attr
+            val used: Attr? = v2701Study?.let { offer ->
+                when (StudyOfferPolicy.primaryAttrOf(offer)) {
+                    "力量" -> Attr.STRENGTH
+                    "智力" -> Attr.INTEL
+                    "魅力" -> Attr.CHARM
+                    else -> null
+                }
+            } ?: snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }?.attr
             if (used != null) daily.setStudyRotationNext(StudyRotation.indexAfter(daily.studyRotationNext(), used))
         }
         // 到期时刻以服务器开始时间戳（秒）为准（B7）：本地“发出时刻 + 时长”会因回包延迟/核对耗时偏几秒到几十秒
         var endAt = TaskClock.endAt(startSec, durFinal, System.currentTimeMillis())
         var deductedNow = 0L
         daily.setPending(sid, tag, endAt, durMin,
-            // v2701 动态委托品质与时长会变动，不绑定旧目录固定 subEventType，防止把 4h 委托实收污染进 45m 岗位均值
-            sub = if (inferred || v2701Offer != null) 0 else raw.subEventType, expected = if (inferred) 0 else effExpected, name = effTaskName, durationSec = durFinal,
+            // v2701 动态委托/课程不绑定旧目录固定 subEventType，防止实收污染旧目录均值
+            sub = if (inferred || v2701Offer != null || v2701Study != null) 0 else raw.subEventType, expected = if (inferred) 0 else effExpected, name = effTaskName, durationSec = durFinal,
             // 职业在开工时定格（打工定价按「职业+时长」记账，编号/名字都会漂移、职业不会）；非打工记 0
             career = if (effKind == Kind.WORK) (hireTarget?.careerType ?: snap.jobs.firstOrNull { it.subEventType == raw.subEventType }?.careerType ?: 0L) else 0L,
             // 鼓励目标次数在开工时定格：推断生效（没拿到回包）与冒险不鼓励（冒险发 0x9c44 报 135011）
             encourageTarget = if (!inferred && effKind != Kind.ADVENTURE) config.encourageTimes else 0,
             // 派发时刻（发出开始命令那一刻）：冒险耗时记账的起算点，结案时按它算整趟墙钟
-            dispatchedAtMs = sentAt)
+            dispatchedAtMs = sentAt,
+            fatigued = v2701Offer?.isFatigue == true)
         daily.clearStartClaim()   // 登记已落账（回包直达与推断生效两条路都汇到这里），认领完成使命
         // 学费在开课时由服务器扣下：记进模块自家支出，免得下轮读金币时被当成用户手动消费、下调今日基线
         if (effKind == Kind.STUDY) {
-            val fee = snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }?.fee ?: 0
+            val fee = v2701Study?.goldCost?.toInt()?.takeIf { it > 0 }
+                ?: snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }?.fee
+                ?: 0
             if (fee > 0) daily.noteModuleGoldSpend(fee)
         }
         // 自动鼓励第 1 次在开工后立刻发（旧版一直如此）；设了 N>1 次时其余由 busy() 按间隔补发
@@ -3171,6 +3293,7 @@ class AutoRunner(
                 startSec = startSec,
                 baseDeductedSec = 0L,
                 initialProgressRaw = sharedProgressRaw,
+                offerFatigued = v2701Offer?.isFatigue == true,
             )
             if (hgRes != null && hgRes.usedCount > 0) {
                 endAt = hgRes.newEndMs
@@ -3194,16 +3317,58 @@ class AutoRunner(
         // 挂记号，并把第一次唤醒提前到检查点——不然短冒险要到到期结算才有 tick，检查窗口早就过了
         val weatherArmed = !finishedAlready && effKind == Kind.ADVENTURE && config.weatherRecallOn
         if (weatherArmed) daily.armWeatherCheck(sid, System.currentTimeMillis() + WEATHER_CHECK_AFTER_MS)
-        val endDelay = (endAt - System.currentTimeMillis()).coerceAtLeast(0) + if (effKind == Kind.ADVENTURE) config.adventureSettleBufferMs else config.effectiveSettleBufferMs
-        if (finishedAlready) log("ℹ️ 这一趟已完成或由沙漏加速结束，马上接下一轮")
-        val wakeDelay = if (weatherArmed) minOf(endDelay, WEATHER_CHECK_AFTER_MS) else endDelay
-        armAt(
-            System.currentTimeMillis() + if (finishedAlready) 1_000L else wakeDelay,
-            if (weatherArmed && wakeDelay < endDelay) "weather-check" else settleWakeTag(config.effectiveRankTurbo),
-        )
-        view.noteActivity(tag, "${cn(effKind)}「$effTaskName」${durFinal}s" + if (deductedNow > 0L) "（已加速 ${deductedNow}s）" else "")
-        // 主页立刻显示“正在…”（v2.1.1）：开工后把任务写进 view（之前只在每轮开头读状态，开工后要等 45 分钟才更新 → 主页一直显示稍作休息）
-        if (!finishedAlready) {
+        val nowAfterStart = System.currentTimeMillis()
+        val endDelay = (endAt - nowAfterStart).coerceAtLeast(0L) + if (effKind == Kind.ADVENTURE) config.adventureSettleBufferMs else config.effectiveSettleBufferMs
+        if (finishedAlready) {
+            log("ℹ️ 这一趟已完成或由沙漏加速结束，马上自动刷新并接下一轮")
+            view.noteActivity("waiting", "沙漏加速已结算，即将自动刷新并重开下一轮")
+            armAt(nowAfterStart + 1_000L, "after-hourglass")
+        } else {
+            val settleWallAt = nowAfterStart + endDelay
+            val settleTag = settleWakeTag(config.effectiveRankTurbo)
+            // 极致冲榜开工后已同步冲刷后置杂事，直接锁定 rank-settle 强力闹钟保全 Doze 配额；
+            // 常规模式则与 busy() 对齐排 5 分钟 recheck / 杂事 / 鼓励，及时发现手动沙漏结算并自动刷新重开。
+            val preSettleGuard = (!weatherArmed && config.effectiveRankTurbo) ||
+                shouldSuppressBusyAuxInRank(config.effectiveRankTurbo, endDelay)
+            val encApplies = daily.pendingId() == sid
+            val encNextAt = if (encApplies) EncouragePlan.nextAt(daily.pendingEncourageTarget(), daily.pendingEncourageDone(), daily.pendingEncourageAt()) else Long.MAX_VALUE
+            val encWaitMs = if (encNextAt == Long.MAX_VALUE) Long.MAX_VALUE else (encNextAt - nowAfterStart).coerceAtLeast(1_000L)
+            val weatherWaitMs = if (weatherArmed) WEATHER_CHECK_AFTER_MS else Long.MAX_VALUE
+            val effRecheckMs = if (endDelay <= RECHECK_MS ||
+                shouldSkipIntermediateWakeForDoze(config.effectiveRankTurbo, true, settleWallAt, nowAfterStart + RECHECK_MS, "recheck")
+            ) Long.MAX_VALUE else RECHECK_MS
+            val rawBagWaitMs = chores.coinBagWaitMs(nowAfterStart)
+            val bagWaitMs = if (rawBagWaitMs == Long.MAX_VALUE ||
+                shouldSkipIntermediateWakeForDoze(config.effectiveRankTurbo, true, settleWallAt, nowAfterStart + rawBagWaitMs, "coinbag")
+            ) Long.MAX_VALUE else rawBagWaitMs
+            val rawSparkWaitMs = chores.sparkWaitMs(nowAfterStart)
+            val sparkWaitMs = if (rawSparkWaitMs == Long.MAX_VALUE ||
+                shouldSkipIntermediateWakeForDoze(config.effectiveRankTurbo, true, settleWallAt, nowAfterStart + rawSparkWaitMs, "spark")
+            ) Long.MAX_VALUE else rawSparkWaitMs
+            val rawLinkPkWaitMs = linkPkWaitMs(nowAfterStart)
+            val effLinkPkWaitMs = if (rawLinkPkWaitMs == Long.MAX_VALUE || config.rankMode) {
+                Long.MAX_VALUE
+            } else rawLinkPkWaitMs.coerceAtLeast(60_000L)
+            val armInMs = if (preSettleGuard) {
+                endDelay.coerceAtLeast(1_000L)
+            } else {
+                minOf(endDelay.coerceAtLeast(1_000L), effRecheckMs, encWaitMs, weatherWaitMs, bagWaitMs, sparkWaitMs, effLinkPkWaitMs)
+            }
+            val wakeTag = when {
+                preSettleGuard -> settleTag
+                weatherWaitMs != Long.MAX_VALUE && armInMs == weatherWaitMs -> "weather-check"
+                encWaitMs != Long.MAX_VALUE && armInMs == encWaitMs -> "encourage"
+                bagWaitMs != Long.MAX_VALUE && armInMs == bagWaitMs -> "coinbag"
+                sparkWaitMs != Long.MAX_VALUE && armInMs == sparkWaitMs -> "spark"
+                effLinkPkWaitMs != Long.MAX_VALUE && armInMs == effLinkPkWaitMs -> "link-pk"
+                effRecheckMs != Long.MAX_VALUE && armInMs == effRecheckMs -> "recheck"
+                else -> settleTag
+            }
+            val targetWakeAtMs = if (wakeTag == settleTag) settleWallAt else nowAfterStart + armInMs
+            val ceilingMs = if (wakeTag == "recheck" || wakeTag == "coinbag" || wakeTag == "spark" || wakeTag == "link-pk") settleWallAt else Long.MAX_VALUE
+            armAt(targetWakeAtMs, wakeTag, maxWallMs = ceilingMs)
+            view.noteActivity(tag, "${cn(effKind)}「$effTaskName」${durFinal}s" + if (deductedNow > 0L) "（已加速 ${deductedNow}s）" else "")
+            // 主页立刻显示“正在…”（v2.1.1）：开工后把任务写进 view（之前只在每轮开头读状态，开工后要等 45 分钟才更新 → 主页一直显示稍作休息）
             val live = afterStory?.takeIf { it.storyId == sid && it.remainingSeconds > 0 }?.copy(
                 remainingSeconds = ((endAt - System.currentTimeMillis()) / 1000L).coerceAtLeast(1L),
                 deductedSeconds = maxOf(afterStory.deductedSeconds, deductedNow),
@@ -3214,7 +3379,8 @@ class AutoRunner(
             )
             view.noteStory(live, true)
         }
-        log("✅ 已${if (hired != null && !inferred) "雇佣${hired.first}" else ""}${cn(effKind)}「$effTaskName」sid=$sid 时长${durFinal}s，${endDelay / 1000}s 后到期结算" +
+        val settleDesc = if (finishedAlready) "并由沙漏加速结束结算，即将自动刷新重开" else "，${endDelay / 1000}s 后到期结算"
+        log("✅ 已${if (hired != null && !inferred) "雇佣${hired.first}" else ""}${cn(effKind)}「$effTaskName」sid=$sid 时长${durFinal}s$settleDesc" +
             (if (deductedNow > 0L) "（已加速${deductedNow}s）" else "") +
             (if (inferred) "（推断生效）" else "") + (if (!counted) "（已进过账，不重复计入）" else ""))
         // 先登记任务、安排结算并更新主页，喂食失败也不影响已开工的任务；联动雇大号时放行大号喂食（即使不在雇佣名单内）。
@@ -3471,6 +3637,99 @@ class AutoRunner(
     )
 
     /**
+     * v2701 新版学习课程目录选课（`0x9fc1_0`）：
+     * - 优先查询 `forceHighest = true` 拿到宠物当前最高已解锁学段/年级；
+     * - 若全部可行课因体力/清洁不足被挡，先按最低需要量补给后重读一次；
+     * - 若最高年级因前置课未修或周日冲榜尾盘剩余时长不足而无可开课，自动回查前置年级或上一个已解锁年级（最多补读 1 次）；
+     * - 读不到或无可用项时返回 null，平稳回退至旧版 `startSchool`。
+     */
+    private fun resolveV2701StudyOffer(raw: SceneOption, snap: Snapshot): V2701StudyOffer? {
+        var catalog = PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull() ?: return null
+        if (catalog.offers.isEmpty()) return null
+        val nowMs = System.currentTimeMillis()
+        val maxDurSec = if (config.rankMode) {
+            val monday = RankPlanner.resolveTargetWeekMonday(config.rankTargetWeekMonday, nowMs)
+            val sunday = java.time.LocalDate.ofEpochDay(monday + 6L)
+            val zone = java.time.ZoneId.systemDefault()
+            val today = java.time.Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+            if (today < sunday) 0L else {
+                val finalEndMs = sunday.atTime(21, 58).atZone(zone).toInstant().toEpochMilli()
+                ((finalEndMs - nowMs) / 1000L).coerceAtLeast(1L)
+            }
+        } else 0L
+        val plannedCourse = snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }
+        val prefAttrEnum = plannedCourse?.attr?.takeIf { it != Attr.NONE && it != Attr.RANDOM } ?: config.targetAttr
+        val prefAttr = when (prefAttrEnum) {
+            Attr.STRENGTH -> "力量"
+            Attr.INTEL -> "智力"
+            Attr.CHARM -> "魅力"
+            else -> ""
+        }
+        val prefDurMin = plannedCourse?.durationMin?.takeIf { it > 0 } ?: SceneEconomics.durationMinutes(raw.duration)
+        val strictDurMin = activeStep?.takeIf { it.kind == StepKind.STUDY }?.dur ?: 0
+        val goldNow = view.values?.gold?.toInt() ?: snap.gold
+        val ctx = StudyOfferPolicy.Context(
+            preferredName = raw.name,
+            preferredAttr = prefAttr,
+            preferredDurationMin = prefDurMin,
+            strictDurationMin = strictDurMin,
+            inRankMode = config.rankMode,
+            maxDurationSec = maxDurSec,
+            goldAvailable = goldNow,
+        )
+        var sel = StudyOfferPolicy.selectBest(catalog.offers, ctx)
+        if (sel.offer == null && sel.ownerNeedCare && (sel.needStamina > 0 || sel.needClean > 0)) {
+            ensurePreTaskCare(
+                taskName = "v2701 新版学习",
+                snap = snap,
+                estStaminaCost = sel.needStamina,
+                estCleanCost = sel.needClean,
+                currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                currentClean = view.values?.clean?.toInt() ?: snap.clean,
+            )
+            PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()?.let { refreshed ->
+                if (refreshed.offers.isNotEmpty()) {
+                    catalog = refreshed
+                    sel = StudyOfferPolicy.selectBest(catalog.offers, ctx)
+                }
+            }
+        }
+        // 最高年级无合适课（例如前置课未完或周日尾盘只剩短窗口）：顺手探测前置课年级或上一已解锁年级（最多 1 次额外读包）
+        if (sel.offer == null) {
+            val prereq = catalog.offers.firstOrNull { it.locked && it.prereq != null }?.prereq
+            val altStageGrade: Pair<Int, Int>? = when {
+                prereq != null && prereq.stage > 0 && prereq.grade > 0 -> prereq.stage to prereq.grade
+                catalog.stage > 0 -> {
+                    val curGrade = catalog.currentGrade?.grade ?: 0
+                    val prevUnlocked = catalog.grades
+                        .filter { !it.locked && it.grade > 0 && (curGrade <= 0 || it.grade < curGrade) }
+                        .maxByOrNull { it.grade }
+                    prevUnlocked?.let { catalog.stage to it.grade }
+                }
+                else -> null
+            }
+            if (altStageGrade != null) {
+                PetResult.read {
+                    service.outdoorV2701.studyCatalog(stage = altStageGrade.first, grade = altStageGrade.second, forceHighest = false)
+                }.getOrNull()?.takeIf { it.offers.isNotEmpty() }?.let { altCat ->
+                    val altSel = StudyOfferPolicy.selectBest(altCat.offers, ctx)
+                    if (altSel.offer != null) {
+                        catalog = altCat
+                        sel = altSel
+                    }
+                }
+            }
+        }
+        val picked = sel.offer ?: return null
+        val gradeTag = catalog.currentGrade?.name?.ifBlank { catalog.schoolName } ?: catalog.schoolName
+        log(
+            "📚 v2701 新版选课${if (gradeTag.isNotEmpty()) "[$gradeTag]" else ""}：${sel.reason} → " +
+                "选中「${picked.name}」（${picked.durationMin}分/学分${picked.studyCredit}/学费${picked.goldCost}，eventId=${picked.eventId}）",
+        )
+        return picked
+    }
+
+    /**
      * v2701 打工委托选单与自动刷新（仅在确认 v2701 账号且已过强约束雇大号闸门后调用）。
      * - 未开启自动刷新时，若处于最优调度「工分优先/金币优先」，按主页目标择优；
      * - 若全部委托因体力/清洁不足返回 `NeedCare`，先按最低消耗预补后再重读一次目录；
@@ -3587,6 +3846,7 @@ class AutoRunner(
         startSec: Long,
         baseDeductedSec: Long,
         initialProgressRaw: ByteArray?,
+        offerFatigued: Boolean = false,
     ): HourglassRunResult? {
         if (sid.isEmpty() || (tag != "work" && tag != "study")) return null
         val familyHint = if (tag == "study") ItemFamily.STUDY else ItemFamily.WORK
@@ -3602,6 +3862,16 @@ class AutoRunner(
         val now0 = System.currentTimeMillis()
         val timing0 = OutdoorV2701Parser.progressTiming(raw)
         val curRemaining = timing0?.resolveRemainingSec(now0)?.takeIf { it > 0L } ?: remainingSec
+        val serverFatigued = offerFatigued ||
+            (daily.pendingId() == sid && daily.pendingFatigued()) ||
+            view.payTired ||
+            daily.count(KEY_PAY_TIRED_NOW) > 0
+        val fatigueBeforeTask = daily.fatigueMinutesExcluding(sid)
+        val taskDurMin = when {
+            durationSec > 0L -> ((durationSec + 59L) / 60L).toInt()
+            daily.pendingId() == sid -> ((daily.pendingDurationSec() + 59L) / 60L).toInt()
+            else -> 0
+        }
         val ctx = HourglassPolicy.TaskContext(
             taskKind = tag,
             isMine = isMine,
@@ -3609,9 +3879,18 @@ class AutoRunner(
             remainingSec = curRemaining,
             usedInTask = daily.pendingHourglassUsed(),
             inRankMode = config.rankMode,
+            serverFatigued = serverFatigued,
+            fatigueMinutesBeforeTask = fatigueBeforeTask,
+            taskDurationMin = taskDurMin,
         )
         val plan = HourglassPolicy.plan(stocks, config.hourglassConfig, ctx)
-        if (plan.isEmpty) return null
+        if (plan.isEmpty) {
+            if (plan.blockedByFatigue && lastHourglassFatigueLogSid != sid) {
+                lastHourglassFatigueLogSid = sid
+                log("⏳ 加速沙漏：${plan.skippedReason}")
+            }
+            return null
+        }
 
         var totalUsed = 0
         var totalSaved = 0L
@@ -3634,7 +3913,12 @@ class AutoRunner(
             totalUsed += exec.usedCount
             totalSaved += exec.expectedSavedSec
             if (exec.usedCount > 0) {
-                log("⏳ 加速沙漏：已用「${step.stock.name.ifBlank { "id=${step.stock.itemId}" }}」×${exec.usedCount}（预计省 ${exec.expectedSavedSec}s）")
+                val prefix = if (plan.fatigueDowngraded && plan.downgradeLabel.isNotEmpty()) {
+                    "⏳ 加速沙漏（${plan.downgradeLabel}）"
+                } else {
+                    "⏳ 加速沙漏"
+                }
+                log("$prefix：已用「${step.stock.name.ifBlank { "id=${step.stock.itemId}" }}」×${exec.usedCount}（预计省 ${exec.expectedSavedSec}s）")
             } else if (exec.lastRejectedCode != 0 || exec.lastError.isNotEmpty()) {
                 log("⏳ 加速沙漏暂未生效（code=${exec.lastRejectedCode} ${exec.lastError}），不污染普通加成道具桶")
             }
@@ -3836,6 +4120,12 @@ class AutoRunner(
         val self = runCatching { service.selfUin() }.getOrDefault("")
         val protectedUins = config.linkConfig.protectedPkUins(self)
         val curV = v ?: view.values
+        val curGold = curV?.gold?.toInt()
+        if (linkPkGoldBackoffUntilMs > 0L && curGold != null && linkPkGoldNeeded > 0L && curGold >= linkPkGoldNeeded) {
+            linkPkGoldBackoffUntilMs = 0L
+            linkPkGoldNeeded = 0L
+        }
+        val localNow = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).toLocalTime()
         val action = AccountLinkPolicy.decidePkAction(
             config = config.linkConfig,
             selfUin = self,
@@ -3850,28 +4140,54 @@ class AutoRunner(
             lastPkLoseAtMs = lastLinkPkLoseAtMs,
             pkHireThrottleMs = linkPkHireThrottleMs,
             pkLoseThrottleMs = linkPkLoseThrottleMs,
+            pkGoldBackoffUntilMs = linkPkGoldBackoffUntilMs,
+            localHour = localNow.hour,
+            localMinute = localNow.minute,
         )
         when (action) {
             is AccountLinkPolicy.PkAction.SelfRefBlocked -> {
                 checkLinkSelfReference()
+            }
+            is AccountLinkPolicy.PkAction.CancelMainPkGuard -> {
+                val (ok, _) = runCatching { f.cancelPkBodyguard(action.mainUin) }
+                    .onFailure { log("⚠️ 取消大号 PK 保镖异常：${it.message}") }
+                    .getOrDefault(false to "异常")
+                if (ok) {
+                    linkPkHireBackoffUntilMs = 0L
+                    return true
+                }
+                linkPkHireBackoffUntilMs = nowMs + 60_000L
+                return false
             }
             is AccountLinkPolicy.PkAction.HireMainPk -> {
                 val res = runCatching {
                     f.pkWithBodyguard(
                         mainUin = action.mainUin,
                         marginPct = config.pkMarginPct,
-                        currentGold = curV?.gold?.toInt() ?: Int.MAX_VALUE,
+                        currentGold = curGold ?: Int.MAX_VALUE,
                         protectedUins = protectedUins,
+                        cancelAfterMatch = action.cancelAfterMatch,
+                        requireFreshContract = action.requireFreshContract,
+                        reuseFinalContract = action.reuseFinalContract,
                     )
                 }.onFailure { log("🛡️ 雇大号 PK 执行异常：${it.message}") }.getOrNull()
                 when (res) {
                     is FriendManager.BodyguardPkResult.Played -> {
                         lastLinkPkHireAtMs = nowMs
                         linkPkHireBackoffUntilMs = 0L
-                        linkPkHireThrottleMs = kotlin.random.Random.nextLong(
-                            AccountLinkPolicy.PK_HIRE_THROTTLE_MIN_MS,
-                            AccountLinkPolicy.PK_HIRE_THROTTLE_MAX_MS + 1L,
-                        )
+                        linkPkGoldBackoffUntilMs = 0L
+                        linkPkGoldNeeded = 0L
+                        linkPkHireThrottleMs = if (action.reuseFinalContract) {
+                            kotlin.random.Random.nextLong(
+                                AccountLinkPolicy.PK_REUSE_THROTTLE_MIN_MS,
+                                AccountLinkPolicy.PK_REUSE_THROTTLE_MAX_MS + 1L,
+                            )
+                        } else {
+                            kotlin.random.Random.nextLong(
+                                AccountLinkPolicy.PK_HIRE_THROTTLE_MIN_MS,
+                                AccountLinkPolicy.PK_HIRE_THROTTLE_MAX_MS + 1L,
+                            )
+                        }
                         return true
                     }
                     is FriendManager.BodyguardPkResult.CappedToday -> {
@@ -3881,6 +4197,11 @@ class AutoRunner(
                             Alerts.Level.INFO,
                             incident = "pk_hire_capped_${io.github.juwanhwang.autoqqpet.pet.Day.today()}",
                         )
+                        return false
+                    }
+                    is FriendManager.BodyguardPkResult.InsufficientGold -> {
+                        linkPkGoldNeeded = res.needGold
+                        linkPkGoldBackoffUntilMs = nowMs + AccountLinkPolicy.PK_GOLD_RETRY_MS
                         return false
                     }
                     is FriendManager.BodyguardPkResult.Busy -> {

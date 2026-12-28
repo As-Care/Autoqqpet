@@ -147,6 +147,7 @@ object HostEntry {
             ProfileLikeScheduler.sync(ctx)
             DailySparkScheduler.onSettingsRestored(SideStore.lastChangedKeys, ctx)
             QQQuickEntry.refreshAll()
+            RedPacketRuntime.sync(ctx)
         }
         SideStore.onFriendsRestored = {
             val n = HostRuntime.policy?.adoptFromStore() ?: 0
@@ -170,7 +171,10 @@ object HostEntry {
                     ?: HostRuntime.selfUin.orEmpty()
             },
         ).also { it.adoptFromStore() }
-        HostRuntime.onAccountSwitchedFriends = { rebuildFriends() }
+        HostRuntime.onAccountSwitchedFriends = {
+            rebuildFriends()
+            runCatching { RedPacketRuntime.sync() }
+        }
         HostRuntime.installAlerts(ctx)
         rebuildFriends()
 
@@ -187,16 +191,18 @@ object HostEntry {
         DailyShareScheduler.sync(ctx)
         ProfileLikeScheduler.sync(ctx)
         DailySparkScheduler.sync(ctx)
+        runCatching { RedPacketRuntime.sync(ctx) }.onFailure { PLog.w(TAG, "自动抢红包初始化失败：${it.message}") }
         runCatching { QQQuickEntry.install(ctx) }.onFailure { PLog.w(TAG, "QQ 快捷入口安装失败：${it.message}") }
         startHeartbeat(onBridgeReady)
 
         if (!loggedIn) {
+            val redPacketWanted = SettingKeys.bool(settings, SettingKeys.RED_PACKET_ON)
             if (HostRuntime.autoEnabled) {
                 HostRuntime.sendStatus("等待 QQ 登录态恢复…")
                 scheduleStartupLoginGrace()
             } else {
                 HostRuntime.sendStatus("待命")
-                if (HostRuntime.runner?.config?.careerMode == true) scheduleStartupLoginGrace()
+                if (HostRuntime.runner?.config?.careerMode == true || redPacketWanted) scheduleStartupLoginGrace()
             }
             return
         }
@@ -221,9 +227,11 @@ object HostEntry {
             try {
                 for ((idx, waitMs) in STARTUP_LOGIN_GRACE_MS.withIndex()) {
                     try { Thread.sleep(waitMs) } catch (_: InterruptedException) { return@Thread }
-                    if (!HostRuntime.autoEnabled && HostRuntime.runner?.config?.careerMode != true) return@Thread
+                    val redPacketWanted = HostRuntime.settings()?.let { SettingKeys.bool(it, SettingKeys.RED_PACKET_ON) } ?: false
+                    if (!HostRuntime.autoEnabled && HostRuntime.runner?.config?.careerMode != true && !redPacketWanted) return@Thread
                     val svc = HostRuntime.service
                     if (svc != null && svc.isLoggedIn()) {
+                        runCatching { RedPacketRuntime.sync() }
                         if (!HostRuntime.autoEnabled) {
                             HostRuntime.refreshCareerPreview()
                             return@Thread

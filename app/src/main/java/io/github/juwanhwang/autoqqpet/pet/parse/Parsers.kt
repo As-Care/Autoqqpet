@@ -273,7 +273,10 @@ object Parsers {
         val root = parse(body)
         val cap = ProtoBuf.firstVarint(ProtoBuf.sub(root, 1), 1).toInt()
         val notices = ProtoBuf.strings(body).map { it.second.trim() }
-            .filter { s -> s.isNotEmpty() && s.length <= 60 && listOf("雇佣", "上限", "稍后", "正在").any { s.contains(it) } }
+            .filter { s ->
+                s.isNotEmpty() && s.length <= 60 &&
+                    listOf("雇佣", "被雇", "上限", "已满", "无法继续", "不能再", "稍后", "正在", "明天", "明日").any { s.contains(it) }
+            }
             .distinct()
         return FriendStatus(cap, notices)
     }

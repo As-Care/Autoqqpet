@@ -908,4 +908,155 @@ class OutdoorV2701CoreTest {
             assertTrue("refreshDelay=$rd", rd in WorkOfferPolicy.REFRESH_DELAY_MIN_MS..WorkOfferPolicy.REFRESH_DELAY_MAX_MS)
         }
     }
+
+    @Test
+    fun hourglassPolicyProtectsFatigueWindowWithAntiOverflowDowngradePauseAndRankExemption() {
+        val fullRecoverStock = hourglass(
+            itemId = 1001L, count = 100, speedupSec = 60,
+            hasRecover = true, recoverEndTsSec = 0L, // 满仓暂停恢复
+        )
+        val recoveringStock = fullRecoverStock.copy(count = 95, recoverEndTsSec = 1_800_000_000L)
+        val nonRecoverStock = hourglass(
+            itemId = 2002L, count = 20, speedupSec = 900,
+            hasRecover = false, recoverEndTsSec = 0L,
+        )
+
+        val baseCfg = HourglassPolicy.Config(
+            enabled = true,
+            scope = HourglassPolicy.Scope.BOTH,
+            strategy = HourglassPolicy.Strategy.BURN_ALL,
+            reserve = 0,
+            maxPerTask = 10,
+        )
+        assertEquals(HourglassPolicy.FatigueMode.ANTI_OVERFLOW, baseCfg.fatigueMode)
+
+        // 1) 未疲劳期（前 8 小时，如 120m 开 45m 单）：全力按策略加速（10 颗）
+        val freshPlan = HourglassPolicy.plan(
+            stocks = listOf(recoveringStock),
+            cfg = baseCfg,
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 2700,
+                fatigueMinutesBeforeTask = 120, taskDurationMin = 45,
+            ),
+        )
+        assertEquals(10, freshPlan.totalCount)
+        assertFalse(freshPlan.fatigueDowngraded)
+        assertFalse(freshPlan.blockedByFatigue)
+
+        // 2) 临近 8 小时短单（440m 开 45m，40/45m 在满档 100% 区，tierFactor=0.917>=0.5）：仍算未疲劳，全力加速
+        val nearBoundaryShort = HourglassPolicy.plan(
+            stocks = listOf(recoveringStock),
+            cfg = baseCfg,
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 2700,
+                fatigueMinutesBeforeTask = 440, taskDurationMin = 45,
+            ),
+        )
+        assertEquals(10, nearBoundaryShort.totalCount)
+        assertFalse(nearBoundaryShort.blockedByFatigue)
+
+        // 3) 跨 8 小时边界长单（450m 开 240m，210/240m 落在 25% 疲劳段，tierFactor=0.344<0.5）：判疲劳！
+        //    在默认 anti_overflow 模式下：未满仓恢复中 → 0 颗（全部留给次日满档期）
+        val nearBoundaryLong = HourglassPolicy.plan(
+            stocks = listOf(recoveringStock),
+            cfg = baseCfg,
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 14_400,
+                fatigueMinutesBeforeTask = 450, taskDurationMin = 240,
+            ),
+        )
+        assertTrue(nearBoundaryLong.isEmpty)
+        assertTrue(nearBoundaryLong.fatigueDowngraded)
+        assertTrue(nearBoundaryLong.blockedByFatigue)
+
+        // 4) 疲劳期（>=480m 或 serverFatigued=true）+ 默认 ANTI_OVERFLOW 模式：
+        //    4a) 恢复中（95/100）→ 0 颗
+        val fatiguedRecovering = HourglassPolicy.plan(
+            stocks = listOf(recoveringStock),
+            cfg = baseCfg,
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 14_400,
+                fatigueMinutesBeforeTask = 495, taskDurationMin = 240,
+            ),
+        )
+        assertTrue(fatiguedRecovering.isEmpty)
+        assertTrue(fatiguedRecovering.blockedByFatigue)
+
+        //    4b) 满仓暂停恢复（100/100）→ 自动降级只用 1 颗防溢出，绝不批量烧 10 颗！
+        val fatiguedFull = HourglassPolicy.plan(
+            stocks = listOf(fullRecoverStock),
+            cfg = baseCfg,
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 14_400,
+                serverFatigued = true, fatigueMinutesBeforeTask = 0, taskDurationMin = 240,
+            ),
+        )
+        assertEquals(1, fatiguedFull.totalCount)
+        assertTrue(fatiguedFull.fatigueDowngraded)
+        assertFalse(fatiguedFull.blockedByFatigue)
+        assertEquals("疲劳期防溢出", fatiguedFull.downgradeLabel)
+        assertTrue(fatiguedFull.steps.single().reason.contains("疲劳期防溢出"))
+
+        //    4c) 不可恢复大沙漏（hasRecover=false）→ 疲劳期严格 0 消耗
+        val fatiguedNonRecover = HourglassPolicy.plan(
+            stocks = listOf(nonRecoverStock),
+            cfg = baseCfg,
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 14_400,
+                serverFatigued = true,
+            ),
+        )
+        assertTrue(fatiguedNonRecover.isEmpty)
+        assertTrue(fatiguedNonRecover.blockedByFatigue)
+
+        //    4d) min_remain 降级为防溢出时，即使剩余仅 20m (<30m 门槛) 满仓仍允许点 1 颗重启恢复计时
+        val minRemainDowngraded = HourglassPolicy.plan(
+            stocks = listOf(fullRecoverStock),
+            cfg = baseCfg.copy(strategy = HourglassPolicy.Strategy.MIN_REMAIN, minRemainMin = 30),
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 1200,
+                serverFatigued = true,
+            ),
+        )
+        assertEquals(1, minRemainDowngraded.totalCount)
+        assertTrue(minRemainDowngraded.fatigueDowngraded)
+
+        // 5) PAUSE 模式：疲劳期连满仓也严格 0 消耗
+        val pausePlan = HourglassPolicy.plan(
+            stocks = listOf(fullRecoverStock),
+            cfg = baseCfg.copy(fatigueMode = HourglassPolicy.FatigueMode.PAUSE),
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 14_400,
+                serverFatigued = true,
+            ),
+        )
+        assertTrue(pausePlan.isEmpty)
+        assertTrue(pausePlan.blockedByFatigue)
+        assertFalse(pausePlan.fatigueDowngraded)
+
+        // 6) ALLOW 模式：疲劳期照常批量消耗（10 颗）
+        val allowPlan = HourglassPolicy.plan(
+            stocks = listOf(recoveringStock),
+            cfg = baseCfg.copy(fatigueMode = HourglassPolicy.FatigueMode.ALLOW),
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 14_400,
+                serverFatigued = true,
+            ),
+        )
+        assertEquals(10, allowPlan.totalCount)
+        assertFalse(allowPlan.fatigueDowngraded)
+        assertFalse(allowPlan.blockedByFatigue)
+
+        // 7) 冲榜模式自动豁免疲劳限制（即使 PAUSE 模式在冲榜期也全力加速）
+        val rankExemptPlan = HourglassPolicy.plan(
+            stocks = listOf(recoveringStock),
+            cfg = baseCfg.copy(fatigueMode = HourglassPolicy.FatigueMode.PAUSE),
+            ctx = HourglassPolicy.TaskContext(
+                taskKind = "work", isMine = true, hiredNow = false, remainingSec = 2700,
+                inRankMode = true, serverFatigued = true, fatigueMinutesBeforeTask = 600,
+            ),
+        )
+        assertEquals(10, rankExemptPlan.totalCount)
+        assertFalse(rankExemptPlan.blockedByFatigue)
+    }
 }

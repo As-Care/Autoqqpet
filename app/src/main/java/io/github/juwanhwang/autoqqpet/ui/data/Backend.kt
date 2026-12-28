@@ -133,6 +133,24 @@ class Backend(context: Context) {
     var profileLikeFriendsStatus by androidx.compose.runtime.mutableStateOf<ManualStatus?>(null)
         private set
 
+    data class RedPacketSweepStatus(
+        val text: String,
+        val running: Boolean,
+        val scannedChats: Int = 0,
+        val totalChats: Int = 0,
+        val foundCount: Int = 0,
+        val grabbedCount: Int = 0,
+        val grabbedFen: Long = 0L,
+        val missedCount: Int = 0,
+    )
+
+    var redPacketContactsStatus by androidx.compose.runtime.mutableStateOf<ManualStatus?>(null)
+        private set
+
+    var redPacketSweepStatus by androidx.compose.runtime.mutableStateOf<RedPacketSweepStatus?>(null)
+        private set
+    private var redPacketSweepToken: Any? = null
+
     var alignFatigueStatus by androidx.compose.runtime.mutableStateOf<ManualStatus?>(null)
         private set
     private var alignFatigueToken: Any? = null
@@ -273,6 +291,167 @@ class Backend(context: Context) {
         main.postDelayed(timeout, 15_000L)
         send("profile_like_friends") {
             putExtra("reply", reply)
+        }
+    }
+
+    fun lastRedPacketUin(): String =
+        (prefs.getString("red_packet_last_uin", "") ?: "").ifBlank { lastProfileLikeUin() }
+
+    fun cachedRedPacketContacts(uin: String = lastRedPacketUin()): io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot? {
+        if (uin.isBlank()) return null
+        return io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot.parse(
+            prefs.getString("red_packet_contacts_cache_$uin", ""),
+        )
+    }
+
+    fun fetchRedPacketContacts(onDone: (io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot?) -> Unit = {}) {
+        if (redPacketContactsStatus?.pending == true) return
+        redPacketContactsStatus = ManualStatus("正在向 QQ 读取群聊与好友列表…", true)
+        val main = Handler(Looper.getMainLooper())
+        var finished = false
+        val timeout = Runnable {
+            if (!finished) {
+                finished = true
+                redPacketContactsStatus = ManualStatus("读取超时，请确认 QQ 已打开并登录", false)
+                onDone(null)
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (!finished) {
+                finished = true
+                main.removeCallbacks(timeout)
+                val ok = msg.arg1 == 1
+                val text = msg.data.getString("text").orEmpty()
+                val payload = msg.data.getString("payload").orEmpty()
+                val snap = if (ok && payload.isNotEmpty()) {
+                    io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot.parse(payload)
+                } else null
+                if (snap != null) {
+                    prefs.edit()
+                        .putString("red_packet_last_uin", snap.selfUin)
+                        .putString("red_packet_contacts_cache_${snap.selfUin}", snap.encode())
+                        .apply()
+                    touched()
+                }
+                redPacketContactsStatus = ManualStatus(text.ifBlank { if (snap != null) "已刷新群聊与好友列表" else "读取失败" }, false)
+                onDone(snap)
+            }
+            true
+        })
+        main.postDelayed(timeout, 15_000L)
+        send("red_packet_contacts") {
+            putExtra("reply", reply)
+        }
+    }
+
+    fun setRedPacketGroups(groups: Collection<String>) = guard {
+        val csv = io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy.encodeIdCsv(groups)
+        prefs.edit().putString(SettingKeys.RED_PACKET_GROUPS.key, csv).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RED_PACKET_GROUPS.key to csv))
+        setOpt(SettingKeys.RED_PACKET_GROUPS.key, csv)
+    }
+
+    fun setRedPacketFriends(friends: Collection<String>) = guard {
+        val csv = io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy.encodeIdCsv(friends)
+        prefs.edit().putString(SettingKeys.RED_PACKET_FRIENDS.key, csv).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RED_PACKET_FRIENDS.key to csv))
+        setOpt(SettingKeys.RED_PACKET_FRIENDS.key, csv)
+    }
+
+    fun setRedPacketThanksText(text: String) = guard {
+        val clean = text.trim()
+        prefs.edit().putString(SettingKeys.RED_PACKET_THANKS_TEXT.key, clean).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RED_PACKET_THANKS_TEXT.key to clean))
+        setOpt(SettingKeys.RED_PACKET_THANKS_TEXT.key, clean)
+    }
+
+    /** 读取主存持久化的全部抢红包历史记录（最新在前）。 */
+    fun readRedPacketRecords(): List<io.github.juwanhwang.autoqqpet.optimizer.RedPacketRecord> =
+        Store.readRedPacketRecords(ctx)
+
+    /** 静默向 QQ 拉取本地滚动缓冲里的抢红包记录并合并到主存（补偿模块曾被后台冻结时漏收的记录）。 */
+    fun syncRedPacketRecords(onDone: () -> Unit = {}) {
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            val payload = msg.data.getString("payload").orEmpty()
+            if (payload.isNotBlank() && payload != "[]") {
+                Store.mergeRedPacketRecords(ctx, payload)
+                touched()
+            }
+            onDone()
+            true
+        })
+        send("red_packet_records_sync") {
+            putExtra("reply", reply)
+        }
+    }
+
+    /** 清空全部抢红包记录（同步清理主存 + 下发清理 QQ 本地缓冲）。 */
+    fun clearRedPacketRecords() = guard {
+        Store.clearRedPacketRecords(ctx)
+        touched()
+        send("red_packet_records_clear")
+    }
+
+    /** 手动一键补领 24 小时内历史未领红包（严格遵守黑白名单、慢速 2~3.5s、不发感谢、遇风控即停）。 */
+    fun startRedPacketSweep(onDone: (String) -> Unit = {}) {
+        if (redPacketSweepStatus?.running == true) return
+        val token = Any()
+        redPacketSweepToken = token
+        redPacketSweepStatus = RedPacketSweepStatus("正在连接 QQ 准备扫描未领红包…", running = true)
+        val main = Handler(Looper.getMainLooper())
+        val timeout = Runnable {
+            if (redPacketSweepToken === token) {
+                val msg = "补领响应超时，请确认 QQ 已在前台/后台运行并查看当日日志"
+                redPacketSweepStatus = RedPacketSweepStatus(msg, running = false)
+                redPacketSweepToken = null
+                syncRedPacketRecords()
+                onDone(msg)
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (redPacketSweepToken === token) {
+                main.removeCallbacks(timeout)
+                val running = msg.arg1 == 1
+                val d = msg.data
+                val text = d.getString("text").orEmpty()
+                redPacketSweepStatus = RedPacketSweepStatus(
+                    text = text,
+                    running = running,
+                    scannedChats = d.getInt("scanned", 0),
+                    totalChats = d.getInt("total", 0),
+                    foundCount = d.getInt("found", 0),
+                    grabbedCount = d.getInt("grabbed", 0),
+                    grabbedFen = d.getLong("fen", 0L),
+                    missedCount = d.getInt("missed", 0),
+                )
+                if (running) {
+                    main.postDelayed(timeout, 35_000L)
+                } else {
+                    redPacketSweepToken = null
+                    syncRedPacketRecords()
+                    touched()
+                    onDone(text)
+                }
+            }
+            true
+        })
+        main.postDelayed(timeout, 25_000L)
+        send("red_packet_sweep") {
+            putExtra("op", "start")
+            putExtra("reply", reply)
+        }
+    }
+
+    /** 手动停止正在进行的历史未领红包补领。 */
+    fun cancelRedPacketSweep() {
+        val cur = redPacketSweepStatus ?: return
+        if (!cur.running) return
+        redPacketSweepStatus = cur.copy(text = "正在停止补领…")
+        send("red_packet_sweep") {
+            putExtra("op", "cancel")
         }
     }
 

@@ -27,6 +27,7 @@ object HumanJitter {
         }
         "idle" -> rng.nextLong(5_000L, 25_000L)
         "encourage" -> rng.nextLong(1_000L, 5_000L)
+        "after-hourglass" -> rng.nextLong(500L, 1_500L)
         "after-feed", "after-bath", "after-recall", "after-weather-recall" -> rng.nextLong(1_000L, 4_000L)
         "bypass", "care", "probe", "pending-guard", "adv-pace", "care-ban", "recallcheck" -> rng.nextLong(2_000L, 8_000L)
         "login-recheck" -> rng.nextLong(3_000L, 10_000L)

@@ -311,5 +311,174 @@ class AccountLinkPolicyTest {
         assertEquals("none", SettingKeys.coerce(SettingKeys.LINK_PARTNER_RECALL_MODE, "none"))
         assertEquals("follow", SettingKeys.coerce(SettingKeys.LINK_PARTNER_RECALL_MODE, "follow"))
         assertNull(SettingKeys.coerce(SettingKeys.LINK_PARTNER_RECALL_MODE, "immediate"))
+        assertEquals(true, SettingKeys.LINK_WORK_CAP_FALLBACK.default)
+        assertEquals(false, SettingKeys.coerce(SettingKeys.LINK_WORK_CAP_FALLBACK, "false"))
+        assertEquals(true, SettingKeys.coerce(SettingKeys.LINK_WORK_CAP_FALLBACK, "true"))
+    }
+
+    @Test
+    fun durationAndCountCapDetectionAndPerMainCappedIsolationWork() {
+        // FriendStatus 同时识别次数上限与时间/时长上限，且不误判普通忙碌
+        val countCap = io.github.juwanhwang.autoqqpet.pet.FriendStatus(20, listOf("对方宠物今天被雇佣次数已达上限"))
+        assertTrue(countCap.hireCapReached)
+        assertFalse(countCap.hireable)
+
+        val timeCap = io.github.juwanhwang.autoqqpet.pet.FriendStatus(20, listOf("对方宠物今日被雇时间已达上限"))
+        assertTrue(timeCap.hireCapReached)
+        assertFalse(timeCap.hireable)
+
+        val durFull = io.github.juwanhwang.autoqqpet.pet.FriendStatus(20, listOf("今日被雇时长已满"))
+        assertTrue(durFull.hireCapReached)
+        assertFalse(durFull.hireable)
+
+        val normalBusy = io.github.juwanhwang.autoqqpet.pet.FriendStatus(20, listOf("宠物正在写作业呢，稍后再来吧"))
+        assertFalse(normalBusy.hireCapReached)
+        assertTrue(normalBusy.busy)
+        assertFalse(normalBusy.hireable)
+
+        // isWorkMainCappedReject 识别时间/时长/次数/明日上限文案
+        assertTrue(AccountLinkPolicy.isWorkMainCappedReject("对方今日被雇时间已达上限"))
+        assertTrue(AccountLinkPolicy.isWorkMainCappedReject("对方被雇时长已满"))
+        assertTrue(AccountLinkPolicy.isWorkMainCappedReject("今日不能再被雇佣，明天再来"))
+        assertFalse(AccountLinkPolicy.isWorkMainCappedReject("对方宠物正在打工中"))
+
+        // 按大号 UIN 隔离上限标记
+        assertTrue(AccountLinkPolicy.isMainCappedToday("88888", "88888", legacyCappedFlag = false))
+        assertFalse(AccountLinkPolicy.isMainCappedToday("99999", "88888", legacyCappedFlag = true))
+        assertTrue(AccountLinkPolicy.isMainCappedToday("88888", "", legacyCappedFlag = true))
+        assertFalse(AccountLinkPolicy.isMainCappedToday("88888", "", legacyCappedFlag = false))
+    }
+
+    @Test
+    fun cycleRehireFiveContractsThenSixReuseMatchesThenCancelThenThreeLosses() {
+        val cfg = AccountLinkPolicy.Config(
+            enabled = true,
+            mainUin = "88888",
+            pkHireOn = true,
+            pkHireTarget = 5,
+            pkCycleRehireOn = true,
+            pkFillTenOn = true,
+            pkLoseOn = true,
+            pkLoseTarget = 3,
+            pkLoseTiming = AccountLinkPolicy.LOSE_TIMING_AFTER_REWARD,
+        )
+
+        // 1. 第 1~4 次雇佣：每次要求新付费合约 + 打完立刻取消雇佣
+        for (i in 0 until 4) {
+            val act = AccountLinkPolicy.decidePkAction(
+                config = cfg, selfUin = "10001",
+                counters = DailyCounters(pkTotalToday = i, pkHireDone = i, pkHireContracts = i),
+                normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80, nowMs = 1_000_000L,
+            )
+            assertTrue("第 ${i + 1} 次应派发 HireMainPk，实际=$act", act is AccountLinkPolicy.PkAction.HireMainPk)
+            act as AccountLinkPolicy.PkAction.HireMainPk
+            assertTrue("第 ${i + 1} 次必须新付费建约", act.requireFreshContract)
+            assertTrue("第 ${i + 1} 次打完必须立刻取消雇佣", act.cancelAfterMatch)
+            assertFalse(act.reuseFinalContract)
+        }
+
+        // 2. 中途若残留未取消合约（例如上次解雇网络失败），下轮优先补取消
+        val recoverCancel = AccountLinkPolicy.decidePkAction(
+            config = cfg, selfUin = "10001",
+            counters = DailyCounters(pkTotalToday = 2, pkHireDone = 2, pkHireContracts = 2, pkGuardNeedCancel = true),
+            normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80, nowMs = 1_000_000L,
+        )
+        assertTrue("残留合约应先 CancelMainPkGuard", recoverCancel is AccountLinkPolicy.PkAction.CancelMainPkGuard)
+
+        // 3. 第 5 次付费雇佣（第 5 场 PK）：新付费建约，但不取消（留着免费打第 6~10 场）
+        val contract5 = AccountLinkPolicy.decidePkAction(
+            config = cfg, selfUin = "10001",
+            counters = DailyCounters(pkTotalToday = 4, pkHireDone = 4, pkHireContracts = 4),
+            normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80, nowMs = 1_000_000L,
+        ) as AccountLinkPolicy.PkAction.HireMainPk
+        assertTrue(contract5.requireFreshContract)
+        assertFalse("第 5 次雇佣打完第 5 场暂不取消", contract5.cancelAfterMatch)
+        assertFalse(contract5.reuseFinalContract)
+
+        // 4. 第 6~9 场（免费复用第 5 次合约）：不取消、不要求新合约
+        for (total in 5..8) {
+            val reuse = AccountLinkPolicy.decidePkAction(
+                config = cfg, selfUin = "10001",
+                counters = DailyCounters(pkTotalToday = total, pkHireDone = total, pkHireContracts = 5, pkGuardNeedCancel = true),
+                normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80, nowMs = 1_000_000L,
+            ) as AccountLinkPolicy.PkAction.HireMainPk
+            assertFalse(reuse.requireFreshContract)
+            assertTrue(reuse.reuseFinalContract)
+            assertFalse("第 ${total + 1} 场尚未满 10 场，暂不取消", reuse.cancelAfterMatch)
+        }
+
+        // 5. 第 10 场（第 5 次合约的第 6 场）：打完立刻取消雇佣！
+        val match10 = AccountLinkPolicy.decidePkAction(
+            config = cfg, selfUin = "10001",
+            counters = DailyCounters(pkTotalToday = 9, pkHireDone = 9, pkHireContracts = 5, pkGuardNeedCancel = true),
+            normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80, nowMs = 1_000_000L,
+        ) as AccountLinkPolicy.PkAction.HireMainPk
+        assertTrue(match10.reuseFinalContract)
+        assertTrue("第 10 场打完必须立刻取消雇佣", match10.cancelAfterMatch)
+
+        // 6. 满 10 场若尚未取消，送败前必先 CancelMainPkGuard
+        val cancelBeforeLose = AccountLinkPolicy.decidePkAction(
+            config = cfg, selfUin = "10001",
+            counters = DailyCounters(pkTotalToday = 10, pkHireDone = 10, pkHireContracts = 5, pkGuardNeedCancel = true),
+            normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80, nowMs = 1_000_000L,
+        )
+        assertTrue(cancelBeforeLose is AccountLinkPolicy.PkAction.CancelMainPkGuard)
+
+        // 7. 取消完毕后，立刻进入阶段 3 给大号送 3 场败绩
+        val losePhase = AccountLinkPolicy.decidePkAction(
+            config = cfg, selfUin = "10001",
+            counters = DailyCounters(pkTotalToday = 10, pkHireDone = 10, pkHireContracts = 5, pkGuardNeedCancel = false),
+            normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80, nowMs = 1_000_000L,
+        )
+        assertTrue("解雇完毕后应立即送败给大号，实际=$losePhase", losePhase is AccountLinkPolicy.PkAction.LoseToMainPk)
+        assertEquals(3, (losePhase as AccountLinkPolicy.PkAction.LoseToMainPk).remainingLosses)
+    }
+
+    @Test
+    fun cycleRehireGoldShortageWaitsDuringDayAndReleasesLoseLateEvening() {
+        val cfg = AccountLinkPolicy.Config(
+            enabled = true,
+            mainUin = "88888",
+            pkHireOn = true,
+            pkHireTarget = 5,
+            pkCycleRehireOn = true,
+            pkFillTenOn = true,
+            pkLoseOn = true,
+            pkLoseTarget = 3,
+            pkLoseTiming = AccountLinkPolicy.LOSE_TIMING_AFTER_REWARD,
+        )
+        val counters = DailyCounters(pkTotalToday = 2, pkHireDone = 2, pkHireContracts = 2)
+
+        // 白天（14:00）金币不足退避中：暂缓普通 PK 等打工攒够金币，不提前送败消耗收益名额
+        val dayWait = AccountLinkPolicy.decidePkAction(
+            config = cfg, selfUin = "10001", counters = counters,
+            normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80,
+            nowMs = 1_000_000L, pkGoldBackoffUntilMs = 1_300_000L,
+            localHour = 14, localMinute = 0,
+        )
+        assertTrue("白天缺金币应暂缓等打工攒钱，实际=$dayWait", dayWait is AccountLinkPolicy.PkAction.DeferNormalPk)
+
+        // 晚间 22:30 后仍缺金币：兜底放行送败 3 场，确保大号每日 3 胜绝不落空
+        val lateFallback = AccountLinkPolicy.decidePkAction(
+            config = cfg, selfUin = "10001", counters = counters,
+            normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80,
+            nowMs = 1_000_000L, pkGoldBackoffUntilMs = 1_300_000L,
+            localHour = 22, localMinute = 35,
+        )
+        assertTrue("晚间 22:30 仍缺金币应兜底送败，实际=$lateFallback", lateFallback is AccountLinkPolicy.PkAction.LoseToMainPk)
+
+        // 若设为随时送败（anytime）：白天缺金币期间也直接送败不阻塞
+        val anytimeLose = AccountLinkPolicy.decidePkAction(
+            config = cfg.copy(pkLoseTiming = AccountLinkPolicy.LOSE_TIMING_ANYTIME),
+            selfUin = "10001", counters = counters,
+            normalPkOn = true, normalPkMax = 10, stamina = 80, clean = 80,
+            nowMs = 1_000_000L, pkGoldBackoffUntilMs = 1_300_000L,
+            localHour = 14, localMinute = 0,
+        )
+        assertTrue("anytime 模式下缺金币不阻塞送败，实际=$anytimeLose", anytimeLose is AccountLinkPolicy.PkAction.LoseToMainPk)
+
+        // 设置项默认值与边界校验
+        assertEquals(false, SettingKeys.LINK_PK_CYCLE_REHIRE_ON.default)
+        assertEquals(true, SettingKeys.LINK_PK_FILL_TEN_ON.default)
     }
 }

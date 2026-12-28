@@ -251,11 +251,23 @@ object SettingKeys {
     val LINK_MAIN_NAME = Def("link_main_name", Type.STRING, "", "目标大号昵称", "目标大号的保存昵称")
     val LINK_PK_HIRE_ON = b("link_pk_hire_on", true, "每天雇大号 PK", "联动开启后每天优先雇佣指定大号当保镖打 PK（不依赖普通顺带 PK 开关，同步计入每日 PK 次数）")
     val LINK_PK_HIRE_TARGET = i("link_pk_hire_target", 5, "每天雇大号 PK 次数", "每天最多雇佣大号当保镖打多少场 PK（默认 5 次）", 1L..20L)
+    val LINK_PK_CYCLE_REHIRE_ON = b(
+        "link_pk_cycle_rehire_on", false, "每次打完自动解雇重雇（刷佣金）",
+        "开启后前 N-1 次雇大号 PK 每打 1 场立刻取消雇佣，下轮重新付费雇佣刷满佣金；关闭则沿用原有合约免费复用逻辑",
+    )
+    val LINK_PK_FILL_TEN_ON = b(
+        "link_pk_fill_ten_on", true, "末次雇佣打满 10 场收益 PK",
+        "循环解雇重雇开启时，最后一次付费雇佣暂不解雇，免费复用连打到今日满 10 场收益 PK 后再取消雇佣并进入送败",
+    )
     val LINK_WORK_HIRE_ON = b("link_work_hire_on", true, "雇大号打工（强约束）", "打工强制雇佣指定大号：雇佣不成功绝不独自开工、绝不换其他好友；冲榜模式自动挂起防卡死")
     val LINK_WORK_WAIT_POLICY = Def(
         "link_work_wait_policy", Type.STRING, "wait", "大号不可雇时策略",
         "wait=严格等待大号空闲（阶梯退避 2→3→5 分钟）；other_task=等待期间改做学习或冒险，绝不独自打工",
         choices = listOf("wait", "other_task"),
+    )
+    val LINK_WORK_CAP_FALLBACK = b(
+        "link_work_cap_fallback", true, "大号达上限后按原计划跑",
+        "仅当大号达到今日被雇时间或次数上限时，当天放行小号按原本计划正常打工，次日零点自动恢复强约束；大号仅暂忙时仍严格等待",
     )
     val LINK_PK_LOSE_ON = b("link_pk_lose_on", true, "每天输给大号 PK", "每天主动向指定大号发起 PK 送败，绕过战力/名单/次数限制且双层防拉黑保护")
     val LINK_PK_LOSE_TARGET = i("link_pk_lose_target", 3, "每天输给大号次数", "每天确认输给大号的 PK 场次（默认 3 次；连赢 3 场自动熔断）", 1L..10L)
@@ -326,6 +338,11 @@ object SettingKeys {
         "anti_overflow=防恢复溢出（满仓暂停恢复时用 1 颗重启倒计时）；min_remain=剩余达指定时长时用；rank_only=仅冲榜模式用；burn_all=有库存就用（防尾部浪费）",
         choices = listOf("anti_overflow", "min_remain", "rank_only", "burn_all"),
     )
+    val HOURGLASS_FATIGUE_MODE = Def(
+        "hourglass_fatigue_mode", Type.STRING, "anti_overflow", "疲劳期沙漏策略",
+        "anti_overflow=仅防满仓溢出（默认，未疲劳满档期全力加速，疲劳期停用批量消耗、仅满仓暂停恢复时用 1 颗防溢出，冲榜豁免）；pause=疲劳期完全停用（冲榜豁免）；allow=疲劳期照常使用",
+        choices = listOf("anti_overflow", "pause", "allow"),
+    )
     val HOURGLASS_MIN_REMAIN_MIN = i(
         "hourglass_min_remain_min", 30, "触发最短剩余时长",
         "按剩余时长策略下，任务剩余不少于此分钟数时才触发使用沙漏",
@@ -340,6 +357,66 @@ object SettingKeys {
         "hourglass_max_per_task", 10, "单趟最多用沙漏",
         "单趟任务最多使用多少颗沙漏（0=不限，仍受服务端单趟上限约束）",
         0L..50L,
+    )
+
+    // —— 特殊功能（非 QQ 宠物）：自动抢红包 ——
+    val RED_PACKET_ON = b(
+        "red_packet_on", false, "自动抢红包",
+        "特殊功能（非QQ宠物）：开启后后台监听群聊与好友私聊红包，按名单与延迟规则自动拆包",
+    )
+    val RED_PACKET_LIST_MODE = Def(
+        "red_packet_list_mode", Type.STRING, "wl", "抢红包名单模式",
+        "wl=白名单（只抢勾选的群聊和好友，空=全不抢）；bl=黑名单（不抢勾选的群聊和好友，空=全抢）",
+        choices = listOf("wl", "bl"),
+    )
+    val RED_PACKET_GROUPS = Def(
+        "red_packet_groups", Type.STRING, "", "抢红包群聊名单",
+        "已勾选的群聊群号列表（逗号分隔）",
+    )
+    val RED_PACKET_FRIENDS = Def(
+        "red_packet_friends", Type.STRING, "", "抢红包好友名单",
+        "已勾选的好友 QQ 号列表（逗号分隔）",
+    )
+    val RED_PACKET_SKIP_SELF = b(
+        "red_packet_skip_self", true, "不抢自己发的红包",
+        "默认跳过自己发出的红包，避免自抢",
+    )
+    val RED_PACKET_PASSWORD_ON = b(
+        "red_packet_password_on", true, "自动抢口令红包",
+        "收到普通口令红包时先发送口令文本再拆包；若被禁言发口令失败则自动取消拆包",
+    )
+    val RED_PACKET_DELAY_MODE = Def(
+        "red_packet_delay_mode", Type.STRING, "range", "抢红包延迟模式",
+        "fixed=固定延迟毫秒；range=在最小与最大毫秒之间随机延迟",
+        choices = listOf("fixed", "range"),
+    )
+    val RED_PACKET_DELAY_FIXED_MS = i(
+        "red_packet_delay_fixed_ms", 1500, "固定抢包延迟",
+        "固定延迟多少毫秒后再拆包（0..60000 毫秒）",
+        0L..60_000L,
+    )
+    val RED_PACKET_DELAY_MIN_MS = i(
+        "red_packet_delay_min_ms", 1000, "随机延迟下限",
+        "范围随机延迟的最小毫秒数（0..60000 毫秒）",
+        0L..60_000L,
+    )
+    val RED_PACKET_DELAY_MAX_MS = i(
+        "red_packet_delay_max_ms", 2500, "随机延迟上限",
+        "范围随机延迟的最大毫秒数（0..60000 毫秒）",
+        0L..60_000L,
+    )
+    val RED_PACKET_THANKS_ON = b(
+        "red_packet_thanks_on", false, "自动发送感谢文案",
+        "仅在确认拆包领到金额且非自己发出时，延迟设定秒数后自动发送感谢文案",
+    )
+    val RED_PACKET_THANKS_DELAY_SEC = i(
+        "red_packet_thanks_delay_sec", 3, "感谢文案延迟",
+        "抢到红包后延迟多少秒发送感谢文案（0..60 秒）",
+        0L..60L,
+    )
+    val RED_PACKET_THANKS_TEXT = Def(
+        "red_packet_thanks_text", Type.STRING, "谢谢老板", "感谢文案内容",
+        "抢到红包后自动发送的感谢文字（默认「谢谢老板」）",
     )
 
     val ALL: List<Def> = listOf(
@@ -357,13 +434,18 @@ object SettingKeys {
         RANK_TRACK, RANK_AFTER_DONE, RANK_PREV_MODE, RANK_PK_ON, RANK_TURBO_ON, RANK_TARGET_WEEK,
         MODE_RETURN_AT, MODE_RETURN_TO, MODE_RETURN_FROM,
         LINK_ON, LINK_MAIN_UIN, LINK_MAIN_NAME, LINK_PK_HIRE_ON, LINK_PK_HIRE_TARGET,
-        LINK_WORK_HIRE_ON, LINK_WORK_WAIT_POLICY, LINK_PK_LOSE_ON, LINK_PK_LOSE_TARGET,
+        LINK_PK_CYCLE_REHIRE_ON, LINK_PK_FILL_TEN_ON,
+        LINK_WORK_HIRE_ON, LINK_WORK_WAIT_POLICY, LINK_WORK_CAP_FALLBACK, LINK_PK_LOSE_ON, LINK_PK_LOSE_TARGET,
         LINK_PK_LOSE_TIMING, LINK_PARTNER_UINS, LINK_PARTNER_RECALL_MODE,
         WORK_REFRESH_ON, WORK_REFRESH_FREE_ON, WORK_REFRESH_TICKET_ON, WORK_OFFER_STRATEGY,
         WORK_REFRESH_MIN_QUALITY, WORK_REFRESH_MAX_TICKETS, WORK_REFRESH_TICKET_RESERVE, WORK_ALLOW_MOOD_COST,
         AD_STUDY_ON,
-        HOURGLASS_ON, HOURGLASS_SCOPE, HOURGLASS_STRATEGY,
+        HOURGLASS_ON, HOURGLASS_SCOPE, HOURGLASS_STRATEGY, HOURGLASS_FATIGUE_MODE,
         HOURGLASS_MIN_REMAIN_MIN, HOURGLASS_RESERVE, HOURGLASS_MAX_PER_TASK,
+        RED_PACKET_ON, RED_PACKET_LIST_MODE, RED_PACKET_GROUPS, RED_PACKET_FRIENDS,
+        RED_PACKET_SKIP_SELF, RED_PACKET_PASSWORD_ON, RED_PACKET_DELAY_MODE,
+        RED_PACKET_DELAY_FIXED_MS, RED_PACKET_DELAY_MIN_MS, RED_PACKET_DELAY_MAX_MS,
+        RED_PACKET_THANKS_ON, RED_PACKET_THANKS_DELAY_SEC, RED_PACKET_THANKS_TEXT,
     )
 
     private val BY_KEY = ALL.associateBy { it.key }

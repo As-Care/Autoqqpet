@@ -47,6 +47,12 @@ object Store {
      */
     const val EXTRACT_DIAG = "diag_json"
     const val EXTRACT_DIAG_AT = "diag_at"
+    /** 自动抢红包单条实时记录事件（QQ 侧抢包后发往模块主存，避免整表广播超 Binder 限制）。 */
+    const val EXTRACT_RED_PACKET_EVENT = "red_packet_event_json"
+    /** 模块主存持久化的自动抢红包历史记录 JSON 数组（最新在前，上限 2000 条）。 */
+    const val EXTRACT_RED_PACKET_RECORDS = "red_packet_records_json"
+    /** 用户清空抢红包历史的时间戳墓碑，防止 QQ 本地缓冲把旧记录回灌复活。 */
+    const val EXTRACT_RED_PACKET_CLEARED_AT = "red_packet_cleared_at"
     /** 打工目录（模块 App 存的 `work_catalog` Tier 串）随 ask 回信送回 QQ，灌 QQ 侧岗位缓存（R3）。 */
     const val EXTRACT_CATALOG = "work_catalog"
     /** QQ 进程刚起来、本地配置是空的时候用：向模块 App 要一次备份。 */
@@ -183,6 +189,67 @@ object Store {
     fun saveDiag(context: Context, text: String, at: Long) {
         prefs(context).edit().putString(EXTRACT_DIAG, text).putLong(EXTRACT_DIAG_AT, at).apply()
         PLog.i(TAG, "🧾 已收下诊断快照（${text.length} 字符）")
+    }
+
+    private val redPacketLock = Any()
+
+    /** 读取模块主存中的自动抢红包历史记录。 */
+    fun readRedPacketRecords(context: Context): List<io.github.juwanhwang.autoqqpet.optimizer.RedPacketRecord> =
+        io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory.parseList(
+            prefs(context).getString(EXTRACT_RED_PACKET_RECORDS, null),
+        )
+
+    /** 收到 QQ 侧广播来的单条抢红包记录，按 billNo 去重合并落盘。 */
+    fun appendRedPacketRecord(context: Context, eventJson: String) {
+        val rec = io.github.juwanhwang.autoqqpet.optimizer.RedPacketRecord.parse(eventJson) ?: return
+        synchronized(redPacketLock) {
+            val sp = prefs(context)
+            val clearedAt = sp.getLong(EXTRACT_RED_PACKET_CLEARED_AT, 0L)
+            val existing = io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory.parseList(
+                sp.getString(EXTRACT_RED_PACKET_RECORDS, null),
+            )
+            val merged = io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory.mergeRecords(
+                existing = existing,
+                incoming = listOf(rec),
+                clearedAtMs = clearedAt,
+            )
+            sp.edit().putString(
+                EXTRACT_RED_PACKET_RECORDS,
+                io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory.encodeList(merged),
+            ).commit()
+        }
+    }
+
+    /** 合并来自 QQ 本地缓冲的多条抢红包记录（补偿模块曾被后台冻结时漏收的记录）。 */
+    fun mergeRedPacketRecords(context: Context, listJson: String) {
+        val incoming = io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory.parseList(listJson)
+        if (incoming.isEmpty()) return
+        synchronized(redPacketLock) {
+            val sp = prefs(context)
+            val clearedAt = sp.getLong(EXTRACT_RED_PACKET_CLEARED_AT, 0L)
+            val existing = io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory.parseList(
+                sp.getString(EXTRACT_RED_PACKET_RECORDS, null),
+            )
+            val merged = io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory.mergeRecords(
+                existing = existing,
+                incoming = incoming,
+                clearedAtMs = clearedAt,
+            )
+            val encoded = io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory.encodeList(merged)
+            if (encoded != sp.getString(EXTRACT_RED_PACKET_RECORDS, null)) {
+                sp.edit().putString(EXTRACT_RED_PACKET_RECORDS, encoded).commit()
+            }
+        }
+    }
+
+    /** 清空全部抢红包记录，并记下清空时间戳防止旧缓冲回灌。 */
+    fun clearRedPacketRecords(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        synchronized(redPacketLock) {
+            prefs(context).edit()
+                .putString(EXTRACT_RED_PACKET_RECORDS, "[]")
+                .putLong(EXTRACT_RED_PACKET_CLEARED_AT, nowMs)
+                .commit()
+        }
     }
 
     fun read(context: Context, slot: String): String? = prefs(context).getString(slot, null)
@@ -651,7 +718,7 @@ object Store {
     /** QQ 进程侧发送用的构造器（同一个 action，不指名包就没人收）。 */
     fun hostIntent(
         settingsJson: String? = null, dailyJson: String? = null, friendsJson: String? = null, ask: String? = null,
-        diag: String? = null, askUin: String? = null,
+        diag: String? = null, askUin: String? = null, redPacketEvent: String? = null,
     ): Intent = Intent(ACTION).setPackage(MODULE_PKG).apply {
         putExtra(EXTRA_FROM, QQ_PKG)
         ask?.let { putExtra(EXTRA_ASK, it) }
@@ -663,6 +730,7 @@ object Store {
             putExtra(EXTRACT_DIAG, it)
             putExtra(EXTRACT_DIAG_AT, System.currentTimeMillis())
         }
+        redPacketEvent?.let { putExtra(EXTRACT_RED_PACKET_EVENT, it) }
     }
 
     private const val QQ_PKG = "com.tencent.mobileqq"

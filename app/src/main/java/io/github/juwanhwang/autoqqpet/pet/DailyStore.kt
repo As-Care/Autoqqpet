@@ -527,6 +527,7 @@ class DailyStore(
                 .remove("adv_gold_capped")  // 冒险金币到顶标记按天重开（累计/连段在 counts 里，随 counts 一起清）
                 .remove("feed-fail-ban-until")  // 照顾 Ban 冷却的到期时刻按天重开（命中次数在 counts 里同清）
                 .remove("bath-fail-ban-until")
+                .remove(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED_UIN)
                 .also { ed ->
                     // 跨天只清各账号的日累计。待确认、已核销请求的时间戳和最近结果必须保留。
                     for (key in prefs.all.keys) {
@@ -577,6 +578,27 @@ class DailyStore(
             if (value > 0) map[action] = value else map.remove(action)
             prefs.edit().putString("counts", map.entries.joinToString(";") { "${it.key}:${it.value}" }).commit()
         }
+    }
+
+    /** 今日已被确认达到被雇打工上限的目标大号 UIN（跨天自动清空）。 */
+    fun workMainCappedUin(): String {
+        rollDayIfNeeded()
+        return normalizeUin(prefs.getString(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED_UIN, ""))
+    }
+
+    /** 标记指定大号今日已达到被雇打工上限（同步落盘，跨天自动重置）。 */
+    fun markWorkMainCapped(mainUin: String) {
+        val uin = normalizeUin(mainUin)
+        setCount(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED, 1)
+        if (uin.isNotEmpty()) {
+            prefs.edit().putString(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED_UIN, uin).commit()
+        }
+    }
+
+    /** 清除今日大号被雇打工上限标记（当查询确认大号可雇时调用）。 */
+    fun clearWorkMainCapped() {
+        setCount(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED, 0)
+        prefs.edit().remove(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED_UIN).commit()
     }
 
     /**
@@ -870,6 +892,22 @@ class DailyStore(
         // 正常/进行中/满时被拒行按开工时的分钟口径向上取整（与旧版一致：90 秒的一趟记 2 分钟）；
         // 提前召回行已改写为实际耗时，按整分钟向下取整（<60s 秒撤计 0 分钟，绝不把 4h 标称时长虚算进疲劳）。
         for (e in journalEntries()) {
+            if (e.tag == "study" || e.tag == "work") {
+                sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
+            }
+        }
+        return (sum + prefs.getInt("fatigue", 0)).coerceAtLeast(0)
+    }
+
+    /**
+     * 学工累计分钟（排除指定正在进行的 [storyId]）：用于判断该趟任务开工前是否已达 8 小时疲劳线，
+     * 避免将本趟标称时长算进自身起算疲劳而误拦截未疲劳满档加速。
+     */
+    fun fatigueMinutesExcluding(storyId: String): Int {
+        rollDayIfNeeded()
+        var sum = 0
+        for (e in journalEntries()) {
+            if (storyId.isNotEmpty() && e.storyId == storyId) continue
             if (e.tag == "study" || e.tag == "work") {
                 sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
             }
@@ -1938,12 +1976,13 @@ class DailyStore(
      * 记录刚启动的主任务。[sub]/[expected]/[name] 是开工时目录给的“预期”（打工=工分、学习=属性），
      * 到期后与 0x9874 结算明细的实收比对判疲劳（见 PayMonitor.settlementDrop）。
      */
-    fun setPending(storyId: String, kind: String, expectedEndMillis: Long, durationMin: Int, sub: Long = 0, expected: Int = 0, name: String = "", durationSec: Long = 0, encourageTarget: Int = 0, dispatchedAtMs: Long = 0, career: Long = 0) {
+    fun setPending(storyId: String, kind: String, expectedEndMillis: Long, durationMin: Int, sub: Long = 0, expected: Int = 0, name: String = "", durationSec: Long = 0, encourageTarget: Int = 0, dispatchedAtMs: Long = 0, career: Long = 0, fatigued: Boolean = false) {
         prefs.edit().putLong("pend.sec", durationSec).putLong("pend.at", dispatchedAtMs)
             .putString("pend.id", storyId).putString("pend.kind", kind)
             .putLong("pend.end", expectedEndMillis).putInt("pend.dur", durationMin)
             .putLong("pend.sub", sub).putInt("pend.exp", expected).putString("pend.name", name)
             .putLong("pend.career", career)
+            .putBoolean("pend.fatigued", fatigued)
             .putInt("pend.retry", 0)
             // 自动鼓励记账（v2.1.2）：目标次数只由开工时写入（>0 才补发），已发次数/上次时刻随补发更新
             .putInt("pend.enc_target", encourageTarget).putInt("pend.enc_done", 0).putLong("pend.enc_at", 0L)
@@ -1993,6 +2032,8 @@ class DailyStore(
     fun pendingDeductedSec(): Long = prefs.getLong("pend.deducted_sec", 0L).coerceAtLeast(0L)
     /** 当前挂起任务本趟已使用的沙漏个数（受 `hourglass_max_per_task` 约束）。 */
     fun pendingHourglassUsed(): Int = prefs.getInt("pend.hg_used", 0).coerceAtLeast(0)
+    /** 当前挂起任务在开工时是否已被服务端标记为疲劳单（如 v2701 委托 `isFatigue == true`）。 */
+    fun pendingFatigued(): Boolean = prefs.getBoolean("pend.fatigued", false)
 
     /** 加速沙漏生效后更新挂起任务的真实到期时刻与累计扣减秒数（绝不改标称总时长，避免误判早退）。 */
     fun updatePendingAcceleration(newEndMs: Long, deductedSec: Long, addedHourglassCount: Int = 0) {
@@ -2060,7 +2101,7 @@ class DailyStore(
 
     fun clearPending() {
         prefs.edit().remove("pend.id").remove("pend.kind").remove("pend.end").remove("pend.dur").remove("pend.retry").remove("pend.at")
-            .remove("pend.sub").remove("pend.exp").remove("pend.name").remove("pend.deducted_sec").remove("pend.hg_used")
+            .remove("pend.sub").remove("pend.exp").remove("pend.name").remove("pend.deducted_sec").remove("pend.hg_used").remove("pend.fatigued")
             .remove("pend.enc_target").remove("pend.enc_done").remove("pend.enc_at").remove("pend.weather")
             .remove("pend.weather.tries").remove("pend.weather.rtries").remove("pend.weather.next").remove("pend.weather.done").commit()
     }

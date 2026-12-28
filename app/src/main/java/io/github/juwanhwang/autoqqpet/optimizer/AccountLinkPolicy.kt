@@ -22,6 +22,8 @@ object AccountLinkPolicy {
 
     // DailyStore 每日计数器键（存 counts，按 autoqqpet_daily_<selfUin> 分身/分号隔离，零点自动清零）
     const val KEY_PK_HIRE_DONE = "link_pk_hire_done"
+    const val KEY_PK_HIRE_CONTRACTS = "link_pk_hire_contracts"
+    const val KEY_PK_GUARD_NEED_CANCEL = "link_pk_guard_need_cancel"
     const val KEY_PK_HIRE_ATTEMPTS = "link_pk_hire_attempts"
     const val KEY_PK_HIRE_CAPPED = "link_pk_hire_capped"
     const val KEY_PK_LOSE_LOSSES = "link_pk_lose_losses"
@@ -30,6 +32,7 @@ object AccountLinkPolicy {
     const val KEY_PK_LOSE_CAPPED = "link_pk_lose_capped"
     const val KEY_WORK_HIRE_DONE = "link_work_hire_done"
     const val KEY_WORK_MAIN_CAPPED = "link_work_main_capped"
+    const val KEY_WORK_MAIN_CAPPED_UIN = "link_work_main_capped_uin"
 
     /** 真机 pet_pk.apk 实证：0x975e_1 / 0x9ab2_1 / 0x985d_0 的业务拒码区间。 */
     val PK_GUARD_BUSINESS_CODE_RANGE: IntRange = 135030..135099
@@ -39,6 +42,14 @@ object AccountLinkPolicy {
     const val PK_MIN_CLEAN = 15
     const val PK_HIRE_THROTTLE_MIN_MS = 60_000L
     const val PK_HIRE_THROTTLE_MAX_MS = 180_000L
+    /** 刷佣金模式最后一次雇佣同合约免费连打（凑满 10 场）的紧凑场间节流，缩短大号占坑时长。 */
+    const val PK_REUSE_THROTTLE_MIN_MS = 25_000L
+    const val PK_REUSE_THROTTLE_MAX_MS = 45_000L
+    /** 小号金币暂不足付保镖新雇费时的复查退避（等打工攒够金币再继续雇）。 */
+    const val PK_GOLD_RETRY_MS = 5 * 60_000L
+    /** 若小号整天缺金币雇不起，晚上 22:30 起自动放行送败 3 场，确保大号每日 3 胜绝不落空。 */
+    const val PK_LATE_EVENING_LOSE_HOUR = 22
+    const val PK_LATE_EVENING_LOSE_MINUTE = 30
     const val PK_LOSE_THROTTLE_MIN_MS = 45_000L
     const val PK_LOSE_THROTTLE_MAX_MS = 120_000L
     const val PK_GUARD_BUSY_BACKOFF_MS = 5 * 60_000L
@@ -61,8 +72,14 @@ object AccountLinkPolicy {
         val mainName: String = "",
         val pkHireOn: Boolean = true,
         val pkHireTarget: Int = 5,
+        /** 刷佣金模式：前 N-1 次打完 1 场立刻 0x9bb3_0 取消雇佣重雇；关闭时 100% 沿用旧复用逻辑。 */
+        val pkCycleRehireOn: Boolean = false,
+        /** 刷佣金模式子开关：第 N 次付费雇佣后免费复用打满今日 10 场收益 PK 再取消雇佣并送败。 */
+        val pkFillTenOn: Boolean = true,
         val workHireOn: Boolean = true,
         val workWaitPolicy: String = WAIT_POLICY_WAIT,
+        /** 大号今日达被雇时间/次数上限后，当天是否放行小号按原计划正常打工（次日零点自动恢复强约束）。 */
+        val workCapFallback: Boolean = true,
         val pkLoseOn: Boolean = true,
         val pkLoseTarget: Int = 3,
         val pkLoseTiming: String = LOSE_TIMING_AFTER_REWARD,
@@ -114,6 +131,10 @@ object AccountLinkPolicy {
     data class DailyCounters(
         val pkTotalToday: Int = 0,
         val pkHireDone: Int = 0,
+        /** 今日已完成的付费新雇大号 PK 合约次数（刷佣金模式专用）。 */
+        val pkHireContracts: Int = 0,
+        /** 当前大号 PK 保镖合约待取消（上次取消失败或末次满 10 场后尚未取消）。 */
+        val pkGuardNeedCancel: Boolean = false,
         val pkHireAttempts: Int = 0,
         val pkHireCapped: Boolean = false,
         val pkLoseLosses: Int = 0,
@@ -127,7 +148,14 @@ object AccountLinkPolicy {
 
     sealed interface PkAction {
         data class SelfRefBlocked(val mainUin: String) : PkAction
-        data class HireMainPk(val mainUin: String, val remaining: Int) : PkAction
+        data class CancelMainPkGuard(val mainUin: String, val reason: String) : PkAction
+        data class HireMainPk(
+            val mainUin: String,
+            val remaining: Int,
+            val cancelAfterMatch: Boolean = false,
+            val requireFreshContract: Boolean = false,
+            val reuseFinalContract: Boolean = false,
+        ) : PkAction
         data class LoseToMainPk(val mainUin: String, val remainingLosses: Int) : PkAction
         /** Phase 1 雇大号 PK 仍在进行中且收益名额紧张，暂不让普通随机 PK 抢占当日 10 次收益名额。 */
         data class DeferNormalPk(val waitMs: Long, val reason: String) : PkAction
@@ -151,6 +179,7 @@ object AccountLinkPolicy {
         pkHireCapped: Boolean = false,
     ): Int {
         if (config.pkLoseTiming == LOSE_TIMING_ANYTIME) return 0
+        if (config.pkHireOn && config.pkCycleRehireOn && config.pkFillTenOn && !pkHireCapped) return 10
         if (normalPkOn && (normalPkMax < 0 || normalPkMax >= 10)) return 10
         val fromHire = if (config.pkHireOn && !pkHireCapped) config.pkHireTarget.coerceAtLeast(0) else 0
         val fromNormal = if (normalPkOn && normalPkMax > 0) normalPkMax else 0
@@ -196,35 +225,122 @@ object AccountLinkPolicy {
         lastPkLoseAtMs: Long = 0L,
         pkHireThrottleMs: Long = PK_HIRE_THROTTLE_MIN_MS,
         pkLoseThrottleMs: Long = PK_LOSE_THROTTLE_MIN_MS,
+        pkGoldBackoffUntilMs: Long = 0L,
+        localHour: Int = 12,
+        localMinute: Int = 0,
     ): PkAction {
         if (!config.enabled) return PkAction.None("联动未开启")
         if (config.isSelfReferencing(selfUin)) return PkAction.SelfRefBlocked(config.cleanMainUin)
         if (!config.hasValidMain(selfUin)) return PkAction.None("未配置有效目标大号")
 
         val mainUin = config.cleanMainUin
-        val hirePending = config.effectivePkHireOn(selfUin) &&
-            !counters.pkHireCapped &&
-            counters.pkHireDone < config.pkHireTarget
+        val lateEveningForLose = localHour > PK_LATE_EVENING_LOSE_HOUR ||
+            (localHour == PK_LATE_EVENING_LOSE_HOUR && localMinute >= PK_LATE_EVENING_LOSE_MINUTE)
 
-        if (hirePending) {
-            val remaining = (config.pkHireTarget - counters.pkHireDone).coerceAtLeast(1)
-            if (!hasEnoughCareForPk(stamina, clean)) {
-                return PkAction.DeferNormalPk(60_000L, "体力或清洁低于 $PK_MIN_STAMINA，等待照顾后继续雇大号 PK")
+        // —— 刷佣金模式（每次打完自动解雇重雇 + 可选末次打满 10 场收益 PK）——
+        if (config.effectivePkHireOn(selfUin) && config.pkCycleRehireOn) {
+            val targetContracts = config.pkHireTarget.coerceAtLeast(1)
+            val contractsDone = counters.pkHireContracts
+            val needMoreContracts = !counters.pkHireCapped && contractsDone < targetContracts
+            val inFinalReusePhase = !counters.pkHireCapped &&
+                contractsDone >= targetContracts &&
+                config.pkFillTenOn &&
+                !counters.pkRewardCapObserved &&
+                counters.pkTotalToday < 10
+
+            // 0. 任何情况下只要有残留待取消合约且不在“末次免费连打 10 场”阶段，立刻先 0x9bb3_0 解雇释放大号
+            if (counters.pkGuardNeedCancel && !inFinalReusePhase) {
+                return PkAction.CancelMainPkGuard(mainUin, "取消大号 PK 保镖雇佣以释放槽位/准备下一轮重雇")
             }
-            if (pkHireBackoffUntilMs > nowMs) {
-                val waitMs = pkHireBackoffUntilMs - nowMs
-                return if (counters.pkTotalToday + remaining >= 10) {
-                    PkAction.DeferNormalPk(waitMs, "大号保镖暂忙退避中，保留收益 PK 额度")
+
+            // 1A. 第 1 ~ N 次付费新雇
+            if (needMoreContracts) {
+                // 小号金币暂不足：白天按做法 A 暂缓等待打工攒够 350（绝不让普通 PK 抢掉 10 场名额）；
+                // 若选了“随时送败”或已到晚间 22:30 仍缺金币，则放行进入阶段 3 确保大号 3 胜不落空。
+                if (pkGoldBackoffUntilMs > nowMs) {
+                    val allowLoseWhileBroke = config.effectivePkLoseOn(selfUin) &&
+                        !counters.pkLoseCapped &&
+                        counters.pkLoseLosses < config.pkLoseTarget &&
+                        (config.pkLoseTiming == LOSE_TIMING_ANYTIME || lateEveningForLose)
+                    if (!allowLoseWhileBroke) {
+                        return PkAction.DeferNormalPk(
+                            (pkGoldBackoffUntilMs - nowMs).coerceAtLeast(1_000L),
+                            "小号金币暂不足雇大号保镖，暂缓 PK 等打工攒够金币再继续",
+                        )
+                    }
+                    // 落入下方 Phase 3 兜底送败（同时标记 skipRewardGateForLateBroke）
                 } else {
-                    PkAction.Wait(waitMs, "大号保镖暂忙，等待退避结束")
+                    if (!hasEnoughCareForPk(stamina, clean)) {
+                        return PkAction.DeferNormalPk(60_000L, "体力或清洁低于 $PK_MIN_STAMINA，等待照顾后继续雇大号 PK")
+                    }
+                    if (pkHireBackoffUntilMs > nowMs) {
+                        return PkAction.DeferNormalPk(pkHireBackoffUntilMs - nowMs, "大号保镖暂忙退避中，保留收益 PK 额度")
+                    }
+                    val sinceLast = if (lastPkHireAtMs > 0L) nowMs - lastPkHireAtMs else Long.MAX_VALUE
+                    if (sinceLast in 0L until pkHireThrottleMs) {
+                        return PkAction.DeferNormalPk(pkHireThrottleMs - sinceLast, "雇大号 PK 场间节流中")
+                    }
+                    val nextContractIdx = contractsDone + 1
+                    val isLastContract = nextContractIdx >= targetContracts
+                    val keepForFillTen = isLastContract && config.pkFillTenOn &&
+                        !counters.pkRewardCapObserved && (counters.pkTotalToday + 1) < 10
+                    return PkAction.HireMainPk(
+                        mainUin = mainUin,
+                        remaining = (targetContracts - contractsDone).coerceAtLeast(1),
+                        cancelAfterMatch = !keepForFillTen,
+                        requireFreshContract = true,
+                        reuseFinalContract = false,
+                    )
                 }
             }
-            val sinceLast = if (lastPkHireAtMs > 0L) nowMs - lastPkHireAtMs else Long.MAX_VALUE
-            if (sinceLast in 0L until pkHireThrottleMs) {
-                val waitMs = pkHireThrottleMs - sinceLast
-                return PkAction.DeferNormalPk(waitMs, "雇大号 PK 场间节流中")
+
+            // 1B. 第 N 次付费雇佣完成后的同合约免费连打（默认第 5 次凑满今日 10 场收益 PK，第 10 场结束立刻解雇）
+            if (inFinalReusePhase) {
+                if (!hasEnoughCareForPk(stamina, clean)) {
+                    return PkAction.DeferNormalPk(60_000L, "体力或清洁低于 $PK_MIN_STAMINA，等待照顾后继续复用大号打满 10 场")
+                }
+                if (pkHireBackoffUntilMs > nowMs) {
+                    return PkAction.DeferNormalPk(pkHireBackoffUntilMs - nowMs, "大号保镖暂忙退避中，等待继续打满 10 场")
+                }
+                val sinceLast = if (lastPkHireAtMs > 0L) nowMs - lastPkHireAtMs else Long.MAX_VALUE
+                if (sinceLast in 0L until pkHireThrottleMs) {
+                    return PkAction.DeferNormalPk(pkHireThrottleMs - sinceLast, "末次雇佣免费连打场间节流中")
+                }
+                val isFinalRewardMatch = (counters.pkTotalToday + 1) >= 10
+                return PkAction.HireMainPk(
+                    mainUin = mainUin,
+                    remaining = (10 - counters.pkTotalToday).coerceAtLeast(1),
+                    cancelAfterMatch = isFinalRewardMatch,
+                    requireFreshContract = false,
+                    reuseFinalContract = true,
+                )
             }
-            return PkAction.HireMainPk(mainUin, remaining)
+        } else {
+            // —— 原有常规模式（关闭刷佣金开关时 100% 沿用既有行为）——
+            val hirePending = config.effectivePkHireOn(selfUin) &&
+                !counters.pkHireCapped &&
+                counters.pkHireDone < config.pkHireTarget
+
+            if (hirePending) {
+                val remaining = (config.pkHireTarget - counters.pkHireDone).coerceAtLeast(1)
+                if (!hasEnoughCareForPk(stamina, clean)) {
+                    return PkAction.DeferNormalPk(60_000L, "体力或清洁低于 $PK_MIN_STAMINA，等待照顾后继续雇大号 PK")
+                }
+                if (pkHireBackoffUntilMs > nowMs) {
+                    val waitMs = pkHireBackoffUntilMs - nowMs
+                    return if (counters.pkTotalToday + remaining >= 10) {
+                        PkAction.DeferNormalPk(waitMs, "大号保镖暂忙退避中，保留收益 PK 额度")
+                    } else {
+                        PkAction.Wait(waitMs, "大号保镖暂忙，等待退避结束")
+                    }
+                }
+                val sinceLast = if (lastPkHireAtMs > 0L) nowMs - lastPkHireAtMs else Long.MAX_VALUE
+                if (sinceLast in 0L until pkHireThrottleMs) {
+                    val waitMs = pkHireThrottleMs - sinceLast
+                    return PkAction.DeferNormalPk(waitMs, "雇大号 PK 场间节流中")
+                }
+                return PkAction.HireMainPk(mainUin, remaining)
+            }
         }
 
         // Phase 3：每天输 N 次 PK 给大号
@@ -233,8 +349,10 @@ object AccountLinkPolicy {
             loseCircuitBrokenReason(config.pkLoseTarget, counters)?.let {
                 return PkAction.CircuitBroken(it)
             }
+            val lateBrokeBypass = config.pkCycleRehireOn && pkGoldBackoffUntilMs > nowMs &&
+                (config.pkLoseTiming == LOSE_TIMING_ANYTIME || lateEveningForLose)
             val threshold = pkLoseRewardThreshold(config, normalPkOn, normalPkMax, counters.pkHireCapped)
-            val rewardReady = counters.pkRewardCapObserved || counters.pkTotalToday >= threshold
+            val rewardReady = lateBrokeBypass || counters.pkRewardCapObserved || counters.pkTotalToday >= threshold
             if (!rewardReady) {
                 return PkAction.None("等待收益 PK 达到阈值（${counters.pkTotalToday}/$threshold）后再送败")
             }
@@ -324,11 +442,40 @@ object AccountLinkPolicy {
         else -> 5 * 60_000L
     }
 
-    /** 判断打工雇佣拒单是否表示大号今日被雇已达上限。 */
+    /** 判断打工雇佣拒单是否表示大号今日被雇（次数或时长）已达上限。 */
     fun isWorkMainCappedReject(message: String): Boolean {
         val m = message.trim()
-        return listOf("无法继续被雇佣", "被雇佣上限", "雇佣次数已达上限", "上限", "已满").any { m.contains(it) }
+        if (m.isEmpty()) return false
+        val direct = listOf(
+            "无法继续被雇", "不能再被雇", "被雇佣上限", "被雇上限",
+            "被雇时间", "被雇时长", "雇佣次数已达上限", "雇佣时间已达上限", "雇佣时长已达上限",
+            "上限", "已满", "明日", "明天",
+        )
+        return direct.any { m.contains(it) }
     }
+
+    /**
+     * 判断指定目标大号今天是否已被确认达到被雇打工上限：
+     *  - 若记录了具体已达上限的大号 UIN（`cappedMainUin` 非空），仅当与当前 `mainUin` 一致时视为上限（盘中改换目标大号不串判）；
+     *  - 否则兼容旧版纯计数标记 `legacyCappedFlag`。
+     */
+    fun isMainCappedToday(mainUin: String, cappedMainUin: String?, legacyCappedFlag: Boolean): Boolean {
+        val target = normalizeUin(mainUin)
+        if (target.isEmpty()) return false
+        val capped = normalizeUin(cappedMainUin)
+        return if (capped.isNotEmpty()) capped == target else legacyCappedFlag
+    }
+
+    /** 大号今日已达被雇上限且开启「大号达上限后按原计划跑」时，返回 true 表示今日放行小号按原计划打工。 */
+    fun shouldFallbackWorkOnMainCap(
+        config: Config,
+        selfUin: String?,
+        rankMode: Boolean,
+        cappedMainUin: String?,
+        legacyCappedFlag: Boolean,
+    ): Boolean = config.effectiveWorkHireOn(rankMode, selfUin) &&
+        config.workCapFallback &&
+        isMainCappedToday(config.cleanMainUin, cappedMainUin, legacyCappedFlag)
 
     // ———— 大号侧/互雇被雇召回策略 ————
 

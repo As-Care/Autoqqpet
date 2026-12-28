@@ -37,6 +37,10 @@ class StoreReceiver : BroadcastReceiver() {
         intent.getStringExtra(Store.EXTRACT_DIAG)?.let {
             Store.saveDiag(context, it, intent.getLongExtra(Store.EXTRACT_DIAG_AT, System.currentTimeMillis()))
         }
+        // 自动抢红包单条实时记录（与宠物数据独立，按 billNo 去重合并落盘）
+        intent.getStringExtra(Store.EXTRACT_RED_PACKET_EVENT)?.let {
+            Store.appendRedPacketRecord(context, it)
+        }
 
         if (intent.getStringExtra(Store.EXTRA_ASK) != null) {
             val sp = Store.prefs(context)

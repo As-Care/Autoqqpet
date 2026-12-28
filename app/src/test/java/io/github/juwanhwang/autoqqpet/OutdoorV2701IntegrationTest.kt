@@ -340,9 +340,20 @@ class OutdoorV2701IntegrationTest {
     @Test
     fun dailyStoreAndRunnerConfigPersistV2701AccelerationAndAll15Keys() {
         val ds = DailyStore(ctx)
-        ds.setPending("6400_10_sid", "work", 1_798_002_700_000L, 45, durationSec = 2700L, name = "造梦师")
+        ds.setPending("6400_10_sid", "work", 1_798_002_700_000L, 45, durationSec = 2700L, name = "造梦师", fatigued = true)
         assertEquals(0L, ds.pendingDeductedSec())
         assertEquals(0, ds.pendingHourglassUsed())
+        assertTrue(ds.pendingFatigued())
+
+        // 排除当前正在进行的 storyId 算开工前疲劳，避免把 45m 自身计入导致临近 8h 满档单被误判疲劳
+        val zone = java.time.ZoneId.systemDefault()
+        val today = java.time.LocalDate.ofEpochDay(io.github.juwanhwang.autoqqpet.pet.Day.today().toLong())
+        val prevStartMs = today.atTime(0, 10).atZone(zone).toInstant().toEpochMilli()
+        val curStartMs = today.atTime(8, 0).atZone(zone).toInstant().toEpochMilli()
+        assertTrue(ds.appendReconciled("6400_10_prev", "work", prevStartMs, 440 * 60L))
+        assertTrue(ds.appendReconciled("6400_10_sid", "work", curStartMs, 45 * 60L))
+        assertEquals(485, ds.fatigueMinutes())
+        assertEquals(440, ds.fatigueMinutesExcluding("6400_10_sid"))
 
         ds.updatePendingAcceleration(newEndMs = 1_798_002_100_000L, deductedSec = 600L, addedHourglassCount = 10)
         assertEquals(1_798_002_100_000L, ds.pendingEnd())
@@ -360,6 +371,7 @@ class OutdoorV2701IntegrationTest {
         ds.clearPending()
         assertEquals(0L, ds.pendingDeductedSec())
         assertEquals(0, ds.pendingHourglassUsed())
+        assertFalse(ds.pendingFatigued())
 
         // RunnerConfig.fromPrefs 往返校验
         val sp = ctx.getSharedPreferences("v2701_test_settings", Context.MODE_PRIVATE)
@@ -376,6 +388,7 @@ class OutdoorV2701IntegrationTest {
             .putBoolean(SettingKeys.HOURGLASS_ON.key, true)
             .putString(SettingKeys.HOURGLASS_SCOPE.key, "both")
             .putString(SettingKeys.HOURGLASS_STRATEGY.key, "anti_overflow")
+            .putString(SettingKeys.HOURGLASS_FATIGUE_MODE.key, "pause")
             .putInt(SettingKeys.HOURGLASS_MIN_REMAIN_MIN.key, 45)
             .putInt(SettingKeys.HOURGLASS_RESERVE.key, 15)
             .putInt(SettingKeys.HOURGLASS_MAX_PER_TASK.key, 0)
@@ -393,6 +406,7 @@ class OutdoorV2701IntegrationTest {
         assertTrue(cfg.hourglassOn)
         assertEquals(HourglassPolicy.Scope.BOTH, cfg.hourglassConfig.scope)
         assertEquals(HourglassPolicy.Strategy.ANTI_OVERFLOW, cfg.hourglassConfig.strategy)
+        assertEquals(HourglassPolicy.FatigueMode.PAUSE, cfg.hourglassConfig.fatigueMode)
         assertEquals(45, cfg.hourglassConfig.minRemainMin)
         assertEquals(15, cfg.hourglassConfig.reserve)
         assertEquals(0, cfg.hourglassConfig.maxPerTask)
@@ -413,11 +427,12 @@ class OutdoorV2701IntegrationTest {
             SettingKeys.HOURGLASS_ON.key,
             SettingKeys.HOURGLASS_SCOPE.key,
             SettingKeys.HOURGLASS_STRATEGY.key,
+            SettingKeys.HOURGLASS_FATIGUE_MODE.key,
             SettingKeys.HOURGLASS_MIN_REMAIN_MIN.key,
             SettingKeys.HOURGLASS_RESERVE.key,
             SettingKeys.HOURGLASS_MAX_PER_TASK.key,
         )
-        assertEquals(15, v2701Keys.size)
+        assertEquals(16, v2701Keys.size)
         for (k in v2701Keys) {
             assertNotNull("SettingKeys 缺少 $k", SettingKeys.def(k))
             assertTrue("Store.SETTINGS_KEYS 缺少 $k", k in Store.SETTINGS_KEYS)
@@ -460,12 +475,18 @@ class OutdoorV2701IntegrationTest {
         assertTrue(setting(SettingKeys.WORK_REFRESH_MAX_TICKETS.key).visible(env))
         assertTrue(setting(SettingKeys.WORK_REFRESH_TICKET_RESERVE.key).visible(env))
 
-        // 开启沙漏并切换策略 → min_remain 专属项按策略显隐
+        // 开启沙漏并切换策略 → min_remain 与 fatigue_mode 专属项按策略显隐
         stateBools[SettingKeys.HOURGLASS_ON.key] = true
         assertTrue(setting(SettingKeys.HOURGLASS_SCOPE.key).visible(env))
         assertTrue(setting(SettingKeys.HOURGLASS_MIN_REMAIN_MIN.key).visible(env))
+        assertTrue(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
         stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "burn_all"
         assertFalse(setting(SettingKeys.HOURGLASS_MIN_REMAIN_MIN.key).visible(env))
+        assertTrue(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
+        stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "anti_overflow"
+        assertFalse(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
+        stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "rank_only"
+        assertFalse(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
 
         // 确认弹窗与不限值配置校验
         val ticketToggle = setting(SettingKeys.WORK_REFRESH_TICKET_ON.key) as Toggle
@@ -563,5 +584,378 @@ class OutdoorV2701IntegrationTest {
         assertTrue(rows[2].second.contains("下次恢复"))
         assertTrue(rows[3].second.contains("10 颗"))
         assertTrue(rows[3].second.contains("10分钟"))
+    }
+
+    @Test
+    fun afterHourglassJitterIsBriskAndStartMainArmsRecheckForLongWork() {
+        val rng = kotlin.random.Random(42)
+        repeat(20) {
+            val j = io.github.juwanhwang.autoqqpet.optimizer.HumanJitter.forWake("after-hourglass", 1_000L, rng)
+            assertTrue("after-hourglass 抖动应落在 500..1499ms，实际=$j", j in 500L until 1_500L)
+        }
+
+        // 验证长打工在 startMain 后排 5 分钟 recheck（及时发现手动沙漏结算，不再干等 20 分钟看门狗）
+        val scheduled = mutableListOf<Pair<Long, String>>()
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) {
+                scheduled += (wallMillis - System.currentTimeMillis()).coerceAtLeast(0L) to tag
+            }
+            override fun scheduleAfter(delayMillis: Long, tag: String) {
+                scheduled += delayMillis to tag
+            }
+        }
+        val ds = DailyStore(ctx)
+        val view = RunnerView()
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10001"
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, _, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10001"); str(8, "pet_1") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb { msg(1) { num(1, 0); num(2, 0) } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name ->
+                    cb.onResult(0, pb {
+                        str(1, "6400_10_long_work")
+                        msg(4) { num(1, 51); num(2, 14_400); num(3, 14_400); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val cfg = RunnerConfig(
+            workFirst = true, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, workItemOn = false, hourglassOn = false,
+        )
+        val runner = AutoRunner(svc, ds, null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), view)
+        val rawJob = io.github.juwanhwang.autoqqpet.pet.SceneOption("长单打工", 101L, true, duration = "240分钟")
+        val job = io.github.juwanhwang.autoqqpet.pet.JobInfo(
+            name = "长单打工", careerType = 1L, subEventType = 101L,
+            income = 500, incomeKnown = true, points = 80, staminaCost = 10, cleanCost = 10,
+            durationMin = 240, durationSec = 14_400L, credit = 80, canDo = true,
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = emptyList(), jobs = listOf(job), biscuits = 10, soap = 10,
+            rawCourses = emptyList(), rawJobs = listOf(rawJob),
+        )
+        val res = runner.startMain(io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, "长单打工", "test", sub = 101L), snap)
+        assertTrue("应成功开工，实际=$res", res.startsWith("started:work:"))
+        assertEquals("4 小时打工开工后应先排 recheck 而非 4 小时直睡", "recheck", scheduled.last().second)
+        assertTrue("recheck 延迟应约 5 分钟，实际=${scheduled.last().first}", scheduled.last().first in 295_000L..330_000L)
+    }
+
+    @Test
+    fun startMainHourglassFinishImmediatelySettlesAndArmsAfterHourglass() {
+        val scheduled = mutableListOf<Pair<Long, String>>()
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) {
+                scheduled += (wallMillis - System.currentTimeMillis()).coerceAtLeast(0L) to tag
+            }
+            override fun scheduleAfter(delayMillis: Long, tag: String) {
+                scheduled += delayMillis to tag
+            }
+        }
+        val ds = DailyStore(ctx)
+        val view = RunnerView()
+        var progressReads = 0
+        var settledCalled = false
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10001"
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, _, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10001"); str(8, "pet_1") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb { msg(1) { num(1, 0); num(2, 0) } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name ->
+                    cb.onResult(0, pb {
+                        str(1, "6400_10_hg_instant")
+                        msg(4) { num(1, 51); num(2, 600); num(3, 600); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_PROGRESS.name -> {
+                    progressReads++
+                    if (progressReads == 1) {
+                        cb.onResult(0, pb {
+                            msg(16) {
+                                msg(2) {
+                                    msg(1) { num(1, 555666L); msg(2) { num(5, 20) }; str(7, "晨光沙漏") }
+                                    num(2, 1); num(4, 20); num(5, 0)
+                                    msg(6) { msg(3) { num(1, 60) } }
+                                    num(7, 777888L)
+                                }
+                            }
+                            msg(19) { num(14, 600L) }
+                        }, null)
+                    } else {
+                        cb.onResult(0, pb { msg(19) { num(12, 600L); num(14, 0L) } }, null)
+                    }
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.ITEM_USE.name ->
+                    cb.onResult(0, pb { num(1, 0); str(3, "ok") }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_SETTLE.name -> {
+                    settledCalled = true
+                    cb.onResult(0, pb { msg(1) { str(2, "短单打工") } }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val cfg = RunnerConfig(
+            workFirst = true, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, workItemOn = false,
+            hourglassOn = true, hourglassScope = "work", hourglassStrategy = "burn_all",
+            hourglassFatigueMode = "allow", hourglassMaxPerTask = 10,
+            settleClaimOn = true, settleViewOn = false,
+        )
+        val runner = AutoRunner(svc, ds, null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), view)
+        runner.v2701Sleep = {}
+        val rawJob = io.github.juwanhwang.autoqqpet.pet.SceneOption("短单打工", 101L, true, duration = "10分钟")
+        val job = io.github.juwanhwang.autoqqpet.pet.JobInfo(
+            name = "短单打工", careerType = 1L, subEventType = 101L,
+            income = 100, incomeKnown = true, points = 20, staminaCost = 5, cleanCost = 5,
+            durationMin = 10, durationSec = 600L, credit = 20, canDo = true,
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = emptyList(), jobs = listOf(job), biscuits = 10, soap = 10,
+            rawCourses = emptyList(), rawJobs = listOf(rawJob),
+        )
+        val res = runner.startMain(io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, "短单打工", "test", sub = 101L), snap)
+        assertTrue(res.startsWith("started:work:"))
+        assertTrue("沙漏直接加速到 0 秒应立即结算", settledCalled)
+        assertTrue("结算后应标记已完成", ds.isSettled("6400_10_hg_instant"))
+        assertEquals("应立即排 after-hourglass 唤醒接下一轮刷新打工", "after-hourglass", scheduled.last().second)
+        assertTrue("after-hourglass 延迟应在 5 秒内，实际=${scheduled.last().first}", scheduled.last().first <= 5_000L)
+        assertEquals("waiting", view.activity)
+        assertTrue(view.activityText.contains("即将自动刷新并重开"))
+    }
+
+    @Test
+    fun studyOfferPolicySelectsBestForRankDailyFinaleCareAndAffordability() {
+        fun course(
+            id: String,
+            name: String,
+            durSec: Long,
+            credit: Long,
+            attrName: String = "力量",
+            attrGain: Long = 20L,
+            goldCost: Long = 30L,
+            staminaCost: Long = 10L,
+            cleanCost: Long = 8L,
+            locked: Boolean = false,
+            canDo: Boolean = true,
+            ownerNeedCare: Boolean = false,
+        ) = io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+            eventId = id,
+            name = name,
+            locked = locked,
+            durationSec = durSec,
+            costs = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", goldCost),
+                io.github.juwanhwang.autoqqpet.pet.V2701CostItem("体力", staminaCost),
+                io.github.juwanhwang.autoqqpet.pet.V2701CostItem("清洁", cleanCost),
+            ),
+            rewards = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", credit),
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("attr", attrName, attrGain),
+            ),
+            canDo = canDo,
+            ownerNeedCare = ownerNeedCare,
+        )
+
+        val lockedHigh = course("evt_lock", "未解锁高分课", 1800, 100, locked = true)
+        val slowLowRate = course("evt_slow", "基础力量", 3600, 60, attrName = "力量", attrGain = 30, goldCost = 40)
+        val fastHighRate = course("evt_fast", "冲刺智力", 1800, 50, attrName = "智力", attrGain = 25, goldCost = 50)
+        val priceyBest = course("evt_pricey", "贵族学分课", 1800, 90, attrName = "魅力", attrGain = 40, goldCost = 500)
+
+        // 1) 冲榜模式：忽略未解锁与买不起的，选学分时薪最高的 fastHighRate (100/h > 60/h)，即使 preferredName 是 slowLowRate
+        val rankSel = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectBest(
+            listOf(lockedHigh, slowLowRate, fastHighRate, priceyBest),
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.Context(
+                preferredName = "基础力量",
+                preferredAttr = "力量",
+                inRankMode = true,
+                goldAvailable = 100,
+            ),
+        )
+        assertEquals("evt_fast", rankSel.offer?.eventId)
+
+        // 2) 周日尾盘剩余时长仅 2000s：过滤掉 3600s 的长课
+        val finaleSel = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectBest(
+            listOf(slowLowRate, fastHighRate),
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.Context(
+                preferredName = "基础力量",
+                inRankMode = true,
+                maxDurationSec = 2000L,
+                goldAvailable = 100,
+            ),
+        )
+        assertEquals("evt_fast", finaleSel.offer?.eventId)
+
+        // 3) 日常模式：优先精确同名匹配
+        val dailyExact = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectBest(
+            listOf(slowLowRate, fastHighRate),
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.Context(
+                preferredName = "基础力量",
+                preferredAttr = "力量",
+                inRankMode = false,
+                goldAvailable = 100,
+            ),
+        )
+        assertEquals("evt_slow", dailyExact.offer?.eventId)
+
+        // 4) 全课需补给时返回 ownerNeedCare=true 及最低体力/清洁需求
+        val careSel = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectBest(
+            listOf(slowLowRate.copy(canDo = false, ownerNeedCare = true, costs = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701CostItem("体力", 18),
+                io.github.juwanhwang.autoqqpet.pet.V2701CostItem("清洁", 12),
+            ))),
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.Context(goldAvailable = 100),
+        )
+        assertNull(careSel.offer)
+        assertTrue(careSel.ownerNeedCare)
+        assertEquals(18, careSel.needStamina)
+        assertEquals(12, careSel.needClean)
+    }
+
+    @Test
+    fun startMainDispatchesV2701StudyVia9fc1AndFallsBackToLegacyWhenEmpty() {
+        val scheduled = mutableListOf<Pair<Long, String>>()
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) {
+                scheduled += (wallMillis - System.currentTimeMillis()).coerceAtLeast(0L) to tag
+            }
+            override fun scheduleAfter(delayMillis: Long, tag: String) {
+                scheduled += delayMillis to tag
+            }
+        }
+        val ds = DailyStore(ctx)
+        val view = RunnerView().apply { v2701Enabled = true }
+        var returnEmptyCatalog = false
+        var lastStartBody: ByteArray? = null
+
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10001"
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10001"); str(8, "pet_1") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb {
+                        msg(1) { num(1, 0); num(2, 0); num(30, 4) }
+                        msg(101) { num(1, 4) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STUDY_V2701_CATALOG.name -> {
+                    if (returnEmptyCatalog) {
+                        cb.onResult(0, ByteArray(0), null)
+                    } else {
+                        cb.onResult(0, pb {
+                            msg(1) {
+                                str(1, "小学")
+                                num(6, 1)
+                                msg(3) { str(1, "三年级"); num(6, 3) }
+                            }
+                            msg(10) {
+                                str(1, "高等跨栏")
+                                str(3, "study_evt_99")
+                                num(4, 0)
+                                num(5, 1)
+                                num(7, 2700)
+                                msg(10) {
+                                    str(13, "45分钟")
+                                    msg(11) {
+                                        msg(2) { str(1, "金币"); num(3, 50) }
+                                        msg(2) { str(1, "体力"); num(3, 12) }
+                                        msg(2) { str(1, "清洁"); num(3, 8) }
+                                    }
+                                    msg(12) {
+                                        msg(2) { str(1, "study_credit"); str(2, "学分"); num(4, 90) }
+                                        msg(2) { str(1, "strength"); str(2, "力量"); num(4, 30) }
+                                    }
+                                    msg(30) { num(20, 0); num(22, 1); str(24, "去上课") }
+                                }
+                            }
+                        }, null)
+                    }
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    lastStartBody = body
+                    val parsed = ProtoBuf.parseMessage(body)
+                    val isV27 = ProtoBuf.firstVarint(parsed, 100, 0L) == Proto.OUTDOOR_V2701
+                    val sid = if (isV27) "6100_10_study_v2701" else "6100_study_legacy"
+                    cb.onResult(0, pb {
+                        str(1, sid)
+                        msg(4) { num(1, 51); num(2, 2700); num(3, 2700); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val cfg = RunnerConfig(
+            rankMode = true,
+            pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, studyItemOn = false, hourglassOn = false,
+        )
+        val runner = AutoRunner(svc, ds, null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), view)
+        val rawCourse = io.github.juwanhwang.autoqqpet.pet.SceneOption("基础跨栏", 201L, true, duration = "45分钟")
+        val courseInfo = io.github.juwanhwang.autoqqpet.pet.CourseInfo(
+            name = "基础跨栏", subEventType = 201L, attr = io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH,
+            attrGain = 20, fee = 30, staminaCost = 10, cleanCost = 8, durationMin = 45, durationSec = 2700L, canDo = true,
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = listOf(courseInfo), jobs = emptyList(), biscuits = 10, soap = 10,
+            rawCourses = listOf(rawCourse), rawJobs = emptyList(),
+        )
+
+        // 1) v2701 账号走 0x9fc1_0 + 0x975e_1(f100=4, f8=study_evt_99) 生成 6100_10_*
+        val resV27 = runner.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.STUDY, "基础跨栏", "rank", sub = 201L),
+            snap,
+        )
+        assertEquals("started:study:高等跨栏", resV27)
+        val reqV27 = ProtoBuf.parseMessage(lastStartBody!!)
+        assertEquals(Proto.SCENE_SCHOOL, ProtoBuf.firstVarint(reqV27, 1))
+        assertEquals("study_evt_99", ProtoBuf.firstString(reqV27, 8))
+        assertEquals(Proto.OUTDOOR_V2701, ProtoBuf.firstVarint(reqV27, 100))
+        assertEquals("6100_10_study_v2701", ds.pendingId())
+
+        // 2) 当 0x9fc1_0 返回空目录时，平稳回退至旧版 startSchool（不带 f100=4，使用 f2=sub）
+        ds.clearPending()
+        returnEmptyCatalog = true
+        lastStartBody = null
+        val resLegacy = runner.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.STUDY, "基础跨栏", "rank", sub = 201L),
+            snap,
+        )
+        assertEquals("started:study:基础跨栏", resLegacy)
+        val reqLegacy = ProtoBuf.parseMessage(lastStartBody!!)
+        assertEquals(Proto.SCENE_SCHOOL, ProtoBuf.firstVarint(reqLegacy, 1))
+        assertEquals(201L, ProtoBuf.firstVarint(reqLegacy, 7))
+        assertEquals(Proto.OUTDOOR_V, ProtoBuf.firstVarint(reqLegacy, 100, 0L))
+        assertEquals("6100_study_legacy", ds.pendingId())
     }
 }

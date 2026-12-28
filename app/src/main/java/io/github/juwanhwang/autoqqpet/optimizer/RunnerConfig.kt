@@ -171,8 +171,11 @@ data class RunnerConfig(
     val linkMainName: String = "",
     val linkPkHireOn: Boolean = true,
     val linkPkHireTarget: Int = 5,
+    val linkPkCycleRehireOn: Boolean = false,
+    val linkPkFillTenOn: Boolean = true,
     val linkWorkHireOn: Boolean = true,
     val linkWorkWaitPolicy: String = AccountLinkPolicy.WAIT_POLICY_WAIT,
+    val linkWorkCapFallback: Boolean = true,
     val linkPkLoseOn: Boolean = true,
     val linkPkLoseTarget: Int = 3,
     val linkPkLoseTiming: String = AccountLinkPolicy.LOSE_TIMING_AFTER_REWARD,
@@ -191,6 +194,7 @@ data class RunnerConfig(
     val hourglassOn: Boolean = false,
     val hourglassScope: String = HourglassPolicy.Scope.WORK.key,
     val hourglassStrategy: String = HourglassPolicy.Strategy.MIN_REMAIN.key,
+    val hourglassFatigueMode: String = HourglassPolicy.FatigueMode.ANTI_OVERFLOW.key,
     val hourglassMinRemainMin: Int = 30,
     val hourglassReserve: Int = 0,
     val hourglassMaxPerTask: Int = 10,
@@ -203,8 +207,11 @@ data class RunnerConfig(
             mainName = linkMainName,
             pkHireOn = linkPkHireOn,
             pkHireTarget = linkPkHireTarget,
+            pkCycleRehireOn = linkPkCycleRehireOn,
+            pkFillTenOn = linkPkFillTenOn,
             workHireOn = linkWorkHireOn,
             workWaitPolicy = linkWorkWaitPolicy,
+            workCapFallback = linkWorkCapFallback,
             pkLoseOn = linkPkLoseOn,
             pkLoseTarget = linkPkLoseTarget,
             pkLoseTiming = linkPkLoseTiming,
@@ -290,6 +297,7 @@ data class RunnerConfig(
             minRemainMin = hourglassMinRemainMin,
             reserve = hourglassReserve,
             maxPerTask = hourglassMaxPerTask,
+            fatigueMode = HourglassPolicy.FatigueMode.of(hourglassFatigueMode),
         )
     /** 极致冲榜期间关键唤醒升级为强力闹钟，抵抗息屏 Doze 节流。 */
     val effectiveAlarmClockOn: Boolean get() = effectiveRankTurbo || alarmClockOn
@@ -432,8 +440,11 @@ data class RunnerConfig(
                 linkMainName = K.string(sp, K.LINK_MAIN_NAME),
                 linkPkHireOn = K.bool(sp, K.LINK_PK_HIRE_ON),
                 linkPkHireTarget = K.int(sp, K.LINK_PK_HIRE_TARGET),
+                linkPkCycleRehireOn = K.bool(sp, K.LINK_PK_CYCLE_REHIRE_ON),
+                linkPkFillTenOn = K.bool(sp, K.LINK_PK_FILL_TEN_ON),
                 linkWorkHireOn = K.bool(sp, K.LINK_WORK_HIRE_ON),
                 linkWorkWaitPolicy = K.string(sp, K.LINK_WORK_WAIT_POLICY),
+                linkWorkCapFallback = K.bool(sp, K.LINK_WORK_CAP_FALLBACK),
                 linkPkLoseOn = K.bool(sp, K.LINK_PK_LOSE_ON),
                 linkPkLoseTarget = K.int(sp, K.LINK_PK_LOSE_TARGET),
                 linkPkLoseTiming = K.string(sp, K.LINK_PK_LOSE_TIMING),
@@ -451,6 +462,7 @@ data class RunnerConfig(
                 hourglassOn = K.bool(sp, K.HOURGLASS_ON),
                 hourglassScope = K.string(sp, K.HOURGLASS_SCOPE),
                 hourglassStrategy = K.string(sp, K.HOURGLASS_STRATEGY),
+                hourglassFatigueMode = K.string(sp, K.HOURGLASS_FATIGUE_MODE),
                 hourglassMinRemainMin = K.int(sp, K.HOURGLASS_MIN_REMAIN_MIN),
                 hourglassReserve = K.int(sp, K.HOURGLASS_RESERVE),
                 hourglassMaxPerTask = K.int(sp, K.HOURGLASS_MAX_PER_TASK),
@@ -468,6 +480,6 @@ data class RunnerConfig(
             "开职业=${careerTarget.key}/${careerAfterDone}/${careerPrevMode}${if (careerHiddenPushTired) "/疲惫强推" else ""} " +
             "冲榜=${rankTrack.key}/${rankAfterDone}/${rankPrevMode}${if (rankPkOn) "/带PK" else ""}${if (rankTurboOn) "/极致" else ""}${if (rankTargetWeekMonday > 0) "/周=$rankTargetWeekMonday" else ""} " +
             "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"} " +
-            "大小号联动=${if (!linkOn) "关" else "开(大号=${linkConfig.cleanMainUin.ifEmpty { "无" }} 保镖PK=${if (linkPkHireOn) linkPkHireTarget else 0} 强雇打工=${if (effectiveLinkWorkHireOn) linkWorkWaitPolicy else "关"} 送败=${if (linkPkLoseOn) "$linkPkLoseTarget/$linkPkLoseTiming" else "关"} 伙伴=${linkConfig.partnerUinSet().size}/$linkPartnerRecallMode)"} " +
-            "v2701=(刷单=${if (workRefreshOn) "$workOfferStrategy/$workRefreshMinQuality/券=${if (workRefreshTicketOn) "≤$workRefreshMaxTickets(留$workRefreshTicketReserve)" else "关"}" else "关"} 沙漏=${if (hourglassOn) "$hourglassScope/$hourglassStrategy(留$hourglassReserve/趟≤$hourglassMaxPerTask)" else "关"} 学广告=$effectiveAdStudyOn)"
+            "大小号联动=${if (!linkOn) "关" else "开(大号=${linkConfig.cleanMainUin.ifEmpty { "无" }} 保镖PK=${if (linkPkHireOn) "$linkPkHireTarget${if (linkPkCycleRehireOn) if (linkPkFillTenOn) "/刷金满10" else "/刷金" else ""}" else "0"} 强雇打工=${if (effectiveLinkWorkHireOn) "$linkWorkWaitPolicy${if (linkWorkCapFallback) "/上限放行" else ""}" else "关"} 送败=${if (linkPkLoseOn) "$linkPkLoseTarget/$linkPkLoseTiming" else "关"} 伙伴=${linkConfig.partnerUinSet().size}/$linkPartnerRecallMode)"} " +
+            "v2701=(刷单=${if (workRefreshOn) "$workOfferStrategy/$workRefreshMinQuality/券=${if (workRefreshTicketOn) "≤$workRefreshMaxTickets(留$workRefreshTicketReserve)" else "关"}" else "关"} 沙漏=${if (hourglassOn) "$hourglassScope/$hourglassStrategy/$hourglassFatigueMode(留$hourglassReserve/趟≤$hourglassMaxPerTask)" else "关"} 学广告=$effectiveAdStudyOn)"
 }

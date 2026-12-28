@@ -140,8 +140,11 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `link_main_name` | string | `""` | 联动目标大号保存昵称（展示用） | U,Q / R |
 | `link_pk_hire_on` | bool | true | 每天雇佣大号当保镖打 PK（`0x975e_1 f1=6900` 原始字符串 `f5=bodyguardPetId`，先查 `0x985d_0 source=7` `f7/f15/f17/f22`，绝不调 `0x9bb3_0`；独立于 `pk_on`，优先于普通 PK 和送败 PK，同步计入每日 PK 次数） | U,Q / R |
 | `link_pk_hire_target` | int 1..20 | 5 | 每天雇佣大号 PK 场次上限（默认 5）；命中 `135030..135099` 业务拒码记入当日上限/退避防死循环 | U,Q / R |
+| `link_pk_cycle_rehire_on` | bool | false | 每次打完自动解雇重雇（给大号刷佣金）：前 N-1 次每打 1 场立刻 `0x9bb3_0` 取消雇佣再重新付费雇佣；金币暂不足时暂缓等打工攒够（晚间 22:30 起兜底放行送败）；关闭则维持原有复用合约逻辑 | U,Q / R |
+| `link_pk_fill_ten_on` | bool | true | 循环解雇重雇子开关：第 N 次付费雇佣暂不解雇，免费复用连打到今日满 10 场收益 PK（场间 25~45s）再 `0x9bb3_0` 取消雇佣并进入送败 | U,Q / R |
 | `link_work_hire_on` | bool | true | 强约束雇佣大号打工：双道硬闸（派单前强制读 `0x9875_1` 明确 `st!=null && st.hireable`；`startWorkWalking` 带 `strictHireTarget` 被拒绝不换人、绝不降级独自开工）；冲榜模式自动挂起防卡死；`feedAfterHire` 放行大号 | U,Q / R |
 | `link_work_wait_policy` | string | `wait` | 大号不可雇时策略：`wait`=严格等待大号空闲（阶梯退避 2→3→5 分钟）；`other_task`=等待期间剥离 jobs 改做学习或冒险，绝不独自打工 | U,Q / R |
+| `link_work_cap_fallback` | bool | true | 仅当目标大号达到今日被雇时间或次数上限时，当天放行小号按原本计划正常打工（记录 `link_work_main_capped_uin` 按 UIN 隔离，次日零点自动恢复强约束）；大号仅暂忙或网络失败时仍严格执行强约束 | U,Q / R |
 | `link_pk_lose_on` | bool | true | 每天主动向大号发起 PK 送败（绕过 `pk_max`/`pk_margin`/`pk_list`/自动拉黑，双层防拉黑保护绝不拉黑大号；连赢 3 场或总尝试达上限自动熔断） | U,Q / R |
 | `link_pk_lose_target` | int 1..10 | 3 | 每天确认输给大号的 PK 场次（仅认 `.1.18.8` 结算称号，不看金币） | U,Q / R |
 | `link_pk_lose_timing` | string | `after_reward` | 送败时机：`after_reward`=默认在 10 次收益 PK 后触发（未开普通 PK 或 `pk_max<10` 时自动下调门槛防死锁）；`anytime`=雇大号 PK 完成后即可送败 | U,Q / R |
@@ -159,9 +162,23 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `hourglass_on` | bool | false | 自动使用加速沙漏总开关（仅自家非被雇学工，与普通加成道具严格隔离，不增疲劳） | U,Q / R |
 | `hourglass_scope` | string | `work` | 沙漏适用范围：`work` 仅打工 / `study` 仅学习 / `both` 打工和学习（冒险不支持） | U,Q / R |
 | `hourglass_strategy` | string | `min_remain` | 沙漏触发策略：`anti_overflow` 防恢复溢出 / `min_remain` 剩余达阈值 / `rank_only` 仅冲榜 / `burn_all` 有库存就用 | U,Q / R |
+| `hourglass_fatigue_mode` | string | `anti_overflow` | 疲劳期沙漏策略：`anti_overflow` 仅防满仓溢出（默认，未疲劳满档期全力加速，疲劳期停用批量加速、仅满仓暂停恢复时用 1 颗，冲榜豁免）/ `pause` 疲劳期完全停用（冲榜豁免）/ `allow` 疲劳期照常使用 | U,Q / R |
 | `hourglass_min_remain_min` | int 5..240 | 30 | `min_remain` 策略触发的最短剩余时长（分钟） | U,Q / R |
 | `hourglass_reserve` | int 0..999 | 0 | 沙漏保留底线（可用数 `<= reserve` 停止使用） | U,Q / R |
 | `hourglass_max_per_task` | int 0..50 | 10 | 单趟任务最多使用沙漏个数（0=不限，仍受服务端单趟上限约束） | U,Q / R |
+| `red_packet_on` | bool | false | 特殊功能（非 QQ 宠物）：自动抢红包总开关（独立于 `auto_on`，零 Hook `IKernelMsgListener` + 财付通双步 SSO） | U,Q / R |
+| `red_packet_list_mode` | string | `wl` | 抢红包名单模式：`wl`=白名单（仅抢勾选的群聊和好友，空=都不抢）；`bl`=黑名单（不抢勾选的群聊和好友，空=全抢） | U,Q / R |
+| `red_packet_groups` | string | `""` | 抢红包已勾选群聊群号列表（逗号分隔） | U,Q / R |
+| `red_packet_friends` | string | `""` | 抢红包已勾选好友 QQ 号列表（逗号分隔） | U,Q / R |
+| `red_packet_skip_self` | bool | true | 抢红包时跳过自己发出的红包 | U,Q / R |
+| `red_packet_password_on` | bool | true | 自动抢普通口令红包（先发口令文本，发送成功再拆包） | U,Q / R |
+| `red_packet_delay_mode` | string | `range` | 抢红包延迟模式：`fixed`=固定毫秒；`range`=在 min..max 毫秒间随机延迟 | U,Q / R |
+| `red_packet_delay_fixed_ms` | int 0..60000 | 1500 | 固定抢红包延迟（毫秒） | U,Q / R |
+| `red_packet_delay_min_ms` | int 0..60000 | 1000 | 范围随机抢红包延迟下限（毫秒） | U,Q / R |
+| `red_packet_delay_max_ms` | int 0..60000 | 2500 | 范围随机抢红包延迟上限（毫秒） | U,Q / R |
+| `red_packet_thanks_on` | bool | false | 确认拆包领到金额且非自己发出时，自动延迟发送感谢文案开关 | U,Q / R |
+| `red_packet_thanks_delay_sec` | int 0..60 | 3 | 抢到红包后延迟多少秒发送感谢文案 | U,Q / R |
+| `red_packet_thanks_text` | string | `"谢谢老板"` | 自动发送的感谢文案内容 | U,Q / R |
 
 迁移（`SettingKeys.migrate`，每次 QQ 启动幂等执行；有改动就盖 `__at` 并上交）：旧 `adv_on` → `adv_mode`；`adv_mode=off` → `mix`；类型不对的键按登记类型重写，写不回就删回默认；
 schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关掉对应开关；`spark_max` 旧默认 20、`coinbag_max` 旧默认 10 → -1。`settings_schema`=4。

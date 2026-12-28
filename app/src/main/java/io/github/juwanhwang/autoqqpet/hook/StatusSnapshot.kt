@@ -243,7 +243,14 @@ object StatusSnapshot {
             .put("work_hire_suspended_by_rank", cfg.rankMode && lc.workHireOn && lc.cleanMainUin.isNotEmpty())
             .put("work_wait_policy", lc.workWaitPolicy)
             .put("work_hire_done", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_HIRE_DONE) ?: 0)
-            .put("work_main_capped", (d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) ?: 0) > 0)
+            .put(
+                "work_main_capped",
+                io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.isMainCappedToday(
+                    mainUin = lc.cleanMainUin,
+                    cappedMainUin = d?.workMainCappedUin(),
+                    legacyCappedFlag = (d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) ?: 0) > 0,
+                ),
+            )
             .put("pk_lose_on", lc.pkLoseOn)
             .put("pk_lose_losses", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_LOSE_LOSSES) ?: 0)
             .put("pk_lose_target", lc.pkLoseTarget)

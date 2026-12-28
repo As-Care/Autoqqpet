@@ -1,0 +1,430 @@
+package io.github.juwanhwang.autoqqpet
+
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketRecord
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketTarget
+import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalDateTime
+import java.time.ZoneId
+import kotlin.random.Random
+
+class RedPacketPolicyTest {
+
+    private fun basePacket(
+        chatType: Int = RedPacketPolicy.CHAT_TYPE_GROUP,
+        peerUin: String = "900001",
+        senderUin: String = "20002",
+        selfUin: String = "10001",
+        redChannel: Int = RedPacketPolicy.CHANNEL_NORMAL_OR_LUCKY,
+        title: String = "恭喜发财",
+        grapUin: List<Long> = emptyList(),
+        msgTimeSec: Long = 1_798_000_000L,
+        grabState: Int = 0,
+        sendType: Int = 0,
+    ) = RedPacketPolicy.IncomingPacket(
+        billNo = "bill_123456",
+        authkey = "auth_abcdef",
+        chatType = chatType,
+        peerUin = peerUin,
+        peerUid = if (chatType == RedPacketPolicy.CHAT_TYPE_C2C) "u_$peerUin" else peerUin,
+        senderUin = senderUin,
+        selfUin = selfUin,
+        redChannel = redChannel,
+        title = title,
+        grapUin = grapUin,
+        msgTimeSec = msgTimeSec,
+        grabState = grabState,
+        sendType = sendType,
+    )
+
+    @Test
+    fun whitelistEmptyBlocksAllAndMatchesSelectedGroupsAndFriendsOnly() {
+        val now = 1_798_000_005L
+        val emptyWl = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.WHITELIST,
+            selectedGroups = emptySet(),
+            selectedFriends = emptySet(),
+        )
+        // 白名单一个都不勾选 → 全都不抢
+        assertTrue(RedPacketPolicy.decide(emptyWl, basePacket(chatType = 2, peerUin = "900001"), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(emptyWl, basePacket(chatType = 1, peerUin = "20002"), now) is RedPacketPolicy.Decision.Skip)
+
+        val wl = emptyWl.copy(selectedGroups = setOf("900001"), selectedFriends = setOf("20002"))
+        assertTrue(RedPacketPolicy.decide(wl, basePacket(chatType = 2, peerUin = "900001"), now) is RedPacketPolicy.Decision.Grab)
+        assertTrue(RedPacketPolicy.decide(wl, basePacket(chatType = 2, peerUin = "900002"), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(wl, basePacket(chatType = 1, peerUin = "20002"), now) is RedPacketPolicy.Decision.Grab)
+        assertTrue(RedPacketPolicy.decide(wl, basePacket(chatType = 1, peerUin = "20003"), now) is RedPacketPolicy.Decision.Skip)
+    }
+
+    @Test
+    fun blacklistEmptyAllowsAllAndBlocksCheckedGroupsAndFriends() {
+        val now = 1_798_000_005L
+        val emptyBl = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.BLACKLIST,
+            selectedGroups = emptySet(),
+            selectedFriends = emptySet(),
+        )
+        // 黑名单一个都不勾选 → 全都抢
+        assertTrue(RedPacketPolicy.decide(emptyBl, basePacket(chatType = 2, peerUin = "900001"), now) is RedPacketPolicy.Decision.Grab)
+        assertTrue(RedPacketPolicy.decide(emptyBl, basePacket(chatType = 1, peerUin = "20002"), now) is RedPacketPolicy.Decision.Grab)
+
+        val bl = emptyBl.copy(selectedGroups = setOf("900001"), selectedFriends = setOf("20002"))
+        assertTrue(RedPacketPolicy.decide(bl, basePacket(chatType = 2, peerUin = "900001"), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(bl, basePacket(chatType = 2, peerUin = "900002"), now) is RedPacketPolicy.Decision.Grab)
+        assertTrue(RedPacketPolicy.decide(bl, basePacket(chatType = 1, peerUin = "20002"), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(bl, basePacket(chatType = 1, peerUin = "20003"), now) is RedPacketPolicy.Decision.Grab)
+    }
+
+    @Test
+    fun packetKindsExclusivePasswordSkipSelfAndStaleFilteringWork() {
+        val now = 1_798_000_005L
+        val cfg = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.BLACKLIST,
+            skipSelf = true,
+            passwordOn = true,
+        )
+
+        // 1. 自己发的红包默认跳过；关闭 skipSelf 后允许
+        val selfPkt = basePacket(senderUin = "10001", selfUin = "10001")
+        assertTrue(RedPacketPolicy.decide(cfg, selfPkt, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(cfg.copy(skipSelf = false), selfPkt, now) is RedPacketPolicy.Decision.Grab)
+
+        // 2. 专属红包：接收人含自己才抢，不含自己跳过
+        val exclusiveForMe = basePacket(redChannel = 1024, grapUin = listOf(10001L, 30003L))
+        val exclusiveForOther = basePacket(redChannel = 1024, grapUin = listOf(30003L))
+        val grabEx = RedPacketPolicy.decide(cfg, exclusiveForMe, now)
+        assertTrue(grabEx is RedPacketPolicy.Decision.Grab)
+        assertEquals(RedPacketPolicy.PacketKind.EXCLUSIVE, (grabEx as RedPacketPolicy.Decision.Grab).kind)
+        assertTrue(RedPacketPolicy.decide(cfg, exclusiveForOther, now) is RedPacketPolicy.Decision.Skip)
+
+        // 3. 口令红包：开启口令开关时要求先发口令文本；关闭开关时跳过
+        val pwdPkt = basePacket(redChannel = 32, title = "新年快乐")
+        val grabPwd = RedPacketPolicy.decide(cfg, pwdPkt, now)
+        assertTrue(grabPwd is RedPacketPolicy.Decision.Grab)
+        grabPwd as RedPacketPolicy.Decision.Grab
+        assertEquals(RedPacketPolicy.PacketKind.PASSWORD, grabPwd.kind)
+        assertTrue(grabPwd.needSendPassword)
+        assertEquals("新年快乐", grabPwd.passwordText)
+        assertTrue(RedPacketPolicy.decide(cfg.copy(passwordOn = false), pwdPkt, now) is RedPacketPolicy.Decision.Skip)
+
+        // 4. 语音/画图等不支持红包自动跳过
+        assertTrue(RedPacketPolicy.decide(cfg, basePacket(redChannel = 65536), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(cfg, basePacket(redChannel = 1000001), now) is RedPacketPolicy.Decision.Skip)
+
+        // 5. 超过 90 秒的历史消息跳过（防重连同步历史误抢）
+        assertTrue(RedPacketPolicy.decide(cfg, basePacket(msgTimeSec = now - 120L), now) is RedPacketPolicy.Decision.Skip)
+    }
+
+    @Test
+    fun delayFixedAndRandomRangeAndGroupParamsComputeCorrectly() {
+        val fixedCfg = RedPacketPolicy.Config(delayMode = RedPacketPolicy.DelayMode.FIXED, delayFixedMs = 1234)
+        assertEquals(1234L, RedPacketPolicy.computeDelayMs(fixedCfg))
+
+        // 倒置的 min/max 自动纠正且落在闭区间内
+        val rangeCfg = RedPacketPolicy.Config(delayMode = RedPacketPolicy.DelayMode.RANGE, delayMinMs = 2500, delayMaxMs = 1000)
+        val rng = Random(99)
+        repeat(50) {
+            val d = RedPacketPolicy.computeDelayMs(rangeCfg, rng)
+            assertTrue("随机延迟应在 1000..2500ms，实际=$d", d in 1000L..2500L)
+        }
+
+        // C2C vs Group 的 grouptype 与 groupid 对齐 QQ 9.x 实证
+        assertEquals(0, RedPacketPolicy.groupTypeForChat(RedPacketPolicy.CHAT_TYPE_C2C))
+        assertEquals(1, RedPacketPolicy.groupTypeForChat(RedPacketPolicy.CHAT_TYPE_GROUP))
+        assertEquals("10001", RedPacketPolicy.groupIdForChat(RedPacketPolicy.CHAT_TYPE_C2C, "10001", "20002", "20002"))
+        assertEquals("900001", RedPacketPolicy.groupIdForChat(RedPacketPolicy.CHAT_TYPE_GROUP, "10001", "20002", "900001"))
+    }
+
+    @Test
+    fun replyJsonParsingAndThanksGuardPreventEmbarrassingReplies() {
+        val ok = RedPacketPolicy.parseGrabReplyJson("""{"retcode":"0","state":0,"recv_object":{"amount":"188"}}""")
+        assertTrue(ok is RedPacketPolicy.GrabOutcome.Grabbed)
+        assertEquals(188L, (ok as RedPacketPolicy.GrabOutcome.Grabbed).amountFen)
+        assertEquals("1.88", ok.amountYuanText)
+
+        val empty = RedPacketPolicy.parseGrabReplyJson("""{"retcode":"0","state":2,"retmsg":"手慢了，红包派完了"}""")
+        assertTrue(empty is RedPacketPolicy.GrabOutcome.EmptyOrAlready)
+
+        val risk = RedPacketPolicy.parseGrabReplyJson("""{"retcode":"66201001","retmsg":"请先完成实名认证安全验证"}""")
+        assertTrue(risk is RedPacketPolicy.GrabOutcome.RiskBlocked)
+        assertTrue(RedPacketPolicy.parseGrabReplyJson("""{"retcode":"0","state":5}""") is RedPacketPolicy.GrabOutcome.RiskBlocked)
+        assertTrue(RedPacketPolicy.parseGrabReplyJson("""{"retcode":"0","state":7}""") is RedPacketPolicy.GrabOutcome.RiskBlocked)
+
+        val cfgOn = RedPacketPolicy.Config(thanksOn = true, thanksText = "谢谢老板")
+        assertTrue(RedPacketPolicy.shouldSendThanks(cfgOn, ok, isFromSelf = false))
+        assertFalse("自己发的红包不发感谢", RedPacketPolicy.shouldSendThanks(cfgOn, ok, isFromSelf = true))
+        assertFalse("没抢到不发感谢", RedPacketPolicy.shouldSendThanks(cfgOn, empty, isFromSelf = false))
+        assertFalse("风控拦截不发感谢", RedPacketPolicy.shouldSendThanks(cfgOn, risk, isFromSelf = false))
+        assertFalse("开关关闭不发感谢", RedPacketPolicy.shouldSendThanks(cfgOn.copy(thanksOn = false), ok, isFromSelf = false))
+    }
+
+    @Test
+    fun contactSnapshotAndSettingKeysRoundTripCleanly() {
+        val snap = RedPacketContactSnapshot(
+            selfUin = "10001",
+            groups = listOf(RedPacketTarget("900001", "家人群")),
+            friends = listOf(RedPacketTarget("20002", "张三")),
+        )
+        val parsed = RedPacketContactSnapshot.parse(snap.encode())
+        assertNotNull(parsed)
+        assertEquals("10001", parsed!!.selfUin)
+        assertEquals(1, parsed.groups.size)
+        assertEquals("家人群", parsed.groups[0].name)
+        assertEquals(1, parsed.friends.size)
+        assertEquals("张三", parsed.friends[0].name)
+
+        assertEquals(false, SettingKeys.RED_PACKET_ON.default)
+        assertEquals("wl", SettingKeys.RED_PACKET_LIST_MODE.default)
+        assertEquals("谢谢老板", SettingKeys.RED_PACKET_THANKS_TEXT.default)
+        assertNull(SettingKeys.coerce(SettingKeys.RED_PACKET_LIST_MODE, "invalid"))
+        assertEquals("bl", SettingKeys.coerce(SettingKeys.RED_PACKET_LIST_MODE, "bl"))
+        assertNull(SettingKeys.coerce(SettingKeys.RED_PACKET_DELAY_MODE, "weird"))
+        assertEquals(1500, SettingKeys.coerce(SettingKeys.RED_PACKET_DELAY_FIXED_MS, "1500"))
+        assertNull(SettingKeys.coerce(SettingKeys.RED_PACKET_DELAY_FIXED_MS, "70000"))
+        assertEquals(3, SettingKeys.coerce(SettingKeys.RED_PACKET_THANKS_DELAY_SEC, "3"))
+        assertNull(SettingKeys.coerce(SettingKeys.RED_PACKET_THANKS_DELAY_SEC, "61"))
+    }
+
+    @Test
+    fun redPacketHistoryMergesSummarizesFiltersByYearAndExportsCleanly() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        fun ms(y: Int, m: Int, d: Int, h: Int, min: Int = 0): Long =
+            LocalDateTime.of(y, m, d, h, min, 0).atZone(zone).toInstant().toEpochMilli()
+
+        // 2026-12-28 是周一
+        val nowMs = ms(2026, 12, 28, 18, 0)
+        val rToday = RedPacketRecord(
+            id = "b_today",
+            atMs = ms(2026, 12, 28, 17, 50),
+            chatType = RedPacketPolicy.CHAT_TYPE_C2C,
+            peerUin = "754142876",
+            peerName = "阿龙",
+            senderUin = "754142876",
+            senderName = "阿龙",
+            kind = RedPacketRecord.KIND_NORMAL,
+            title = "恭喜发财",
+            status = RedPacketRecord.STATUS_OK,
+            amountFen = 2000L,
+            delayMs = 350L,
+        )
+        val rPrevWeekSameYear = RedPacketRecord(
+            id = "b_lastweek",
+            atMs = ms(2026, 12, 27, 22, 45),
+            chatType = RedPacketPolicy.CHAT_TYPE_GROUP,
+            peerUin = "900001",
+            peerName = "核心玩家群",
+            senderUin = "20002",
+            senderName = "张三",
+            kind = RedPacketRecord.KIND_PASSWORD,
+            title = "新年快乐",
+            status = RedPacketRecord.STATUS_OK,
+            amountFen = 90L,
+        )
+        val rMissed = RedPacketRecord(
+            id = "b_missed",
+            atMs = ms(2026, 12, 28, 12, 0),
+            chatType = RedPacketPolicy.CHAT_TYPE_GROUP,
+            peerUin = "900001",
+            peerName = "",
+            senderUin = "20003",
+            senderName = "李四",
+            kind = RedPacketRecord.KIND_NORMAL,
+            status = RedPacketRecord.STATUS_MISSED,
+            amountFen = 0L,
+            note = "来晚一步，红包已被领完",
+        )
+        val rLastYear = RedPacketRecord(
+            id = "b_2025",
+            atMs = ms(2025, 12, 31, 23, 59),
+            chatType = RedPacketPolicy.CHAT_TYPE_GROUP,
+            peerUin = "900002",
+            peerName = "旧群",
+            senderUin = "20004",
+            senderName = "王五",
+            kind = RedPacketRecord.KIND_EXCLUSIVE,
+            status = RedPacketRecord.STATUS_OK,
+            amountFen = 500L,
+        )
+
+        // 1. 编解码 + 去重（同 billNo 下已抢到覆盖未抢到）
+        val dupMissed = rToday.copy(status = RedPacketRecord.STATUS_MISSED, amountFen = 0L, peerName = "")
+        val merged = RedPacketHistory.mergeRecords(
+            existing = listOf(dupMissed, rPrevWeekSameYear),
+            incoming = listOf(rToday, rMissed, rLastYear),
+        )
+        val roundTrip = RedPacketHistory.parseList(RedPacketHistory.encodeList(merged))
+        assertEquals(4, roundTrip.size)
+        assertEquals("b_today", roundTrip[0].id)
+        assertTrue(roundTrip[0].isGrabbed)
+        assertEquals(2000L, roundTrip[0].amountFen)
+
+        // 2. 全量统计
+        val allStats = RedPacketHistory.summarize(roundTrip, yearFilter = null, nowMs = nowMs, zone = zone)
+        assertEquals(listOf(2026, 2025), allStats.availableYears)
+        assertEquals(2590L, allStats.totalFen)
+        assertEquals(3, allStats.grabbedCount)
+        assertEquals("8.63", allStats.averageYuanText)
+        assertEquals(1, allStats.missedCount)
+        assertEquals(2000L, allStats.todayFen)
+        assertEquals(1, allStats.todayCount)
+        assertEquals(2000L, allStats.weekFen)
+        assertEquals(1, allStats.weekCount)
+
+        // 3. 按 2026 年筛选
+        val stats2026 = RedPacketHistory.summarize(roundTrip, yearFilter = 2026, nowMs = nowMs, zone = zone)
+        assertEquals("2026 年", stats2026.scopeLabel)
+        assertEquals(2090L, stats2026.totalFen)
+        assertEquals(2, stats2026.grabbedCount)
+        assertEquals("10.45", stats2026.averageYuanText)
+        assertEquals(1, stats2026.missedCount)
+        assertEquals(3, stats2026.records.size)
+
+        // 4. 清空墓碑：早于等于 clearedAtMs 的旧记录不会复活
+        val afterClear = RedPacketHistory.mergeRecords(
+            existing = emptyList(),
+            incoming = roundTrip,
+            clearedAtMs = ms(2026, 12, 28, 17, 0),
+        )
+        assertEquals(1, afterClear.size)
+        assertEquals("b_today", afterClear[0].id)
+
+        // 5. 导出文本包含汇总与明细
+        val txt = RedPacketHistory.exportText(
+            stats = stats2026,
+            nowMs = nowMs,
+            zone = zone,
+            groupNames = mapOf("900001" to "核心玩家群"),
+        )
+        assertTrue(txt.contains("累计总额：20.90 元"))
+        assertTrue(txt.contains("阿龙（754142876）"))
+        assertTrue(txt.contains("核心玩家群（900001）"))
+        assertTrue(txt.contains("来晚一步，红包已被领完"))
+    }
+
+    @Test
+    fun decideSweepRespects24hWindowListsAndWorksWhenAutoGrabDisabled() {
+        val now = 1_798_100_000L
+        // 即使自动抢红包总开关关闭，手动一键补领仍应按黑白名单正常工作
+        val wlOff = RedPacketPolicy.Config(
+            enabled = false,
+            listMode = RedPacketPolicy.ListMode.WHITELIST,
+            selectedGroups = setOf("900001"),
+            selectedFriends = setOf("20002"),
+            skipSelf = true,
+            passwordOn = true,
+        )
+        // 6 小时前（24h 内）在白名单群里 → 允许补领，且 delayMs=0
+        val recentGroupPkt = basePacket(
+            chatType = RedPacketPolicy.CHAT_TYPE_GROUP,
+            peerUin = "900001",
+            msgTimeSec = now - 6 * 3600L,
+        )
+        val decOk = RedPacketPolicy.decideSweep(wlOff, recentGroupPkt, now)
+        assertTrue("24h 内白名单群应允许补领", decOk is RedPacketPolicy.Decision.Grab)
+        assertEquals(0L, (decOk as RedPacketPolicy.Decision.Grab).delayMs)
+
+        // 超过 24 小时 → 过期跳过
+        val expiredPkt = recentGroupPkt.copy(msgTimeSec = now - 24 * 3600L - 10L)
+        assertTrue("超过 24h 应跳过", RedPacketPolicy.decideSweep(wlOff, expiredPkt, now) is RedPacketPolicy.Decision.Skip)
+
+        // 不在白名单群 → 跳过；白名单好友 → 允许
+        assertTrue(RedPacketPolicy.decideSweep(wlOff, recentGroupPkt.copy(peerUin = "900002"), now) is RedPacketPolicy.Decision.Skip)
+        val c2cPkt = basePacket(chatType = RedPacketPolicy.CHAT_TYPE_C2C, peerUin = "20002", senderUin = "20002", msgTimeSec = now - 3600L)
+        assertTrue(RedPacketPolicy.decideSweep(wlOff, c2cPkt, now) is RedPacketPolicy.Decision.Grab)
+
+        // 白名单全空 → 全部跳过
+        val emptyWl = wlOff.copy(selectedGroups = emptySet(), selectedFriends = emptySet())
+        assertTrue(RedPacketPolicy.decideSweep(emptyWl, recentGroupPkt, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(emptyWl, c2cPkt, now) is RedPacketPolicy.Decision.Skip)
+
+        // 黑名单全空 → 全部允许；勾中黑名单 → 跳过；自己发/已处理/专属非己/关口令 → 跳过
+        val blOff = RedPacketPolicy.Config(
+            enabled = false,
+            listMode = RedPacketPolicy.ListMode.BLACKLIST,
+            selectedGroups = setOf("900099"),
+            skipSelf = true,
+            passwordOn = false,
+        )
+        assertTrue(RedPacketPolicy.decideSweep(blOff, recentGroupPkt, now) is RedPacketPolicy.Decision.Grab)
+        assertTrue(RedPacketPolicy.decideSweep(blOff, recentGroupPkt.copy(peerUin = "900099"), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(blOff, recentGroupPkt.copy(senderUin = "10001"), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(blOff, recentGroupPkt.copy(grabState = 1), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(blOff, recentGroupPkt.copy(redChannel = 32, title = "口令"), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(
+            RedPacketPolicy.decideSweep(blOff, recentGroupPkt.copy(redChannel = 1024, grapUin = listOf(30003L)), now)
+                is RedPacketPolicy.Decision.Skip,
+        )
+        assertTrue(
+            RedPacketPolicy.decideSweep(blOff, recentGroupPkt.copy(redChannel = 1024, grapUin = listOf(10001L)), now)
+                is RedPacketPolicy.Decision.Grab,
+        )
+    }
+
+    @Test
+    fun edgeCasesExclusiveEmptyC2cSelfLegacyPwdH5AndAlreadyGrabbedAreHandledSafely() {
+        val now = 1_798_100_000L
+        val cfgAllowSelf = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.BLACKLIST,
+            skipSelf = false,
+            passwordOn = true,
+        )
+
+        // 1. 专属红包 grapUin 为空时绝不放行（避免盲拆别人专属触发 state=8）
+        val exclusiveEmpty = basePacket(redChannel = 1024, grapUin = emptyList(), msgTimeSec = now - 5L)
+        assertTrue(RedPacketPolicy.decide(cfgAllowSelf, exclusiveEmpty, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(cfgAllowSelf, exclusiveEmpty, now) is RedPacketPolicy.Decision.Skip)
+
+        // 2. 私聊自己发出的红包：就算关闭 skipSelf 也必须跳过（QQ 规则本人不可自领）
+        val c2cSelf = basePacket(
+            chatType = RedPacketPolicy.CHAT_TYPE_C2C,
+            peerUin = "20002",
+            senderUin = "10001",
+            selfUin = "10001",
+            msgTimeSec = now - 5L,
+        )
+        assertTrue(RedPacketPolicy.decide(cfgAllowSelf, c2cSelf, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(cfgAllowSelf, c2cSelf, now) is RedPacketPolicy.Decision.Skip)
+        // 群聊自己发出的红包在关闭 skipSelf 时依然允许
+        val grpSelf = basePacket(
+            chatType = RedPacketPolicy.CHAT_TYPE_GROUP,
+            peerUin = "900001",
+            senderUin = "10001",
+            selfUin = "10001",
+            msgTimeSec = now - 5L,
+        )
+        assertTrue(RedPacketPolicy.decide(cfgAllowSelf, grpSelf, now) is RedPacketPolicy.Decision.Grab)
+
+        // 3. 旧型文字口令红包 redChannel=6 同样归类为 PASSWORD 并保留 channel=6
+        val legacyPwd = basePacket(redChannel = 6, title = "恭喜发财", msgTimeSec = now - 5L)
+        val decLegacyPwd = RedPacketPolicy.decide(cfgAllowSelf, legacyPwd, now)
+        assertTrue(decLegacyPwd is RedPacketPolicy.Decision.Grab)
+        decLegacyPwd as RedPacketPolicy.Decision.Grab
+        assertEquals(RedPacketPolicy.PacketKind.PASSWORD, decLegacyPwd.kind)
+        assertEquals(6, decLegacyPwd.channel)
+        assertTrue(decLegacyPwd.needSendPassword)
+
+        // 4. H5 活动跳转红包（hbFrom >= 100）自动跳过
+        val h5Pkt = basePacket(msgTimeSec = now - 5L).copy(hbFrom = 100)
+        assertTrue(RedPacketPolicy.decide(cfgAllowSelf, h5Pkt, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(cfgAllowSelf, h5Pkt, now) is RedPacketPolicy.Decision.Skip)
+
+        // 5. state=1 / state=10 识别为 AlreadyGrabbedByMe（与 state=2 未抢到清晰区分，且绝不发感谢）
+        val already1 = RedPacketPolicy.parseGrabReplyJson("""{"retcode":"0","state":1}""")
+        val already10 = RedPacketPolicy.parseGrabReplyJson("""{"retcode":"0","state":10}""")
+        assertTrue(already1 is RedPacketPolicy.GrabOutcome.AlreadyGrabbedByMe)
+        assertTrue(already10 is RedPacketPolicy.GrabOutcome.AlreadyGrabbedByMe)
+        assertFalse(RedPacketPolicy.shouldSendThanks(cfgAllowSelf.copy(thanksOn = true), already1, isFromSelf = false))
+    }
+}

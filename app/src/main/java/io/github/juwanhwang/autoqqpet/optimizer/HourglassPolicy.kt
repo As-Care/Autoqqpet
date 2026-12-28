@@ -11,7 +11,9 @@ import kotlin.random.Random
  * 1. 仅限自家开启且未被好友雇佣的打工/学习任务（冒险/PK、外部任务、被雇打工一律硬拒）；
  * 2. 绝不硬编码 itemId，动态按 `speedupSec > 0` 降序规划并规避尾部浪费；
  * 3. 四种策略：`anti_overflow` / `min_remain` / `rank_only` / `burn_all`，严格遵守保留底线、单趟上限与服务端 `useLimit`；
- * 4. 发包节流严格 `>= 600ms`（默认 `750..1150ms`），遇 `135105` / `133111` 指数退避 `1500ms -> 3000ms` 最多重试 2 次，
+ * 4. 疲劳期收益保护（`FatigueMode`）：默认 `anti_overflow`（未疲劳前 8 小时 100% 满收益期全力加速；进入疲劳期后停止批量消耗，
+ *    仅在可恢复沙漏满仓暂停时用 1 颗重启倒计时；冲榜模式与 `anti_overflow`/`rank_only` 策略自动豁免）；
+ * 5. 发包节流严格 `>= 600ms`（默认 `750..1150ms`），遇 `135105` / `133111` 指数退避 `1500ms -> 3000ms` 最多重试 2 次，
  *    且与普通加成道具熔断桶严格隔离（绝不污染 `item_reject_$family`）。
  */
 object HourglassPolicy {
@@ -32,6 +34,27 @@ object HourglassPolicy {
 
     /** `burn_all` 尾部补最后一颗的最小剩余秒数门槛。 */
     const val BURN_ALL_TAIL_MIN_SEC = 60L
+
+    /** 疲劳期门限（分钟：每日累计 8 小时满档上线）。 */
+    const val FATIGUE_MINUTES_THRESHOLD = WorkOfferPolicy.FATIGUE_MINUTES_THRESHOLD
+
+    /** 跨 8 小时边界任务的满档加权系数门槛（`< 0.5` 代表超过 2/3 时长落在 25% 折损段）。 */
+    const val CROSS_BOUNDARY_MIN_TIER_FACTOR = 0.5
+
+    enum class FatigueMode(val key: String, val label: String) {
+        ANTI_OVERFLOW("anti_overflow", "仅防满仓溢出"),
+        PAUSE("pause", "疲劳期完全停用"),
+        ALLOW("allow", "疲劳期照常使用"),
+        ;
+
+        companion object {
+            fun of(raw: String?): FatigueMode = when (raw?.trim()?.lowercase()) {
+                PAUSE.key -> PAUSE
+                ALLOW.key -> ALLOW
+                else -> ANTI_OVERFLOW
+            }
+        }
+    }
 
     enum class Scope(val key: String, val label: String) {
         WORK("work", "仅打工"),
@@ -79,6 +102,8 @@ object HourglassPolicy {
         val reserve: Int = 0,
         /** 单趟最多使用个数；`0` 表示不限。 */
         val maxPerTask: Int = 10,
+        /** 疲劳期沙漏策略：默认 `ANTI_OVERFLOW`（疲劳期停用批量加速，仅满仓暂停恢复时用 1 颗防溢出；冲榜豁免）。 */
+        val fatigueMode: FatigueMode = FatigueMode.ANTI_OVERFLOW,
     )
 
     data class TaskContext(
@@ -88,6 +113,12 @@ object HourglassPolicy {
         val remainingSec: Long,
         val usedInTask: Int = 0,
         val inRankMode: Boolean = false,
+        /** 服务端已确认疲劳（`PayMonitor.allDropped` 或 v2701 本单 `isFatigue == true`）。 */
+        val serverFatigued: Boolean = false,
+        /** 本趟开工前今日已累计的学工疲劳分钟数（不含本趟自身时长，`< 0` 表示未知）。 */
+        val fatigueMinutesBeforeTask: Int = -1,
+        /** 本趟标称总时长（分钟），用于精准判定跨 8 小时边界任务是否大部分落入折损段。 */
+        val taskDurationMin: Int = 0,
     )
 
     data class PlanStep(
@@ -100,6 +131,9 @@ object HourglassPolicy {
     data class PlanResult(
         val steps: List<PlanStep>,
         val skippedReason: String = "",
+        val fatigueDowngraded: Boolean = false,
+        val blockedByFatigue: Boolean = false,
+        val downgradeLabel: String = "",
     ) {
         val totalCount: Int get() = steps.sumOf { it.count }
         val totalSavedSec: Long get() = steps.sumOf { it.expectedSavedSec }
@@ -203,6 +237,24 @@ object HourglassPolicy {
     }
 
     /**
+     * 判断当前任务是否处于疲劳折损期（收益降至 10%~25%，常规批量消耗沙漏性价比极低）：
+     * 1. 服务端已确认降效（`serverFatigued`）→ 疲劳；
+     * 2. 开工前今日累计学工已满 8 小时（`>= 480` 分钟）→ 疲劳；
+     * 3. 跨 8 小时边界任务（如 450m 开 240m 长单）：按官方三档系数计算，若 `< 0.5` 视为疲劳；
+     *    若大部分时长仍在满档期内（如 440m 开 45m，40/45m 为 100% 满档，系数 0.917）仍按未疲劳放行。
+     */
+    fun isFatiguedForHourglass(ctx: TaskContext): Boolean {
+        if (ctx.serverFatigued) return true
+        val before = ctx.fatigueMinutesBeforeTask
+        if (before < 0) return false
+        if (before >= FATIGUE_MINUTES_THRESHOLD) return true
+        if (ctx.taskDurationMin > 0 && before + ctx.taskDurationMin > FATIGUE_MINUTES_THRESHOLD) {
+            return OptimalPlanner.tierFactor(before, ctx.taskDurationMin) < CROSS_BOUNDARY_MIN_TIER_FACTOR
+        }
+        return false
+    }
+
+    /**
      * 对当前可用沙漏集合做多档位批量规划（按 `speedupSec` 降序，大档消化主体、小档收尾防浪费）。
      */
     fun plan(
@@ -223,10 +275,29 @@ object HourglassPolicy {
         if (cfg.strategy == Strategy.RANK_ONLY && !ctx.inRankMode) {
             return PlanResult(emptyList(), "当前非冲榜模式（rank_only）")
         }
-        val minRemainThresholdMet = cfg.strategy == Strategy.MIN_REMAIN &&
-            ctx.remainingSec >= cfg.minRemainMin.coerceAtLeast(1).toLong() * 60L
-        if (cfg.strategy == Strategy.MIN_REMAIN && !minRemainThresholdMet) {
-            return PlanResult(emptyList(), "剩余时长(${ctx.remainingSec}s)未达触发阈值(${cfg.minRemainMin}分钟)")
+
+        val fatigued = isFatiguedForHourglass(ctx)
+        val fatigueApplies = fatigued &&
+            !ctx.inRankMode &&
+            cfg.strategy != Strategy.ANTI_OVERFLOW &&
+            cfg.strategy != Strategy.RANK_ONLY &&
+            cfg.fatigueMode != FatigueMode.ALLOW
+
+        if (fatigueApplies && cfg.fatigueMode == FatigueMode.PAUSE) {
+            return PlanResult(
+                steps = emptyList(),
+                skippedReason = "当前处于疲劳期（收益折损），按策略停用沙漏以留给未疲劳满档期",
+                blockedByFatigue = true,
+            )
+        }
+        val downgradeLabel = if (fatigueApplies && cfg.fatigueMode == FatigueMode.ANTI_OVERFLOW) "疲劳期防溢出" else ""
+        val fatigueDowngraded = downgradeLabel.isNotEmpty()
+        val effectiveCfg = if (fatigueDowngraded) cfg.copy(strategy = Strategy.ANTI_OVERFLOW) else cfg
+
+        val minRemainThresholdMet = effectiveCfg.strategy == Strategy.MIN_REMAIN &&
+            ctx.remainingSec >= effectiveCfg.minRemainMin.coerceAtLeast(1).toLong() * 60L
+        if (effectiveCfg.strategy == Strategy.MIN_REMAIN && !minRemainThresholdMet) {
+            return PlanResult(emptyList(), "剩余时长(${ctx.remainingSec}s)未达触发阈值(${effectiveCfg.minRemainMin}分钟)")
         }
 
         val steps = ArrayList<PlanStep>()
@@ -239,7 +310,7 @@ object HourglassPolicy {
                 stock = stock,
                 remainingSec = remSec,
                 usedInTask = usedSoFar,
-                cfg = cfg,
+                cfg = effectiveCfg,
                 inRankMode = ctx.inRankMode,
                 thresholdAlreadyMet = minRemainThresholdMet,
             )
@@ -247,23 +318,34 @@ object HourglassPolicy {
 
             val rawSaved = count.toLong() * stock.speedupSec.toLong()
             val effectiveSaved = minOf(remSec, rawSaved)
+            val reasonPrefix = if (fatigueDowngraded) downgradeLabel else effectiveCfg.strategy.label
             steps.add(
                 PlanStep(
                     stock = stock,
                     count = count,
                     expectedSavedSec = effectiveSaved,
-                    reason = "${cfg.strategy.label}：使用「${stock.name.ifEmpty { "沙漏" }}」×$count（预计省${effectiveSaved}s）",
+                    reason = "$reasonPrefix：使用「${stock.name.ifEmpty { "沙漏" }}」×$count（预计省${effectiveSaved}s）",
                 ),
             )
             remSec = (remSec - rawSaved).coerceAtLeast(0L)
             usedSoFar += count
 
             // anti_overflow 每次只需消耗 1 颗重启自动恢复计时
-            if (cfg.strategy == Strategy.ANTI_OVERFLOW) break
+            if (effectiveCfg.strategy == Strategy.ANTI_OVERFLOW) break
         }
 
-        val skipReason = if (steps.isEmpty()) "满足保留底线/上限/防浪费约束，本次不使用沙漏" else ""
-        return PlanResult(steps, skipReason)
+        val skipReason = when {
+            steps.isNotEmpty() -> ""
+            fatigueDowngraded -> "当前处于疲劳期（仅防满仓溢出），沙漏未满仓或不可恢复，已留给未疲劳满档期"
+            else -> "满足保留底线/上限/防浪费约束，本次不使用沙漏"
+        }
+        return PlanResult(
+            steps = steps,
+            skippedReason = skipReason,
+            fatigueDowngraded = fatigueDowngraded,
+            blockedByFatigue = steps.isEmpty() && fatigueDowngraded,
+            downgradeLabel = downgradeLabel,
+        )
     }
 
     // ———————————————— 节流、退避与批量/降级执行 ————————————————

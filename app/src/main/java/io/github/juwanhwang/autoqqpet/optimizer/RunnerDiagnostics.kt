@@ -113,8 +113,8 @@ object RunnerDiagnostics {
             val lc = config.linkConfig
             appendLine(
                 "【大小号联动】开关=${if (config.linkOn) "开" else "关"} 目标大号=${lc.cleanMainUin.ifBlank { "未设" }} " +
-                    "雇PK=${lc.pkHireOn}($linkPkHireDone/${lc.pkHireTarget}${if (daily.count(AccountLinkPolicy.KEY_PK_HIRE_CAPPED) > 0) "·上限" else ""}) " +
-                    "强雇工=${lc.workHireOn}($linkWorkHireDone 次,策略=${lc.workWaitPolicy}${if (daily.count(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) > 0) "·大号上限" else ""}) " +
+                    "雇PK=${lc.pkHireOn}($linkPkHireDone/${lc.pkHireTarget}${if (lc.pkCycleRehireOn) ",刷金合约=${daily.count(AccountLinkPolicy.KEY_PK_HIRE_CONTRACTS)}/${lc.pkHireTarget}${if (lc.pkFillTenOn) "·满10" else ""}" else ""}${if (daily.count(AccountLinkPolicy.KEY_PK_HIRE_CAPPED) > 0) "·上限" else ""}) " +
+                    "强雇工=${lc.workHireOn}($linkWorkHireDone 次,策略=${lc.workWaitPolicy},上限放行=${lc.workCapFallback}${if (AccountLinkPolicy.isMainCappedToday(lc.cleanMainUin, daily.workMainCappedUin(), daily.count(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) > 0)) "·大号上限" else ""}) " +
                     "送败=${lc.pkLoseOn}($linkPkLoseLosses/${lc.pkLoseTarget},试$linkPkLoseAttempts,连赢$linkPkLoseStreak,时机=${lc.pkLoseTiming}${if (daily.count(AccountLinkPolicy.KEY_PK_LOSE_CAPPED) > 0) "·上限" else ""}) " +
                     "伙伴=${lc.partnerUinSet().size}人(召回=${lc.partnerRecallMode})",
             )
@@ -133,7 +133,7 @@ object RunnerDiagnostics {
             appendLine(
                 "【v2701 委托与沙漏】协议=${if (v27Detected) "v2701" else "未检出"} " +
                     "刷单=${if (config.workRefreshOn) "开(${config.workOfferStrategy}/${config.workRefreshMinQuality},免费=${config.workRefreshFreeOn},券=${config.workRefreshTicketOn}≤${config.workRefreshMaxTickets}/留${config.workRefreshTicketReserve})" else "关"} " +
-                    "沙漏=${if (config.hourglassOn) "开(${config.hourglassScope}/${config.hourglassStrategy},留${config.hourglassReserve},趟≤${config.hourglassMaxPerTask})" else "关"} " +
+                    "沙漏=${if (config.hourglassOn) "开(${config.hourglassScope}/${config.hourglassStrategy}/${config.hourglassFatigueMode},留${config.hourglassReserve},趟≤${config.hourglassMaxPerTask})" else "关"} " +
                     "学广告=${config.adStudyOn}",
             )
             appendLine(

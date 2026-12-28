@@ -1,0 +1,952 @@
+package io.github.juwanhwang.autoqqpet.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketTarget
+import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import io.github.juwanhwang.autoqqpet.ui.Route
+import io.github.juwanhwang.autoqqpet.ui.components.AevumButton
+import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
+import io.github.juwanhwang.autoqqpet.ui.components.AevumDialogHost
+import io.github.juwanhwang.autoqqpet.ui.components.AevumSheet
+import io.github.juwanhwang.autoqqpet.ui.components.AevumSwitch
+import io.github.juwanhwang.autoqqpet.ui.components.ButtonTone
+import io.github.juwanhwang.autoqqpet.ui.components.DialogSpec
+import io.github.juwanhwang.autoqqpet.ui.components.GlyphBadge
+import io.github.juwanhwang.autoqqpet.ui.components.Glyphs
+import io.github.juwanhwang.autoqqpet.ui.components.Hairline
+import io.github.juwanhwang.autoqqpet.ui.components.NumberStepper
+import io.github.juwanhwang.autoqqpet.ui.components.Page
+import io.github.juwanhwang.autoqqpet.ui.components.Pill
+import io.github.juwanhwang.autoqqpet.ui.components.SectionLabel
+import io.github.juwanhwang.autoqqpet.ui.components.SegmentOption
+import io.github.juwanhwang.autoqqpet.ui.components.SegmentedPicker
+import io.github.juwanhwang.autoqqpet.ui.components.ToastHost
+import io.github.juwanhwang.autoqqpet.ui.components.rememberToast
+import io.github.juwanhwang.autoqqpet.ui.data.Backend
+import io.github.juwanhwang.autoqqpet.ui.data.LiveState
+import io.github.juwanhwang.autoqqpet.ui.theme.Aevum
+import io.github.juwanhwang.autoqqpet.ui.theme.AevumType
+import io.github.juwanhwang.autoqqpet.ui.theme.Radius
+import io.github.juwanhwang.autoqqpet.ui.theme.Space
+import io.github.juwanhwang.autoqqpet.ui.theme.rememberHaptics
+
+/**
+ * 三级配置页：设置 → 特殊功能（非QQ宠物）→ 自动抢红包。
+ */
+@Composable
+fun RedPacketScreen(
+    live: LiveState,
+    onBack: () -> Unit,
+    onOpen: (Route) -> Unit = {},
+) {
+    val backend = live.backend
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val toast = rememberToast()
+    val focusManager = LocalFocusManager.current
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val delayBringIntoView = remember { BringIntoViewRequester() }
+    val thanksBringIntoView = remember { BringIntoViewRequester() }
+    var delayFocused by remember { mutableStateOf(false) }
+    var thanksFocused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(delayFocused, imeBottomPx) {
+        if (delayFocused && imeBottomPx > 0) {
+            withFrameNanos { }
+            delayBringIntoView.bringIntoView()
+        }
+    }
+    LaunchedEffect(thanksFocused, imeBottomPx) {
+        if (thanksFocused && imeBottomPx > 0) {
+            withFrameNanos { }
+            thanksBringIntoView.bringIntoView()
+        }
+    }
+
+    @Suppress("UNUSED_VARIABLE") val dataVersion = live.dataVersion
+    var dialog by remember { mutableStateOf<DialogSpec?>(null) }
+    var showTargetSheet by remember { mutableStateOf(false) }
+    var contactSnap by remember { mutableStateOf(backend.cachedRedPacketContacts()) }
+
+    val enabled = backend.bool(SettingKeys.RED_PACKET_ON.key, false)
+    val listMode = RedPacketPolicy.ListMode.of(backend.string(SettingKeys.RED_PACKET_LIST_MODE.key, "wl"))
+    val selectedGroups = remember(backend.string(SettingKeys.RED_PACKET_GROUPS.key, "")) {
+        RedPacketPolicy.parseIdCsv(backend.string(SettingKeys.RED_PACKET_GROUPS.key, ""))
+    }
+    val selectedFriends = remember(backend.string(SettingKeys.RED_PACKET_FRIENDS.key, "")) {
+        RedPacketPolicy.parseIdCsv(backend.string(SettingKeys.RED_PACKET_FRIENDS.key, ""))
+    }
+    val skipSelf = backend.bool(SettingKeys.RED_PACKET_SKIP_SELF.key, true)
+    val passwordOn = backend.bool(SettingKeys.RED_PACKET_PASSWORD_ON.key, true)
+    val delayMode = RedPacketPolicy.DelayMode.of(backend.string(SettingKeys.RED_PACKET_DELAY_MODE.key, "range"))
+    val fixedMs = backend.int(SettingKeys.RED_PACKET_DELAY_FIXED_MS.key, 1500)
+    val minMs = backend.int(SettingKeys.RED_PACKET_DELAY_MIN_MS.key, 1000)
+    val maxMs = backend.int(SettingKeys.RED_PACKET_DELAY_MAX_MS.key, 2500)
+    val thanksOn = backend.bool(SettingKeys.RED_PACKET_THANKS_ON.key, false)
+    val thanksDelaySec = backend.int(SettingKeys.RED_PACKET_THANKS_DELAY_SEC.key, 3)
+    val storedThanksText = backend.string(SettingKeys.RED_PACKET_THANKS_TEXT.key, RedPacketPolicy.DEFAULT_THANKS_TEXT)
+    val fetchStatus = backend.redPacketContactsStatus
+    val sweepStatus = backend.redPacketSweepStatus
+
+    var fixedDraft by remember(fixedMs) { mutableStateOf(fixedMs.toString()) }
+    var minDraft by remember(minMs) { mutableStateOf(minMs.toString()) }
+    var maxDraft by remember(maxMs) { mutableStateOf(maxMs.toString()) }
+    var thanksDraft by remember(storedThanksText) { mutableStateOf(storedThanksText) }
+
+    val records = remember(dataVersion) { backend.readRedPacketRecords() }
+    val stats = remember(records, live.now / 60_000L) {
+        RedPacketHistory.summarize(records, nowMs = live.now)
+    }
+
+    LaunchedEffect(Unit) {
+        backend.syncRedPacketRecords()
+        backend.fetchRedPacketContacts { snap ->
+            if (snap != null) contactSnap = snap
+        }
+    }
+
+    fun requestMasterToggle(next: Boolean) {
+        haptics.tick()
+        if (next) {
+            dialog = redPacketEnableConfirmDialog {
+                backend.setToggle(SettingKeys.RED_PACKET_ON.key, true, Backend.SETOPT)
+                toast.show("自动抢红包已开启")
+            }
+        } else {
+            backend.setToggle(SettingKeys.RED_PACKET_ON.key, false, Backend.SETOPT)
+            toast.show("自动抢红包已关闭")
+        }
+    }
+
+    fun saveFixedMs(raw: String) {
+        val v = raw.trim().toIntOrNull()?.coerceIn(0, RedPacketPolicy.MAX_DELAY_MS)
+        if (v == null) {
+            toast.show("请输入 0 ~ ${RedPacketPolicy.MAX_DELAY_MS} 的整数毫秒")
+            return
+        }
+        fixedDraft = v.toString()
+        backend.setInt(SettingKeys.RED_PACKET_DELAY_FIXED_MS.key, v, Backend.SETOPT, null)
+        focusManager.clearFocus()
+        toast.show("已保存固定延迟 ${v}ms")
+    }
+
+    fun saveRangeMs(rawMin: String, rawMax: String) {
+        val a = rawMin.trim().toIntOrNull()?.coerceIn(0, RedPacketPolicy.MAX_DELAY_MS)
+        val b = rawMax.trim().toIntOrNull()?.coerceIn(0, RedPacketPolicy.MAX_DELAY_MS)
+        if (a == null || b == null) {
+            toast.show("请输入 0 ~ ${RedPacketPolicy.MAX_DELAY_MS} 的整数毫秒")
+            return
+        }
+        val lo = minOf(a, b)
+        val hi = maxOf(a, b)
+        minDraft = lo.toString()
+        maxDraft = hi.toString()
+        backend.setInt(SettingKeys.RED_PACKET_DELAY_MIN_MS.key, lo, Backend.SETOPT, null)
+        backend.setInt(SettingKeys.RED_PACKET_DELAY_MAX_MS.key, hi, Backend.SETOPT, null)
+        focusManager.clearFocus()
+        toast.show("已保存随机延迟 ${lo} ~ ${hi}ms")
+    }
+
+    fun saveThanksText(raw: String) {
+        val clean = raw.trim().ifBlank { RedPacketPolicy.DEFAULT_THANKS_TEXT }
+        thanksDraft = clean
+        backend.setRedPacketThanksText(clean)
+        focusManager.clearFocus()
+        toast.show("已保存感谢文案：「$clean」")
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Page(
+            title = "自动抢红包",
+            onBack = onBack,
+            subtitle = "支持普通、拼手气、给自己的专属与口令红包，独立于宠物托管。",
+        ) {
+            // ── 0. 领取统计（置顶） ──
+            item(key = "stats_label") { SectionLabel("领取统计") }
+            item(key = "stats_card") {
+                AevumCard(contentPadding = PaddingValues(0.dp)) {
+                    StatSummaryRow(
+                        label = "今日",
+                        value = "${stats.todayYuanText} 元（${stats.todayCount} 笔）",
+                        accent = stats.todayFen > 0L,
+                    )
+                    Hairline(inset = Space.lg)
+                    StatSummaryRow(
+                        label = "本周",
+                        value = if (stats.weekCount > 0) "${stats.weekYuanText} 元（${stats.weekCount} 笔）" else "${stats.weekYuanText} 元",
+                        accent = stats.weekFen > 0L,
+                    )
+                    Hairline(inset = Space.lg)
+                    StatSummaryRow(
+                        label = "累计",
+                        value = "${stats.totalYuanText} 元（${stats.grabbedCount} 笔）",
+                        accent = stats.totalFen > 0L,
+                    )
+                    Hairline(inset = Space.lg)
+                    StatSummaryRow(
+                        label = "未抢到",
+                        value = "${stats.missedCount} 次",
+                        accent = false,
+                    )
+                    Hairline(inset = Space.lg)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable(onClickLabel = "查看全部抢红包记录") { onOpen(Route.RED_PACKET_STATS) }
+                            .padding(horizontal = Space.lg, vertical = Space.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("明细", style = AevumType.bodyStrong, color = c.ink, modifier = Modifier.weight(1f))
+                        Text("点击查看全部记录", style = AevumType.body, color = c.inkMuted)
+                        Spacer(Modifier.width(Space.xs))
+                        Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            // ── 0.5 历史未领红包一键补领 ──
+            item(key = "sweep_card") {
+                Spacer(Modifier.height(Space.md))
+                AevumCard(contentPadding = PaddingValues(Space.lg)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        GlyphBadge(Glyphs.Refresh, if (sweepStatus?.running == true) c.accent else c.ink, size = 36.dp)
+                        Spacer(Modifier.width(Space.md))
+                        Column(Modifier.weight(1f)) {
+                            Text("补领历史未领红包", style = AevumType.bodyStrong, color = c.ink)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                sweepStatus?.text?.ifBlank { null }
+                                    ?: "手动扫描 24 小时内未过期、未领完的群聊与私聊红包（严格遵守黑白名单、慢速 2~3.5s、不发感谢、遇风控即停）。",
+                                style = AevumType.caption,
+                                color = if (sweepStatus?.running == true) c.accent else c.inkMuted,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(Space.md))
+                    if (sweepStatus?.running == true) {
+                        AevumButton(
+                            text = "停止补领",
+                            onClick = {
+                                haptics.tick()
+                                backend.cancelRedPacketSweep()
+                            },
+                            tone = ButtonTone.DANGER,
+                        )
+                    } else {
+                        AevumButton(
+                            text = "一键补领未领红包",
+                            onClick = {
+                                haptics.tick()
+                                val scopeHint = if (listMode == RedPacketPolicy.ListMode.WHITELIST) {
+                                    "当前为白名单模式：仅扫描已勾选的 ${selectedGroups.size} 个群聊与 ${selectedFriends.size} 位好友。"
+                                } else {
+                                    "当前为黑名单模式：将排除已勾选的 ${selectedGroups.size} 个群聊与 ${selectedFriends.size} 位好友，优先扫描近 24 小时活跃会话（最多 30 群 + 20 私聊）。"
+                                }
+                                dialog = DialogSpec(
+                                    title = "一键补领历史未领红包？",
+                                    message = "$scopeHint\n\n" +
+                                        "• 群聊使用 QQ 官方未领红包接口，只查当前尚未领完的包；\n" +
+                                        "• 每补领一个包间隔 2～3.5 秒，绝不自动发送感谢文案；\n" +
+                                        "• 若触发安全/实名限制会立刻中止，补领结果自动计入上方统计。",
+                                    confirm = "开始补领",
+                                    dismiss = "取消",
+                                    onConfirm = {
+                                        backend.startRedPacketSweep { doneText ->
+                                            if (doneText.isNotBlank()) toast.show(doneText.take(42))
+                                        }
+                                    },
+                                )
+                            },
+                            tone = ButtonTone.SECONDARY,
+                        )
+                    }
+                }
+            }
+
+            // ── 1. 总开关与状态 ──
+            item(key = "master") {
+                Spacer(Modifier.height(Space.md))
+                AevumCard(contentPadding = PaddingValues(Space.lg)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .toggleable(value = enabled, role = Role.Switch) { requestMasterToggle(it) }
+                            .semantics { stateDescription = if (enabled) "已开启" else "已关闭" },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        GlyphBadge(Glyphs.Coin, if (enabled) c.accent else c.inkMuted, size = 38.dp)
+                        Spacer(Modifier.width(Space.md))
+                        Column(Modifier.weight(1f)) {
+                            Text("启用自动抢红包", style = AevumType.bodyStrong, color = c.ink)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                if (enabled) "已在 QQ 后台零 Hook 监听新红包" else "当前已关闭（零监听、零开销）",
+                                style = AevumType.caption,
+                                color = if (enabled) c.accent else c.inkMuted,
+                            )
+                        }
+                        AevumSwitch(checked = enabled)
+                    }
+                    Spacer(Modifier.height(Space.md))
+                    Hairline()
+                    Spacer(Modifier.height(Space.md))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            val uinLabel = contactSnap?.selfUin?.ifBlank { backend.lastRedPacketUin() }.orEmpty()
+                            Text(
+                                if (uinLabel.isNotEmpty()) "当前 QQ：$uinLabel" else "未读取当前 QQ 群聊与好友",
+                                style = AevumType.body,
+                                color = c.ink,
+                            )
+                            Text(
+                                fetchStatus?.text ?: if (contactSnap != null) {
+                                    "已缓存 ${contactSnap!!.groups.size} 个群聊 · ${contactSnap!!.friends.size} 位好友"
+                                } else {
+                                    "点击右侧按钮从 QQ 拉取全部群聊与好友"
+                                },
+                                style = AevumType.caption,
+                                color = c.inkMuted,
+                            )
+                        }
+                        Spacer(Modifier.width(Space.sm))
+                        AevumButton(
+                            text = if (fetchStatus?.pending == true) "刷新中" else "刷新列表",
+                            onClick = {
+                                backend.fetchRedPacketContacts { snap ->
+                                    if (snap != null) contactSnap = snap
+                                }
+                            },
+                            tone = ButtonTone.SECONDARY,
+                            enabled = fetchStatus?.pending != true,
+                            fill = false,
+                        )
+                    }
+                }
+            }
+
+            // ── 2. 黑白名单与目标选择 ──
+            item(key = "list_label") { SectionLabel("名单模式与范围") }
+            item(key = "list_card") {
+                AevumCard(contentPadding = PaddingValues(Space.lg)) {
+                    SegmentedPicker(
+                        options = listOf(
+                            SegmentOption(RedPacketPolicy.ListMode.WHITELIST.key, "白名单模式"),
+                            SegmentOption(RedPacketPolicy.ListMode.BLACKLIST.key, "黑名单模式"),
+                        ),
+                        selectedKey = listMode.key,
+                        onSelect = { key ->
+                            backend.setChoice(SettingKeys.RED_PACKET_LIST_MODE.key, key, Backend.SETOPT)
+                            toast.show(if (key == "wl") "已切换为白名单模式" else "已切换为黑名单模式")
+                        },
+                        contentDescription = "抢红包名单模式",
+                    )
+                    Spacer(Modifier.height(Space.sm))
+                    Text(
+                        if (listMode == RedPacketPolicy.ListMode.WHITELIST) {
+                            "白名单：只抢勾选的群聊和好友；一个都不勾选则全都不抢。"
+                        } else {
+                            "黑名单：不抢勾选的群聊和好友；一个都不勾选则全部都抢。"
+                        },
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                    )
+                    Spacer(Modifier.height(Space.md))
+                    Hairline()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 54.dp)
+                            .clickable(onClickLabel = "选择群聊和好友") {
+                                if (contactSnap == null) {
+                                    backend.fetchRedPacketContacts { snap -> if (snap != null) contactSnap = snap }
+                                }
+                                showTargetSheet = true
+                            }
+                            .padding(top = Space.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Glyphs.Users, null, tint = c.ink, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(Space.md))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (listMode == RedPacketPolicy.ListMode.WHITELIST) "勾选白名单群聊与好友" else "勾选黑名单群聊与好友",
+                                style = AevumType.bodyStrong,
+                                color = c.ink,
+                            )
+                            Text(
+                                "已选 ${selectedGroups.size} 个群聊 · ${selectedFriends.size} 位好友",
+                                style = AevumType.caption,
+                                color = c.inkMuted,
+                            )
+                        }
+                        Pill("${selectedGroups.size + selectedFriends.size} 项", if (selectedGroups.isNotEmpty() || selectedFriends.isNotEmpty()) c.accent else c.inkMuted)
+                        Spacer(Modifier.width(Space.xs))
+                        Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            // ── 3. 红包类型与过滤 ──
+            item(key = "type_label") { SectionLabel("红包类型与过滤") }
+            item(key = "type_card") {
+                AevumCard(contentPadding = PaddingValues(0.dp)) {
+                    ToggleItemRow(
+                        title = "不抢自己发的红包",
+                        subtitle = if (skipSelf) "默认跳过自己发出的红包，避免自抢。" else "允许抢自己发出的红包（仍不发送感谢文案）。",
+                        checked = skipSelf,
+                        onToggle = {
+                            haptics.tick()
+                            backend.setToggle(SettingKeys.RED_PACKET_SKIP_SELF.key, it, Backend.SETOPT)
+                        },
+                    )
+                    Hairline(inset = Space.lg)
+                    ToggleItemRow(
+                        title = "自动抢口令红包",
+                        subtitle = if (passwordOn) "收到普通口令红包时先发口令文本再拆包；若被禁言发口令失败则自动取消。" else "遇到口令红包直接跳过，不发口令也不拆包。",
+                        checked = passwordOn,
+                        onToggle = {
+                            haptics.tick()
+                            backend.setToggle(SettingKeys.RED_PACKET_PASSWORD_ON.key, it, Backend.SETOPT)
+                        },
+                    )
+                    Hairline(inset = Space.lg)
+                    Text(
+                        "自动支持：普通红包、拼手气红包、给自己的专属红包（他人专属自动跳过）及普通口令红包；语音、画图、接龙等类型自动跳过。",
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                        modifier = Modifier.padding(Space.lg),
+                    )
+                }
+            }
+
+            // ── 4. 抢红包延迟 ──
+            item(key = "delay_label") { SectionLabel("拆包延迟（毫秒）") }
+            item(key = "delay_card") {
+                AevumCard(
+                    modifier = Modifier
+                        .bringIntoViewRequester(delayBringIntoView)
+                        .onFocusChanged { delayFocused = it.hasFocus },
+                    contentPadding = PaddingValues(Space.lg),
+                ) {
+                    SegmentedPicker(
+                        options = listOf(
+                            SegmentOption(RedPacketPolicy.DelayMode.FIXED.key, "固定延迟"),
+                            SegmentOption(RedPacketPolicy.DelayMode.RANGE.key, "范围随机延迟"),
+                        ),
+                        selectedKey = delayMode.key,
+                        onSelect = { key ->
+                            backend.setChoice(SettingKeys.RED_PACKET_DELAY_MODE.key, key, Backend.SETOPT)
+                        },
+                        contentDescription = "抢红包延迟模式",
+                    )
+                    Spacer(Modifier.height(Space.md))
+                    if (delayMode == RedPacketPolicy.DelayMode.FIXED) {
+                        Text("收到红包后固定等待指定毫秒再拆包（建议 ≥ 800ms）", style = AevumType.caption, color = c.inkMuted)
+                        Spacer(Modifier.height(Space.sm))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            MsInputField(
+                                label = "延迟 (ms)",
+                                value = fixedDraft,
+                                onValueChange = { fixedDraft = it.filter(Char::isDigit).take(5) },
+                                onDone = { saveFixedMs(fixedDraft) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(Space.sm))
+                            AevumButton(
+                                text = "保存",
+                                onClick = { saveFixedMs(fixedDraft) },
+                                tone = ButtonTone.PRIMARY,
+                                fill = false,
+                            )
+                        }
+                        Spacer(Modifier.height(Space.sm))
+                        Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                            listOf(500, 1000, 1500, 3000).forEach { p ->
+                                PresetChip("${p}ms", selected = fixedMs == p) {
+                                    saveFixedMs(p.toString())
+                                }
+                            }
+                        }
+                    } else {
+                        Text("指定两个毫秒值，每次收到红包在两者之间随机增加延迟", style = AevumType.caption, color = c.inkMuted)
+                        Spacer(Modifier.height(Space.sm))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                            MsInputField(
+                                label = "最小 (ms)",
+                                value = minDraft,
+                                onValueChange = { minDraft = it.filter(Char::isDigit).take(5) },
+                                onDone = { saveRangeMs(minDraft, maxDraft) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text("~", style = AevumType.bodyStrong, color = c.inkMuted)
+                            MsInputField(
+                                label = "最大 (ms)",
+                                value = maxDraft,
+                                onValueChange = { maxDraft = it.filter(Char::isDigit).take(5) },
+                                onDone = { saveRangeMs(minDraft, maxDraft) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            AevumButton(
+                                text = "保存",
+                                onClick = { saveRangeMs(minDraft, maxDraft) },
+                                tone = ButtonTone.PRIMARY,
+                                fill = false,
+                            )
+                        }
+                        Spacer(Modifier.height(Space.sm))
+                        Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                            listOf(500 to 1500, 1000 to 2500, 1500 to 4000).forEach { (lo, hi) ->
+                                PresetChip("$lo~$hi", selected = minOf(minMs, maxMs) == lo && maxOf(minMs, maxMs) == hi) {
+                                    saveRangeMs(lo.toString(), hi.toString())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── 5. 自动发送感谢文案 ──
+            item(key = "thanks_label") { SectionLabel("自动发送感谢文案") }
+            item(key = "thanks_card") {
+                AevumCard(contentPadding = PaddingValues(0.dp)) {
+                    ToggleItemRow(
+                        title = "抢到后自动发感谢文案",
+                        subtitle = if (thanksOn) "仅在确认拆包领到金额且非自己发出时，延迟 ${thanksDelaySec} 秒发送。" else "关闭后不会自动回复感谢消息。",
+                        checked = thanksOn,
+                        onToggle = {
+                            haptics.tick()
+                            backend.setToggle(SettingKeys.RED_PACKET_THANKS_ON.key, it, Backend.SETOPT)
+                        },
+                    )
+                    if (thanksOn) {
+                        Hairline(inset = Space.lg)
+                        Column(Modifier.padding(Space.lg)) {
+                            Text("抢到后延迟多少秒发送", style = AevumType.bodyStrong, color = c.ink)
+                            Spacer(Modifier.height(Space.sm))
+                            NumberStepper(
+                                value = thanksDelaySec,
+                                range = 0..RedPacketPolicy.MAX_THANKS_DELAY_SEC,
+                                unit = "秒",
+                                presets = listOf(1, 3, 5, 10),
+                                onChange = { sec ->
+                                    backend.setInt(SettingKeys.RED_PACKET_THANKS_DELAY_SEC.key, sec, Backend.SETOPT, null)
+                                },
+                            )
+                            Spacer(Modifier.height(Space.md))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .bringIntoViewRequester(thanksBringIntoView)
+                                    .onFocusChanged { thanksFocused = it.hasFocus },
+                            ) {
+                                Text("感谢文案内容（默认「谢谢老板」）", style = AevumType.bodyStrong, color = c.ink)
+                                Spacer(Modifier.height(Space.xs))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(Radius.md))
+                                            .background(c.sunken)
+                                            .padding(horizontal = Space.md, vertical = Space.md),
+                                    ) {
+                                        if (thanksDraft.isEmpty()) {
+                                            Text(RedPacketPolicy.DEFAULT_THANKS_TEXT, style = AevumType.body, color = c.inkMuted)
+                                        }
+                                        BasicTextField(
+                                            value = thanksDraft,
+                                            onValueChange = { thanksDraft = it.take(80) },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                            keyboardActions = KeyboardActions(onDone = { saveThanksText(thanksDraft) }),
+                                            textStyle = AevumType.body.copy(color = c.ink),
+                                            cursorBrush = SolidColor(c.accent),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(Space.sm))
+                                    AevumButton(
+                                        text = "保存",
+                                        onClick = { saveThanksText(thanksDraft) },
+                                        tone = ButtonTone.PRIMARY,
+                                        fill = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            item(key = "bottom_pad") { Spacer(Modifier.height(Space.xl)) }
+        }
+        ToastHost(toast)
+        AevumDialogHost(dialog) { dialog = null }
+    }
+
+    if (showTargetSheet) {
+        RedPacketTargetPickerSheet(
+            listMode = listMode,
+            snapshot = contactSnap,
+            initialGroups = selectedGroups,
+            initialFriends = selectedFriends,
+            refreshing = fetchStatus?.pending == true,
+            onRefresh = {
+                backend.fetchRedPacketContacts { snap -> if (snap != null) contactSnap = snap }
+            },
+            onDismiss = { showTargetSheet = false },
+            onSave = { groups, friends ->
+                backend.setRedPacketGroups(groups)
+                backend.setRedPacketFriends(friends)
+                showTargetSheet = false
+                toast.show("已保存：${groups.size} 个群聊 · ${friends.size} 位好友")
+            },
+        )
+    }
+}
+
+@Composable
+private fun StatSummaryRow(label: String, value: String, accent: Boolean) {
+    val c = Aevum.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .padding(horizontal = Space.lg, vertical = Space.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = AevumType.bodyStrong, color = c.ink, modifier = Modifier.weight(1f))
+        Text(value, style = if (accent) AevumType.bodyStrong else AevumType.body, color = if (accent) c.accent else c.inkMuted)
+    }
+}
+
+@Composable
+private fun ToggleItemRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
+    val c = Aevum.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onToggle)
+            .semantics { stateDescription = if (checked) "已开启" else "已关闭" }
+            .padding(horizontal = Space.lg, vertical = Space.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = AevumType.bodyStrong, color = c.ink)
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, style = AevumType.caption, color = c.inkMuted)
+        }
+        Spacer(Modifier.width(Space.md))
+        AevumSwitch(checked = checked)
+    }
+}
+
+@Composable
+private fun MsInputField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Aevum.colors
+    Column(modifier) {
+        Text(label, style = AevumType.caption, color = c.inkMuted)
+        Spacer(Modifier.height(4.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(Radius.md))
+                .background(c.sunken)
+                .padding(horizontal = Space.md, vertical = Space.sm),
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onDone() }),
+                textStyle = AevumType.bodyStrong.copy(color = c.ink),
+                cursorBrush = SolidColor(c.accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PresetChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val c = Aevum.colors
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (selected) c.accent.copy(alpha = 0.16f) else c.sunken)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(label, style = AevumType.caption, color = if (selected) c.accent else c.inkMuted)
+    }
+}
+
+@Composable
+private fun RedPacketTargetPickerSheet(
+    listMode: RedPacketPolicy.ListMode,
+    snapshot: RedPacketContactSnapshot?,
+    initialGroups: Set<String>,
+    initialFriends: Set<String>,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (Set<String>, Set<String>) -> Unit,
+) {
+    val c = Aevum.colors
+    val sheetFocus = LocalFocusManager.current
+    var tab by remember { mutableStateOf("groups") }
+    var query by remember { mutableStateOf("") }
+    var manualInput by remember { mutableStateOf("") }
+    var groups by remember(initialGroups) { mutableStateOf(initialGroups) }
+    var friends by remember(initialFriends) { mutableStateOf(initialFriends) }
+    var bump by remember { mutableIntStateOf(0) }
+
+    fun addManualTarget() {
+        val clean = RedPacketPolicy.normalizeId(manualInput)
+        if (clean.isNotEmpty()) {
+            if (tab == "groups") groups = groups + clean else friends = friends + clean
+            manualInput = ""
+            bump++
+        }
+        sheetFocus.clearFocus()
+    }
+
+    val currentSelected = if (tab == "groups") groups else friends
+    val displayList = remember(tab, snapshot, groups, friends, query, bump) {
+        val base = LinkedHashMap<String, RedPacketTarget>()
+        val source = if (tab == "groups") snapshot?.groups.orEmpty() else snapshot?.friends.orEmpty()
+        source.forEach { base[it.id] = it }
+        currentSelected.forEach { id -> if (id !in base) base[id] = RedPacketTarget(id, id) }
+        val filtered = if (query.isBlank()) base.values.toList() else {
+            base.values.filter { it.name.contains(query, ignoreCase = true) || it.id.contains(query) }
+        }
+        filtered.sortedWith(compareByDescending<RedPacketTarget> { it.id in currentSelected }.thenBy { it.name.lowercase() })
+    }
+
+    AevumSheet(
+        onDismiss = onDismiss,
+        sheetGesturesEnabled = false,
+        title = if (listMode == RedPacketPolicy.ListMode.WHITELIST) "选择白名单群聊与好友" else "选择黑名单群聊与好友",
+        subtitle = "已勾选 ${groups.size} 个群聊 · ${friends.size} 位好友",
+    ) {
+        SegmentedPicker(
+            options = listOf(
+                SegmentOption("groups", "群聊 (${groups.size})"),
+                SegmentOption("friends", "好友 (${friends.size})"),
+            ),
+            selectedKey = tab,
+            onSelect = { tab = it; query = "" },
+            contentDescription = "切换群聊与好友",
+        )
+        Spacer(Modifier.height(Space.sm))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(Radius.md))
+                .background(c.sunken)
+                .padding(horizontal = Space.md, vertical = Space.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Glyphs.Search, null, tint = c.inkMuted, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(Space.sm))
+            Box(Modifier.weight(1f)) {
+                if (query.isEmpty()) {
+                    Text(
+                        if (tab == "groups") "搜索群名称或群号" else "搜索好友昵称或 QQ 号",
+                        style = AevumType.body,
+                        color = c.inkMuted,
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { sheetFocus.clearFocus() }),
+                    textStyle = AevumType.body.copy(color = c.ink),
+                    cursorBrush = SolidColor(c.accent),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (query.isNotEmpty()) {
+                Icon(
+                    Glyphs.Close, null, tint = c.inkMuted,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .clickable { query = "" }
+                        .padding(2.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(Space.xs))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(Radius.md))
+                    .background(c.sunken)
+                    .padding(horizontal = Space.md, vertical = Space.sm),
+            ) {
+                if (manualInput.isEmpty()) {
+                    Text(
+                        if (tab == "groups") "手动输入群号添加" else "手动输入好友 QQ 号添加",
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                    )
+                }
+                BasicTextField(
+                    value = manualInput,
+                    onValueChange = { manualInput = it.filter(Char::isDigit).take(15) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { addManualTarget() }),
+                    textStyle = AevumType.body.copy(color = c.ink),
+                    cursorBrush = SolidColor(c.accent),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            AevumButton(
+                text = "添加",
+                onClick = { addManualTarget() },
+                tone = ButtonTone.SECONDARY,
+                fill = false,
+            )
+            AevumButton(
+                text = if (refreshing) "…" else "刷新",
+                onClick = onRefresh,
+                tone = ButtonTone.SECONDARY,
+                enabled = !refreshing,
+                fill = false,
+            )
+        }
+        Spacer(Modifier.height(Space.sm))
+        if (displayList.isEmpty()) {
+            Text(
+                if (snapshot == null) "暂未拉取到列表，请先点上方「刷新」或手动输入号码添加" else "没有匹配的项目",
+                style = AevumType.caption,
+                color = c.inkMuted,
+                modifier = Modifier.padding(vertical = Space.lg),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                contentPadding = PaddingValues(bottom = Space.md),
+            ) {
+                items(displayList, key = { "${tab}_${it.id}" }) { item ->
+                    val checked = item.id in currentSelected
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(Radius.sm))
+                            .clickable {
+                                if (tab == "groups") {
+                                    groups = if (checked) groups - item.id else groups + item.id
+                                } else {
+                                    friends = if (checked) friends - item.id else friends + item.id
+                                }
+                                bump++
+                            }
+                            .padding(horizontal = Space.sm, vertical = Space.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(item.name, style = AevumType.bodyStrong, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (item.name != item.id) {
+                                Text(item.id, style = AevumType.caption, color = c.inkMuted)
+                            }
+                        }
+                        Spacer(Modifier.width(Space.sm))
+                        Pill(if (checked) "已选" else "未选", if (checked) c.accent else c.inkFaint)
+                    }
+                    Hairline()
+                }
+            }
+        }
+        Spacer(Modifier.height(Space.sm))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+            AevumButton(
+                text = "清空当前页",
+                onClick = {
+                    if (tab == "groups") groups = emptySet() else friends = emptySet()
+                    bump++
+                },
+                tone = ButtonTone.SECONDARY,
+                modifier = Modifier.weight(1f),
+            )
+            AevumButton(
+                text = "保存（${groups.size}群/${friends.size}友）",
+                onClick = { onSave(groups, friends) },
+                tone = ButtonTone.PRIMARY,
+                modifier = Modifier.weight(1.4f),
+            )
+        }
+    }
+}
