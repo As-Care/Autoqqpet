@@ -128,7 +128,10 @@ class LiveState(context: Context) {
         if (adSweep.running) backend.queryAdSweep()
         // 主动向已注入的 QQ 主进程请求一帧零网络快照，Zygisk 模式下无需 XposedService 即可立即确认在线
         backend.send("snapshot") {
-            if (backend.mode == "career") putExtra("op", "career_preview")
+            when {
+                backend.mode == "career" -> putExtra("op", "career_preview")
+                backend.mode == "card" || backend.fatigueAction == "collect_cards" -> putExtra("op", "card_preview")
+            }
         }
         main.post(ticker)
     }
@@ -169,10 +172,12 @@ class LiveState(context: Context) {
         val careerTarget = backend.careerTarget
         val rankTrack = backend.rankTrack
         val rankTargetWeek = backend.rankTargetWeek
+        val cardCareer = backend.cardCareer
         val full = fullSnapshot()?.let {
             when (mode) {
                 "career" -> it.forCareerTarget(careerTarget)
                 "rank" -> it.forRankTrack(rankTrack, rankTargetWeek, now)
+                "card" -> it.forCardCareer(cardCareer)
                 else -> it
             }
         }
@@ -190,15 +195,18 @@ class LiveState(context: Context) {
         val task = fullTask(now, full) ?: if (snapFresh) null else deriveTask(now, hint, daily, hb.first)
         val autoOn = backend.autoOn
         val offlineStopped = StatusStore.offlineStopped || backend.bool(ModulePrefs.KEY_OFFLINE_STOPPED, false)
+        // 进程刚冷启尚未收到实时心跳时，从落盘的新鲜快照回落恢复 net_bad_at，避免内存归零导致持续时间丢失
+        val netBadAt = StatusStore.netBadAt.takeIf { it > 0L }
+            ?: if (hbAt == 0L && snapFresh) full.health.netBadAt else 0L
 
         val phase = when {
             enabled == null -> Phase.CHECKING
             enabled == false -> Phase.MODULE_OFF
             offlineStopped -> Phase.OFFLINE
             !autoOn -> Phase.PAUSED
-            hbAt == 0L -> if (task != null) Phase.TASK else Phase.CONNECTING
+            hbAt == 0L -> if (netBadAt > 0L) Phase.OFFLINE else if (task != null) Phase.TASK else Phase.CONNECTING
             now - hbAt > PetSnapshot.STALE_MS -> Phase.LOST
-            StatusStore.netBadAt > 0 -> Phase.OFFLINE
+            netBadAt > 0L -> Phase.OFFLINE
             hint.care -> Phase.CARE
             hint.employed || full?.task?.hired == true -> Phase.EMPLOYED
             task != null -> Phase.TASK
@@ -271,10 +279,17 @@ class LiveState(context: Context) {
             modeReturnFrom = backend.modeReturnFrom,
             fatigueAction = backend.fatigueAction,
             fatigueStudyAttr = backend.fatigueStudyAttr,
+            card = full?.card,
+            cardCareer = cardCareer,
+            cardStrategy = backend.cardStrategy,
+            cardFreeRefresh = backend.cardFreeRefresh,
+            cardTicketRefresh = backend.cardTicketRefresh,
+            cardAfterDone = backend.cardAfterDone,
+            cardPrevMode = backend.cardPrevMode,
             status = status,
             lastHeartbeatAt = hbAt,
             nextWakeAt = StatusStore.nextWakeAt,
-            netBadAt = StatusStore.netBadAt,
+            netBadAt = netBadAt,
             alert = StatusStore.alertText,
             task = task,
             phase = phase,
@@ -282,6 +297,7 @@ class LiveState(context: Context) {
             timeline = daily.timeline,
             heartbeat = hb.first,
             heartbeatAt = hb.second,
+            offlineStopped = offlineStopped,
             full = full,
         )
     }

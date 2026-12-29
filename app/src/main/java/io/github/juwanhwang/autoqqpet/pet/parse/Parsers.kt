@@ -945,6 +945,7 @@ object Parsers {
             rewards = rewards,
             recallGold = ProtoBuf.firstVarint(ProtoBuf.sub(r, 16), 7),
             entries = storyEntries(body),
+            droppedCard = OutdoorV2701Parser.droppedCard(r),
         )
     }
 

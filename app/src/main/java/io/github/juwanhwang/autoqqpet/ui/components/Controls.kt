@@ -286,7 +286,7 @@ fun SegmentedPicker(
 }
 
 /**
- * 网格分段选择（如 3×2 六宫格）：解决 5~6 个选项塞进单行时文字拥挤换行的问题。
+ * 网格分段选择（如 3×2 六宫格或 3+4 七宫格）：解决 5~7 个选项塞进单行时文字拥挤换行的问题。
  * 视觉语言与 [SegmentedPicker] 一致：沉底容器 + 选中卡片浮起 + 轻触感 + 语义 RadioButton。
  */
 @Composable
@@ -296,12 +296,29 @@ fun SegmentedGridPicker(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
     columns: Int = 3,
+    rowSizes: List<Int>? = null,
     contentDescription: String? = null,
 ) {
     val c = Aevum.colors
     val haptics = rememberHaptics()
     val cols = columns.coerceAtLeast(1)
-    val rows = options.chunked(cols)
+    val rows: List<List<SegmentOption>> = if (rowSizes.isNullOrEmpty()) {
+        options.chunked(cols)
+    } else {
+        buildList {
+            var idx = 0
+            for (sz in rowSizes) {
+                val n = sz.coerceAtLeast(1)
+                if (idx >= options.size) break
+                val end = (idx + n).coerceAtMost(options.size)
+                add(options.subList(idx, end))
+                idx = end
+            }
+            if (idx < options.size) {
+                addAll(options.subList(idx, options.size).chunked(cols))
+            }
+        }
+    }
     Column(
         modifier
             .fillMaxWidth()
@@ -313,6 +330,7 @@ fun SegmentedGridPicker(
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         rows.forEach { row ->
+            val denseRow = row.size >= 4
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -351,12 +369,17 @@ fun SegmentedGridPicker(
                                     }
                                 },
                             )
-                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                            .padding(horizontal = if (denseRow) 3.dp else 6.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             o.label,
-                            style = if (selected) AevumType.bodyStrong else AevumType.body,
+                            style = when {
+                                denseRow && selected -> AevumType.label
+                                denseRow -> AevumType.label
+                                selected -> AevumType.bodyStrong
+                                else -> AevumType.body
+                            },
                             color = fg,
                             textAlign = TextAlign.Center,
                             maxLines = 1,
@@ -365,8 +388,10 @@ fun SegmentedGridPicker(
                         )
                     }
                 }
-                repeat(cols - row.size) {
-                    Spacer(Modifier.weight(1f))
+                if (rowSizes.isNullOrEmpty()) {
+                    repeat((cols - row.size).coerceAtLeast(0)) {
+                        Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }

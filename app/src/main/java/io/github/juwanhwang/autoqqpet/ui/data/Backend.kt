@@ -507,18 +507,26 @@ class Backend(context: Context) {
     fun setLinkMainTarget(uin: String, name: String) = guard {
         val cleanUin = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(uin)
         val cleanName = if (cleanUin.isEmpty()) "" else name.trim()
-        prefs.edit()
+        val curRole = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeRole(
+            prefs.getString(SettingKeys.LINK_ROLE.key, ""),
+        )
+        val ed = prefs.edit()
             .putString(SettingKeys.LINK_MAIN_UIN.key, cleanUin)
             .putString(SettingKeys.LINK_MAIN_NAME.key, cleanName)
-            .apply()
-        touched()
-        Store.mergeSettingsLocal(
-            ctx,
-            mapOf(
-                SettingKeys.LINK_MAIN_UIN.key to cleanUin,
-                SettingKeys.LINK_MAIN_NAME.key to cleanName,
-            ),
+        val merged = linkedMapOf<String, Any>(
+            SettingKeys.LINK_MAIN_UIN.key to cleanUin,
+            SettingKeys.LINK_MAIN_NAME.key to cleanName,
         )
+        if (curRole.isEmpty()) {
+            ed.putString(SettingKeys.LINK_ROLE.key, io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_ALT)
+            merged[SettingKeys.LINK_ROLE.key] = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_ALT
+        }
+        ed.apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, merged)
+        if (curRole.isEmpty()) {
+            setOpt(SettingKeys.LINK_ROLE.key, io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_ALT)
+        }
         setOpt(SettingKeys.LINK_MAIN_UIN.key, cleanUin)
         setOpt(SettingKeys.LINK_MAIN_NAME.key, cleanName)
     }
@@ -528,11 +536,24 @@ class Backend(context: Context) {
         val cleanCsv = uins.mapNotNull {
             io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(it).takeIf { u -> u.isNotEmpty() }
         }.distinct().joinToString(",")
-        prefs.edit()
+        val curRole = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeRole(
+            prefs.getString(SettingKeys.LINK_ROLE.key, ""),
+        )
+        val ed = prefs.edit()
             .putString(SettingKeys.LINK_PARTNER_UINS.key, cleanCsv)
-            .apply()
+        val merged = linkedMapOf<String, Any>(
+            SettingKeys.LINK_PARTNER_UINS.key to cleanCsv,
+        )
+        if (curRole.isEmpty()) {
+            ed.putString(SettingKeys.LINK_ROLE.key, io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN)
+            merged[SettingKeys.LINK_ROLE.key] = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN
+        }
+        ed.apply()
         touched()
-        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.LINK_PARTNER_UINS.key to cleanCsv))
+        Store.mergeSettingsLocal(ctx, merged)
+        if (curRole.isEmpty()) {
+            setOpt(SettingKeys.LINK_ROLE.key, io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN)
+        }
         setOpt(SettingKeys.LINK_PARTNER_UINS.key, cleanCsv)
     }
 
@@ -597,6 +618,7 @@ class Backend(context: Context) {
         if (key !in SettingKeys.ADV_MODE.choices) return@guard
         recordPrevModeIfEnteringCareer(key)
         recordPrevModeIfEnteringRank(key)
+        recordPrevModeIfEnteringCard(key)
         // 手动切离定时切回绑定的模式时，自动清掉旧定时，防止到点误切
         val clearReturn = modeReturnAt > 0L && (modeReturnFrom.isBlank() || modeReturnFrom != key)
         val delta = linkedMapOf<String, Any>(KEY_MODE to key)
@@ -622,6 +644,18 @@ class Backend(context: Context) {
             putExtra("stamp", stamp)
             if (key == "career") putExtra("previous_mode", careerPrevMode)
             if (key == "rank") putExtra("previous_mode", rankPrevMode)
+            if (key == "card") putExtra("previous_mode", cardPrevMode)
+        }
+    }
+
+    /** 切入「纪念卡」前记录原干活模式，供集齐后「切回原模式」使用。 */
+    private fun recordPrevModeIfEnteringCard(nextMode: String) {
+        if (nextMode != "card") return
+        val prev = mode
+        if (prev != "card" && prev in SettingKeys.CARD_PREV_MODE.choices) {
+            prefs.edit().putString(SettingKeys.CARD_PREV_MODE.key, prev).apply()
+            Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_PREV_MODE.key to prev))
+            setOpt(SettingKeys.CARD_PREV_MODE.key, prev)
         }
     }
 
@@ -786,6 +820,71 @@ class Backend(context: Context) {
         touched()
         Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RANK_TURBO_ON.key to value))
         setOpt(SettingKeys.RANK_TURBO_ON.key, value)
+    }
+
+    /** 「纪念卡」收集模式设置读写（同步本地 prefs + 主存 + QQ setopt）。 */
+    val cardCareer: Long
+        get() = SettingKeys.long(prefs, SettingKeys.CARD_CAREER)
+
+    val cardStrategy: String
+        get() = SettingKeys.string(prefs, SettingKeys.CARD_STRATEGY)
+
+    val cardFreeRefresh: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.CARD_FREE_REFRESH)
+
+    val cardTicketRefresh: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.CARD_TICKET_REFRESH)
+
+    val cardAfterDone: String
+        get() = SettingKeys.string(prefs, SettingKeys.CARD_AFTER_DONE)
+
+    val cardPrevMode: String
+        get() = SettingKeys.string(prefs, SettingKeys.CARD_PREV_MODE)
+
+    fun setCardCareer(value: Long) = guard {
+        val v = value.coerceAtLeast(0L)
+        prefs.edit().putLong(SettingKeys.CARD_CAREER.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_CAREER.key to v))
+        setOpt(SettingKeys.CARD_CAREER.key, v.toString())
+    }
+
+    fun setCardStrategy(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.CARD_STRATEGY, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.CARD_STRATEGY.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_STRATEGY.key to v))
+        setOpt(SettingKeys.CARD_STRATEGY.key, v)
+    }
+
+    fun setCardFreeRefresh(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.CARD_FREE_REFRESH.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_FREE_REFRESH.key to value))
+        setOpt(SettingKeys.CARD_FREE_REFRESH.key, value)
+    }
+
+    fun setCardTicketRefresh(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.CARD_TICKET_REFRESH.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_TICKET_REFRESH.key to value))
+        setOpt(SettingKeys.CARD_TICKET_REFRESH.key, value)
+    }
+
+    fun setCardAfterDone(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.CARD_AFTER_DONE, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.CARD_AFTER_DONE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_AFTER_DONE.key to v))
+        setOpt(SettingKeys.CARD_AFTER_DONE.key, v)
+    }
+
+    /** 主动请求 QQ 侧只读刷新纪念卡图鉴进度预览。 */
+    fun requestCardPreview(force: Boolean = true) = guard {
+        send("snapshot") {
+            putExtra("op", "card_preview")
+            putExtra("force", force)
+        }
     }
 
     /** 到点定时自动切回设置（冲榜 / 自定义排班共用）。 */

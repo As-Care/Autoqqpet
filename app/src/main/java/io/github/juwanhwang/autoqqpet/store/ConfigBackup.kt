@@ -90,8 +90,16 @@ object ConfigBackup {
         if (rawMain.isNotEmpty() && rawMain == self) {
             out[SettingKeys.LINK_MAIN_UIN.key] = ""
             out[SettingKeys.LINK_MAIN_NAME.key] = ""
+            val curRole = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeRole(
+                out[SettingKeys.LINK_ROLE.key] as? String,
+            )
             if (cleanedPartners.isEmpty()) {
                 out[SettingKeys.LINK_ON.key] = false
+                if (curRole == io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_ALT) {
+                    out[SettingKeys.LINK_ROLE.key] = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_AUTO
+                }
+            } else if (curRole != io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN) {
+                out[SettingKeys.LINK_ROLE.key] = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN
             }
             clearedSelfMain = true
         }

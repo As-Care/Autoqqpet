@@ -41,8 +41,8 @@ object SettingKeys {
     val ATTR = Def("attr", Type.STRING, "力量", "目标属性", "属性优先时要练的属性，最优调度和旧学习优先都用它；选「均衡」时学习在力量、智力、魅力之间轮着来", choices = listOf("力量", "智力", "魅力", "均衡"))
     val ADV_MODE = Def(
         "adv_mode", Type.STRING, "auto", "怎么干活",
-        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；career=开职业，自动冲刺三隐藏与万象宗师；rank=一键冲榜，全自动周日卡分+周一至周六24小时45分连轴+周日尾盘定榜；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
-        choices = listOf("preset", "auto", "career", "rank", "mix", "work", "only", "custom"),
+        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；career=开职业，自动冲刺三隐藏与万象宗师；rank=一键冲榜，全自动周日卡分+周一至周六24小时45分连轴+周日尾盘定榜；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班；card=纪念卡，自动挑未集齐纪念卡的委托打工收集图鉴",
+        choices = listOf("preset", "auto", "career", "rank", "mix", "work", "only", "custom", "card"),
     )
     val PRESET_SCHEDULE = Def(
         "preset_schedule", Type.STRING, "gold_safe", "最优排班方案",
@@ -237,16 +237,21 @@ object SettingKeys {
     val MODE_RETURN_TO = Def(
         "mode_return_to", Type.STRING, "", "到点自动切回目标模式",
         "定时切回触发后切换到的模式键（空串=未设置）",
-        choices = listOf("", "preset", "auto", "only", "custom", "career", "mix", "work"),
+        choices = listOf("", "preset", "auto", "only", "custom", "career", "card", "mix", "work"),
     )
     val MODE_RETURN_FROM = Def(
         "mode_return_from", Type.STRING, "", "定时切回绑定原模式",
         "内部记录：该定时切回绑定的当前模式，用户提前手动切换其它模式时自动失效",
-        choices = listOf("", "rank", "custom", "preset", "auto", "career", "only", "mix", "work"),
+        choices = listOf("", "rank", "custom", "preset", "auto", "career", "card", "only", "mix", "work"),
     )
 
-    // —— 大小号联动（雇大号 PK 保镖 / 强约束雇大号打工 / 每天送败给大号 / 大号侧召回保护）——
-    val LINK_ON = b("link_on", false, "大小号联动", "开启后按联动配置与指定大号及联动伙伴配合（雇大号 PK、强约束雇大号打工、送败给大号及大号侧召回保护）")
+    // —— 大小号联动（区分大号配置与小号配置）——
+    val LINK_ON = b("link_on", false, "大小号联动", "开启后按所选大号与小号配置执行联动")
+    val LINK_ROLE = Def(
+        "link_role", Type.STRING, "", "当前账号配置",
+        "选择当前账号在联动中的身份：main=大号配置（仅生效信任小号与召回保护）；alt=小号配置（仅生效目标大号与雇佣/送败）；空=兼容旧配置自动推断",
+        choices = listOf("", "main", "alt"),
+    )
     val LINK_MAIN_UIN = Def("link_main_uin", Type.STRING, "", "目标大号 QQ", "指定雇佣 PK 保镖、强约束雇佣打工与送败的目标大号 QQ 号（自动拦截自指）")
     val LINK_MAIN_NAME = Def("link_main_name", Type.STRING, "", "目标大号昵称", "目标大号的保存昵称")
     val LINK_PK_HIRE_ON = b("link_pk_hire_on", true, "每天雇大号 PK", "联动开启后每天优先雇佣指定大号当保镖打 PK（不依赖普通顺带 PK 开关，同步计入每日 PK 次数）")
@@ -359,16 +364,46 @@ object SettingKeys {
         0L..50L,
     )
 
-    // —— 疲劳后动作（满 8 小时自动接管，优先级仅低于冲榜） ——
+    // —— 疲劳后动作（满 8 小时自动接管，优先级仅低于冲榜与手动纪念卡模式） ——
     val FATIGUE_ACTION = Def(
         "fatigue_action", Type.STRING, "none", "疲劳后动作",
-        "none=跟随原模式；study_unfinished=满 8 小时疲劳后自动扫描并补修各学园未结课课程，领取结课额外属性奖励（优先级仅低于冲榜；全部结课或触及金币底线自动退回原模式）",
-        choices = listOf("none", "study_unfinished"),
+        "none=跟随原模式；study_unfinished=满 8 小时疲劳后自动扫描并补修各学园未结课课程拿结课属性奖励；collect_cards=前 8 小时照常跑原模式赚满金币，满 8 小时疲劳后自动转刷未集齐纪念卡委托",
+        choices = listOf("none", "study_unfinished", "collect_cards"),
     )
     val FATIGUE_STUDY_ATTR = Def(
         "fatigue_study_attr", Type.STRING, "auto", "疲劳补修课程属性",
         "auto=自动（只要未结课有结课奖励的课程都自动学）；力量/智力/魅力=仅补修对应属性的未结课课程",
         choices = listOf("auto", "力量", "智力", "魅力"),
+    )
+
+    // —— 纪念卡收集模式（v2701 打工委托纪念卡自动刷图鉴） ——
+    val CARD_CAREER = Def(
+        "card_career", Type.LONG, 0L, "纪念卡目标职业",
+        "0=不指定职业（自动巡检全部未集齐的已解锁职业）；1..8=仅收集指定职业线的纪念卡",
+        range = 0L..99L,
+    )
+    val CARD_STRATEGY = Def(
+        "card_strategy", Type.STRING, "shortest", "纪念卡选单策略",
+        "shortest=最短耗时优先（10分钟最快抽卡）；most_missing=缺卡最多优先（0/3 先做）；net_gold=兼顾净时薪金币",
+        choices = listOf("shortest", "most_missing", "net_gold"),
+    )
+    val CARD_FREE_REFRESH = b(
+        "card_free_refresh", true, "全集齐时用免费刷新",
+        "当前职业 4 张委托均已集齐且图鉴未满时，自动消耗每日免费刷新换池",
+    )
+    val CARD_TICKET_REFRESH = b(
+        "card_ticket_refresh", false, "全集齐时用刷新券",
+        "当前职业 4 张委托均已集齐且图鉴未满时，允许消耗委托刷新券换池（复用保留底线与单轮上限）",
+    )
+    val CARD_AFTER_DONE = Def(
+        "card_after_done", Type.STRING, "prev", "纪念卡集齐后动作",
+        "prev=切回原模式；preset=最优排班；auto=最优调度；only=只冒险；custom=排班；notify=仅提醒保持待机",
+        choices = listOf("prev", "preset", "auto", "only", "custom", "notify"),
+    )
+    val CARD_PREV_MODE = Def(
+        "card_prev_mode", Type.STRING, "auto", "纪念卡前原模式",
+        "切入「纪念卡」模式前正在使用的模式，用于集齐后自动切回",
+        choices = listOf("preset", "auto", "only", "custom", "mix", "work"),
     )
 
     // —— 特殊功能（非 QQ 宠物）：自动抢红包 ——
@@ -402,8 +437,8 @@ object SettingKeys {
         "收到文字口令红包时先发送口令文本再拆包；若被禁言发口令失败则自动取消拆包",
     )
     val RED_PACKET_VOICE_ON = b(
-        "red_packet_voice_on", false, "语音红包",
-        "收到语音口令红包（channel=65536）时后台直接按语音口令文本拆包",
+        "red_packet_voice_on", false, "语音红包提醒",
+        "语音红包需真人录音通过腾讯语音识别，无法后台免录音直拆；开启后收到语音红包立刻弹系统通知，点击直达原消息手动按住抢",
     )
     val RED_PACKET_KEYWORD_FILTER_ON = b(
         "red_packet_keyword_filter_on", true, "开启关键词过滤",
@@ -467,7 +502,7 @@ object SettingKeys {
         JOB_AUTO_UNLOCK_ON, JOB_AUTO_UNLOCK_SCOPE, JOB_UNLOCK_MAX_SINGLE, JOB_UNLOCK_MAX_DAILY,
         RANK_TRACK, RANK_AFTER_DONE, RANK_PREV_MODE, RANK_PK_ON, RANK_TURBO_ON, RANK_TARGET_WEEK,
         MODE_RETURN_AT, MODE_RETURN_TO, MODE_RETURN_FROM,
-        LINK_ON, LINK_MAIN_UIN, LINK_MAIN_NAME, LINK_PK_HIRE_ON, LINK_PK_HIRE_TARGET,
+        LINK_ON, LINK_ROLE, LINK_MAIN_UIN, LINK_MAIN_NAME, LINK_PK_HIRE_ON, LINK_PK_HIRE_TARGET,
         LINK_PK_CYCLE_REHIRE_ON, LINK_PK_FILL_TEN_ON,
         LINK_WORK_HIRE_ON, LINK_WORK_WAIT_POLICY, LINK_WORK_CAP_FALLBACK, LINK_PK_LOSE_ON, LINK_PK_LOSE_TARGET,
         LINK_PK_LOSE_TIMING, LINK_PARTNER_UINS, LINK_PARTNER_RECALL_MODE,
@@ -477,6 +512,7 @@ object SettingKeys {
         HOURGLASS_ON, HOURGLASS_SCOPE, HOURGLASS_STRATEGY, HOURGLASS_FATIGUE_MODE,
         HOURGLASS_MIN_REMAIN_MIN, HOURGLASS_RESERVE, HOURGLASS_MAX_PER_TASK,
         FATIGUE_ACTION, FATIGUE_STUDY_ATTR,
+        CARD_CAREER, CARD_STRATEGY, CARD_FREE_REFRESH, CARD_TICKET_REFRESH, CARD_AFTER_DONE, CARD_PREV_MODE,
         RED_PACKET_ON, RED_PACKET_LIST_MODE, RED_PACKET_GROUPS, RED_PACKET_FRIENDS,
         RED_PACKET_SKIP_SELF, RED_PACKET_NORMAL_ON, RED_PACKET_PASSWORD_ON, RED_PACKET_VOICE_ON,
         RED_PACKET_KEYWORD_FILTER_ON, RED_PACKET_FILTER_KEYWORDS, RED_PACKET_NOTIFY_ON,

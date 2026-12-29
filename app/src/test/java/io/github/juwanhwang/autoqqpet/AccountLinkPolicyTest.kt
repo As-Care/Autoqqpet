@@ -481,4 +481,94 @@ class AccountLinkPolicyTest {
         assertEquals(false, SettingKeys.LINK_PK_CYCLE_REHIRE_ON.default)
         assertEquals(true, SettingKeys.LINK_PK_FILL_TEN_ON.default)
     }
+
+    @Test
+    fun roleSeparationIsolatesMainAndAltRuntimeAndLegacyAutoInference() {
+        // 1. 界面角色解析：显式优先，留空时按存量字段推断，均空则待选
+        assertEquals(AccountLinkPolicy.ROLE_AUTO, AccountLinkPolicy.resolveUiRole("", "", ""))
+        assertEquals(AccountLinkPolicy.ROLE_ALT, AccountLinkPolicy.resolveUiRole("", "88888", ""))
+        assertEquals(AccountLinkPolicy.ROLE_MAIN, AccountLinkPolicy.resolveUiRole("", "", "10001,10002"))
+        assertEquals(AccountLinkPolicy.ROLE_MAIN, AccountLinkPolicy.resolveUiRole("main", "88888", ""))
+        assertEquals(AccountLinkPolicy.ROLE_ALT, AccountLinkPolicy.resolveUiRole("alt", "", "10001"))
+
+        // 2. 大号配置（ROLE_MAIN）：即使残留了 mainUin（甚至等于自己），也绝不触发小号雇佣/送败/自指告警
+        val mainCfg = Config(
+            enabled = true,
+            role = AccountLinkPolicy.ROLE_MAIN,
+            mainUin = "88888",
+            pkHireOn = true,
+            workHireOn = true,
+            pkLoseOn = true,
+            partnerUinsCsv = "10001,10002,88888",
+            partnerRecallMode = AccountLinkPolicy.PARTNER_RECALL_BEST_SPLIT,
+        )
+        assertFalse(mainCfg.isSelfReferencing("88888"))
+        assertFalse(mainCfg.hasValidMain("88888"))
+        assertFalse(mainCfg.hasValidMain("10001"))
+        assertFalse(mainCfg.effectiveWorkHireOn(rankMode = false, selfUin = "10001"))
+        assertFalse(mainCfg.effectivePkHireOn("10001"))
+        assertFalse(mainCfg.effectivePkLoseOn("10001"))
+        assertEquals(setOf("10001", "10002"), mainCfg.trustedPartnerUins("88888"))
+        assertEquals(setOf("10001", "10002"), mainCfg.protectedPkUins("88888"))
+        val mainPkAct = AccountLinkPolicy.decidePkAction(mainCfg, "88888", DailyCounters(), true, 10, 80, 80)
+        assertTrue("大号角色下不应执行小号联动 PK，实际=$mainPkAct", mainPkAct is PkAction.None)
+
+        val mainRunnerCfg = RunnerConfig(
+            linkOn = true,
+            linkRole = AccountLinkPolicy.ROLE_MAIN,
+            linkMainUin = "88888",
+            linkWorkHireOn = true,
+            linkPartnerUins = "10001",
+        )
+        assertFalse("大号角色下 RunnerConfig.effectiveLinkWorkHireOn 必须为 false", mainRunnerCfg.effectiveLinkWorkHireOn)
+        val mainSnap = FullSnapshot.parse(
+            JSONObject()
+                .put("v", 2)
+                .put("at", 1_700_000_000_000L)
+                .put("link", io.github.juwanhwang.autoqqpet.hook.StatusSnapshot.buildLinkJson(mainRunnerCfg, null, "88888"))
+                .toString(),
+        )?.link
+        assertNotNull(mainSnap)
+        assertEquals(AccountLinkPolicy.ROLE_MAIN, mainSnap!!.role)
+        assertEquals("", mainSnap.mainUin)
+        assertFalse(mainSnap.pkHireOn)
+        assertFalse(mainSnap.workHireOn)
+        assertFalse(mainSnap.pkLoseOn)
+        assertEquals(1, mainSnap.partnerCount)
+
+        // 3. 小号配置（ROLE_ALT）：仅目标大号生效，残留的 partnerUins 不混入信任集合
+        val altCfg = Config(
+            enabled = true,
+            role = AccountLinkPolicy.ROLE_ALT,
+            mainUin = "88888",
+            pkHireOn = true,
+            workHireOn = true,
+            pkLoseOn = true,
+            partnerUinsCsv = "20001,20002",
+        )
+        assertTrue(altCfg.hasValidMain("10001"))
+        assertTrue(altCfg.effectiveWorkHireOn(rankMode = false, selfUin = "10001"))
+        assertTrue(altCfg.effectivePkHireOn("10001"))
+        assertTrue(altCfg.effectivePkLoseOn("10001"))
+        assertEquals(setOf("88888"), altCfg.trustedPartnerUins("10001"))
+        assertEquals(setOf("88888"), altCfg.protectedPkUins("10001"))
+
+        // 4. SettingKeys.LINK_ROLE 合法值校验与备份防自指清洗联动
+        assertEquals("", SettingKeys.coerce(SettingKeys.LINK_ROLE, ""))
+        assertEquals("main", SettingKeys.coerce(SettingKeys.LINK_ROLE, "main"))
+        assertEquals("alt", SettingKeys.coerce(SettingKeys.LINK_ROLE, "alt"))
+        assertNull(SettingKeys.coerce(SettingKeys.LINK_ROLE, "invalid"))
+
+        val altBackupWithPartner = ConfigBackup.exportJsonFromRaw(
+            JSONObject()
+                .put(SettingKeys.LINK_ON.key, true)
+                .put(SettingKeys.LINK_ROLE.key, AccountLinkPolicy.ROLE_ALT)
+                .put(SettingKeys.LINK_MAIN_UIN.key, "88888")
+                .put(SettingKeys.LINK_PARTNER_UINS.key, "10001"),
+        )
+        val (sanitizedToMain, cleared) = ConfigBackup.sanitizeForSelf(ConfigBackup.parse(altBackupWithPartner).getOrThrow(), "88888")
+        assertTrue(cleared)
+        assertEquals(AccountLinkPolicy.ROLE_MAIN, sanitizedToMain.settings[SettingKeys.LINK_ROLE.key])
+        assertEquals(true, sanitizedToMain.settings[SettingKeys.LINK_ON.key])
+    }
 }

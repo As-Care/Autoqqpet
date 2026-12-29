@@ -3,7 +3,10 @@ package io.github.juwanhwang.autoqqpet.pet.parse
 import io.github.juwanhwang.autoqqpet.net.Msg
 import io.github.juwanhwang.autoqqpet.net.ProtoBuf
 import io.github.juwanhwang.autoqqpet.net.pb
+import io.github.juwanhwang.autoqqpet.pet.V2701AlbumList
+import io.github.juwanhwang.autoqqpet.pet.V2701AlbumSummary
 import io.github.juwanhwang.autoqqpet.pet.V2701CostItem
+import io.github.juwanhwang.autoqqpet.pet.V2701DroppedCard
 import io.github.juwanhwang.autoqqpet.pet.V2701HourglassStock
 import io.github.juwanhwang.autoqqpet.pet.V2701PrereqCourse
 import io.github.juwanhwang.autoqqpet.pet.V2701ProgressTiming
@@ -13,6 +16,7 @@ import io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade
 import io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog
 import io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer
 import io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog
+import io.github.juwanhwang.autoqqpet.pet.V2701WorkCollect
 import io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer
 import kotlin.math.abs
 
@@ -29,11 +33,18 @@ object OutdoorV2701Parser {
     private val HOURS_RE = Regex("(\\d+)\\s*小时")
     private val MINS_RE = Regex("(\\d+)\\s*分(?:钟)?")
     private val SECS_RE = Regex("(\\d+)\\s*秒")
+    private val CARD_FRACTION_RE = Regex("(\\d+)\\s*/\\s*(\\d+)")
 
     private fun parseSafe(body: ByteArray): Msg =
         if (body.isEmpty()) emptyMap() else runCatching { ProtoBuf.parseMessage(body) }.getOrDefault(emptyMap())
 
     // ———————————————— 纯函数请求编码 ————————————————
+
+    /** 编码 `0x9fbf_0`（成长图鉴总览请求体 `o5/g`：`f1=petId, f2=tab(1学习/2职业/3活动)`）。 */
+    fun collectionListReqBody(petId: String, tab: Int = V2701Proto.COLLECTION_TAB_JOB): ByteArray = pb {
+        str(1, petId)
+        num(2, tab.toLong())
+    }
 
     /**
      * 编码 `0x9fc2_0`（打工委托列表 / 刷新请求体，`z5/b0` + `z5/p2` + `d7/a.java:2486`）。
@@ -200,6 +211,54 @@ object OutdoorV2701Parser {
         )
     }
 
+    /** 解析 `0x9fbf_0`（成长图鉴总览回包 `o5/h`：`f1[]` 分区 → `f3[]` `o5/a` 单册进度）。 */
+    fun collectionList(body: ByteArray, tab: Int = V2701Proto.COLLECTION_TAB_JOB): V2701AlbumList {
+        if (body.isEmpty()) return V2701AlbumList(tab = tab)
+        val root = parseSafe(body)
+        if (root.isEmpty()) return V2701AlbumList(tab = tab)
+        val albums = ArrayList<V2701AlbumSummary>()
+        for (section in ProtoBuf.repeated(root, 1)) {
+            val sectionName = ProtoBuf.firstString(section, 1).trim()
+            for (item in ProtoBuf.repeated(section, 3)) {
+                val id = ProtoBuf.firstString(item, 1).trim()
+                val name = ProtoBuf.firstString(item, 2).trim()
+                if (id.isEmpty() && name.isEmpty()) continue
+                albums += V2701AlbumSummary(
+                    albumId = id,
+                    name = name,
+                    unlocked = ProtoBuf.firstVarint(item, 4, 0L) != 0L,
+                    collectedCount = ProtoBuf.firstVarint(item, 6, 0L).toInt().coerceAtLeast(0),
+                    totalCount = ProtoBuf.firstVarint(item, 7, 0L).toInt().coerceAtLeast(0),
+                    sectionName = sectionName,
+                )
+            }
+        }
+        return V2701AlbumList(tab = tab, albums = albums)
+    }
+
+    /**
+     * 解析 `0x9760_1` 结算回包中的掉落纪念卡（`body.f1.f19` = `w5/b0`，`f11=是否掉卡, f12=p5/a CollectionCard`）。
+     * [storyRoot] 为 `ProtoBuf.sub(parse(body), 1)`。
+     */
+    fun droppedCard(storyRoot: Msg): V2701DroppedCard? {
+        val v2End = ProtoBuf.sub(storyRoot, 19)
+        if (v2End.isEmpty()) return null
+        if (ProtoBuf.firstVarint(v2End, 11, 0L) == 0L) return null
+        val card = ProtoBuf.sub(v2End, 12)
+        if (card.isEmpty()) return null
+        val cardId = ProtoBuf.firstString(card, 1).trim()
+        val name = ProtoBuf.firstString(card, 3).trim()
+        val albumId = ProtoBuf.firstString(card, 16).trim()
+        if (cardId.isEmpty() && name.isEmpty()) return null
+        return V2701DroppedCard(
+            albumId = albumId,
+            cardId = cardId,
+            name = name,
+            quality = ProtoBuf.firstVarint(card, 6, 0L).toInt(),
+            cardType = ProtoBuf.firstVarint(card, 2, 0L).toInt(),
+        )
+    }
+
     /** 解析 `0x9fc1_0`（学习课程目录回包 `z5/a0`）。 */
     fun studyCatalog(body: ByteArray): V2701StudyCatalog {
         if (body.isEmpty()) return V2701StudyCatalog()
@@ -346,6 +405,9 @@ object OutdoorV2701Parser {
             !isSick && !ownerNeedCare && !hireeNeedCare && toastMsg.isEmpty() && buttonText != "未解锁"
         }
 
+        val progressText = ProtoBuf.firstString(detail, 10).trim()
+        val collect = parseWorkCollect(ProtoBuf.sub(detail, 17), progressText)
+
         return V2701WorkOffer(
             eventId = eventId,
             name = name,
@@ -363,8 +425,53 @@ object OutdoorV2701Parser {
             toastMsg = toastMsg,
             buttonText = buttonText,
             uiTheme = ProtoBuf.firstString(msg, 8).trim(),
-            progressText = ProtoBuf.firstString(detail, 10).trim(),
+            progressText = progressText,
+            collect = collect,
         )
+    }
+
+    /**
+     * 解析 `WorkEventCollect`（`detail.f17` = `z5/s2`，口径与 QQ 9.3.95 `d7/a.java:1024-1062` 严格一致）：
+     * - `f3[]`（`z5/u2` `WorkPostCard`）非空时统计 `f2 == false`（未锁定=已获得）张数，否则回退 `f1`；
+     * - `f4` 为 `canCollect`（`true` 表示可继续收集）；
+     * - 若测试夹具/旧回包未下发 `f17` 但 `progressText` 写了 `纪念卡 X/Y` 或 `已集齐`，做兜底解析。
+     */
+    internal fun parseWorkCollect(collectMsg: Msg, progressText: String = ""): V2701WorkCollect {
+        if (collectMsg.isNotEmpty()) {
+            val cards = ProtoBuf.repeated(collectMsg, 3)
+            val collected = if (cards.isNotEmpty()) {
+                cards.count { ProtoBuf.firstVarint(it, 2, 0L) == 0L }
+            } else {
+                ProtoBuf.firstVarint(collectMsg, 1, 0L).toInt().coerceAtLeast(0)
+            }
+            val maxCount = ProtoBuf.firstVarint(collectMsg, 2, 0L).toInt().coerceAtLeast(0)
+            val canCollect = ProtoBuf.firstVarint(collectMsg, 4, 0L) != 0L
+            val jumpUrl = ProtoBuf.firstString(collectMsg, 5).trim()
+            return V2701WorkCollect(
+                collectedCount = collected,
+                maxCount = maxCount,
+                canCollect = canCollect,
+                jumpUrl = jumpUrl,
+                present = true,
+            )
+        }
+        if (progressText.contains("纪念卡")) {
+            val m = CARD_FRACTION_RE.find(progressText)
+            if (m != null) {
+                val got = m.groupValues[1].toIntOrNull()?.coerceAtLeast(0) ?: 0
+                val total = m.groupValues[2].toIntOrNull()?.coerceAtLeast(0) ?: 0
+                return V2701WorkCollect(
+                    collectedCount = got,
+                    maxCount = total,
+                    canCollect = total <= 0 || got < total,
+                    present = true,
+                )
+            }
+            if (progressText.contains("已集齐")) {
+                return V2701WorkCollect(collectedCount = 3, maxCount = 3, canCollect = false, present = true)
+            }
+        }
+        return V2701WorkCollect()
     }
 
     private fun parseGrade(msg: Msg): V2701SchoolGrade = V2701SchoolGrade(

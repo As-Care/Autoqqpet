@@ -117,10 +117,14 @@ object RunnerDiagnostics {
         if (config.linkOn || linkPkHireDone > 0 || linkWorkHireDone > 0 || linkPkLoseLosses > 0 || linkPkLoseAttempts > 0) {
             val lc = config.linkConfig
             appendLine(
-                "【大小号联动】开关=${if (config.linkOn) "开" else "关"} 目标大号=${lc.cleanMainUin.ifBlank { "未设" }} " +
-                    "雇PK=${lc.pkHireOn}($linkPkHireDone/${lc.pkHireTarget}${if (lc.pkCycleRehireOn) ",刷金合约=${daily.count(AccountLinkPolicy.KEY_PK_HIRE_CONTRACTS)}/${lc.pkHireTarget}${if (lc.pkFillTenOn) "·满10" else ""}" else ""}${if (daily.count(AccountLinkPolicy.KEY_PK_HIRE_CAPPED) > 0) "·上限" else ""}) " +
-                    "强雇工=${lc.workHireOn}($linkWorkHireDone 次,策略=${lc.workWaitPolicy},上限放行=${lc.workCapFallback}${if (AccountLinkPolicy.isMainCappedToday(lc.cleanMainUin, daily.workMainCappedUin(), daily.count(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) > 0)) "·大号上限" else ""}) " +
-                    "送败=${lc.pkLoseOn}($linkPkLoseLosses/${lc.pkLoseTarget},试$linkPkLoseAttempts,连赢$linkPkLoseStreak,时机=${lc.pkLoseTiming}${if (daily.count(AccountLinkPolicy.KEY_PK_LOSE_CAPPED) > 0) "·上限" else ""}) " +
+                "【大小号联动】开关=${if (config.linkOn) "开" else "关"} 角色=${when (lc.normalizedRole) {
+                    AccountLinkPolicy.ROLE_MAIN -> "大号"
+                    AccountLinkPolicy.ROLE_ALT -> "小号"
+                    else -> "兼容自动"
+                }} 目标大号=${lc.cleanMainUin.ifBlank { "未设" }} " +
+                    "雇PK=${!lc.isMainRole && lc.pkHireOn}($linkPkHireDone/${lc.pkHireTarget}${if (lc.pkCycleRehireOn) ",刷金合约=${daily.count(AccountLinkPolicy.KEY_PK_HIRE_CONTRACTS)}/${lc.pkHireTarget}${if (lc.pkFillTenOn) "·满10" else ""}" else ""}${if (daily.count(AccountLinkPolicy.KEY_PK_HIRE_CAPPED) > 0) "·上限" else ""}) " +
+                    "强雇工=${!lc.isMainRole && lc.workHireOn}($linkWorkHireDone 次,策略=${lc.workWaitPolicy},上限放行=${lc.workCapFallback}${if (AccountLinkPolicy.isMainCappedToday(lc.cleanMainUin, daily.workMainCappedUin(), daily.count(AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) > 0)) "·大号上限" else ""}) " +
+                    "送败=${!lc.isMainRole && lc.pkLoseOn}($linkPkLoseLosses/${lc.pkLoseTarget},试$linkPkLoseAttempts,连赢$linkPkLoseStreak,时机=${lc.pkLoseTiming}${if (daily.count(AccountLinkPolicy.KEY_PK_LOSE_CAPPED) > 0) "·上限" else ""}) " +
                     "伙伴=${lc.partnerUinSet().size}人(召回=${lc.partnerRecallMode})",
             )
         }

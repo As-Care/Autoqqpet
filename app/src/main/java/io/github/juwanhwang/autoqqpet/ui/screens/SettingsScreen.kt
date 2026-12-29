@@ -257,7 +257,7 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = 
             title = req.s.title,
             note = null,
             options = req.s.options,
-            current = env.string(req.s.key, req.s.default),
+            current = req.s.resolveCurrent?.invoke(env) ?: env.string(req.s.key, req.s.default),
             onDismiss = { close() },
             onPick = { v ->
                 close()
@@ -288,7 +288,7 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = 
             close()
             if (req.which == "link_partners") {
                 env.backend.setLinkPartnerUins(chosen)
-                note("联动伙伴名单已保存")
+                note("信任的联动小号名单已保存")
             } else {
                 env.backend.setList(req.which, chosen, mode)
                 note(
@@ -471,8 +471,10 @@ private fun SettingRow(s: Setting, env: SettingsEnv, version: Int, onChanged: ()
                 AevumSwitch(checked, enabled = enabled)
             }
         }
-        is Choice -> {
-            val cur = env.string(s.key, s.default)
+        is Choice -> if (s.inlineSegmented) {
+            InlineSegmentedChoiceRow(s, env, onChanged)
+        } else {
+            val cur = s.resolveCurrent?.invoke(env) ?: env.string(s.key, s.default)
             val label = s.options.firstOrNull { it.value == cur }?.label ?: s.options.first().label
             ListRow(
                 s.title, glyph = s.glyph, glyphTint = c.ink,
@@ -504,6 +506,47 @@ private fun SettingRow(s: Setting, env: SettingsEnv, version: Int, onChanged: ()
             trailing = { ValueChevron(null) },
         )
         is AccentPicker -> AccentSwatchRow(env)
+    }
+}
+
+/** 行内分段单选（如大小号联动的「大号配置 / 小号配置」）：直接点选切换，无需再弹一层面板。 */
+@Composable
+private fun InlineSegmentedChoiceRow(
+    s: Choice,
+    env: SettingsEnv,
+    onChanged: () -> Unit,
+) {
+    val c = Aevum.colors
+    val cur = s.resolveCurrent?.invoke(env) ?: env.string(s.key, s.default)
+    val selectedOpt = s.options.firstOrNull { it.value == cur }
+    val detail = selectedOpt?.detail ?: s.emptyDetail
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Space.lg, vertical = Space.md),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            GlyphBadge(s.glyph, c.ink, size = 34.dp, background = c.sunken)
+            Spacer(Modifier.width(Space.md))
+            Column(Modifier.weight(1f)) {
+                Text(s.title, style = AevumType.bodyStrong, color = c.ink)
+                if (!detail.isNullOrBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    FadingText(detail, AevumType.caption, c.inkMuted)
+                }
+            }
+        }
+        Spacer(Modifier.height(Space.md))
+        SegmentedPicker(
+            options = s.options.map { SegmentOption(it.value, it.label) },
+            selectedKey = selectedOpt?.value,
+            onSelect = { v ->
+                if (s.local) env.backend.prefs.edit().putString(s.key, v).apply()
+                else env.backend.setChoice(s.key, v, s.action)
+                onChanged()
+            },
+            contentDescription = s.title,
+        )
     }
 }
 
@@ -696,11 +739,11 @@ private fun FriendListSheet(env: SettingsEnv, which: String, dataVersion: Int = 
             "hire" -> "雇佣名单"
             "pk" -> "PK 名单"
             "care" -> "照顾名单"
-            "link_partners" -> "信任的联动伙伴"
+            "link_partners" -> "信任的联动小号"
             else -> "互动名单"
         },
         subtitle = when {
-            isLinkPartners -> "勾选自家联动小号（或直接搜 QQ 号手动加入）：被名单里的伙伴雇去打工时，改用联动伙伴召回策略。"
+            isLinkPartners -> "勾选自家联动小号（或直接搜 QQ 号手动加入）：被名单里的小号雇去打工时，改用大号侧召回策略，且 PK 绝不误拉黑。"
             which == "hire" && mode == "wl" -> "白名单模式：开工雇人时只从勾选的好友里挑（与 PK/照顾独立）；一个都不勾 = 不限。"
             which == "hire" -> "黑名单模式：开工雇人时不雇勾选的好友（与 PK/照顾独立）；一个都不勾 = 不限。"
             which == "pk" && mode == "wl" -> "白名单模式：只向勾选的好友发起 PK（不受战力上限限制，不影响照顾与雇佣）；一个都不勾 = 不限。"

@@ -95,6 +95,16 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     @Volatile var careerSnapshot: CareerPlanner.CareerProgressSnapshot? = null
     /** 一键冲榜实时进度快照（rank 模式决策或预览时刷新）。 */
     @Volatile var rankSnapshot: RankPlanner.RankProgressSnapshot? = null
+    /** 纪念卡实时进度快照（card 模式或疲劳后刷纪念卡决策/预览时刷新）。 */
+    @Volatile var cardSnapshot: CardCollectPolicy.CardProgressSnapshot? = null
+    /** `0x9fbf_0` 职业成长图鉴总览缓存（切号清空；结算掉卡或手动刷新后重拉）。 */
+    @Volatile var cardAlbumList: io.github.juwanhwang.autoqqpet.pet.V2701AlbumList? = null
+    @Volatile var cardAlbumListAt: Long = 0L
+    /** 已观测到的 `careerType -> albumId` 精确映射（来自 `0x9fc2_0` `WorkEventCollect.jumpUrl`）。 */
+    val cardAlbumIds: MutableMap<Long, String> = java.util.concurrent.ConcurrentHashMap()
+    /** 最近一次结算掉落的纪念卡展示文案（切号清空）。 */
+    @Volatile var lastCardDropText: String = ""
+    @Volatile var lastCardDropAt: Long = 0L
     /** 本账号上一次为小乞丐成功开工前的进度。结算后没有上涨就先停下来复查。 */
     @Volatile var lastBeggarWork: CareerPlanner.BeggarPoints? = null
     /** 最近一次职业树自动解锁汇总（供全模式快照上报）。 */
@@ -126,6 +136,13 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         v2701HourglassSpeedupSec = primary.speedupSec
         v2701HourglassRecoverAt = primary.recoverEndTsSec
         v2701HourglassName = primary.name
+    }
+
+    fun noteCardDrop(card: io.github.juwanhwang.autoqqpet.pet.V2701DroppedCard, nowMs: Long = System.currentTimeMillis()) {
+        lastCardDropText = card.displayText
+        lastCardDropAt = nowMs
+        // 掉卡后令图鉴总览缓存立即失效，下一轮刷新拿到最新 collected/total
+        cardAlbumListAt = 0L
     }
 
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
@@ -186,6 +203,12 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         jobTreeAt = 0L
         careerSnapshot = null
         rankSnapshot = null
+        cardSnapshot = null
+        cardAlbumList = null
+        cardAlbumListAt = 0L
+        cardAlbumIds.clear()
+        lastCardDropText = ""
+        lastCardDropAt = 0L
         lastBeggarWork = null
         unlockSummary = null
         attrs = null
@@ -230,6 +253,12 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         jobTreeAt = 0L
         careerSnapshot = null
         rankSnapshot = null
+        cardSnapshot = null
+        cardAlbumList = null
+        cardAlbumListAt = 0L
+        cardAlbumIds.clear()
+        lastCardDropText = ""
+        lastCardDropAt = 0L
         lastBeggarWork = null
         unlockSummary = null
         attrs = null

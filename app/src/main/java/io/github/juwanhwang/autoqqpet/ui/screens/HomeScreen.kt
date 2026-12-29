@@ -300,6 +300,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                 }
                             },
                             columns = 3,
+                            rowSizes = listOf(3, 4),
                             contentDescription = "干活方式",
                         )
                         Spacer(Modifier.height(Space.sm))
@@ -586,6 +587,19 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                             )
                         }
                         AnimatedVisibility(
+                            visible = snap.mode == "card",
+                            enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                            exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+                        ) {
+                            CardModePanel(
+                                snap = snap,
+                                now = now,
+                                dataVersion = live.dataVersion,
+                                backend = backend,
+                                onRefresh = { live.refresh() },
+                            )
+                        }
+                        AnimatedVisibility(
                             visible = snap.mode == "only",
                             enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                             exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
@@ -606,20 +620,24 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                             }
                         }
                         AnimatedVisibility(
-                            visible = snap.mode != "rank",
+                            visible = snap.mode != "rank" && snap.mode != "card",
                             enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                             exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
                         ) {
                             FatiguePostActionCard(
                                 snap = snap,
-                                onToggle = { enabled ->
-                                    backend.setFatigueAction(if (enabled) "study_unfinished" else "none")
+                                dataVersion = live.dataVersion,
+                                backend = backend,
+                                onSelectAction = { action ->
+                                    backend.setFatigueAction(action)
+                                    if (action == "collect_cards") backend.requestCardPreview(force = false)
                                     live.refresh()
                                 },
                                 onSelectAttr = { attr ->
                                     backend.setFatigueStudyAttr(attr)
                                     live.refresh()
                                 },
+                                onRefresh = { live.refresh() },
                             )
                         }
                     }
@@ -742,15 +760,13 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
         Phase.CONNECTING -> StageLook(c.accent, PetMood.AWAKE, "正在连接 QQ", "等它的第一次心跳，通常不超过一分钟", null, true, null, null)
         Phase.LOST -> StageLook(
             c.warning, PetMood.WORRIED, "QQ 没有回应",
-            "已 ${Copy.ago(now - s.lastHeartbeatAt).removeSuffix("前")}没有心跳，正在静默尝试接回", 0f, false, null, null,
+            lostStageSubtitle(s, now), 0f, false, null, null,
         )
-        Phase.OFFLINE -> StageLook(
-            c.warning, PetMood.WORRIED,
-            if (!s.autoOn) "QQ 貌似掉线了" else "QQ 连不上服务器",
-            if (!s.autoOn) "宠物托管已停止，请检查 QQ 在线状态后重新开启"
-            else "已持续 ${Copy.ago(now - s.netBadAt).removeSuffix("前")}，连续失败将自动停止托管",
-            null, s.autoOn, null, null,
-        )
+        Phase.OFFLINE -> {
+            val (title, sub) = offlineStageText(s, now)
+            val stopped = s.offlineStopped || !s.autoOn
+            StageLook(c.warning, PetMood.WORRIED, title, sub, null, !stopped, null, null)
+        }
         Phase.CARE -> StageLook(c.care, PetMood.BUSY, "正在照顾", "喂食、洗澡，吃饱洗净再干活", null, true, null, null)
         Phase.EMPLOYED -> {
             val who = task?.hiredBy?.trim().orEmpty()
@@ -821,6 +837,31 @@ internal fun stagePhase(s: PetSnapshot): Phase =
         Phase.IDLE
     } else s.phase
 
+/** `Phase.LOST` 副标题：严格校验心跳时间戳，避免 `0L` 算出 Unix 零点天数。 */
+internal fun lostStageSubtitle(s: PetSnapshot, now: Long): String =
+    if (s.lastHeartbeatAt > 0L && now >= s.lastHeartbeatAt) {
+        "已 ${Copy.ago(now - s.lastHeartbeatAt).removeSuffix("前")}没有心跳，正在静默尝试接回"
+    } else {
+        "暂时没有心跳，正在静默尝试接回"
+    }
+
+/**
+ * `Phase.OFFLINE` 舞台标题与副标题：
+ * - 显式识别 `offlineStopped`（即使因同步竞态导致 `autoOn=true` 也按已停机处理）；
+ * - 展示连续超时时长前严格校验 `netBadAt > 0L && now >= netBadAt`，彻底杜绝 `now - 0L` 算出 20816 天。
+ */
+internal fun offlineStageText(s: PetSnapshot, now: Long): Pair<String, String> {
+    if (s.offlineStopped || !s.autoOn) {
+        return "QQ 貌似掉线了" to "宠物托管已停止，请检查 QQ 在线状态后重新开启"
+    }
+    val sub = if (s.netBadAt > 0L && now >= s.netBadAt) {
+        "已持续 ${Copy.ago(now - s.netBadAt).removeSuffix("前")}，连续失败将自动停止托管"
+    } else {
+        "宠物请求连续超时，连续失败将自动停止托管"
+    }
+    return "QQ 连不上服务器" to sub
+}
+
 /**
  * 主页 `Phase.IDLE` 舞台文案解析：在「开职业」模式下若有明确的等待解锁、重读错误、已达成或休眠原因，
  * 直接展示真实 `career.reason`，避免笼统显示「稍作休息 · 下一次 HH:mm 醒来」。
@@ -862,6 +903,17 @@ internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String
                 "warning",
             )
             else -> if (reason.isNotEmpty()) return Triple("冲榜准备中", reason, "accent")
+        }
+    }
+    if (s.mode == "card") {
+        val card = s.card
+        val reason = card?.reason?.trim().orEmpty()
+        when (card?.phase) {
+            "done" -> return Triple("纪念卡已集齐", reason.ifEmpty { "目标纪念卡已全部集齐" }, "success")
+            "blocked" -> return Triple("纪念卡暂缓", reason.ifEmpty { defaultSub }, "warning")
+            "rotating" -> return Triple("等待换池收集", reason.ifEmpty { defaultSub }, "accent")
+            "syncing" -> return Triple("同步纪念卡图鉴", reason.ifEmpty { "正在读取各职业纪念卡进度" }, "accent")
+            else -> if (reason.isNotEmpty()) return Triple("收集纪念卡", reason, "accent")
         }
     }
     return Triple("稍作休息", defaultSub, "accent")
@@ -1021,8 +1073,9 @@ private fun Stage(
 private fun Pulse(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit) {
     val c = Aevum.colors
     val hbAge = if (snap.lastHeartbeatAt > 0) now - snap.lastHeartbeatAt else -1L
-    val healthy = hbAge in 0 until PetSnapshot.STALE_MS && snap.netBadAt == 0L
+    val healthy = hbAge in 0 until PetSnapshot.STALE_MS && snap.netBadAt == 0L && !snap.offlineStopped
     val color = when {
+        snap.offlineStopped -> c.warning
         !snap.autoOn -> c.rest
         hbAge < 0 -> c.inkFaint
         healthy -> c.success
@@ -1036,7 +1089,7 @@ private fun Pulse(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit) {
             .padding(horizontal = Space.md, vertical = Space.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PulseDot(color, Modifier.size(8.dp), active = snap.autoOn && healthy)
+        PulseDot(color, Modifier.size(8.dp), active = snap.autoOn && !snap.offlineStopped && healthy)
         Spacer(Modifier.width(Space.sm))
         if (snap.autoOn && hbAge < 0) {
             SkeletonLine(width = 140.dp, height = 12.dp)
@@ -1151,6 +1204,10 @@ private fun alertTitle(id: String, text: String = ""): String = when (id) {
         text.contains("自动切换") -> "冲榜已定榜 · 已自动切换"
         else -> "本周冲榜已定榜"
     }
+    "card_done" -> when {
+        text.contains("自动切换") -> "纪念卡已集齐 · 已自动切换"
+        else -> "纪念卡已集齐"
+    }
     else -> "需要你看一眼"
 }
 
@@ -1158,7 +1215,7 @@ private fun alertGlyph(id: String): ImageVector = when (id) {
     "care_blocked", "fee", "idle" -> Glyphs.Warning
     "pay_tired" -> Glyphs.Moon
     "spark", "spark_tonight" -> Glyphs.Flame
-    "career_done", "rank_done" -> Glyphs.Sparkle
+    "career_done", "rank_done", "card_done" -> Glyphs.Sparkle
     "recall" -> Glyphs.Users
     else -> Glyphs.Bell
 }
@@ -1190,10 +1247,17 @@ private fun pickAlert(snap: PetSnapshot, dismissed: Set<String>, c: AevumColors)
             Glyphs.SignalOff, c.warning, "QQ 失联", "常驻失联多半是系统省电冻结了 QQ：把 QQ 的电池设为“不受限制”。",
             listOf(AlertActions.Btn("去诊断", AlertActions.Act.DIAGNOSE)),
         )
-        Phase.OFFLINE -> AlertLook(
-            Glyphs.SignalOff, c.warning, "请求回不来", "QQ 进程在，但宠物请求连续超时。通常会自己恢复。",
-            listOf(AlertActions.Btn("去诊断", AlertActions.Act.DIAGNOSE)),
-        )
+        Phase.OFFLINE -> if (snap.offlineStopped || !snap.autoOn) {
+            AlertLook(
+                Glyphs.SignalOff, c.warning, "已掉线停机", "QQ 连续无响应或已掉线，托管已自动停止。检查 QQ 在线状态后重新开启即可。",
+                listOf(AlertActions.Btn("去诊断", AlertActions.Act.DIAGNOSE)),
+            )
+        } else {
+            AlertLook(
+                Glyphs.SignalOff, c.warning, "请求回不来", "QQ 进程在，但宠物请求连续超时。通常会自己恢复。",
+                listOf(AlertActions.Btn("去诊断", AlertActions.Act.DIAGNOSE)),
+            )
+        }
         else -> null
     }
 }
@@ -1567,20 +1631,25 @@ private fun ForceRestartQQBar(
 }
 
 /**
- * 首页「疲劳后动作」快捷卡片：挂在「怎么干活」卡片区下方（冲榜模式隐藏，优先级仅低于冲榜）。
- * 满 8 小时进入疲劳期后，优先扫描各学园未结课课程并补修，收割结课额外属性奖励；
- * 支持一键开关与属性筛选（自动=全属性 / 力量 / 智力 / 魅力）。
+ * 首页「疲劳后动作」快捷卡片：挂在「怎么干活」卡片区下方（冲榜与手动【纪念卡】模式隐藏，优先级仅低于冲榜与手动纪念卡）。
+ * 支持三挡切换：
+ * - `none`：跟随原模式；
+ * - `study_unfinished`：满 8 小时后优先补修未结课课程拿结课额外属性奖励；
+ * - `collect_cards`：前 8 小时走原模式赚满收益，满 8 小时后自动转刷未集齐职业纪念卡。
  */
 @Composable
 private fun FatiguePostActionCard(
     snap: PetSnapshot,
-    onToggle: (Boolean) -> Unit,
+    dataVersion: Int,
+    backend: Backend,
+    onSelectAction: (String) -> Unit,
     onSelectAttr: (String) -> Unit,
+    onRefresh: () -> Unit,
 ) {
     val c = Aevum.colors
-    val haptics = rememberHaptics()
     val reduced = reducedMotion
-    val enabled = snap.fatigueAction == "study_unfinished"
+    val action = snap.fatigueAction.ifBlank { "none" }
+    val enabled = action != "none"
     val todayMin = snap.today?.planningStudyWorkMinutes ?: snap.today?.studyWorkMinutes ?: 0
     val isTiredNow = snap.today?.tired == true || todayMin >= io.github.juwanhwang.autoqqpet.optimizer.FATIGUE_CAP_MIN
     val statusBadge = when {
@@ -1599,37 +1668,27 @@ private fun FatiguePostActionCard(
             },
         )
         AevumCard(contentPadding = PaddingValues(Space.lg)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(Radius.md))
-                    .clickable(role = Role.Switch) {
-                        if (!enabled) haptics.toggleOn() else haptics.toggleOff()
-                        onToggle(!enabled)
-                    }
-                    .padding(vertical = Space.xs),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                GlyphBadge(Glyphs.Book, if (enabled) c.study else c.inkMuted, size = 34.dp)
-                Spacer(Modifier.width(Space.md))
-                Column(Modifier.weight(1f)) {
-                    Text("疲劳后补修未结课课程", style = AevumType.bodyStrong, color = c.ink)
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        if (enabled) {
-                            "优先级仅低于冲榜；满 8 小时后自动学未结课课程拿结课属性奖励，清完或触底回原模式"
-                        } else {
-                            "满 8 小时疲劳后自动扫描并补修以前未结课的课程，专门赚取结课额外属性奖励"
-                        },
-                        style = AevumType.caption,
-                        color = c.inkMuted,
-                    )
-                }
-                Spacer(Modifier.width(Space.sm))
-                AevumSwitch(checked = enabled)
+            SegmentedPicker(
+                options = listOf(
+                    SegmentOption("none", "跟随原模式"),
+                    SegmentOption("study_unfinished", "补修未结课"),
+                    SegmentOption("collect_cards", "刷纪念卡"),
+                ),
+                selectedKey = action,
+                onSelect = onSelectAction,
+                contentDescription = "疲劳后动作",
+            )
+            if (action == "none") {
+                Spacer(Modifier.height(Space.xs))
+                Text(
+                    "前 8 小时满档跑原模式；可选满 8 小时疲劳后自动转去「补修未结课课程」或「刷纪念卡」。",
+                    style = AevumType.caption,
+                    color = c.inkMuted,
+                    modifier = Modifier.padding(horizontal = Space.xs),
+                )
             }
             AnimatedVisibility(
-                visible = enabled,
+                visible = action == "study_unfinished",
                 enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                 exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
             ) {
@@ -1664,6 +1723,18 @@ private fun FatiguePostActionCard(
                         modifier = Modifier.padding(horizontal = Space.xs),
                     )
                 }
+            }
+            AnimatedVisibility(
+                visible = action == "collect_cards",
+                enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+            ) {
+                FatigueCardQuickConfig(
+                    snap = snap,
+                    dataVersion = dataVersion,
+                    backend = backend,
+                    onRefresh = onRefresh,
+                )
             }
         }
     }

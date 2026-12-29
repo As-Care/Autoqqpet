@@ -394,6 +394,8 @@ data class StoryOutcome(
     val recallGold: Long = 0,
     /** 条目表（`.9`）全文：冒险结案时逐条入日志回查；不参与 [empty] 判定（召回成败口径不变）。 */
     val entries: List<StoryEntry> = emptyList(),
+    /** v2701 结算掉落的纪念卡（`0x9760_1` `body.f1.f19` `w5/b0.f11/f12`）。 */
+    val droppedCard: V2701DroppedCard? = null,
 ) {
     val empty: Boolean get() = name.isEmpty() && title.isEmpty() && rewards.isEmpty() && recallGold == 0L && notice.isEmpty()
     /** PK 胜负：只认结算称号；没有称号返回 null（**绝不拿金币 >0 判赢**：输局也给 15 金币）。 */

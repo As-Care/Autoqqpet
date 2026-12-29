@@ -10,6 +10,10 @@ package io.github.juwanhwang.autoqqpet.optimizer
  */
 object AccountLinkPolicy {
 
+    const val ROLE_AUTO = ""
+    const val ROLE_MAIN = "main"
+    const val ROLE_ALT = "alt"
+
     const val WAIT_POLICY_WAIT = "wait"
     const val WAIT_POLICY_OTHER_TASK = "other_task"
 
@@ -56,6 +60,25 @@ object AccountLinkPolicy {
     const val WORK_CAP_RETRY_MS = 30 * 60_000L
     const val WORK_NET_RETRY_MS = 60_000L
 
+    fun normalizeRole(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        ROLE_MAIN -> ROLE_MAIN
+        ROLE_ALT -> ROLE_ALT
+        else -> ROLE_AUTO
+    }
+
+    /**
+     * 界面展示角色解析：
+     *  - 显式选过 `main` / `alt` 时直接采用；
+     *  - 留空（旧版本升级的存量配置）时：已设目标大号归为 `alt`，否则已设信任小号归为 `main`，均为空则返回 `""`（待用户点选）。
+     */
+    fun resolveUiRole(role: String?, mainUin: String?, partnerUinsCsv: String?): String {
+        val explicit = normalizeRole(role)
+        if (explicit.isNotEmpty()) return explicit
+        if (normalizeUin(mainUin).isNotEmpty()) return ROLE_ALT
+        if (parseUinCsv(partnerUinsCsv).isNotEmpty()) return ROLE_MAIN
+        return ROLE_AUTO
+    }
+
     fun normalizeUin(raw: String?): String =
         raw?.trim()?.takeIf { it.isNotEmpty() && it != "0" && it.all(Char::isDigit) }.orEmpty()
 
@@ -68,6 +91,7 @@ object AccountLinkPolicy {
 
     data class Config(
         val enabled: Boolean = false,
+        val role: String = ROLE_AUTO,
         val mainUin: String = "",
         val mainName: String = "",
         val pkHireOn: Boolean = true,
@@ -86,30 +110,34 @@ object AccountLinkPolicy {
         val partnerUinsCsv: String = "",
         val partnerRecallMode: String = PARTNER_RECALL_BEST_SPLIT,
     ) {
+        val normalizedRole: String get() = normalizeRole(role)
+        val isMainRole: Boolean get() = normalizedRole == ROLE_MAIN
+        val isAltRole: Boolean get() = normalizedRole == ROLE_ALT
         val cleanMainUin: String get() = normalizeUin(mainUin)
         val displayMainName: String get() = mainName.trim().ifEmpty { cleanMainUin }
 
         fun partnerUinSet(): Set<String> = parseUinCsv(partnerUinsCsv)
 
-        /** 信任联动伙伴全集：link_partner_uins ∪ {link_main_uin}（自动排除自身 UIN）。 */
+        /** 信任联动伙伴全集：大号侧仅认 `link_partner_uins`，小号侧仅自动纳入目标大号防误拉黑/误秒召回，旧未指定角色保持并集兼容（自动排除自身 UIN）。 */
         fun trustedPartnerUins(selfUin: String? = null): Set<String> {
             val self = normalizeUin(selfUin)
             val out = LinkedHashSet<String>()
-            out.addAll(partnerUinSet())
-            if (cleanMainUin.isNotEmpty()) out.add(cleanMainUin)
+            if (!isAltRole) out.addAll(partnerUinSet())
+            if (!isMainRole && cleanMainUin.isNotEmpty()) out.add(cleanMainUin)
             if (self.isNotEmpty()) out.remove(self)
             return out
         }
 
-        /** 自指防呆：开启联动且目标大号填成了自己当前 QQ。 */
+        /** 自指防呆：非大号模式下开启联动且目标大号填成了自己当前 QQ。 */
         fun isSelfReferencing(selfUin: String?): Boolean {
+            if (isMainRole) return false
             val self = normalizeUin(selfUin)
             return enabled && cleanMainUin.isNotEmpty() && self.isNotEmpty() && cleanMainUin == self
         }
 
-        /** 已开启联动、配置了有效目标大号且未自指。 */
+        /** 已开启联动、非大号模式、配置了有效目标大号且未自指。 */
         fun hasValidMain(selfUin: String?): Boolean =
-            enabled && cleanMainUin.isNotEmpty() && !isSelfReferencing(selfUin)
+            enabled && !isMainRole && cleanMainUin.isNotEmpty() && !isSelfReferencing(selfUin)
 
         /** 强约束雇大号打工是否生效（冲榜模式自动挂起防卡死）。 */
         fun effectiveWorkHireOn(rankMode: Boolean, selfUin: String?): Boolean =

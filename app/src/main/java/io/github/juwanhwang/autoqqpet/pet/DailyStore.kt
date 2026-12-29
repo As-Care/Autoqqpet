@@ -268,6 +268,7 @@ class DailyStore(
         const val COUNT_WORK_REFRESH_TICKET = "work_refresh_ticket"
         const val COUNT_HOURGLASS_USED = "hourglass_used"
         const val COUNT_HOURGLASS_SAVED_SEC = "hourglass_saved_sec"
+        const val COUNT_CARD_DROP = "card_drop"
         private const val KEY_LEGACY_MIGRATED = "__migrated_to_scoped"
         private const val KEY_LEGACY_MIGRATED_UIN = "__migrated_uin"
         private const val UNLOCK_PREFIX = JobUnlockBackup.PREFIX
@@ -566,6 +567,21 @@ class DailyStore(
         if (usedCount > 0) addCount(COUNT_HOURGLASS_USED, usedCount)
         if (savedSec > 0L) addCount(COUNT_HOURGLASS_SAVED_SEC, savedSec.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
     }
+
+    /** 记录一次结算掉落纪念卡（今日掉落数 + 最近一次掉落文案，跨重启可恢复展示）。 */
+    fun noteCardDrop(displayText: String, atMs: Long = System.currentTimeMillis()) {
+        addCount(COUNT_CARD_DROP, 1)
+        if (displayText.isNotBlank()) {
+            prefs.edit()
+                .putString("last_card_drop_text", displayText)
+                .putLong("last_card_drop_at", atMs)
+                .apply()
+        }
+    }
+
+    fun lastCardDropText(): String = prefs.getString("last_card_drop_text", "").orEmpty()
+
+    fun lastCardDropAt(): Long = prefs.getLong("last_card_drop_at", 0L)
 
     /**
      * 直接设某个计数值（0 即删除）。只有 [increment] 不够：照顾失败次数在成功一次后必须归零，

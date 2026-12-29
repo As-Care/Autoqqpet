@@ -142,6 +142,14 @@ object HostEntry {
                     HostRuntime.rebuildRankPreview()
                     HostRuntime.sendStatus(HostRuntime.lastState)
                 }
+                if (SideStore.lastChangedKeys.any { it in HostRuntime.cardPreviewKeys }) {
+                    HostRuntime.alerts.clear(Alerts.CARD_DONE)
+                    if (HostRuntime.runner?.config?.let { it.cardMode || it.fatigueCollectCardsOn } == true) {
+                        HostRuntime.refreshCardPreview(forceFetch = false, pushStatus = true)
+                    } else {
+                        HostRuntime.sendStatus(HostRuntime.lastState)
+                    }
+                }
             }
             DailyShareScheduler.sync(ctx)
             ProfileLikeScheduler.sync(ctx)

@@ -28,6 +28,9 @@ object CoreCommands {
         HostRuntime.sendStatus(HostRuntime.lastState)
         if (c.op == "career_preview" && HostRuntime.careerPreviewStale()) {
             HostRuntime.refreshCareerPreview(sync = syncPreview, pushStatus = true, gatewayOverride = gatewayOverride)
+        } else if (c.op == "card_preview") {
+            val force = c.intent.getBooleanExtra("force", false)
+            HostRuntime.refreshCardPreview(forceFetch = force, sync = syncPreview, pushStatus = true)
         }
     }
 
@@ -76,6 +79,9 @@ object CoreCommands {
         }
         // 开职业模式下同步只读拉一次 0x9b62_1（即使托管关闭或宠物 BUSY 也能立即展示真实三隐藏/宗师进度）
         HostRuntime.refreshCareerPreview(forceFetch = true, sync = true, pushStatus = false, gatewayOverride = gatewayOverride)
+        if (HostRuntime.runner?.config?.let { it.cardMode || it.fatigueCollectCardsOn } == true) {
+            HostRuntime.refreshCardPreview(forceFetch = true, sync = true, pushStatus = false)
+        }
         val stateToSend = if (confirmedIdle) (if (HostRuntime.autoEnabled) "待命" else "已暂停") else HostRuntime.lastState
         HostRuntime.sendStatus(stateToSend)
         if (triggerTick && HostRuntime.autoEnabled) {
@@ -85,9 +91,9 @@ object CoreCommands {
 
     internal fun handleAdv(c: CmdContext, syncPreview: Boolean = false, gatewayOverride: JobTreeGateway? = null) {
         when (c.op) {
-            // 八挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
+            // 九挡逐一登记：else 绝不能猜（2026-10-17 踩过：auto 没登记、落进 else 被写成 mix，
             // 界面显示最优调度、实际跑学习优先，还连带后面切只冒险/排班滑回）
-            "preset", "auto", "career", "rank", "mix", "only", "work", "custom" -> {
+            "preset", "auto", "career", "rank", "card", "mix", "only", "work", "custom" -> {
                 if (!HostRuntime.setManualAdvMode(c.op, c.long("stamp"), c.str("previous_mode"))) return
             }
             "limit" -> HostRuntime.setOption(SettingKeys.ADV_MAX.key, c.n.coerceAtLeast(0).toString())
@@ -104,6 +110,8 @@ object CoreCommands {
         HostRuntime.sendStatus(HostRuntime.lastState)
         if (c.op == "career") {
             HostRuntime.refreshCareerPreview(forceFetch = false, sync = syncPreview, pushStatus = true, gatewayOverride = gatewayOverride)
+        } else if (c.op == "card") {
+            HostRuntime.refreshCardPreview(forceFetch = false, sync = syncPreview, pushStatus = true)
         }
     }
 
@@ -174,8 +182,11 @@ object CoreCommands {
             runCatching { SideStore.refreshSettingsIfDue() }
         }
         // 已经开着且设置没变（看门狗补发的 auto 多半是这种）就不重建 runner：重建会丢掉进程内节流状态
-        if (!wasOn || attrChanged || HostRuntime.runner == null) HostRuntime.rebuildRunner()
-        else if (c.str("src") != "watchdog") HostRuntime.runner?.resetNetworkHealth()
+        if (!wasOn || attrChanged || HostRuntime.runner == null) {
+            HostRuntime.rebuildRunner(preserveNetHealth = wasOn && c.str("src") == "watchdog")
+        } else if (c.str("src") != "watchdog") {
+            HostRuntime.runner?.resetNetworkHealth()
+        }
         c.log("▶️ 自动模式开启${if (wasOn) "（本来就开着）" else ""}")
         // 本来就开着且没改设置（看门狗/界面重复补发）→ 当“补一轮”处理：状态机已排好唤醒就不另起（D2）
         TickDriver.request(if (wasOn && !attrChanged) "auto-resend" else "auto")
@@ -262,6 +273,7 @@ object CoreCommands {
             }
             HostRuntime.offlineStopped = false
             HostRuntime.autoEnabled = false
+            HostRuntime.runner?.resetNetworkHealth()
             runCatching { HostRuntime.scheduler?.cancel() }
             c.log("⏹ 自动模式关闭"); HostRuntime.sendStatus("已暂停")
         },
@@ -400,7 +412,7 @@ object CoreCommands {
             if (!HostRuntime.setOption(SettingKeys.ATTR.key, v)) { c.log("⚠️ 属性值不合法：$v"); return@CommandSpec }
             HostRuntime.rebuildRunner(); c.log("🎯 目标属性已改为 $v"); HostRuntime.rearmSoon("目标属性")
         },
-        CommandSpec("adv", Lane.CMD, "任务模式 op=preset|auto|career|rank|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
+        CommandSpec("adv", Lane.CMD, "任务模式 op=preset|auto|career|rank|card|mix|work|only|custom；op=limit --ei n 改每日冒险上限") { c ->
             handleAdv(c)
         },
         CommandSpec("setwork", Lane.CMD, "打工方向 --el career <type>（0=自动）") { c ->
@@ -416,6 +428,14 @@ object CoreCommands {
             val curVal = HostRuntime.settings()?.all?.get(key)
             val valueChanged = prevVal == null || curVal == null || !io.github.juwanhwang.autoqqpet.store.Store.sameValue(prevVal, curVal)
             if (key == SettingKeys.HIRE_ALERT_ON.key && value.lowercase() in setOf("false", "0", "off")) HostRuntime.alerts.clear(Alerts.RECALL)
+            if (key == SettingKeys.LINK_ON.key && value.lowercase() in setOf("false", "0", "off")) {
+                HostRuntime.alerts.clear(Alerts.LINK_WAIT)
+                HostRuntime.alerts.clear(Alerts.LINK_WARN)
+            }
+            if (key == SettingKeys.LINK_ROLE.key && value.trim().lowercase() == io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN) {
+                HostRuntime.alerts.clear(Alerts.LINK_WAIT)
+                HostRuntime.alerts.clear(Alerts.LINK_WARN)
+            }
             if (key == SettingKeys.PRESET_SCHEDULE.key) HostRuntime.daily?.setSchedule(0, 0)
             if (key == SettingKeys.PK_MARGIN.key) HostRuntime.friends?.clearPkCooldown()
             HostRuntime.rebuildRunner()
@@ -439,6 +459,9 @@ object CoreCommands {
             }
             HostRuntime.sendStatus(HostRuntime.lastState)
             maybeFetchCareerPreviewAfterSetOpt(key, previewRebuilt)
+            if (key in HostRuntime.cardPreviewKeys && HostRuntime.runner?.config?.let { it.cardMode || it.fatigueCollectCardsOn } == true) {
+                HostRuntime.refreshCardPreview(forceFetch = false, sync = false, pushStatus = true)
+            }
         },
         CommandSpec("getopts", Lane.CMD, "打印全部登记设置的当前值") { c ->
             val sp = HostRuntime.settings() ?: return@CommandSpec

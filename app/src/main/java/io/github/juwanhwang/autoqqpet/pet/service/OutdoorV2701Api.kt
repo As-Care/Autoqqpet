@@ -3,6 +3,8 @@ package io.github.juwanhwang.autoqqpet.pet.service
 import io.github.juwanhwang.autoqqpet.net.Commands
 import io.github.juwanhwang.autoqqpet.net.Proto
 import io.github.juwanhwang.autoqqpet.pet.StartedStory
+import io.github.juwanhwang.autoqqpet.pet.V2701AlbumList
+import io.github.juwanhwang.autoqqpet.pet.V2701Proto
 import io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog
 import io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog
 import io.github.juwanhwang.autoqqpet.pet.parse.OutdoorV2701Parser
@@ -15,6 +17,16 @@ import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
  * - `0x975e_1` v2701 开课/开工（one-shot 写，`f8=eventId, f100=4`，`f4={1:hiredPetId, 2:hiredUin}`）。
  */
 class OutdoorV2701Api(private val s: PetSession) {
+
+    /** `0x9fbf_0`：读取成长图鉴总览列表（只读；默认 `tab=2` 职业纪念卡）。 */
+    fun collectionList(tab: Int = V2701Proto.COLLECTION_TAB_JOB): V2701AlbumList =
+        OutdoorV2701Parser.collectionList(
+            s.read(
+                Commands.COLLECTION_V2701_LIST,
+                collectionListBody(petId = s.ensurePetId(), tab = tab),
+            ),
+            tab = tab,
+        )
 
     /** `0x9fc1_0`：读取 v2701 学习课程目录（只读）。 */
     fun studyCatalog(
@@ -102,6 +114,11 @@ class OutdoorV2701Api(private val s: PetSession) {
     )
 
     companion object {
+        fun collectionListBody(
+            petId: String,
+            tab: Int = V2701Proto.COLLECTION_TAB_JOB,
+        ): ByteArray = OutdoorV2701Parser.collectionListReqBody(petId = petId, tab = tab)
+
         fun studyCatalogBody(
             petId: String,
             stage: Int = 0,

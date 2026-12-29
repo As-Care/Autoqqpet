@@ -113,6 +113,20 @@ class RedPacketApi(
 
     @Volatile private var cachedServletClass: Class<*>? = null
     @Volatile private var servletLookupFailed = false
+    /** 近期本账号发出的纯文本消息回执缓存（`chatType|peerKey|text` → `SentTextReceipt`），供口令红包实时拿到真实 `msgRandom`/`clientSeq`。 */
+    private val recentSentReceipts = java.util.concurrent.ConcurrentHashMap<String, SentTextReceipt>()
+
+    /** 发送口令文本消息后的真实 QQNT 消息回执（对齐 QQ `CommandHbGrabber`：`msg_id=msgRandom, msg_seq=clientSeq`）。 */
+    data class SentTextReceipt(
+        val ok: Boolean,
+        val msgId: Long = 0L,
+        val msgRandom: Long = 0L,
+        val clientSeq: Long = 0L,
+        val msgSeq: Long = 0L,
+        val atMs: Long = System.currentTimeMillis(),
+    ) {
+        val hasCommandFields: Boolean get() = msgRandom != 0L && clientSeq > 0L
+    }
 
     private fun appRuntime(): Any? = runCatching {
         val mobileqq = loader.loadClass(MOBILEQQ_CLASS)
@@ -487,13 +501,17 @@ class RedPacketApi(
                         }
                         "onAddSendMsg" -> {
                             val record = args?.firstOrNull()
-                            if (record != null) extractPacketFromRecord(record)?.let(onPacket)
+                            if (record != null) {
+                                captureSelfSentText(record)
+                                extractPacketFromRecord(record)?.let(onPacket)
+                            }
                         }
                         "onMsgInfoListUpdate" -> {
                             val list = args?.firstOrNull() as? Iterable<*>
                             if (list != null) {
                                 for (record in list) {
                                     if (record != null) {
+                                        captureSelfSentText(record)
                                         val pkt = extractPacketFromRecord(record)
                                         if (pkt != null && pkt.grabState == 0) onPacket(pkt)
                                     }
@@ -627,6 +645,7 @@ class RedPacketApi(
         pkt: RedPacketPolicy.IncomingPacket,
         channel: Int,
         passwordAnswer: String? = null,
+        commandMsgReceipt: SentTextReceipt? = null,
     ): RedPacketPolicy.GrabOutcome {
         val uin = currentAccountUin() ?: return RedPacketPolicy.GrabOutcome.Failed(-10, "QQ 未登录")
         val rt = appRuntime() ?: return RedPacketPolicy.GrabOutcome.Failed(-11, "AppRuntime 未就绪")
@@ -637,6 +656,7 @@ class RedPacketApi(
         val groupUin = pkt.senderUin.ifBlank { pkt.peerUin }
         val senderUin = pkt.senderUin.ifBlank { groupUin }
         val chStr = channel.toString()
+        val isCommand = RedPacketPolicy.isCommandChannel(channel)
 
         // 引擎 1（首选，适配 QQ 9.3.x 如 9.3.95）：直调 QQ 原生未混淆 NetSender 管线
         if (hasNetSender()) {
@@ -645,11 +665,13 @@ class RedPacketApi(
                 nick = nick,
                 pkt = pkt,
                 channel = chStr,
+                isCommand = isCommand,
                 groupId = groupId,
                 groupType = groupType,
                 groupUin = groupUin,
                 senderUin = senderUin,
                 passwordAnswer = passwordAnswer,
+                commandMsgReceipt = commandMsgReceipt,
             )
         }
 
@@ -657,22 +679,27 @@ class RedPacketApi(
         val servletCls = resolveQWalletPbServlet()
             ?: return RedPacketPolicy.GrabOutcome.Failed(-12, "未定位到当前 QQ 版本的 QWalletPbServlet")
 
-        // Step 1: hb_pre_grap 预抢拿 pre_grap_token
-        val preTokenResult = preGrab(
-            rt = rt,
-            servletCls = servletCls,
-            uin = uin,
-            nick = nick,
-            listId = pkt.billNo,
-            authkey = pkt.authkey,
-            channel = chStr,
-            groupId = groupId,
-            groupType = groupType,
-            groupUin = groupUin,
-        )
-        val preToken = when (preTokenResult) {
-            is PreGrabResult.Ok -> preTokenResult.token
-            is PreGrabResult.Stop -> return preTokenResult.outcome
+        // Step 1: 普通/专属红包才走 hb_pre_grap 预抢拿 pre_grap_token；口令红包按 QQ 官方协议直接跳过预抢
+        val preToken = if (isCommand) {
+            ""
+        } else {
+            when (
+                val preTokenResult = preGrab(
+                    rt = rt,
+                    servletCls = servletCls,
+                    uin = uin,
+                    nick = nick,
+                    listId = pkt.billNo,
+                    authkey = pkt.authkey,
+                    channel = chStr,
+                    groupId = groupId,
+                    groupType = groupType,
+                    groupUin = groupUin,
+                )
+            ) {
+                is PreGrabResult.Ok -> preTokenResult.token
+                is PreGrabResult.Stop -> return preTokenResult.outcome
+            }
         }
 
         // Step 2: qpay_hb_na_grap 正式拆包并解密结果
@@ -684,14 +711,14 @@ class RedPacketApi(
             listId = pkt.billNo,
             authkey = pkt.authkey,
             channel = chStr,
+            isCommand = isCommand,
             groupId = groupId,
             groupType = groupType,
             groupUin = groupUin,
             senderUin = senderUin,
             preGrabToken = preToken,
             answer = passwordAnswer,
-            msgSeq = pkt.msgSeq,
-            msgId = pkt.msgId,
+            commandMsgReceipt = commandMsgReceipt,
         )
     }
 
@@ -707,70 +734,76 @@ class RedPacketApi(
         nick: String,
         pkt: RedPacketPolicy.IncomingPacket,
         channel: String,
+        isCommand: Boolean,
         groupId: String,
         groupType: String,
         groupUin: String,
         senderUin: String,
         passwordAnswer: String?,
+        commandMsgReceipt: SentTextReceipt?,
     ): RedPacketPolicy.GrabOutcome {
         try {
-            // Step 1: 优先走 QQ 9.3.95 原生 QWalletGatewayServlet TRPC HBPreGrab 拿 pre_grap_token；
-            // 若当前版本不含 GatewayServlet，再回退旧版 hb_pre_grap.cgi
+            // Step 1: 对齐 QQ 9.3.95 官方分流：
+            // - 普通/拼手气/专属红包（AbstractHbView）先走 QWalletGatewayServlet TRPC HBPreGrab 拿 pre_grap_token；
+            // - 口令红包（CommandHbView -> CommandHbGrabber）**不走 HBPreGrab**，发完口令后直接带 msg_md5/msgRandom/clientSeq 请求 qpay_hb_na_grap！
             var preGrabToken = ""
-            val gwPre = preGrabViaGateway(
-                listId = pkt.billNo,
-                groupType = RedPacketPolicy.groupTypeForChat(pkt.chatType),
-                groupId = groupId,
-                senderUin = senderUin,
-                authkey = pkt.authkey,
-            )
-            when (gwPre) {
-                is PreGrabResult.Ok -> preGrabToken = gwPre.token
-                is PreGrabResult.Stop -> return gwPre.outcome
-                null -> {
-                    val preMap = LinkedHashMap<String, String>().apply {
-                        put("listid", pkt.billNo)
-                        put("channel", channel)
-                        put("groupid", groupId)
-                        put("grouptype", groupType)
-                        put("groupuin", groupUin)
-                        put("name", nick)
-                        put("pay_flag", pkt.payFlag.toString())
-                        put("authkey", pkt.authkey)
-                        put("uin", uin)
-                        put("senderuin", senderUin)
-                        put("hb_from", pkt.hbFrom.toString())
-                    }
-                    val preRes = sendViaNetSender(URL_PRE_GRAB, preMap, uin)
-                    if (preRes != null) {
-                        val (cbName, preJson) = preRes
-                        val preRetCode = preJson.optString("retcode", preJson.optInt("retcode", -1).toString()).toIntOrNull() ?: -1
-                        val preState = preJson.optInt("state", -1)
-                        preGrabToken = preJson.optString("pre_grap_token", "").trim()
-                        if (cbName == "onSuccess" && preRetCode == 0) {
-                            val preRecv = preJson.optJSONObject("recv_object")
-                            val preFen = preRecv?.optString("amount", "")?.toLongOrNull()
-                                ?: preRecv?.optLong("amount", 0L)
-                                ?: 0L
-                            if (preState == 0 && preFen > 0L) {
-                                return RedPacketPolicy.GrabOutcome.Grabbed(preFen, preJson.optString("retmsg", ""))
-                            }
-                            if (preState in setOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17)) {
-                                return RedPacketPolicy.parseGrabReplyJson(preJson.toString())
-                            }
-                        } else if (cbName == "onBlError") {
-                            val parsedPre = RedPacketPolicy.parseGrabReplyJson(preJson.toString())
-                            if (parsedPre is RedPacketPolicy.GrabOutcome.EmptyOrAlready ||
-                                parsedPre is RedPacketPolicy.GrabOutcome.RiskBlocked
-                            ) {
-                                return parsedPre
+            if (!isCommand) {
+                val gwPre = preGrabViaGateway(
+                    listId = pkt.billNo,
+                    groupType = RedPacketPolicy.groupTypeForChat(pkt.chatType),
+                    groupId = groupId,
+                    senderUin = senderUin,
+                    authkey = pkt.authkey,
+                )
+                when (gwPre) {
+                    is PreGrabResult.Ok -> preGrabToken = gwPre.token
+                    is PreGrabResult.Stop -> return gwPre.outcome
+                    null -> {
+                        val preMap = LinkedHashMap<String, String>().apply {
+                            put("listid", pkt.billNo)
+                            put("channel", channel)
+                            put("groupid", groupId)
+                            put("grouptype", groupType)
+                            put("groupuin", groupUin)
+                            put("name", nick)
+                            put("pay_flag", pkt.payFlag.toString())
+                            put("authkey", pkt.authkey)
+                            put("uin", uin)
+                            put("senderuin", senderUin)
+                            put("hb_from", pkt.hbFrom.toString())
+                        }
+                        val preRes = sendViaNetSender(URL_PRE_GRAB, preMap, uin)
+                        if (preRes != null) {
+                            val (cbName, preJson) = preRes
+                            val preRetCode = preJson.optString("retcode", preJson.optInt("retcode", -1).toString()).toIntOrNull() ?: -1
+                            val preState = preJson.optInt("state", -1)
+                            preGrabToken = preJson.optString("pre_grap_token", "").trim()
+                            if (cbName == "onSuccess" && preRetCode == 0) {
+                                val preRecv = preJson.optJSONObject("recv_object")
+                                val preFen = preRecv?.optString("amount", "")?.toLongOrNull()
+                                    ?: preRecv?.optLong("amount", 0L)
+                                    ?: 0L
+                                if (preState == 0 && preFen > 0L) {
+                                    return RedPacketPolicy.GrabOutcome.Grabbed(preFen, preJson.optString("retmsg", ""))
+                                }
+                                if (preState in setOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17)) {
+                                    return RedPacketPolicy.parseGrabReplyJson(preJson.toString())
+                                }
+                            } else if (cbName == "onBlError") {
+                                val parsedPre = RedPacketPolicy.parseGrabReplyJson(preJson.toString())
+                                if (parsedPre is RedPacketPolicy.GrabOutcome.EmptyOrAlready ||
+                                    parsedPre is RedPacketPolicy.GrabOutcome.RiskBlocked
+                                ) {
+                                    return parsedPre
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Step 2: 正式拆包 qpay_hb_na_grap（参数与 QQ 9.3.95 GrapHbActivity.sendGrapHbRequest 一致）
+            // Step 2: 正式拆包 qpay_hb_na_grap（参数与 QQ 9.3.95 GrapHbActivity.sendGrapHbRequest + CommandHbGrabber 完全一致）
+            val cleanAnswer = passwordAnswer?.trim().orEmpty()
             val grabMap = LinkedHashMap<String, String>().apply {
                 put("listid", pkt.billNo)
                 put("groupid", groupId)
@@ -778,7 +811,6 @@ class RedPacketApi(
                 put("groupuin", groupUin)
                 put("pay_flag", pkt.payFlag.toString())
                 put("name", nick)
-                if (!passwordAnswer.isNullOrBlank()) put("answer", passwordAnswer)
                 if (pkt.subChannel > 0) put("subchannel", pkt.subChannel.toString())
                 put("authkey", pkt.authkey)
                 put("uin", uin)
@@ -787,8 +819,13 @@ class RedPacketApi(
                 put("agreement", readWalletAgreement(uin))
                 put("hb_from", pkt.hbFrom.toString())
                 if (preGrabToken.isNotEmpty()) put("pre_grap_token", preGrabToken)
-                if (pkt.msgSeq > 0L) put("msg_seq", pkt.msgSeq.toString())
-                if (pkt.msgId > 0L) put("msg_id", pkt.msgId.toString())
+                if (isCommand && cleanAnswer.isNotEmpty()) {
+                    put("answer", cleanAnswer)
+                    put("msg_md5", RedPacketPolicy.md5HexLower(cleanAnswer))
+                    val r = commandMsgReceipt
+                    if (r != null && r.msgRandom != 0L) put("msg_id", r.msgRandom.toString())
+                    if (r != null && r.clientSeq > 0L) put("msg_seq", r.clientSeq.toString())
+                }
             }
             var attempt = 0
             while (true) {
@@ -1193,38 +1230,39 @@ class RedPacketApi(
         listId: String,
         authkey: String,
         channel: String,
+        isCommand: Boolean,
         groupId: String,
         groupType: String,
         groupUin: String,
         senderUin: String,
         preGrabToken: String,
         answer: String?,
-        msgSeq: Long = 0L,
-        msgId: Long = 0L,
+        commandMsgReceipt: SentTextReceipt? = null,
     ): RedPacketPolicy.GrabOutcome {
         return try {
+            val cleanAnswer = answer?.trim().orEmpty()
             val reqMap = LinkedHashMap<String, String?>().apply {
                 put("subchannel", null)
                 put("authkey", authkey)
                 put("hb_from", "0")
-                put("agreement", "0")
+                put("agreement", readWalletAgreement(uin))
                 put("pay_flag", "0")
                 put("groupid", groupId)
                 put("channel", channel)
-                put("pre_grap_token", preGrabToken)
+                put("pre_grap_token", preGrabToken.takeIf { it.isNotEmpty() })
                 put("senderuin", senderUin)
                 put("listid", listId)
                 put("grouptype", groupType)
                 put("sub_guild_id", null)
-                put("answer", answer?.takeIf { it.isNotBlank() })
+                put("answer", if (isCommand && cleanAnswer.isNotEmpty()) cleanAnswer else null)
                 put("groupuin", groupUin)
                 put("tinyid", null)
                 put("guild_id", null)
                 put("name", nick)
                 put("uin", uin)
-                put("msg_md5", null)
-                put("msg_seq", msgSeq.takeIf { it > 0L }?.toString())
-                put("msg_id", msgId.takeIf { it > 0L }?.toString())
+                put("msg_md5", if (isCommand && cleanAnswer.isNotEmpty()) RedPacketPolicy.md5HexLower(cleanAnswer) else null)
+                put("msg_seq", if (isCommand) commandMsgReceipt?.clientSeq?.takeIf { it > 0L }?.toString() else null)
+                put("msg_id", if (isCommand) commandMsgReceipt?.msgRandom?.takeIf { it != 0L }?.toString() else null)
             }
 
             val psKeyProcCls = loader.loadClass(PSKEY_PROCESSOR_CLASS)
@@ -1381,19 +1419,92 @@ class RedPacketApi(
 
     // ———————————————— 零 Hook 文本消息发送（口令 + 感谢文案） ————————————————
 
-    /** 向群聊或好友私聊发送一条纯文本消息（用于口令红包先发口令、及抢到后发感谢文案）。 */
-    fun sendText(chatType: Int, peerUid: String, peerUin: String, text: String): Boolean {
+    /** 向群聊或好友私聊发送一条纯文本消息（用于感谢文案等无需消息回执的场景）。 */
+    fun sendText(chatType: Int, peerUid: String, peerUin: String, text: String): Boolean =
+        sendTextInternal(chatType, peerUid, peerUin, text, captureReceipt = false).ok
+
+    /**
+     * 发送文字口令并返回真实 QQNT 消息回执（`msgRandom` / `clientSeq`），供口令红包拆包与 QQ 官方 `CommandHbGrabber` 对齐。
+     * 先监听实时 `onAddSendMsg`/`onMsgInfoListUpdate` 内存捕获，未命中时再调用 `getMsgs` 回查本会话刚发出的同文本消息。
+     */
+    fun sendTextWithReceipt(chatType: Int, peerUid: String, peerUin: String, text: String): SentTextReceipt =
+        sendTextInternal(chatType, peerUid, peerUin, text, captureReceipt = true)
+
+    private fun receiptKey(chatType: Int, peerKey: String, body: String): String =
+        "$chatType|${peerKey.trim()}|${body.trim()}"
+
+    private fun captureSelfSentText(record: Any) {
+        runCatching {
+            val sendType = readIntFieldOrGetter(record, "sendType", "getSendType")
+            val selfUin = currentAccountUin().orEmpty()
+            val senderUinLong = readLongFieldOrGetter(record, "senderUin", "getSenderUin")
+            val isSelf = sendType == 1 || sendType == 2 || sendType == 4 ||
+                (selfUin.isNotEmpty() && senderUinLong > 0L && senderUinLong.toString() == selfUin)
+            if (!isSelf) return
+            val body = extractPlainTextFromRecord(record)
+            if (body.isEmpty()) return
+            val chatType = readIntFieldOrGetter(record, "chatType", "getChatType")
+            val peerUid = readStrFieldOrGetter(record, "peerUid", "getPeerUid").trim()
+            val peerUinLong = readLongFieldOrGetter(record, "peerUin", "getPeerUin")
+            val peerUin = if (peerUinLong > 0L) peerUinLong.toString() else ""
+            val receipt = SentTextReceipt(
+                ok = true,
+                msgId = readLongFieldOrGetter(record, "msgId", "getMsgId"),
+                msgRandom = readLongFieldOrGetter(record, "msgRandom", "getMsgRandom"),
+                clientSeq = readLongFieldOrGetter(record, "clientSeq", "getClientSeq"),
+                msgSeq = readLongFieldOrGetter(record, "msgSeq", "getMsgSeq"),
+                atMs = System.currentTimeMillis(),
+            )
+            if (receipt.msgRandom == 0L && receipt.clientSeq <= 0L && receipt.msgId <= 0L) return
+            if (recentSentReceipts.size > 64) {
+                val cutoff = System.currentTimeMillis() - 60_000L
+                recentSentReceipts.entries.removeIf { it.value.atMs < cutoff }
+            }
+            if (peerUid.isNotEmpty()) recentSentReceipts[receiptKey(chatType, peerUid, body)] = receipt
+            if (peerUin.isNotEmpty()) recentSentReceipts[receiptKey(chatType, peerUin, body)] = receipt
+        }
+    }
+
+    private fun extractPlainTextFromRecord(record: Any): String {
+        val elements = readAnyFieldOrGetter(record, "elements", "getElements") as? Iterable<*> ?: return ""
+        val sb = StringBuilder()
+        for (el in elements) {
+            if (el == null) continue
+            val textEl = readAnyFieldOrGetter(el, "textElement", "getTextElement") ?: continue
+            val part = readStrFieldOrGetter(textEl, "content", "getContent")
+            if (part.isNotEmpty()) sb.append(part)
+        }
+        return sb.toString().trim()
+    }
+
+    private fun sendTextInternal(
+        chatType: Int,
+        peerUid: String,
+        peerUin: String,
+        text: String,
+        captureReceipt: Boolean,
+    ): SentTextReceipt {
         val body = text.trim()
-        if (body.isEmpty()) return false
+        if (body.isEmpty()) return SentTextReceipt(ok = false)
         return try {
+            val cleanPeerUin = RedPacketPolicy.normalizeId(peerUin)
             val effectivePeerUid = when (chatType) {
-                RedPacketPolicy.CHAT_TYPE_GROUP -> peerUin.ifBlank { peerUid }
-                RedPacketPolicy.CHAT_TYPE_C2C -> if (peerUid.startsWith("u_")) peerUid else resolveUidFromUin(peerUin).ifBlank { peerUid }
+                RedPacketPolicy.CHAT_TYPE_GROUP -> cleanPeerUin.ifBlank { peerUid }
+                RedPacketPolicy.CHAT_TYPE_C2C -> if (peerUid.startsWith("u_")) peerUid else resolveUidFromUin(cleanPeerUin).ifBlank { peerUid }
                 else -> peerUid
             }
-            if (effectivePeerUid.isBlank()) return false
+            if (effectivePeerUid.isBlank()) return SentTextReceipt(ok = false)
 
-            val msgService = qRouteApi(MSG_SERVICE_CLASS) ?: return false
+            val beforeMs = System.currentTimeMillis()
+            val beforeSec = beforeMs / 1000L - 5L
+            val kUid = receiptKey(chatType, effectivePeerUid, body)
+            val kUin = cleanPeerUin.takeIf { it.isNotEmpty() }?.let { receiptKey(chatType, it, body) }
+            if (captureReceipt) {
+                recentSentReceipts.remove(kUid)
+                if (kUin != null) recentSentReceipts.remove(kUin)
+            }
+
+            val msgService = qRouteApi(MSG_SERVICE_CLASS) ?: return SentTextReceipt(ok = false)
             val contactCls = loader.loadClass(CONTACT_CLASS)
             val contact = contactCls.getConstructor(Int::class.javaPrimitiveType, String::class.java, String::class.java)
                 .newInstance(chatType, effectivePeerUid, "")
@@ -1427,14 +1538,104 @@ class RedPacketApi(
             })
             val sendMethod = msgService.javaClass.getMethod("sendMsg", contactCls, ArrayList::class.java, cbCls)
             sendMethod.invoke(msgService, contact, elements, cb)
-            if (!latch.await(SEND_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return false
-            codeRef.get() == 0
+            if (!latch.await(SEND_TIMEOUT_MS, TimeUnit.MILLISECONDS) || codeRef.get() != 0) {
+                return SentTextReceipt(ok = false)
+            }
+            if (!captureReceipt) return SentTextReceipt(ok = true)
+
+            // 捕获口令消息真实 msgRandom / clientSeq：优先从实时监听缓存等待至多 420ms，未命中则用 getMsgs 补查
+            var found: SentTextReceipt? = null
+            val deadline = System.currentTimeMillis() + 420L
+            while (System.currentTimeMillis() < deadline) {
+                val cand = recentSentReceipts[kUid] ?: kUin?.let { recentSentReceipts[it] }
+                if (cand != null && cand.atMs >= beforeMs - 500L && cand.hasCommandFields) {
+                    found = cand
+                    break
+                }
+                Thread.sleep(60L)
+            }
+            if (found == null || !found.hasCommandFields) {
+                found = queryRecentSentTextReceipt(contact, body, beforeSec)
+                    ?: run {
+                        Thread.sleep(260L)
+                        queryRecentSentTextReceipt(contact, body, beforeSec)
+                    }
+                    ?: recentSentReceipts[kUid]
+                    ?: kUin?.let { recentSentReceipts[it] }
+            }
+            if (found != null) {
+                PLog.i(TAG, "🧧 捕获口令消息回执：msgRandom=${found.msgRandom} clientSeq=${found.clientSeq}")
+                found.copy(ok = true)
+            } else {
+                PLog.w(TAG, "🧧 口令已发送但未捕获到 msgRandom/clientSeq，将仍尝试拆包")
+                SentTextReceipt(ok = true)
+            }
         } catch (t: Throwable) {
             val cause = t.cause ?: t
             PLog.w(TAG, "发送文本消息异常（chatType=$chatType peer=$peerUin）：${cause.javaClass.simpleName}: ${cause.message}")
-            false
+            SentTextReceipt(ok = false)
         }
     }
+
+    private fun queryRecentSentTextReceipt(contact: Any, body: String, minMsgTimeSec: Long): SentTextReceipt? = runCatching {
+        val msgSvc = kernelMsgService() ?: return null
+        val cbCls = loader.loadClass(MSG_OPERATE_CB_CLASS)
+        val getMsgsMethod = msgSvc.javaClass.methods.firstOrNull { m ->
+            m.name == "getMsgs" &&
+                m.parameterTypes.size == 5 &&
+                m.parameterTypes[0].isAssignableFrom(contact.javaClass) &&
+                (m.parameterTypes[1] == Long::class.javaPrimitiveType || m.parameterTypes[1] == Long::class.javaObjectType) &&
+                (m.parameterTypes[2] == Int::class.javaPrimitiveType || m.parameterTypes[2] == Int::class.javaObjectType) &&
+                (m.parameterTypes[3] == Boolean::class.javaPrimitiveType || m.parameterTypes[3] == Boolean::class.javaObjectType) &&
+                m.parameterTypes[4].isAssignableFrom(cbCls)
+        } ?: return null
+
+        val latch = CountDownLatch(1)
+        val recordsRef = AtomicReference<List<*>>(emptyList<Any>())
+        val cb = Proxy.newProxyInstance(loader, arrayOf(cbCls), InvocationHandler { proxy, method, args ->
+            when (method.name) {
+                "onResult" -> {
+                    val list = args?.getOrNull(2) as? List<*>
+                    if (list != null) recordsRef.set(list)
+                    latch.countDown()
+                    null
+                }
+                "equals" -> proxy === args?.firstOrNull()
+                "hashCode" -> System.identityHashCode(proxy)
+                "toString" -> "AutoqqpetSentTextQueryCb"
+                else -> defaultReturnValue(method.returnType)
+            }
+        })
+        getMsgsMethod.invoke(msgSvc, contact, 0L, 10, true, cb)
+        if (!latch.await(4_000L, TimeUnit.MILLISECONDS)) return null
+
+        val selfUin = currentAccountUin().orEmpty()
+        var best: SentTextReceipt? = null
+        var bestTime = -1L
+        for (rec in recordsRef.get()) {
+            if (rec == null) continue
+            val sendType = readIntFieldOrGetter(rec, "sendType", "getSendType")
+            val senderUinLong = readLongFieldOrGetter(rec, "senderUin", "getSenderUin")
+            val isSelf = sendType == 1 || sendType == 2 || sendType == 4 ||
+                (selfUin.isNotEmpty() && senderUinLong > 0L && senderUinLong.toString() == selfUin)
+            if (!isSelf) continue
+            if (extractPlainTextFromRecord(rec) != body) continue
+            val msgTime = readLongFieldOrGetter(rec, "msgTime", "getMsgTime")
+            if (msgTime > 0L && msgTime < minMsgTimeSec) continue
+            val cand = SentTextReceipt(
+                ok = true,
+                msgId = readLongFieldOrGetter(rec, "msgId", "getMsgId"),
+                msgRandom = readLongFieldOrGetter(rec, "msgRandom", "getMsgRandom"),
+                clientSeq = readLongFieldOrGetter(rec, "clientSeq", "getClientSeq"),
+                msgSeq = readLongFieldOrGetter(rec, "msgSeq", "getMsgSeq"),
+            )
+            if (msgTime >= bestTime && (best == null || cand.hasCommandFields || !best.hasCommandFields)) {
+                bestTime = msgTime
+                best = cand
+            }
+        }
+        best
+    }.getOrNull()
 
     // ———————————————— 系统通知（显示领取结果，点击定位原消息） ————————————————
 
@@ -1531,24 +1732,48 @@ class RedPacketApi(
         amountFen: Long,
         resolvedPeerName: String = pkt.peerName,
         resolvedSenderName: String = pkt.senderName,
-    ): Boolean = runCatching {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
-                val ch = NotificationChannel(NOTIF_CHANNEL_ID, NOTIF_CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = "自动领取红包成功时显示金额并支持点击定位原消息"
-                    setShowBadge(false)
-                }
-                nm.createNotificationChannel(ch)
-            }
-        }
-        val copy = RedPacketPolicy.formatGrabNotification(
+    ): Boolean = showPacketNotification(
+        pkt = pkt,
+        copy = RedPacketPolicy.formatGrabNotification(
             pkt = pkt,
             kind = kind,
             amountFen = amountFen,
             resolvedPeerName = resolvedPeerName,
             resolvedSenderName = resolvedSenderName,
-        )
+        ),
+        resolvedPeerName = resolvedPeerName,
+    )
+
+    /** 语音红包直达通知（因服务端强校验真人语音 ASR 不可后台直拆，点击直达原消息手动按住抢）。 */
+    fun showVoicePacketAlertNotification(
+        pkt: RedPacketPolicy.IncomingPacket,
+        resolvedPeerName: String = pkt.peerName,
+        resolvedSenderName: String = pkt.senderName,
+    ): Boolean = showPacketNotification(
+        pkt = pkt,
+        copy = RedPacketPolicy.formatVoiceAlertNotification(
+            pkt = pkt,
+            resolvedPeerName = resolvedPeerName,
+            resolvedSenderName = resolvedSenderName,
+        ),
+        resolvedPeerName = resolvedPeerName,
+    )
+
+    private fun showPacketNotification(
+        pkt: RedPacketPolicy.IncomingPacket,
+        copy: RedPacketPolicy.GrabNotificationCopy,
+        resolvedPeerName: String,
+    ): Boolean = runCatching {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
+                val ch = NotificationChannel(NOTIF_CHANNEL_ID, NOTIF_CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "自动领取红包成功及语音红包直达提醒，点击定位原消息"
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(ch)
+            }
+        }
         val notifId = if (pkt.billNo.isNotBlank()) {
             NOTIF_ID_BASE + ((pkt.billNo.hashCode() and 0x7FFF) % NOTIF_ID_SPAN)
         } else {
@@ -1582,7 +1807,7 @@ class RedPacketApi(
         nm.notify(notifId, builder.build())
         true
     }.onFailure {
-        PLog.w(TAG, "发送红包领取系统通知失败：${it.message}")
+        PLog.w(TAG, "发送红包系统通知失败：${it.message}")
     }.getOrDefault(false)
 
     // ———————————————— 辅助反射工具 ————————————————

@@ -202,6 +202,58 @@ data class RankSnap(
     val todayRounds: Int = 0,
 )
 
+/** 当前板面单张打工委托的纪念卡摘要。 */
+@Immutable
+data class CardOfferSnap(
+    val name: String,
+    val durationMin: Int = 0,
+    val collected: Int = 0,
+    val maxCount: Int = 0,
+    val done: Boolean = false,
+)
+
+/** 单个职业线的纪念卡图鉴进度。 */
+@Immutable
+data class CardCareerSnap(
+    val careerType: Long,
+    val careerName: String,
+    val albumId: String = "",
+    val albumName: String = "",
+    val collected: Int = -1,
+    val total: Int = -1,
+    val offerUncollected: Int = -1,
+    val offerTotal: Int = 0,
+) {
+    val isComplete: Boolean get() = total > 0 && collected >= total
+    val displayTitle: String
+        get() = when {
+            albumName.isNotBlank() && albumName != careerName -> "$careerName（$albumName）"
+            careerName.isNotBlank() -> careerName
+            albumName.isNotBlank() -> albumName
+            else -> "职业$careerType"
+        }
+}
+
+/** 「纪念卡」收集实时进度快照（对齐 `StatusSnapshot.buildCardJson()`）。 */
+@Immutable
+data class CardSnap(
+    val at: Long = 0L,
+    val targetCareer: Long = 0L,
+    val activeCareer: Long = 0L,
+    val activeCareerName: String = "",
+    val activeAlbumName: String = "",
+    val phase: String = "",
+    val reason: String = "",
+    val albumCollected: Int = -1,
+    val albumTotal: Int = -1,
+    val totalCollected: Int = -1,
+    val totalCards: Int = -1,
+    val todayDrops: Int = 0,
+    val lastDropText: String = "",
+    val offers: List<CardOfferSnap> = emptyList(),
+    val careers: List<CardCareerSnap> = emptyList(),
+)
+
 /**
  * 界面看到的一切（只读快照）。每个字段都可能缺：后端没发、还没到、或旧版本根本没有。
  * 缺的一律是 null / 空，由界面降级成骨架或“—”，绝不抛异常。
@@ -225,6 +277,8 @@ data class PetSnapshot(
     /** 心跳里的全部字段（含今后新增的），由 [HeartbeatFields] 注册表决定怎么显示。 */
     val heartbeat: Map<String, Any?>,
     val heartbeatAt: Long,
+    /** 连续多次 QQ 请求失败/未登录触发的掉线自动停机标记。 */
+    val offlineStopped: Boolean = false,
     /** 后端完整快照（v2）；旧后端或还没收到时为 null。 */
     val full: FullSnapshot? = null,
     /** 只冒险模式固定刷的冒险名（空=自动），主页「刷哪个」用。 */
@@ -273,10 +327,24 @@ data class PetSnapshot(
     val modeReturnTo: String = "",
     /** 定时切回绑定的当前模式。 */
     val modeReturnFrom: String = "",
-    /** 疲劳后动作（none=跟随原模式 / study_unfinished=满 8 小时后优先补修未结课课程拿结课奖励）。 */
+    /** 疲劳后动作（none=跟随原模式 / study_unfinished=补修未结课课程 / collect_cards=刷纪念卡）。 */
     val fatigueAction: String = "none",
     /** 疲劳后补修未结课课程的属性范围（auto=全属性 / 力量 / 智力 / 魅力）。 */
     val fatigueStudyAttr: String = "auto",
+    /** 「纪念卡」实时进度快照（来自 `full?.card`）。 */
+    val card: CardSnap? = null,
+    /** 纪念卡目标职业（0=不指定自动巡检；>0=指定职业）。 */
+    val cardCareer: Long = 0L,
+    /** 纪念卡选单偏好（shortest / most_missing / net_gold）。 */
+    val cardStrategy: String = "shortest",
+    /** 4 张委托均已集齐时自动消耗免费刷新。 */
+    val cardFreeRefresh: Boolean = true,
+    /** 4 张委托均已集齐时自动消耗刷新券（默认关）。 */
+    val cardTicketRefresh: Boolean = false,
+    /** 纪念卡集齐后动作（prev / preset / auto / only / custom / notify）。 */
+    val cardAfterDone: String = "prev",
+    /** 进入「纪念卡」前的原模式。 */
+    val cardPrevMode: String = "auto",
 ) {
     companion object {
         val EMPTY = PetSnapshot(

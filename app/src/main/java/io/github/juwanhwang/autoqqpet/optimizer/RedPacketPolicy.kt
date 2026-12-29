@@ -13,8 +13,8 @@ import kotlin.random.Random
  *     - 黑名单（`bl`）：不抢勾选的群聊和好友；一个都不勾选 = 全部都抢；
  *  2. 红包类型三开关：
  *     - 普通及拼手气（`normalOn`）：普通红包、拼手气红包（`redChannel=1`）及给自己的专属红包（`redChannel=1024` 且 `selfUin ∈ grapUin`）；
- *     - 口令（`passwordOn`）：文字口令红包（`redChannel=32/6`，先发口令文本再拆包）；
- *     - 语音（`voiceOn`）：语音口令红包（`redChannel=65536`，后台直接携带口令文本拆包，不发文字消息）；
+ *     - 口令（`passwordOn`）：文字口令红包（`redChannel=32/6`，先发口令文本并捕获发出消息的 `msgRandom`/`clientSeq` + `msg_md5` 后直拆，跳过 `HBPreGrab`）；
+ *     - 语音提醒（`voiceOn`）：语音口令红包（`redChannel=65536`，因腾讯服务端强校验 BDH 音频 ASR 无法免录音直拆，开启后收到时弹高优通知，点击直达原消息手动按住抢）；
  *     画图/K歌/接龙/表情等其余类型一律跳过；
  *  3. 关键词过滤：命中过滤关键词（忽略大小写与零宽/空格干扰）一律跳过不抢（实时监听与历史补领均生效）；
  *  4. 延迟策略：支持固定延迟（`fixed`）或范围随机延迟（`range`，自动纠正 `min > max`）；
@@ -151,8 +151,14 @@ object RedPacketPolicy {
             val delayMs: Long,
             val needSendPassword: Boolean,
             val passwordText: String,
-            /** 传递给财付通 `qpay_hb_na_grap` 的 `answer` 字段（文字口令与语音口令均需携带）。 */
+            /** 传递给财付通 `qpay_hb_na_grap` 的 `answer` 字段（文字口令红包携带）。 */
             val answerText: String = passwordText,
+        ) : Decision
+
+        /** 无法后台免交互直拆的红包（如语音红包需真人录音过腾讯 ASR），仅发点击直达原消息的通知提醒。 */
+        data class NotifyOnly(
+            val kind: PacketKind,
+            val reason: String,
         ) : Decision
 
         data class Skip(val reason: String) : Decision
@@ -355,7 +361,7 @@ object RedPacketPolicy {
                 if (pkt.title.isBlank()) return Decision.Skip("口令红包口令为空")
             }
             PacketKind.VOICE -> {
-                if (!cfg.voiceOn) return Decision.Skip("未开启语音红包")
+                if (!cfg.voiceOn) return Decision.Skip("未开启语音红包提醒")
                 if (pkt.title.isBlank()) return Decision.Skip("语音红包口令为空")
             }
         }
@@ -379,10 +385,17 @@ object RedPacketPolicy {
             }
         }
 
+        // 语音红包受腾讯服务端 BDH 音频 ASR 校验约束，不能免录音直拆：命中名单且未触发关键词过滤时发直达通知提醒手动抢
+        if (kind == PacketKind.VOICE) {
+            return Decision.NotifyOnly(
+                kind = PacketKind.VOICE,
+                reason = "语音红包需按住录制人声通过腾讯语音识别，已发通知点击直达原消息手动抢",
+            )
+        }
+
         val delayMs = computeDelayMs(cfg, rng)
         val ch = when (kind) {
             PacketKind.PASSWORD -> if (pkt.effectiveChannel == CHANNEL_PASSWORD_LEGACY) CHANNEL_PASSWORD_LEGACY else CHANNEL_PASSWORD
-            PacketKind.VOICE -> CHANNEL_VOICE
             PacketKind.EXCLUSIVE -> if (pkt.effectiveChannel > 0) pkt.effectiveChannel else CHANNEL_EXCLUSIVE
             else -> if (pkt.effectiveChannel > 0) pkt.effectiveChannel else CHANNEL_NORMAL_OR_LUCKY
         }
@@ -393,7 +406,7 @@ object RedPacketPolicy {
             delayMs = delayMs,
             needSendPassword = kind == PacketKind.PASSWORD,
             passwordText = if (kind == PacketKind.PASSWORD) cleanTitle else "",
-            answerText = if (kind == PacketKind.PASSWORD || kind == PacketKind.VOICE) cleanTitle else "",
+            answerText = if (kind == PacketKind.PASSWORD) cleanTitle else "",
         )
     }
 
@@ -441,10 +454,7 @@ object RedPacketPolicy {
                 if (!cfg.passwordOn) return Decision.Skip("未开启口令红包")
                 if (pkt.title.isBlank()) return Decision.Skip("口令红包口令为空")
             }
-            PacketKind.VOICE -> {
-                if (!cfg.voiceOn) return Decision.Skip("未开启语音红包")
-                if (pkt.title.isBlank()) return Decision.Skip("语音红包口令为空")
-            }
+            PacketKind.VOICE -> return Decision.Skip("语音红包需按住录音通过腾讯语音识别，不支持后台自动补领")
         }
 
         val targetId = if (pkt.chatType == CHAT_TYPE_C2C) {
@@ -465,7 +475,6 @@ object RedPacketPolicy {
 
         val ch = when (kind) {
             PacketKind.PASSWORD -> if (pkt.effectiveChannel == CHANNEL_PASSWORD_LEGACY) CHANNEL_PASSWORD_LEGACY else CHANNEL_PASSWORD
-            PacketKind.VOICE -> CHANNEL_VOICE
             PacketKind.EXCLUSIVE -> if (pkt.effectiveChannel > 0) pkt.effectiveChannel else CHANNEL_EXCLUSIVE
             else -> if (pkt.effectiveChannel > 0) pkt.effectiveChannel else CHANNEL_NORMAL_OR_LUCKY
         }
@@ -476,7 +485,7 @@ object RedPacketPolicy {
             delayMs = 0L,
             needSendPassword = kind == PacketKind.PASSWORD,
             passwordText = if (kind == PacketKind.PASSWORD) cleanTitle else "",
-            answerText = if (kind == PacketKind.PASSWORD || kind == PacketKind.VOICE) cleanTitle else "",
+            answerText = if (kind == PacketKind.PASSWORD) cleanTitle else "",
         )
     }
 
@@ -572,6 +581,50 @@ object RedPacketPolicy {
         val bigText = "$content\n点击定位到原红包消息"
         return GrabNotificationCopy(title = title, content = content, bigText = bigText)
     }
+
+    /** 语音红包仅提醒文案（点击系统通知直达原消息手动按住抢）。 */
+    fun formatVoiceAlertNotification(
+        pkt: IncomingPacket,
+        resolvedPeerName: String = pkt.peerName,
+        resolvedSenderName: String = pkt.senderName,
+    ): GrabNotificationCopy {
+        val peerLabel = resolvedPeerName.trim().ifBlank { pkt.peerUin }
+        val senderLabel = resolvedSenderName.trim().ifBlank { pkt.senderUin }
+        val cleanWish = pkt.title.trim()
+        val content = buildString {
+            if (pkt.chatType == CHAT_TYPE_GROUP) {
+                append("群「").append(peerLabel).append("」")
+                if (senderLabel.isNotEmpty()) append(" · ").append(senderLabel)
+            } else {
+                append("好友「").append(peerLabel.ifBlank { senderLabel }).append("」")
+            }
+            if (cleanWish.isNotEmpty()) append("：「").append(cleanWish.take(36)).append("」")
+        }
+        val bigText = "$content\n语音红包需真人录音验证，点击直达原消息手动抢"
+        return GrabNotificationCopy(
+            title = "收到语音红包 · 点击去手动抢",
+            content = content,
+            bigText = bigText,
+        )
+    }
+
+    /** 是否为文字口令红包通道（QQ 官方 `CommandHbGrabber`：跳过 `HBPreGrab`，提交发出口令消息的 `msg_md5`/`msgRandom`/`clientSeq`）。 */
+    fun isCommandChannel(channel: Int): Boolean =
+        channel == CHANNEL_PASSWORD || channel == CHANNEL_PASSWORD_LEGACY
+
+    /** 计算口令文本的小写 32 位 UTF-8 MD5（对齐 QQ `CommandHbGrabber`：`toMD5(answer).lowercase(Locale.ROOT)`）。 */
+    fun md5HexLower(text: String): String {
+        val md = java.security.MessageDigest.getInstance("MD5")
+        val bytes = md.digest(text.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append(HEX_CHARS[v ushr 4]).append(HEX_CHARS[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    private const val HEX_CHARS = "0123456789abcdef"
 }
 
 /** 供 UI 勾选的群聊/好友条目。 */

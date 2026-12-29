@@ -393,6 +393,7 @@ object Store {
         SettingKeys.CAREER_PREV_MODE.key,
         SettingKeys.RANK_PREV_MODE.key,
         SettingKeys.RANK_TARGET_WEEK.key,
+        SettingKeys.CARD_PREV_MODE.key,
         SettingKeys.MODE_RETURN_AT.key,
         SettingKeys.MODE_RETURN_TO.key,
         SettingKeys.MODE_RETURN_FROM.key,
@@ -626,11 +627,15 @@ object Store {
     private fun applyToUi(context: Context, src: JSONObject): Int {
         val ui = context.getSharedPreferences(io.github.juwanhwang.autoqqpet.ModulePrefs.NAME, Context.MODE_PRIVATE)
         val all = ui.all
+        val offlineStopped = all[io.github.juwanhwang.autoqqpet.ModulePrefs.KEY_OFFLINE_STOPPED] == true
+        val autoCurrentlyOff = all[io.github.juwanhwang.autoqqpet.ModulePrefs.KEY_AUTO_ON] != true
         val ed = ui.edit()
         var n = 0
         src.keys().forEach { k ->
             val def = SettingKeys.def(k) ?: return@forEach
             val v = SettingKeys.coerce(def, src.opt(k)) ?: return@forEach
+            // 已掉线停机且 UI 已记录停机时，不让陈旧主存把 auto_on 写回 true 造成 offlineStopped=true && autoOn=true 错位
+            if (offlineStopped && autoCurrentlyOff && k == SettingKeys.AUTO_ON.key && v == true) return@forEach
             if (sameValue(v, all[k])) return@forEach
             if (SettingKeys.put(ed, def, v)) n++
         }

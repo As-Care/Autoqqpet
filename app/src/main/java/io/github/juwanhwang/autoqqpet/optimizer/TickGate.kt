@@ -108,6 +108,16 @@ class NetHealth(
     }
 
     @Synchronized
+    fun snapshot(): Pair<Int, Long> = fails to staleAt
+
+    @Synchronized
+    fun restore(savedFails: Int, savedStaleAt: Long) {
+        if (savedFails <= 0 && savedStaleAt <= 0L) return
+        fails = savedFails.coerceAtLeast(0)
+        staleAt = if (savedStaleAt > 0L) savedStaleAt else 0L
+    }
+
+    @Synchronized
     fun reset() {
         fails = 0
         staleAt = 0L

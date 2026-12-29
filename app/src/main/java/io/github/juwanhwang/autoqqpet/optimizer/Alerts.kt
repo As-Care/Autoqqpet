@@ -88,6 +88,8 @@ class Alerts {
         const val CAREER_DONE = "career_done"
         /** 一键冲榜定榜完成 / 自动切挡 / 缺金币或补给阻断提醒。 */
         const val RANK_DONE = "rank_done"
+        /** 纪念卡图鉴集齐 / 自动切挡提醒。 */
+        const val CARD_DONE = "card_done"
         /** 大小号联动等待提示（如大号今日被雇上限/PK 保镖上限；仅用 INFO 级，不推系统通知）。 */
         const val LINK_WAIT = "link_wait"
         /** 大小号联动告警（自指防呆/送败连赢熔断；仅用 INFO 级，不推系统通知）。 */

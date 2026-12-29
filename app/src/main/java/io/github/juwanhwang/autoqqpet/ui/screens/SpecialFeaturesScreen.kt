@@ -95,12 +95,12 @@ fun SpecialFeaturesScreen(
     val typeDesc = buildList {
         if (normalOn) add("普通/拼手气")
         if (passwordOn) add("口令")
-        if (voiceOn) add("语音")
+        if (voiceOn) add("语音提醒")
     }.ifEmpty { listOf("未选类型") }.joinToString("/")
     val summaryText = if (enabled) {
         "${listMode.label}（${groupCount}群/${friendCount}友）· $typeDesc · $delayDesc · 通知${if (notifyOn) "开" else "关"} · 感谢${if (thanksOn) "开" else "关"}"
     } else {
-        "支持普通及拼手气、口令、语音红包，黑白名单、关键词过滤、系统通知定位与自动感谢 · 点击进入配置"
+        "支持普通及拼手气、口令自动拆包与语音红包直达提醒，黑白名单、关键词过滤与自动感谢 · 点击进入配置"
     }
 
     fun requestToggle(next: Boolean) {

@@ -23,6 +23,7 @@ object Copy {
         Mode("work", "打工优先", "旧逻辑，疲惫后转冒险。"),
         Mode("only", "只冒险", "不学习、不打工，只刷冒险；刷哪个在下面选。"),
         Mode("custom", "排班", "按你排好的顺序做，做完一步进下一步。"),
+        Mode("card", "纪念卡", "专刷未集齐纪念卡的打工委托：可指定职业或自动巡检，满 8 小时疲劳后继续专心收集。"),
     )
 
     /** 最优调度的目标：key 写进 auto_goal。 */
@@ -95,8 +96,35 @@ object Copy {
         else -> rankAfterDoneOptions.firstOrNull { it.key == key }?.label ?: "切回原模式"
     }
 
-    /** 主页「怎么干活」摆六挡：最优排班、最优调度、开职业、冲榜、只冒险、排班；学习优先/打工优先收在设置里。 */
-    val homeModes = listOf("preset", "auto", "career", "rank", "only", "custom").mapNotNull { k -> modes.firstOrNull { it.key == k } }
+    /** 纪念卡多张未集齐委托选单策略：key 写进 card_strategy。 */
+    val cardStrategies = listOf(
+        Mode("shortest", "最短耗时", "优先挑 10 分钟等最短耗时的未集齐委托，最快速度抽纪念卡（同耗时优先缺卡更多）。"),
+        Mode("most_missing", "缺卡最多", "优先挑 0/3、1/3 缺卡最多的未集齐委托（同缺卡数优先耗时更短）。"),
+        Mode("net_gold", "兼顾收益", "在未集齐的委托里优先挑净时薪金币更高的一趟，兼顾赚钱与集卡。"),
+    )
+
+    fun cardStrategyLabel(key: String): String = cardStrategies.firstOrNull { it.key == key }?.label ?: "最短耗时"
+
+    /** 纪念卡集齐后动作：key 写进 card_after_done。 */
+    val cardAfterDoneOptions = listOf(
+        Mode("prev", "切回原模式", "目标职业或全部已解锁职业图鉴集齐后，自动切回进入「纪念卡」前的干活模式。"),
+        Mode("preset", "最优排班", "集齐后切到最优排班继续日常托管。"),
+        Mode("auto", "最优调度", "集齐后切到最优调度继续日常托管。"),
+        Mode("only", "只冒险", "集齐后切到只冒险。"),
+        Mode("custom", "排班", "集齐后切到自定义排班。"),
+        Mode("notify", "仅提醒", "发通知提醒并保持待机，不自动切换模式。"),
+    )
+
+    fun cardAfterDoneLabel(key: String, prevMode: String? = null): String = when (key) {
+        "prev" -> {
+            val prev = prevMode?.takeIf { it.isNotBlank() && it != "card" }
+            if (prev != null) "切回原模式（${modeLabel(prev)}）" else "切回原模式"
+        }
+        else -> cardAfterDoneOptions.firstOrNull { it.key == key }?.label ?: "切回原模式"
+    }
+
+    /** 主页「怎么干活」摆七挡（上排 3 个 + 下排 4 个）：最优排班、最优调度、开职业 / 冲榜、只冒险、排班、纪念卡；学习优先/打工优先收在设置里。 */
+    val homeModes = listOf("preset", "auto", "career", "rank", "only", "custom", "card").mapNotNull { k -> modes.firstOrNull { it.key == k } }
 
     fun modeLabel(key: String): String = modes.firstOrNull { it.key == key }?.label ?: modes.first().label
 

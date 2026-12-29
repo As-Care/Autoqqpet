@@ -14,7 +14,13 @@ import io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeSchedule
 import io.github.juwanhwang.autoqqpet.optimizer.TickStatus
 import io.github.juwanhwang.autoqqpet.pet.OidbPacer
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import io.github.juwanhwang.autoqqpet.store.Store
 import io.github.juwanhwang.autoqqpet.ui.data.Backend
+import io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot
+import io.github.juwanhwang.autoqqpet.ui.data.PetSnapshot
+import io.github.juwanhwang.autoqqpet.ui.data.Phase
+import io.github.juwanhwang.autoqqpet.ui.screens.lostStageSubtitle
+import io.github.juwanhwang.autoqqpet.ui.screens.offlineStageText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -296,5 +302,95 @@ class OfflineStopAndPacingTest {
             farTarget,
             ProfileLikeSchedule.staggerAwayFrom(farTarget, shareAt, minGapMs = 240_000L, extraMs = 60_000L),
         )
+    }
+
+    @Test
+    fun offlineAndLostStageCopyNeverFormatsZeroTimestampAsEpochDays() {
+        val now = 1_798_502_400_000L // 2026-12-29：now - 0L = 20816 天
+
+        // 1) 掉线停机但因竞态仍留有 autoOn=true 且 netBadAt=0L：必须走停机文案，绝不显示 20816 天
+        val stoppedRace = PetSnapshot.EMPTY.copy(
+            moduleEnabled = true,
+            autoOn = true,
+            offlineStopped = true,
+            netBadAt = 0L,
+            phase = Phase.OFFLINE,
+        )
+        val (stopTitle, stopSub) = offlineStageText(stoppedRace, now)
+        assertEquals("QQ 貌似掉线了", stopTitle)
+        assertEquals("宠物托管已停止，请检查 QQ 在线状态后重新开启", stopSub)
+        assertFalse(stopSub.contains("20816"))
+
+        // 2) 未停机但 netBadAt=0L 或晚于当前时钟：降级文案，绝不算 Unix 零点天数
+        val zeroNetBad = PetSnapshot.EMPTY.copy(
+            moduleEnabled = true,
+            autoOn = true,
+            offlineStopped = false,
+            netBadAt = 0L,
+            phase = Phase.OFFLINE,
+        )
+        val (zeroTitle, zeroSub) = offlineStageText(zeroNetBad, now)
+        assertEquals("QQ 连不上服务器", zeroTitle)
+        assertEquals("宠物请求连续超时，连续失败将自动停止托管", zeroSub)
+        assertFalse(zeroSub.contains("天"))
+
+        val futureNetBad = zeroNetBad.copy(netBadAt = now + 60_000L)
+        assertEquals("宠物请求连续超时，连续失败将自动停止托管", offlineStageText(futureNetBad, now).second)
+
+        // 3) 正常连续超时（15 分钟前起）：精确展示持续时长
+        val realTimeout = zeroNetBad.copy(netBadAt = now - 15 * 60_000L)
+        assertEquals("已持续 15 分钟，连续失败将自动停止托管", offlineStageText(realTimeout, now).second)
+
+        // 4) Phase.LOST 心跳时间戳为 0 时同样不显示 20816 天
+        val lostZero = PetSnapshot.EMPTY.copy(lastHeartbeatAt = 0L, phase = Phase.LOST)
+        assertEquals("暂时没有心跳，正在静默尝试接回", lostStageSubtitle(lostZero, now))
+        val lostReal = PetSnapshot.EMPTY.copy(lastHeartbeatAt = now - 5 * 60_000L, phase = Phase.LOST)
+        assertEquals("已 5 分钟没有心跳，正在静默尝试接回", lostStageSubtitle(lostReal, now))
+    }
+
+    @Test
+    fun fullSnapshotParsesHealthNetBadAtAndNetHealthRestoresAcrossRebuild() {
+        val snap = FullSnapshot.parse(
+            """{"v":2,"at":1798502400000,"auto_on":true,"health":{"net_bad_at":1798501500000,"last_tick_at":1798502300000}}""",
+        )
+        assertEquals(1_798_501_500_000L, snap?.health?.netBadAt)
+
+        val snapZero = FullSnapshot.parse("""{"v":2,"at":1798502400000,"auto_on":true,"health":{}}""")
+        assertEquals(0L, snapZero?.health?.netBadAt)
+
+        // NetHealth 快照与恢复：runner 重建后故障计数与起始时刻保留，不被归零
+        var now = 100_000L
+        val oldNet = NetHealth(threshold = 2, stopThreshold = 3, clock = { now })
+        oldNet.round(true)
+        now = 200_000L
+        oldNet.round(true)
+        val (savedFails, savedStaleAt) = oldNet.snapshot()
+        assertEquals(2, savedFails)
+        assertEquals(200_000L, savedStaleAt)
+
+        val rebuiltNet = NetHealth(threshold = 2, stopThreshold = 3, clock = { now + 50_000L })
+        rebuiltNet.restore(savedFails, savedStaleAt)
+        assertEquals(2, rebuiltNet.fails)
+        assertEquals(200_000L, rebuiltNet.staleAt)
+        assertFalse(rebuiltNet.stopped)
+        rebuiltNet.round(true)
+        assertTrue(rebuiltNet.stopped)
+    }
+
+    @Test
+    fun applyStoreToUiDoesNotFlipAutoOnBackToTrueWhenOfflineStopped() {
+        // 主存残留 auto_on=true
+        Store.mergeSettingsLocal(app, mapOf(SettingKeys.AUTO_ON.key to true), forceTouch = true)
+        // UI 侧已通过 StatusReceiver 落盘掉线停机（auto_on=false, offline_stopped=true）
+        app.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(ModulePrefs.KEY_AUTO_ON, false)
+            .putBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, true)
+            .commit()
+
+        Store.applyStoreToUi(app)
+
+        val sp = app.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        assertFalse(sp.getBoolean(ModulePrefs.KEY_AUTO_ON, true))
+        assertTrue(sp.getBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, false))
     }
 }

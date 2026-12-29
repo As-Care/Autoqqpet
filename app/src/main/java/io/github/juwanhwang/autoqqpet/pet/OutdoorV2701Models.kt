@@ -50,12 +50,27 @@ object V2701Proto {
 
     fun isSyntheticSub(sub: Long): Boolean = sub > SYNTHETIC_SUB_BASE
 
+    /** 成长图鉴页签（`0x9fbf_0` `o5/g.f2`：`CollectionTab`）。 */
+    const val COLLECTION_TAB_STUDY = 1
+    const val COLLECTION_TAB_JOB = 2
+    const val COLLECTION_TAB_ACTIVITY = 3
+
     fun qualityLabel(quality: Int): String = when (quality) {
         QUALITY_BLUE -> "蓝"
         QUALITY_PURPLE -> "紫"
         QUALITY_GOLD -> "金"
         QUALITY_RED -> "红"
         else -> "品质$quality"
+    }
+
+    /** 纪念卡品级标签（`pet_outdoor.apk` `b2/h.java:463-479` 实证：`1101..1105`）。 */
+    fun cardQualityLabel(quality: Int): String = when (quality) {
+        1101, 1 -> "纪念"
+        1102, 2 -> "珍藏"
+        1103, 3 -> "鎏金"
+        1104 -> "闪耀"
+        1105 -> "璀璨"
+        else -> if (quality > 0) "品级$quality" else ""
     }
 }
 
@@ -101,7 +116,61 @@ data class V2701RewardItem(
 }
 
 /**
- * v2701 打工委托单（`0x9fc2_0` `f10[]`，对应 `z5/v2` + `z5/g1` + `z5/d1`）。
+ * v2701 单张打工委托的纪念卡收集进度（`0x9fc2_0` `detail.f17` = `z5/s2` `WorkEventCollect`）。
+ *
+ * QQ 9.3.95 `pet_outdoor.apk`（`d7/a.java:1024-1062`、`c7/v1.java:36-47`）实证：
+ * - `f3[]`（`z5/u2` `WorkPostCard`）中 `u2.f2 == true` 表示未获得/锁定，`!u2.f2` 为已获得数（`f3` 空时回退 `f1`）；
+ * - `f4`（[canCollect]）为反向布尔：`true` = 还可继续收集、`false` = 已集齐或不可收集；
+ * - 官方集齐判定公式：`isCollected = (!canCollect) || (maxCount > 0 && collectedCount >= maxCount)`。
+ */
+data class V2701WorkCollect(
+    val collectedCount: Int = 0,
+    val maxCount: Int = 0,
+    /** `z5/s2.f4`：服务端是否允许继续收集（`false` 时直接显示「已集齐」）。 */
+    val canCollect: Boolean = false,
+    /** `z5/s2.f5`：点击「纪念卡 X/Y >」跳转图鉴详情的 URL，含 `album_id=...`。 */
+    val jumpUrl: String = "",
+    /** 是否在 `0x9fc2_0` 中实际解析到了 `detail.f17` 或「纪念卡 X/Y」文案。 */
+    val present: Boolean = false,
+) {
+    /** 从 [jumpUrl] 提取的精确图鉴 ID（用于关联 `0x9fbf_0` 总览进度，避免职业名与图鉴名不一致）。 */
+    val albumId: String
+        get() = ALBUM_ID_RE.find(jumpUrl)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+
+    /** 该委托是否拥有纪念卡收集轨道。 */
+    val hasCards: Boolean get() = present && (maxCount > 0 || canCollect || jumpUrl.isNotEmpty())
+
+    /** 官方口径：是否已集齐（不硬编码 `/3`）。 */
+    val isCollected: Boolean
+        get() = !hasCards || !canCollect || (maxCount > 0 && collectedCount >= maxCount)
+
+    /** 是否尚未集齐、仍可通过做这趟委托概率抽到新卡。 */
+    val needsCollect: Boolean get() = hasCards && !isCollected
+
+    /** 距离本委托集齐还差几张卡（已集齐返回 0）。 */
+    val missingCount: Int
+        get() = when {
+            !needsCollect -> 0
+            maxCount > 0 -> (maxCount - collectedCount.coerceAtLeast(0)).coerceAtLeast(1)
+            else -> 1
+        }
+
+    /** 简短进度文案（如 `0/3`、`已集齐`）。 */
+    val shortLabel: String
+        get() = when {
+            !hasCards -> ""
+            isCollected -> "已集齐"
+            maxCount > 0 -> "${collectedCount.coerceAtLeast(0)}/$maxCount"
+            else -> "未集齐"
+        }
+
+    companion object {
+        private val ALBUM_ID_RE = Regex("""(?:[?&]|^)album_id=([^&#]+)""")
+    }
+}
+
+/**
+ * v2701 打工委托单（`0x9fc2_0` `f10[]`，对应 `z5/v2` + `z5/g1` + `z5/d1` + `z5/s2`）。
  *
  * `e7/c.java` 实锤：`f3 = eventId`，`f1 = name`，`f6 = quality`（2蓝/3紫/4金/5红），`f7 = durationSec`。
  */
@@ -123,6 +192,7 @@ data class V2701WorkOffer(
     val buttonText: String = "",
     val uiTheme: String = "",
     val progressText: String = "",
+    val collect: V2701WorkCollect = V2701WorkCollect(),
 ) {
     val goldTotal: Long get() = rewards.filter { it.isGold }.sumOf { it.totalAmount }
     val goldHireBonus: Long get() = rewards.filter { it.isGold }.sumOf { it.hireBonusAmount.coerceAtLeast(0L) }
@@ -135,6 +205,13 @@ data class V2701WorkOffer(
 
     val durationMin: Int get() = if (durationSec > 0L) ((durationSec + 30L) / 60L).toInt().coerceAtLeast(1) else 0
     val qualityLabel: String get() = V2701Proto.qualityLabel(quality)
+
+    /** 纪念卡收集便捷属性（源自 `detail.f17` `WorkEventCollect`）。 */
+    val cardCollected: Boolean get() = collect.isCollected
+    val needsCardCollect: Boolean get() = collect.needsCollect
+    val cardMissingCount: Int get() = collect.missingCount
+    val cardProgressLabel: String get() = collect.shortLabel
+    val albumId: String get() = collect.albumId
 
     /** 转为规划器与目录缓存共用的 [SceneOption]，完整保留金币、工分、消耗、雇佣加成、品质与疲劳标记。 */
     fun toSceneOption(): SceneOption {
@@ -199,7 +276,60 @@ data class V2701WorkCatalog(
     val offers: List<V2701WorkOffer> = emptyList(),
     val refreshTicketFamily: Long = V2701Proto.REFRESH_TICKET_FAMILY,
     val refreshTicketItemId: Long = V2701Proto.REFRESH_TICKET_ITEM_ID,
-)
+) {
+    /** 本职业目录关联的成长图鉴 albumId（从任意委托的 `collect.jumpUrl` 提取）。 */
+    val albumId: String get() = offers.firstNotNullOfOrNull { it.albumId.takeIf(String::isNotEmpty) }.orEmpty()
+
+    /** 当前 4 张委托中尚未集齐纪念卡的张数。 */
+    val uncollectedOfferCount: Int get() = offers.count { it.needsCardCollect }
+
+    /** 是否已从回包中观测到纪念卡收集字段。 */
+    val hasCardMetadata: Boolean get() = offers.any { it.collect.hasCards }
+}
+
+/** 成长图鉴单册总览（`0x9fbf_0` `o5/h.f1[].f3[]` = `o5/a` `AlbumSummary`）。 */
+data class V2701AlbumSummary(
+    val albumId: String,
+    val name: String,
+    val unlocked: Boolean = false,
+    val collectedCount: Int = 0,
+    val totalCount: Int = 0,
+    val sectionName: String = "",
+) {
+    val isComplete: Boolean get() = totalCount > 0 && collectedCount >= totalCount
+    val missingCount: Int get() = (totalCount - collectedCount).coerceAtLeast(0)
+}
+
+/** 成长图鉴总览回包（`0x9fbf_0` `o5/h`）。 */
+data class V2701AlbumList(
+    val tab: Int = V2701Proto.COLLECTION_TAB_JOB,
+    val albums: List<V2701AlbumSummary> = emptyList(),
+) {
+    val totalCollected: Int get() = albums.sumOf { it.collectedCount.coerceAtLeast(0) }
+    val totalCards: Int get() = albums.sumOf { it.totalCount.coerceAtLeast(0) }
+    fun findById(albumId: String): V2701AlbumSummary? =
+        albumId.takeIf { it.isNotBlank() }?.let { id -> albums.firstOrNull { it.albumId == id } }
+    fun findByName(name: String): V2701AlbumSummary? =
+        name.trim().takeIf { it.isNotEmpty() }?.let { n ->
+            albums.firstOrNull { it.name == n } ?: albums.firstOrNull { it.name.contains(n) || n.contains(it.name) }
+        }
+}
+
+/** 结算掉落的新纪念卡（`0x9760_1` `body.f1.f19` `w5/b0.f11/f12` `p5/a` `CollectionCard`）。 */
+data class V2701DroppedCard(
+    val albumId: String = "",
+    val cardId: String = "",
+    val name: String = "",
+    val quality: Int = 0,
+    val cardType: Int = 0,
+) {
+    val qualityLabel: String get() = V2701Proto.cardQualityLabel(quality)
+    val displayText: String
+        get() = buildString {
+            append(name.ifBlank { "纪念卡" })
+            qualityLabel.takeIf { it.isNotEmpty() }?.let { append("（$it）") }
+        }
+}
 
 /** v2701 课程前置要求（`f10.f16.f11`）。 */
 data class V2701PrereqCourse(

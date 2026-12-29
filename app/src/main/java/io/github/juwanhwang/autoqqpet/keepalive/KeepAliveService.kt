@@ -132,6 +132,7 @@ class KeepAliveService : Service() {
                 "auto" -> "最优调度"
                 "career" -> "开职业"
                 "rank" -> "冲榜"
+                "card" -> "纪念卡"
                 "only" -> "只冒险"
                 "custom" -> "排班"
                 "mix" -> "学习优先"
@@ -217,6 +218,7 @@ class KeepAliveService : Service() {
                 trimmed.startsWith("career-unlock") -> "开职业 · 正在处理解锁"
                 trimmed.startsWith("career-") -> "开职业运行中"
                 trimmed.startsWith("rank-") -> "冲榜模式运行中"
+                trimmed.startsWith("card-") -> "纪念卡收集中"
                 else -> trimmed
             }
         }
@@ -228,7 +230,7 @@ class KeepAliveService : Service() {
             for (i in 0 until alerts.length()) {
                 val o = alerts.optJSONObject(i) ?: continue
                 val id = o.optString("id")
-                if (id == Alerts.CAREER_DONE || id == Alerts.RANK_DONE) {
+                if (id == Alerts.CAREER_DONE || id == Alerts.RANK_DONE || id == Alerts.CARD_DONE) {
                     val raw = o.optString("text")
                     val text = if (id == Alerts.CAREER_DONE) RichText.careerMessage(raw) else raw.trim()
                     if (text.isNotBlank()) return o.optLong("at", 0L) to text
@@ -241,6 +243,8 @@ class KeepAliveService : Service() {
         internal fun careerNotificationTitle(text: String): String = when {
             text.contains("定榜") && text.contains("自动切换") -> "冲榜已定榜 · 已自动切换模式"
             text.contains("定榜") -> "本周冲榜已定榜"
+            text.contains("纪念卡") && text.contains("自动切换") -> "纪念卡已集齐 · 已自动切换模式"
+            text.contains("纪念卡") -> "纪念卡图鉴已集齐"
             text.contains("冲榜") && text.contains("金币不足") -> "冲榜金币不足，请补充"
             text.contains("自动切换") -> "开职业完成 · 已自动切换模式"
             text.contains("被拒") || text.contains("拒绝") -> "职业自动解锁受阻"

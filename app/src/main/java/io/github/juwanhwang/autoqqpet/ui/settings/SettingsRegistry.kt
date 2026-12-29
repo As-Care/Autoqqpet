@@ -112,6 +112,12 @@ class Choice(
     val action: String? = null,
     val local: Boolean = false,
     visible: (SettingsEnv) -> Boolean = { true },
+    /** 以行内分段按钮直接展示（适合 2~3 项高频切换，如「大号配置 / 小号配置」），无需再弹一层面板。 */
+    val inlineSegmented: Boolean = false,
+    /** 自定义当前值解析（用于兼容旧配置自动推断）。 */
+    val resolveCurrent: ((SettingsEnv) -> String)? = null,
+    /** 行内分段模式尚未选中任何项时的引导说明。 */
+    val emptyDetail: String? = null,
 ) : Setting(key, group, title, glyph, visible)
 
 class NumberSetting(
@@ -195,6 +201,21 @@ private fun bd(d: Def): Boolean = d.default as Boolean
 private fun id(d: Def): Int = d.default as Int
 private fun sd(d: Def): String = d.default as String
 
+private fun linkUiRole(env: SettingsEnv): String =
+    io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.resolveUiRole(
+        role = env.string(K.LINK_ROLE.key, sd(K.LINK_ROLE)),
+        mainUin = env.string(K.LINK_MAIN_UIN.key, ""),
+        partnerUinsCsv = env.string(K.LINK_PARTNER_UINS.key, ""),
+    )
+
+private fun linkMainVisible(env: SettingsEnv): Boolean =
+    env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+        linkUiRole(env) == io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN
+
+private fun linkAltVisible(env: SettingsEnv): Boolean =
+    env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+        linkUiRole(env) == io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_ALT
+
 object SettingsRegistry {
 
     val all: List<Setting> = listOf(
@@ -249,6 +270,7 @@ object SettingsRegistry {
                 Option("rank", "冲榜", "周日新开启默认冲下周。请保持参榜地理位置设置开启，周日 22:00 定榜。"),
                 Option("only", "只冒险", "不学习、不打工，只刷冒险"),
                 Option("custom", "排班", "按排班页自己排好的顺序做"),
+                Option("card", "纪念卡", "专刷未集齐纪念卡的打工委托，满 8 小时疲劳后继续专心收集"),
                 Option("mix", "学习优先", "旧逻辑，疲惫后转冒险"),
                 Option("work", "工作优先", "旧逻辑，疲惫后转冒险"),
             ),
@@ -467,7 +489,7 @@ object SettingsRegistry {
             sheetNote = "防止单趟异常清空背包；设不限时仍受服务端单趟上限约束。",
             visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
         ),
-        // ── 疲劳后动作（优先级仅低于冲榜） ──
+        // ── 疲劳后动作（优先级仅低于冲榜与手动纪念卡模式） ──
         Choice(
             K.FATIGUE_ACTION.key, Group.PLAN, "疲劳后动作", Glyphs.Book,
             options = listOf(
@@ -475,7 +497,12 @@ object SettingsRegistry {
                 Option(
                     "study_unfinished",
                     "补修未结课课程（拿结课奖励）",
-                    "满 8 小时疲劳后自动扫描各学园未结课课程并补修，收割结课额外属性奖励（优先级仅低于冲榜；全部结课或触及金币底线自动退回原模式）",
+                    "满 8 小时疲劳后自动扫描各学园未结课课程并补修，收割结课额外属性奖励（优先级仅低于冲榜与手动纪念卡；全部结课或触及金币底线自动退回原模式）",
+                ),
+                Option(
+                    "collect_cards",
+                    "刷纪念卡（收集职业图鉴）",
+                    "前 8 小时走原模式赚满收益，满 8 小时疲劳后自动接管刷未集齐纪念卡的打工委托；全部集齐后自动退回原模式",
                 ),
             ),
             default = sd(K.FATIGUE_ACTION), action = Backend.SETOPT,
@@ -490,6 +517,53 @@ object SettingsRegistry {
             ),
             default = sd(K.FATIGUE_STUDY_ATTR), action = Backend.SETOPT,
             visible = { env -> env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "study_unfinished" },
+        ),
+        // ── 纪念卡收集配置（独立模式与疲劳后刷纪念卡共用） ──
+        Choice(
+            K.CARD_STRATEGY.key, Group.PLAN, "纪念卡多未集齐委托优先", Glyphs.Sparkle,
+            options = listOf(
+                Option("shortest", "最短耗时优先（默认）", "优先 10 分钟等耗时最短的未集齐委托，最快抽卡"),
+                Option("most_missing", "缺卡最多优先", "优先 0/3、1/3 缺卡最多的未集齐委托"),
+                Option("net_gold", "兼顾净时薪金币", "在未集齐的委托里优先挑净时薪更高的一趟"),
+            ),
+            default = sd(K.CARD_STRATEGY), action = Backend.SETOPT,
+            visible = { env ->
+                env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards"
+            },
+        ),
+        Toggle(
+            K.CARD_FREE_REFRESH.key, Group.PLAN, "纪念卡 4 单全齐免费刷新", Glyphs.Refresh,
+            on = "当前职业 4 张委托均已集齐且图鉴未满时，自动消耗每日免费刷新换池。",
+            off = "不自动消耗免费刷新，直接做最短委托换池。",
+            action = Backend.SETOPT, default = bd(K.CARD_FREE_REFRESH),
+            visible = { env ->
+                env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards"
+            },
+        ),
+        Toggle(
+            K.CARD_TICKET_REFRESH.key, Group.PLAN, "纪念卡 4 单全齐用刷新券", Glyphs.Refresh,
+            on = "免费刷新用完后继续消耗刷新券换池（遵守打工刷单里的保留底线与单轮上限）。",
+            off = "不自动消耗刷新券（默认）。",
+            action = Backend.SETOPT, default = bd(K.CARD_TICKET_REFRESH),
+            visible = { env ->
+                env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards"
+            },
+        ),
+        Choice(
+            K.CARD_AFTER_DONE.key, Group.PLAN, "纪念卡集齐后动作", Glyphs.Briefcase,
+            options = listOf(
+                Option("prev", "切回原模式", "集齐后自动切回进入纪念卡前的干活模式"),
+                Option("preset", "最优排班", "集齐后切到最优排班"),
+                Option("auto", "最优调度", "集齐后切到最优调度"),
+                Option("only", "只冒险", "集齐后切到只冒险"),
+                Option("custom", "排班", "集齐后切到自定义排班"),
+                Option("notify", "仅提醒", "发通知提醒并待机，不自动切换模式"),
+            ),
+            default = sd(K.CARD_AFTER_DONE), action = Backend.SETOPT,
+            visible = { env -> env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" },
         ),
         NumberSetting(
             K.ENCOURAGE_TIMES.key, Group.PLAN, "学习/打工鼓励次数", Glyphs.Sparkle,
@@ -776,10 +850,68 @@ object SettingsRegistry {
         // ── 大小号联动 ──
         Toggle(
             K.LINK_ON.key, Group.ACCOUNT_LINK, "启用大小号联动", Glyphs.Users,
-            on = "按下方设置与指定大号及联动伙伴配合（雇大号 PK 保镖、强约束雇大号打工、送败给大号及大号侧召回保护）。",
-            off = "未启用大小号联动。",
+            on = "已开启，请先在下方选择当前账号配置。",
+            onText = { env ->
+                when (linkUiRole(env)) {
+                    io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN ->
+                        "当前为大号配置：仅对信任小号生效被雇召回保护与防误拉黑。"
+                    io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_ALT ->
+                        "当前为小号配置：围绕目标大号执行雇佣 PK、打工与每日送败。"
+                    else ->
+                        "已开启，请先在下方点选「大号配置」或「小号配置」。"
+                }
+            },
+            off = "未启用大小号联动，开启后可按大号与小号分别配置。",
             action = Backend.SETOPT, default = bd(K.LINK_ON),
         ),
+        Choice(
+            K.LINK_ROLE.key, Group.ACCOUNT_LINK, "当前账号配置", Glyphs.Users,
+            options = listOf(
+                Option(
+                    io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_MAIN,
+                    "大号配置",
+                    "大号只需添加自家小号与设置召回保护，无需配置雇佣与送败。",
+                ),
+                Option(
+                    io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.ROLE_ALT,
+                    "小号配置",
+                    "选定目标大号，按下方开关自动雇大号 PK、打工与每日送败。",
+                ),
+            ),
+            default = sd(K.LINK_ROLE),
+            action = Backend.SETOPT,
+            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+            inlineSegmented = true,
+            resolveCurrent = ::linkUiRole,
+            emptyDetail = "请先点选「大号配置」或「小号配置」，再显示对应选项。",
+        ),
+        // —— 大号配置专属选项 ——
+        Action(
+            "link_partner_uins", Group.ACCOUNT_LINK, "信任的联动小号", Glyphs.Users,
+            summary = { env ->
+                val partners = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.parseUinCsv(
+                    env.string(K.LINK_PARTNER_UINS.key, ""),
+                )
+                if (partners.isNotEmpty()) {
+                    "已信任 ${partners.size} 位联动小号（被雇佣按下方召回策略执行，PK 绝不误拉黑）"
+                } else {
+                    "未添加 · 点击勾选自家小号，也可手动输入 QQ 号"
+                }
+            },
+            run = { env -> env.openFriendList("link_partners") },
+            visible = ::linkMainVisible,
+        ),
+        Choice(
+            K.LINK_PARTNER_RECALL_MODE.key, Group.ACCOUNT_LINK, "被联动小号雇佣时召回", Glyphs.Bolt,
+            options = listOf(
+                Option("best_split", "进度到 71% 再召回", "默认：兼顾分成，防止大号秒召回作废小号打工"),
+                Option("none", "不召回（让小号干完）", "被联动小号雇走时不自动召回也不提醒"),
+                Option("follow", "跟随全局召回设置", "与普通好友采用相同的召回策略"),
+            ),
+            default = sd(K.LINK_PARTNER_RECALL_MODE), action = Backend.SETOPT,
+            visible = ::linkMainVisible,
+        ),
+        // —— 小号配置专属选项 ——
         Action(
             "link_main_target", Group.ACCOUNT_LINK, "目标大号", Glyphs.Users,
             summary = { env ->
@@ -799,14 +931,14 @@ object SettingsRegistry {
                 }
             },
             run = { env -> env.openSingleFriend("link_main") },
-            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+            visible = ::linkAltVisible,
         ),
         Toggle(
             K.LINK_PK_HIRE_ON.key, Group.ACCOUNT_LINK, "每天雇大号 PK", Glyphs.Target,
             on = "每天优先雇佣指定大号当保镖打 PK（独立于普通顺带 PK 开关，同步计入每日 PK 次数）。",
             off = "不雇佣大号当 PK 保镖。",
             action = Backend.SETOPT, default = bd(K.LINK_PK_HIRE_ON),
-            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+            visible = ::linkAltVisible,
         ),
         NumberSetting(
             K.LINK_PK_HIRE_TARGET.key, Group.ACCOUNT_LINK, "每天雇大号 PK 次数", Glyphs.Target,
@@ -815,7 +947,7 @@ object SettingsRegistry {
             sheetNote = "优先于普通随机 PK 与送败 PK；对手自动排除自己与大号，战力按我方与大号较高者估算。",
             action = Backend.SETOPT,
             visible = { env ->
-                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                linkAltVisible(env) &&
                     env.bool(K.LINK_PK_HIRE_ON.key, bd(K.LINK_PK_HIRE_ON))
             },
         ),
@@ -825,7 +957,7 @@ object SettingsRegistry {
             off = "保持原有逻辑：建立一次雇佣合约后免费复用打完，不主动取消雇佣。",
             action = Backend.SETOPT, default = bd(K.LINK_PK_CYCLE_REHIRE_ON),
             visible = { env ->
-                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                linkAltVisible(env) &&
                     env.bool(K.LINK_PK_HIRE_ON.key, bd(K.LINK_PK_HIRE_ON))
             },
         ),
@@ -835,7 +967,7 @@ object SettingsRegistry {
             off = "第 N 次同样只打 1 场后就立刻取消雇佣。",
             action = Backend.SETOPT, default = bd(K.LINK_PK_FILL_TEN_ON),
             visible = { env ->
-                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                linkAltVisible(env) &&
                     env.bool(K.LINK_PK_HIRE_ON.key, bd(K.LINK_PK_HIRE_ON)) &&
                     env.bool(K.LINK_PK_CYCLE_REHIRE_ON.key, bd(K.LINK_PK_CYCLE_REHIRE_ON))
             },
@@ -845,7 +977,7 @@ object SettingsRegistry {
             on = "打工必须雇到指定大号才开工；大号不可雇或被拒时绝不换人、绝不独自开工（冲榜期间自动挂起防卡死）。",
             off = "打工不强制绑定大号。",
             action = Backend.SETOPT, default = bd(K.LINK_WORK_HIRE_ON),
-            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+            visible = ::linkAltVisible,
         ),
         Choice(
             K.LINK_WORK_WAIT_POLICY.key, Group.ACCOUNT_LINK, "大号不可雇时策略", Glyphs.Clock,
@@ -855,7 +987,7 @@ object SettingsRegistry {
             ),
             default = sd(K.LINK_WORK_WAIT_POLICY), action = Backend.SETOPT,
             visible = { env ->
-                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                linkAltVisible(env) &&
                     env.bool(K.LINK_WORK_HIRE_ON.key, bd(K.LINK_WORK_HIRE_ON))
             },
         ),
@@ -865,7 +997,7 @@ object SettingsRegistry {
             off = "即使大号达到今日被雇上限，当天也继续按上方策略等待或改做学习与冒险，绝不自己打工。",
             action = Backend.SETOPT, default = bd(K.LINK_WORK_CAP_FALLBACK),
             visible = { env ->
-                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                linkAltVisible(env) &&
                     env.bool(K.LINK_WORK_HIRE_ON.key, bd(K.LINK_WORK_HIRE_ON))
             },
         ),
@@ -874,7 +1006,7 @@ object SettingsRegistry {
             on = "每天主动向指定大号发起 PK 送败，绕过战力与名单限制，双层保护绝不拉黑大号（连赢 3 场自动熔断）。",
             off = "不向大号送败。",
             action = Backend.SETOPT, default = bd(K.LINK_PK_LOSE_ON),
-            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
+            visible = ::linkAltVisible,
         ),
         NumberSetting(
             K.LINK_PK_LOSE_TARGET.key, Group.ACCOUNT_LINK, "每天输给大号次数", Glyphs.Target,
@@ -883,7 +1015,7 @@ object SettingsRegistry {
             sheetNote = "只统计结算称号确认输掉的场次；若连续意外打赢大号 3 场或尝试达上限会自动熔断。",
             action = Backend.SETOPT,
             visible = { env ->
-                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                linkAltVisible(env) &&
                     env.bool(K.LINK_PK_LOSE_ON.key, bd(K.LINK_PK_LOSE_ON))
             },
         ),
@@ -895,37 +1027,9 @@ object SettingsRegistry {
             ),
             default = sd(K.LINK_PK_LOSE_TIMING), action = Backend.SETOPT,
             visible = { env ->
-                env.bool(K.LINK_ON.key, bd(K.LINK_ON)) &&
+                linkAltVisible(env) &&
                     env.bool(K.LINK_PK_LOSE_ON.key, bd(K.LINK_PK_LOSE_ON))
             },
-        ),
-        Action(
-            "link_partner_uins", Group.ACCOUNT_LINK, "信任的联动伙伴（大号侧）", Glyphs.Users,
-            summary = { env ->
-                val partners = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.parseUinCsv(
-                    env.string(K.LINK_PARTNER_UINS.key, ""),
-                )
-                val mainUin = io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.normalizeUin(
-                    env.string(K.LINK_MAIN_UIN.key, ""),
-                )
-                when {
-                    partners.isNotEmpty() -> "已信任 ${partners.size} 位联动伙伴（被其雇佣按下方召回策略执行）"
-                    mainUin.isNotEmpty() -> "未单独添加 · 目标大号已自动纳入互雇保护"
-                    else -> "未配置 · 大号可勾选自家小号，避免秒召回毁掉小号雇佣打工"
-                }
-            },
-            run = { env -> env.openFriendList("link_partners") },
-            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
-        ),
-        Choice(
-            K.LINK_PARTNER_RECALL_MODE.key, Group.ACCOUNT_LINK, "被联动伙伴雇佣时召回", Glyphs.Bolt,
-            options = listOf(
-                Option("best_split", "进度到 71% 再召回", "默认：兼顾分成，防止大号秒召回作废小号打工"),
-                Option("none", "不召回（让伙伴干完）", "被联动伙伴雇走时不自动召回也不提醒"),
-                Option("follow", "跟随全局召回设置", "与普通好友采用相同的召回策略"),
-            ),
-            default = sd(K.LINK_PARTNER_RECALL_MODE), action = Backend.SETOPT,
-            visible = { env -> env.bool(K.LINK_ON.key, bd(K.LINK_ON)) },
         ),
 
         // ── 照顾与补给 ──
@@ -1491,7 +1595,10 @@ object SettingsRegistry {
                 s.onText?.let { t -> safe { t(env) } }
                 s.confirmOn?.let { cf -> safe { cf(env).title }; safe { cf(env).message } }
             }
-            is Choice -> s.options.forEach { o -> out += o.label; o.detail?.let { out += it } }
+            is Choice -> {
+                s.options.forEach { o -> out += o.label; o.detail?.let { out += it } }
+                s.emptyDetail?.let { out += it }
+            }
             is NumberSetting -> {
                 out += s.unit
                 s.presets.forEach { p -> out += p.toString(); out += s.summary(p) }

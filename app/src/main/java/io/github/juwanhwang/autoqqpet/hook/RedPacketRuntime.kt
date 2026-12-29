@@ -377,20 +377,23 @@ object RedPacketRuntime {
             }
             emit(true, "正在补领 $idx/$totalFound：$label（已领 $grabbedCount 笔 ¥${RedPacketHistory.formatYuan(grabbedFen)}）", grabbedCount, grabbedFen, missedCount)
 
+            var cmdReceipt: RedPacketApi.SentTextReceipt? = null
             if (dec.needSendPassword) {
-                val sent = curApi.sendText(pkt.chatType, pkt.peerUid, pkt.peerUin, dec.passwordText)
-                if (!sent) {
+                val receipt = curApi.sendTextWithReceipt(pkt.chatType, pkt.peerUid, pkt.peerUin, dec.passwordText)
+                if (!receipt.ok) {
                     missedCount++
                     recordOutcome(pkt, dec, RedPacketRecord.STATUS_FAIL, 0L, "补领发口令失败")
                     continue
                 }
-                Thread.sleep(350L)
+                cmdReceipt = receipt
+                Thread.sleep(250L)
             }
 
             val outcome = curApi.grabRedPacket(
                 pkt = pkt,
                 channel = dec.channel,
                 passwordAnswer = dec.answerText.ifBlank { null },
+                commandMsgReceipt = cmdReceipt,
             )
             when (outcome) {
                 is RedPacketPolicy.GrabOutcome.Grabbed -> {
@@ -539,6 +542,26 @@ object RedPacketRuntime {
                 }
                 return
             }
+            is RedPacketPolicy.Decision.NotifyOnly -> {
+                if (!seenBillNos.add(pkt.billNo)) return
+                val curApi = ensureApi(null) ?: return
+                val resolvedPeerName = pkt.peerName.ifBlank {
+                    if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+                        groupNameCache[pkt.peerUin].orEmpty()
+                    } else {
+                        friendNameCache[pkt.peerUin].orEmpty().ifBlank { pkt.senderName }
+                    }
+                }
+                val resolvedSenderName = pkt.senderName.ifBlank { friendNameCache[pkt.senderUin].orEmpty() }
+                val srcLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+                    "群「${resolvedPeerName.ifBlank { pkt.peerUin }}」"
+                } else {
+                    "好友「${resolvedSenderName.ifBlank { resolvedPeerName }.ifBlank { pkt.peerUin }}」"
+                }
+                curApi.showVoicePacketAlertNotification(pkt, resolvedPeerName, resolvedSenderName)
+                noteLog("🎤 收到语音红包（已发通知点击直达手动抢）：$srcLabel「${pkt.title}」")
+                return
+            }
             is RedPacketPolicy.Decision.Grab -> {
                 if (!seenBillNos.add(pkt.billNo)) return
                 // 必须在 onRecvMsg 返回前同步拿到短期 PARTIAL_WAKE_LOCK，彻底消除熄屏延迟（如 5000ms）期间 CPU 休眠挂起窗口
@@ -608,20 +631,23 @@ object RedPacketRuntime {
 
             acquireGrabPaceSlot()
 
+            var cmdReceipt: RedPacketApi.SentTextReceipt? = null
             if (decision.needSendPassword) {
-                val sent = curApi.sendText(pkt.chatType, pkt.peerUid, pkt.peerUin, decision.passwordText)
-                if (!sent) {
+                val receipt = curApi.sendTextWithReceipt(pkt.chatType, pkt.peerUid, pkt.peerUin, decision.passwordText)
+                if (!receipt.ok) {
                     recordOutcome(pkt, decision, RedPacketRecord.STATUS_FAIL, 0L, "口令发送失败（可能被禁言）")
                     noteLog("🧧 口令红包发送口令失败（可能被禁言），取消拆包：$sourceLabel")
                     return
                 }
-                Thread.sleep(350L)
+                cmdReceipt = receipt
+                Thread.sleep(250L)
             }
 
             val outcome = curApi.grabRedPacket(
                 pkt = pkt,
                 channel = decision.channel,
                 passwordAnswer = decision.answerText.ifBlank { null },
+                commandMsgReceipt = cmdReceipt,
             )
             when (outcome) {
                 is RedPacketPolicy.GrabOutcome.Grabbed -> {

@@ -93,10 +93,22 @@ object HostRuntime {
         SettingKeys.RANK_AFTER_DONE.key, SettingKeys.RANK_PK_ON.key,
         SettingKeys.RANK_TURBO_ON.key, SettingKeys.RANK_TARGET_WEEK.key,
     )
+    internal val cardPreviewKeys = setOf(
+        SettingKeys.ADV_MODE.key,
+        SettingKeys.CARD_CAREER.key,
+        SettingKeys.CARD_STRATEGY.key,
+        SettingKeys.CARD_FREE_REFRESH.key,
+        SettingKeys.CARD_TICKET_REFRESH.key,
+        SettingKeys.CARD_AFTER_DONE.key,
+        SettingKeys.FATIGUE_ACTION.key,
+    )
     private val careerPreviewLock = Any()
+    private val cardPreviewLock = Any()
     private val accountSwitchLock = Any()
     @Volatile private var lastCareerPreviewFetchAt = 0L
     @Volatile private var lastCareerPreviewFetchOwner = ""
+    @Volatile private var lastCardPreviewFetchAt = 0L
+    @Volatile private var lastCardPreviewFetchOwner = ""
     /** 切号后重建 FriendManager 的回调（由 HostEntry 注入）。 */
     @Volatile internal var onAccountSwitchedFriends: (() -> Unit)? = null
     /** 仅单测注入 Context 使用；生产环境恒为 null。 */
@@ -106,6 +118,10 @@ object HostRuntime {
         synchronized(careerPreviewLock) {
             lastCareerPreviewFetchAt = 0L
             lastCareerPreviewFetchOwner = ""
+        }
+        synchronized(cardPreviewLock) {
+            lastCardPreviewFetchAt = 0L
+            lastCardPreviewFetchOwner = ""
         }
     }
 
@@ -130,7 +146,7 @@ object HostRuntime {
             CatalogReader.invalidate("account_switch")
             resetCareerPreviewThrottleForTest()
             runCatching { onAccountSwitchedFriends?.invoke() }
-            rebuildRunner()
+            rebuildRunner(preserveNetHealth = false)
         }
         logLine("🔄 检测到 QQ 切换账号（$source）：${oldUin.ifEmpty { "未知" }} → $newUin，已切换独立日账本并重置运行态")
         runCatching { daily?.syncUpNow() }
@@ -400,12 +416,13 @@ object HostRuntime {
         runCatching { daily?.pushEvent(msg) }
     }
 
-    /** 按持久化设置(重)建 runner。 */
-    fun rebuildRunner() {
+    /** 按持久化设置(重)建 runner。配置自检/主存恢复重建时保留网络故障计数与起始时刻，避免把 `net_bad_at` 误清零。 */
+    fun rebuildRunner(preserveNetHealth: Boolean = true) {
         val s = service ?: return
         val d = daily ?: return
         val sched = scheduler ?: return
         val sp = settings() ?: return
+        val prevNetHealth = if (preserveNetHealth) runner?.networkHealthSnapshot() else null
         (sched as? AlarmScheduler)?.alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
         var cfg = RunnerConfig.fromPrefs(sp)
         // 兜底锁定目标冲榜周：即使通过外部恢复/手动改配置进入 rank 且 rank_target_week=0，也立刻锁定本周/下周，防决战周日误判为蓄力周日
@@ -420,7 +437,8 @@ object HostRuntime {
             val prev = lastObservedMode
             val targetChanged = cfg.careerMode && runner?.config?.let { it.careerMode && it.careerTarget != cfg.careerTarget } == true
             val rankTrackChanged = cfg.rankMode && runner?.config?.let { it.rankMode && it.rankTrack != cfg.rankTrack } == true
-            if ((prev != null && prev != cfg.mode) || targetChanged || rankTrackChanged) {
+            val cardCareerChanged = cfg.cardMode && runner?.config?.let { it.cardMode && it.cardCareer != cfg.cardCareer } == true
+            if ((prev != null && prev != cfg.mode) || targetChanged || rankTrackChanged || cardCareerChanged) {
                 modeEpoch.incrementAndGet()
             }
             lastObservedMode = cfg.mode
@@ -444,11 +462,16 @@ object HostRuntime {
             onRankDone = { targetMode, expectedEpoch, reason ->
                 autoSwitchFromRank(targetMode, expectedEpoch, reason)
             },
+            onCardDone = { targetMode, expectedEpoch, reason ->
+                autoSwitchFromCard(targetMode, expectedEpoch, reason)
+            },
             onTimedModeReturn = { targetMode, expectedEpoch, reason ->
                 autoSwitchTimedMode(targetMode, expectedEpoch, reason)
             },
             onStatusChanged = { st -> sendStatus(st) },
-        )
+        ).also { created ->
+            if (prevNetHealth != null) created.restoreNetworkHealth(prevNetHealth.first, prevNetHealth.second)
+        }
         if (cfg.rankMode) rebuildRankPreview()
         PLog.i(TAG, "🎯 当前配置：${cfg.summary()}")
     }
@@ -516,6 +539,9 @@ object HostRuntime {
             val rankPrevKey = SettingKeys.RANK_PREV_MODE
             val rankPrev = previousMode.takeIf { stamp > 0L && it in rankPrevKey.choices } ?: old
             val saveRankPrev = coerced == "rank" && rankPrev in rankPrevKey.choices
+            val cardPrevKey = SettingKeys.CARD_PREV_MODE
+            val cardPrev = previousMode.takeIf { stamp > 0L && it in cardPrevKey.choices } ?: old
+            val saveCardPrev = coerced == "card" && cardPrev in cardPrevKey.choices
             val nowMs = System.currentTimeMillis()
             val storedWeek = SettingKeys.int(sp, SettingKeys.RANK_TARGET_WEEK)
             val todayDay = java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay().toInt()
@@ -529,6 +555,7 @@ object HostRuntime {
                 if (stamp > 0L || !sp.contains(def.key) || old != coerced) add(def.key)
                 if (savePrev && (!sp.contains(prevKey.key) || SettingKeys.string(sp, prevKey) != prev)) add(prevKey.key)
                 if (saveRankPrev && (!sp.contains(rankPrevKey.key) || SettingKeys.string(sp, rankPrevKey) != rankPrev)) add(rankPrevKey.key)
+                if (saveCardPrev && (!sp.contains(cardPrevKey.key) || SettingKeys.string(sp, cardPrevKey) != cardPrev)) add(cardPrevKey.key)
                 if (needRankWeek && (!sp.contains(SettingKeys.RANK_TARGET_WEEK.key) || storedWeek != newRankWeek)) add(SettingKeys.RANK_TARGET_WEEK.key)
                 if (clearReturn) {
                     add(SettingKeys.MODE_RETURN_AT.key)
@@ -541,6 +568,7 @@ object HostRuntime {
                     SettingKeys.put(ed, def, coerced)
                     if (savePrev) SettingKeys.put(ed, prevKey, prev)
                     if (saveRankPrev) SettingKeys.put(ed, rankPrevKey, rankPrev)
+                    if (saveCardPrev) SettingKeys.put(ed, cardPrevKey, cardPrev)
                     if (needRankWeek) SettingKeys.put(ed, SettingKeys.RANK_TARGET_WEEK, newRankWeek)
                     if (clearReturn) {
                         SettingKeys.put(ed, SettingKeys.MODE_RETURN_AT, 0L)
@@ -563,6 +591,9 @@ object HostRuntime {
         if (coerced == "rank" || oldMode != coerced) {
             alerts.clear(Alerts.RANK_DONE)
             view.rankSnapshot = null
+        }
+        if (coerced == "card" || oldMode != coerced) {
+            alerts.clear(Alerts.CARD_DONE)
         }
         true
     }
@@ -670,6 +701,7 @@ object HostRuntime {
             if (sanitized == "preset") daily?.setSchedule(0, 0)
             if (curMode == "rank") view.rankSnapshot = null
             if (curMode == "career") view.careerSnapshot = null
+            if (curMode == "card") view.cardSnapshot = null
             true
         }
         if (!switched) return false
@@ -677,6 +709,93 @@ object HostRuntime {
         rebuildRunner()
         sendStatus("已到点自动切换为${advModeCn(sanitized)}")
         rearmSoon("定时自动切回")
+        return true
+    }
+
+    /**
+     * 纪念卡目标集齐后的自动切挡（严格防误覆盖）：
+     * 在锁内验证 `modeEpoch == expectedEpoch` 且当前持久化 `adv_mode == "card"`。
+     */
+    fun autoSwitchFromCard(targetMode: String, expectedEpoch: Long, reason: String): Boolean {
+        val sanitized = AutoRunner.resolveAfterDoneMode(targetMode, "auto")
+        val switched = synchronized(modeSwitchLock) {
+            val sp = settings() ?: return false
+            val curMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
+            if (modeEpoch.get() != expectedEpoch || curMode != "card") {
+                logLine("🛡 用户已手动切换模式，跳过纪念卡集齐自动切挡（当前=${advModeCn(curMode)}，期望代号=$expectedEpoch/当前=${modeEpoch.get()}）")
+                return false
+            }
+            persist(
+                setOf(
+                    SettingKeys.ADV_MODE.key,
+                    SettingKeys.MODE_RETURN_AT.key,
+                    SettingKeys.MODE_RETURN_TO.key,
+                    SettingKeys.MODE_RETURN_FROM.key,
+                ),
+            ) { ed ->
+                SettingKeys.put(ed, SettingKeys.ADV_MODE, sanitized)
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_AT, 0L)
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_TO, "")
+                SettingKeys.put(ed, SettingKeys.MODE_RETURN_FROM, "")
+            }
+            modeEpoch.incrementAndGet()
+            lastObservedMode = sanitized
+            if (sanitized == "preset") daily?.setSchedule(0, 0)
+            true
+        }
+        if (!switched) return false
+        val alertMsg = "$reason，已自动切换为【${advModeCn(sanitized)}】"
+        alerts.set(Alerts.CARD_DONE, alertMsg, Alerts.Level.INFO, incident = "switched_${sanitized}_${expectedEpoch}")
+        logLine("🎴 $alertMsg")
+        rebuildRunner()
+        sendStatus("纪念卡已集齐，已切换为${advModeCn(sanitized)}")
+        rearmSoon("纪念卡集齐自动切挡")
+        return true
+    }
+
+    /**
+     * 轻量只读刷新纪念卡图鉴进度预览（仅走 `0x9fbf_0` + 必要时 1 包 `0x9fc2_0`，绝不发写包）：
+     * - 供切换到【纪念卡】模式、疲劳后选择【刷纪念卡】、或手动点击「刷新图鉴进度」时即时渲染进度卡片。
+     */
+    fun refreshCardPreview(
+        forceFetch: Boolean = false,
+        sync: Boolean = false,
+        pushStatus: Boolean = !sync,
+    ): Boolean {
+        val sp = settings() ?: return false
+        val cfg = runner?.config ?: RunnerConfig.fromPrefs(sp)
+        if (!forceFetch && !cfg.cardMode && !cfg.fatigueCollectCardsOn) return false
+        val owner = currentCareerOwner()
+        view.ensureJobTreeOwner(owner)
+        val now = System.currentTimeMillis()
+        val stale = view.cardAlbumList == null || (now - view.cardAlbumListAt) > CAREER_PREVIEW_STALE_MS ||
+            view.cardSnapshot == null || view.cardSnapshot?.targetCareerType != cfg.cardCareer
+        if (!forceFetch && !stale) return true
+        val throttledSameOwner = (owner.isEmpty() || owner == lastCardPreviewFetchOwner) &&
+            (now - lastCardPreviewFetchAt in 0L until CAREER_PREVIEW_THROTTLE_MS)
+        if (!forceFetch && throttledSameOwner) return false
+
+        fun doFetch(): Boolean {
+            val host = service ?: return false
+            val fetchOwner = currentCareerOwner()
+            if (fetchOwner.isBlank() || !host.isLoggedIn()) return false
+            val fetchStart = System.currentTimeMillis()
+            synchronized(cardPreviewLock) {
+                val sameOwner = fetchOwner.isEmpty() || fetchOwner == lastCardPreviewFetchOwner
+                if (!forceFetch && sameOwner && fetchStart - lastCardPreviewFetchAt in 0L until CAREER_PREVIEW_THROTTLE_MS) {
+                    return false
+                }
+                lastCardPreviewFetchAt = fetchStart
+                lastCardPreviewFetchOwner = fetchOwner
+            }
+            val r = runner ?: return false
+            val ok = runCatching { r.refreshCardPreviewNow(forceFetch = forceFetch) }.getOrDefault(false)
+            if (ok && pushStatus) sendStatus(lastState)
+            return ok
+        }
+
+        if (sync) return doFetch()
+        Workers.cmd.execute { runCatching { doFetch() } }
         return true
     }
 
@@ -725,6 +844,7 @@ object HostRuntime {
             persist(setOf(key)) { ok = SettingKeys.put(it, def, coerced) }
             if (ok && key in careerPreviewKeys) alerts.clear(Alerts.CAREER_DONE)
             if (ok && key in rankPreviewKeys) alerts.clear(Alerts.RANK_DONE)
+            if (ok && key in cardPreviewKeys) alerts.clear(Alerts.CARD_DONE)
             return ok
         }
     }
@@ -808,6 +928,7 @@ object HostRuntime {
         "auto" -> "最优调度"
         "career" -> "开职业"
         "rank" -> "冲榜"
+        "card" -> "纪念卡"
         "only" -> "只重复冒险"
         "work" -> "工作优先"
         "custom" -> "自定义排班"

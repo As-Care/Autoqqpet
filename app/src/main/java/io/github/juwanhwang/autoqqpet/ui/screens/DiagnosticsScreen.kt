@@ -583,11 +583,20 @@ private fun checks(
         val proc = s.full?.health?.process?.let { p -> " · 进程 $p" }.orEmpty()
         out += when {
             cc == null -> Check("设置是否生效", "还没有自检结果（QQ 每 5 分钟自检一次）", Verdict.UNKNOWN, action = "立即自检", run = onCfgCheck)
-            cc.ok -> Check("设置是否生效", "磁盘上的设置、QQ 进程里的设置、正在跑的配置一致$proc（${Copy.ago(now - cc.at)}）", Verdict.OK, action = "再查一次", run = onCfgCheck)
+            cc.ok -> {
+                val ccAge = if (cc.at > 0L && now >= cc.at) "（${Copy.ago(now - cc.at)}）" else ""
+                Check("设置是否生效", "磁盘上的设置、QQ 进程里的设置、正在跑的配置一致$proc$ccAge", Verdict.OK, action = "再查一次", run = onCfgCheck)
+            }
             else -> Check("设置是否生效", "不一致：${cc.text}$proc。点“立即自检”会让 QQ 重建配置；仍不一致请强行停止 QQ 后重开。", Verdict.FAIL, action = "立即自检", run = onCfgCheck)
         }
-        out += if (s.netBadAt > 0) Check("宠物请求", "已连续超时 ${Copy.ago(now - s.netBadAt).removeSuffix("前")}，通常会自行恢复", Verdict.WARN)
-        else Check("宠物请求", "正常", if (age in 0 until PetSnapshot.STALE_MS) Verdict.OK else Verdict.UNKNOWN)
+        out += when {
+            s.offlineStopped -> Check("宠物请求", "QQ 连续无响应或已掉线，托管已自动停止；请检查 QQ 在线状态后重开", Verdict.FAIL)
+            s.netBadAt > 0L && now >= s.netBadAt -> Check("宠物请求", "已连续超时 ${Copy.ago(now - s.netBadAt).removeSuffix("前")}，通常会自行恢复", Verdict.WARN)
+            s.netBadAt > 0L -> Check("宠物请求", "宠物请求连续超时，通常会自行恢复", Verdict.WARN)
+            else -> Check("宠物请求", "正常", if (age in 0 until PetSnapshot.STALE_MS) Verdict.OK else Verdict.UNKNOWN)
+        }
+    } else if (s.offlineStopped) {
+        out += Check("托管", "已因 QQ 掉线自动停止，请检查 QQ 在线状态后重新开启", Verdict.WARN)
     } else {
         out += Check("托管", "已暂停，心跳与唤醒不做检查", Verdict.UNKNOWN)
     }

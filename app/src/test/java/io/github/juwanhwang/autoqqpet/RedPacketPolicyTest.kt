@@ -456,19 +456,21 @@ class RedPacketPolicyTest {
         assertEquals("新年快乐", grabPwd.passwordText)
         assertEquals("新年快乐", grabPwd.answerText)
 
-        // 语音红包：不发文字消息（needSendPassword=false），但 answerText 携带语音口令，channel=65536
-        val grabVoice = RedPacketPolicy.decide(onlyPwdAndVoice, voicePkt, now) as RedPacketPolicy.Decision.Grab
-        assertEquals(RedPacketPolicy.PacketKind.VOICE, grabVoice.kind)
-        assertEquals(RedPacketPolicy.CHANNEL_VOICE, grabVoice.channel)
-        assertFalse("语音红包不应在群里发送文字消息", grabVoice.needSendPassword)
-        assertEquals("", grabVoice.passwordText)
-        assertEquals("大家发财", grabVoice.answerText)
+        // 语音红包（方案 A）：受腾讯服务端 BDH 音频 ASR 强校验限制，实时改为 NotifyOnly（发通知点击直达手动抢），历史补领跳过
+        val notifyVoice = RedPacketPolicy.decide(onlyPwdAndVoice, voicePkt, now) as RedPacketPolicy.Decision.NotifyOnly
+        assertEquals(RedPacketPolicy.PacketKind.VOICE, notifyVoice.kind)
+        assertTrue(notifyVoice.reason.contains("语音"))
 
-        val sweepVoice = RedPacketPolicy.decideSweep(onlyPwdAndVoice, voicePkt, now) as RedPacketPolicy.Decision.Grab
-        assertEquals(RedPacketPolicy.PacketKind.VOICE, sweepVoice.kind)
-        assertEquals(RedPacketPolicy.CHANNEL_VOICE, sweepVoice.channel)
-        assertFalse(sweepVoice.needSendPassword)
-        assertEquals("大家发财", sweepVoice.answerText)
+        val sweepVoice = RedPacketPolicy.decideSweep(onlyPwdAndVoice, voicePkt, now) as RedPacketPolicy.Decision.Skip
+        assertTrue(sweepVoice.reason.contains("语音红包"))
+
+        // 口令通道与 msg_md5 计算与 QQ CommandHbGrabber 严格对齐
+        assertTrue(RedPacketPolicy.isCommandChannel(RedPacketPolicy.CHANNEL_PASSWORD))
+        assertTrue(RedPacketPolicy.isCommandChannel(RedPacketPolicy.CHANNEL_PASSWORD_LEGACY))
+        assertFalse(RedPacketPolicy.isCommandChannel(RedPacketPolicy.CHANNEL_NORMAL_OR_LUCKY))
+        assertFalse(RedPacketPolicy.isCommandChannel(RedPacketPolicy.CHANNEL_VOICE))
+        assertEquals("900150983cd24fb0d6963f7d28e17f72", RedPacketPolicy.md5HexLower("abc"))
+        assertEquals(32, RedPacketPolicy.md5HexLower("风止于秋水，我止于你").length)
 
         // 语音口令为空时跳过
         assertTrue(RedPacketPolicy.decide(onlyPwdAndVoice, voicePkt.copy(title = "   "), now) is RedPacketPolicy.Decision.Skip)
@@ -543,6 +545,11 @@ class RedPacketPolicyTest {
         assertEquals("领到语音红包 +6.66 元", grpCopy.title)
         assertEquals("群「核心玩家群」 · 张三：「恭喜发财」", grpCopy.content)
         assertTrue(grpCopy.bigText.contains("点击定位到原红包消息"))
+
+        val voiceAlertCopy = RedPacketPolicy.formatVoiceAlertNotification(grpPkt)
+        assertEquals("收到语音红包 · 点击去手动抢", voiceAlertCopy.title)
+        assertEquals("群「核心玩家群」 · 张三：「恭喜发财」", voiceAlertCopy.content)
+        assertTrue(voiceAlertCopy.bigText.contains("点击直达原消息手动抢"))
 
         val c2cPkt = basePacket(
             chatType = RedPacketPolicy.CHAT_TYPE_C2C,

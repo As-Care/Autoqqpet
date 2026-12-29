@@ -175,6 +175,9 @@ object StatusSnapshot {
                 if (a.id == Alerts.RANK_DONE &&
                     (!sameOwner || (cfg?.rankMode == false && !a.incident.startsWith("switched_")))
                 ) return@forEach
+                if (a.id == Alerts.CARD_DONE &&
+                    (!sameOwner || (cfg?.cardMode == false && !a.incident.startsWith("switched_")))
+                ) return@forEach
                 put(JSONObject().put("id", a.id).put("level", a.level.name.lowercase()).put("text", a.text).put("at", a.at)
                     .put("incident", a.incident).put("src", a.src))
             }
@@ -188,6 +191,7 @@ object StatusSnapshot {
             .put("settings_at", rt.settings()?.getLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, 0L) ?: 0L))
         buildCareerJson(cfg, v, d, now, currentOwner = owner)?.let { o.put("career", it) }
         buildRankJson(cfg, v, d, now)?.let { o.put("rank", it) }
+        buildCardJson(cfg, v, d, now)?.let { o.put("card", it) }
         buildLinkJson(cfg, d, rt.selfUin)?.let { o.put("link", it) }
         buildV2701Json(cfg, v, d)?.let { o.put("v2701", it) }
         return o.toString()
@@ -232,26 +236,27 @@ object StatusSnapshot {
         val selfRef = lc.isSelfReferencing(selfUin)
         return JSONObject()
             .put("enabled", true)
-            .put("main_uin", lc.cleanMainUin)
-            .put("main_name", lc.displayMainName)
+            .put("role", lc.normalizedRole)
+            .put("main_uin", if (lc.isMainRole) "" else lc.cleanMainUin)
+            .put("main_name", if (lc.isMainRole) "" else lc.displayMainName)
             .put("self_ref", selfRef)
-            .put("pk_hire_on", lc.pkHireOn)
+            .put("pk_hire_on", !lc.isMainRole && lc.pkHireOn)
             .put("pk_hire_done", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_HIRE_DONE) ?: 0)
             .put("pk_hire_target", lc.pkHireTarget)
             .put("pk_hire_capped", (d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_HIRE_CAPPED) ?: 0) > 0)
             .put("work_hire_on", cfg.effectiveLinkWorkHireOn && !selfRef)
-            .put("work_hire_suspended_by_rank", cfg.rankMode && lc.workHireOn && lc.cleanMainUin.isNotEmpty())
+            .put("work_hire_suspended_by_rank", !lc.isMainRole && cfg.rankMode && lc.workHireOn && lc.cleanMainUin.isNotEmpty())
             .put("work_wait_policy", lc.workWaitPolicy)
             .put("work_hire_done", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_HIRE_DONE) ?: 0)
             .put(
                 "work_main_capped",
-                io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.isMainCappedToday(
+                !lc.isMainRole && io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.isMainCappedToday(
                     mainUin = lc.cleanMainUin,
                     cappedMainUin = d?.workMainCappedUin(),
                     legacyCappedFlag = (d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_WORK_MAIN_CAPPED) ?: 0) > 0,
                 ),
             )
-            .put("pk_lose_on", lc.pkLoseOn)
+            .put("pk_lose_on", !lc.isMainRole && lc.pkLoseOn)
             .put("pk_lose_losses", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_LOSE_LOSSES) ?: 0)
             .put("pk_lose_target", lc.pkLoseTarget)
             .put("pk_lose_attempts", d?.count(io.github.juwanhwang.autoqqpet.optimizer.AccountLinkPolicy.KEY_PK_LOSE_ATTEMPTS) ?: 0)
@@ -382,6 +387,87 @@ object StatusSnapshot {
             .put("gold_warning", snap.goldWarning)
             .put("current_gold", snap.currentGold)
             .put("today_rounds", snap.todayRounds)
+    }
+
+    /** 拼装可选顶层 `"card"` JSON（仅在纪念卡模式、疲劳后刷纪念卡或有纪念卡快照/当日掉落时输出，向后兼容旧 UI）。 */
+    internal fun buildCardJson(
+        cfg: RunnerConfig?,
+        v: RunnerView,
+        d: DailyStore?,
+        now: Long = System.currentTimeMillis(),
+    ): JSONObject? {
+        val todayDrops = d?.count(DailyStore.COUNT_CARD_DROP) ?: 0
+        val lastDrop = v.lastCardDropText.ifBlank { d?.lastCardDropText().orEmpty() }
+        val active = cfg?.cardMode == true || cfg?.fatigueCollectCardsOn == true
+        val cached = v.cardSnapshot
+        val albumList = v.cardAlbumList
+        if (!active && cached == null && todayDrops <= 0) return null
+
+        val snap = cached?.copy(
+            todayDrops = maxOf(cached.todayDrops, todayDrops),
+            lastDropText = lastDrop.ifBlank { cached.lastDropText },
+        ) ?: io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.CardProgressSnapshot(
+            at = v.cardAlbumListAt.takeIf { it > 0L } ?: 0L,
+            targetCareerType = cfg?.cardCareer ?: 0L,
+            activeCareerType = cfg?.cardCareer ?: 0L,
+            activeCareerName = "",
+            activeAlbumName = "",
+            phase = if (active) "syncing" else "",
+            reason = if (active) "等待读取纪念卡图鉴…" else "",
+            albumCollected = -1,
+            albumTotal = -1,
+            totalCollected = albumList?.totalCollected ?: -1,
+            totalCards = albumList?.totalCards ?: -1,
+            todayDrops = todayDrops,
+            lastDropText = lastDrop,
+        )
+        return JSONObject()
+            .put("at", snap.at)
+            .put("target_career", snap.targetCareerType)
+            .put("active_career", snap.activeCareerType)
+            .put("active_career_name", snap.activeCareerName)
+            .put("active_album_name", snap.activeAlbumName)
+            .put("phase", snap.phase)
+            .put("reason", snap.reason)
+            .put("album_collected", snap.albumCollected)
+            .put("album_total", snap.albumTotal)
+            .put("total_collected", snap.totalCollected)
+            .put("total_cards", snap.totalCards)
+            .put("today_drops", snap.todayDrops)
+            .put("last_drop", snap.lastDropText)
+            .put(
+                "offers",
+                JSONArray().apply {
+                    snap.offers.forEach { of ->
+                        put(
+                            JSONObject()
+                                .put("name", of.name)
+                                .put("dur", of.durationMin)
+                                .put("collected", of.collected)
+                                .put("max", of.maxCount)
+                                .put("done", of.isCollected),
+                        )
+                    }
+                },
+            )
+            .put(
+                "careers",
+                JSONArray().apply {
+                    snap.careers.forEach { c ->
+                        put(
+                            JSONObject()
+                                .put("type", c.careerType)
+                                .put("name", c.careerName)
+                                .put("album_id", c.albumId)
+                                .put("album_name", c.albumName)
+                                .put("collected", c.collected)
+                                .put("total", c.total)
+                                .put("offer_uncollected", c.offerUncollected)
+                                .put("offer_total", c.offerTotal),
+                        )
+                    }
+                },
+            )
     }
 
     /**

@@ -29,6 +29,8 @@ data class FullSnapshot(
     val career: CareerSnap? = null,
     /** 「一键冲榜」实时进度快照（可选，兼容旧快照）。 */
     val rank: RankSnap? = null,
+    /** 「纪念卡」收集实时进度快照（可选，兼容旧快照）。 */
+    val card: CardSnap? = null,
     /** 近 30 天归档战报（按日期降序，兼容旧快照自动回退 [yesterday]）。 */
     val reportHistory: List<DayReport> = emptyList(),
     /** 大小号联动实时进度快照（可选，兼容旧快照）。 */
@@ -52,6 +54,7 @@ data class FullSnapshot(
     @Immutable
     data class LinkSnap(
         val enabled: Boolean,
+        val role: String = "",
         val mainUin: String,
         val mainName: String,
         val selfRef: Boolean,
@@ -214,6 +217,8 @@ data class FullSnapshot(
         val alarmKind: String? = null,
         val exactAlarmOk: Boolean? = null,
         val lastTickAt: Long = 0,
+        /** QQ 侧“连续请求回不来”起始时刻（墙钟 ms；0 = 正常）。 */
+        val netBadAt: Long = 0L,
         /** 注入模式：zygisk / xposed（旧版没报为 null）。 */
         val loader: String? = null,
         /** QQ 进程内实际运行的模块版本（用于识别装了新版但未强制重启 QQ）。 */
@@ -247,6 +252,16 @@ data class FullSnapshot(
         )
     }
 
+    /** 切换纪念卡目标职业时不误展示旧目标的完成提醒。 */
+    fun forCardCareer(targetCareer: Long): FullSnapshot {
+        val previous = card ?: return this
+        if (previous.targetCareer == targetCareer) return this
+        return copy(
+            card = previous.copy(targetCareer = targetCareer, phase = "syncing", reason = "正在切换纪念卡目标职业…"),
+            alerts = alerts.filterNot { it.id == "card_done" },
+        )
+    }
+
     companion object {
         /** 解析失败返回 null（交给旧数据源兜底），绝不抛。 */
         fun parse(raw: String?): FullSnapshot? {
@@ -277,6 +292,7 @@ data class FullSnapshot(
                 config = o.optJSONObject("config")?.let(::config),
                 career = o.optJSONObject("career")?.let(::career),
                 rank = o.optJSONObject("rank")?.let(::rank),
+                card = o.optJSONObject("card")?.let(::card),
                 reportHistory = hist,
                 link = o.optJSONObject("link")?.let(::link),
                 v2701 = o.optJSONObject("v2701")?.let(::v2701),
@@ -302,6 +318,7 @@ data class FullSnapshot(
             if (!o.optBoolean("enabled", false)) return@runCatching null
             LinkSnap(
                 enabled = true,
+                role = o.strOrEmpty("role"),
                 mainUin = o.strOrEmpty("main_uin"),
                 mainName = o.strOrEmpty("main_name"),
                 selfRef = o.optBoolean("self_ref", false),
@@ -341,6 +358,55 @@ data class FullSnapshot(
                 goldWarning = o.optBoolean("gold_warning", false),
                 currentGold = o.optInt("current_gold", 0),
                 todayRounds = o.optInt("today_rounds", 0),
+            )
+        }.getOrNull()
+
+        private fun card(o: JSONObject): CardSnap? = runCatching {
+            val offersArr = o.optJSONArray("offers")
+            val offers = if (offersArr == null) emptyList() else (0 until offersArr.length()).mapNotNull { i ->
+                val x = offersArr.optJSONObject(i) ?: return@mapNotNull null
+                val name = x.strOrEmpty("name")
+                if (name.isEmpty()) return@mapNotNull null
+                CardOfferSnap(
+                    name = name,
+                    durationMin = x.optInt("dur", 0),
+                    collected = x.optInt("collected", 0),
+                    maxCount = x.optInt("max", 0),
+                    done = x.optBoolean("done", false),
+                )
+            }
+            val careersArr = o.optJSONArray("careers")
+            val careers = if (careersArr == null) emptyList() else (0 until careersArr.length()).mapNotNull { i ->
+                val x = careersArr.optJSONObject(i) ?: return@mapNotNull null
+                val type = x.optLong("type", 0L)
+                if (type <= 0L) return@mapNotNull null
+                CardCareerSnap(
+                    careerType = type,
+                    careerName = RichText.career(x.strOrEmpty("name")),
+                    albumId = x.strOrEmpty("album_id"),
+                    albumName = x.strOrEmpty("album_name"),
+                    collected = x.optInt("collected", -1),
+                    total = x.optInt("total", -1),
+                    offerUncollected = x.optInt("offer_uncollected", -1),
+                    offerTotal = x.optInt("offer_total", 0),
+                )
+            }
+            CardSnap(
+                at = o.optLong("at", 0L),
+                targetCareer = o.optLong("target_career", 0L),
+                activeCareer = o.optLong("active_career", 0L),
+                activeCareerName = RichText.career(o.strOrEmpty("active_career_name")),
+                activeAlbumName = o.strOrEmpty("active_album_name"),
+                phase = o.strOrEmpty("phase"),
+                reason = o.strOrEmpty("reason"),
+                albumCollected = o.optInt("album_collected", -1),
+                albumTotal = o.optInt("album_total", -1),
+                totalCollected = o.optInt("total_collected", -1),
+                totalCards = o.optInt("total_cards", -1),
+                todayDrops = o.optInt("today_drops", 0),
+                lastDropText = o.strOrEmpty("last_drop"),
+                offers = offers,
+                careers = careers,
             )
         }.getOrNull()
 
@@ -547,6 +613,7 @@ data class FullSnapshot(
             alarmKind = o?.str("alarm_kind"),
             exactAlarmOk = if (o == null || !o.has("exact_alarm_ok") || o.isNull("exact_alarm_ok")) null else o.optBoolean("exact_alarm_ok"),
             lastTickAt = o?.optLong("last_tick_at", 0) ?: 0,
+            netBadAt = o?.optLong("net_bad_at", 0L)?.takeIf { it > 0L } ?: 0L,
             loader = o?.str("loader"),
             modVersion = o?.str("mod_ver"),
             modCode = o?.optInt("mod_code", 0) ?: 0,

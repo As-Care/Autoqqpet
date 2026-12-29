@@ -32,8 +32,8 @@ android {
         minSdk 26
         //noinspection ExpiredTargetSdkVersion
         targetSdk 34
-        versionCode 94
-        versionName "2.2.30"
+        versionCode 95
+        versionName "2.2.31"
         // 界面文案是硬编码中文：只打包中文资源，把 AndroidX 自带的 80+ 语言翻译全部剔出 APK
         resourceConfigurations += ["zh"]
     }

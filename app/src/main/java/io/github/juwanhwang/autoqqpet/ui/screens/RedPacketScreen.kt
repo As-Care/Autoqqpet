@@ -229,7 +229,7 @@ fun RedPacketScreen(
         Page(
             title = "自动抢红包",
             onBack = onBack,
-            subtitle = "支持普通及拼手气、口令与语音红包，支持关键词过滤与通知定位，独立于宠物托管。",
+            subtitle = "支持自动领取普通/拼手气/口令红包，语音红包直达提醒，支持关键词过滤与通知定位，独立于宠物托管。",
         ) {
             // ── 0. 领取统计（置顶） ──
             item(key = "stats_label") { SectionLabel("领取统计") }
@@ -496,9 +496,9 @@ fun RedPacketScreen(
                     )
                     Hairline(inset = Space.lg)
                     ToggleItemRow(
-                        title = "语音",
+                        title = "语音（仅直达提醒）",
                         subtitle = if (voiceOn) {
-                            "收到语音口令红包时后台直接按语音口令拆包（不发送文字消息）。"
+                            "语音红包需真人录音通过腾讯语音识别，无法免录音直拆；开启后收到时立刻弹出通知，点击直达原消息手动按住抢。"
                         } else {
                             "已关闭，遇到语音红包直接跳过。"
                         },
