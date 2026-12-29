@@ -100,6 +100,23 @@ object HirePolicy {
             val caps = HashMap<String, Int>()
             for (uin in candidates) {
                 val f = byUin.getValue(uin)
+                // v2701 优先读 0x9fc2_0 精确雇佣加成（f12），空/不支持时再回退旧版 0x9ab2
+                val v27 = PetResult.read { service.outdoorV2701.workCatalog(targetCareer, f.petId) }
+                    .getOrNull()?.takeIf { it.offers.isNotEmpty() }
+                if (v27 != null) {
+                    val table = LinkedHashMap<Int, Int>()
+                    v27.offers.forEach { o ->
+                        val b = o.goldHireBonus.toInt()
+                        if (o.durationMin > 0 && b >= 0) {
+                            val prev = table[o.durationMin]
+                            if (prev == null || b > prev) table[o.durationMin] = b
+                        }
+                    }
+                    if (table.isNotEmpty()) capTables[uin] = table
+                    val pick = table[targetDurationMin] ?: table.values.maxOrNull()
+                    if (pick != null && pick >= 0) caps[uin] = pick
+                    continue
+                }
                 val options = PetResult.read { service.story.jobs(targetCareer, f.petId) }.getOrNull() ?: continue
                 val parsed = options.map { SceneEconomics.parseJob(it, targetCareer) }
                 val table = parsed.filter { it.hireBonusCap >= 0 }.associate { it.durationMin to it.hireBonusCap }

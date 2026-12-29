@@ -10,6 +10,10 @@ import io.github.juwanhwang.autoqqpet.pet.PetResult
 import io.github.juwanhwang.autoqqpet.pet.QQPetService
 import io.github.juwanhwang.autoqqpet.pet.SceneEconomics
 import io.github.juwanhwang.autoqqpet.pet.SceneOption
+import io.github.juwanhwang.autoqqpet.pet.V2701Proto
+import io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog
+import io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer
+import io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -46,6 +50,17 @@ class CatalogReader(
     /** 岗位学习读数：种子/首个真实样本即可用（minSamples=1）——岗位工资近乎固定，攒到 2 个才定价会让新账空窗期里金币优先无工可打。 */
     private val learnedGold: (String) -> Double? = { k -> daily?.learnedGold(k, 1) },
     private val currentOwner: () -> String = { service?.session?.careerOwner() ?: "local" },
+    /** v2701 新版学习课程目录（`0x9fc1_0`）：有 service 时默认优先调用，免去旧版 `0x9ab2` 读包。 */
+    private val fetchV2701Study: (() -> V2701StudyCatalog)? = service?.let { s -> { s.outdoorV2701.studyCatalog(forceHighest = true) } },
+    private val fetchV2701StudyGrade: ((Int, Int) -> V2701StudyCatalog)? = service?.let { s -> { st, gr -> s.outdoorV2701.studyCatalog(stage = st, grade = gr, forceHighest = false) } },
+    /** v2701 新版打工委托目录（`0x9fc2_0`）：有 service 时默认优先调用，直接喂给所有规划器。 */
+    private val fetchV2701Work: ((Long) -> V2701WorkCatalog)? = service?.let { s -> { type -> s.outdoorV2701.workCatalog(type) } },
+    /** 任一 v2701 目录成功读出时回调（即使宠物启动时处于空闲态，也能第一时间点亮 v2701Enabled）。 */
+    private val onV2701Detected: () -> Unit = {},
+    /** 每次现读到 v2701 打工委托目录时回调（用于实时更新免费刷新次数与刷新券库存视图）。 */
+    private val onV2701WorkCatalog: (V2701WorkCatalog) -> Unit = {},
+    /** 外部已确认当前账号为 v2701（如 0x975a 返回 f30/f101>=4）。 */
+    private val isV2701Confirmed: () -> Boolean = { false },
 ) {
     data class Catalog(
         val courses: List<CourseInfo>, val rawCourses: List<SceneOption>,
@@ -57,6 +72,12 @@ class CatalogReader(
         val packets: Int = 0,
         /** 本次是否全量刷新了静态结构。 */
         val fullRefresh: Boolean = false,
+        /** 本轮现读到的 v2701 最高学园学习目录（用于 UI 课程目录同步，0 额外读包）。 */
+        val v2701StudyCatalog: V2701StudyCatalog? = null,
+        /** 本轮聚合的 v2701 学习课程映射（按 eventId 索引，含最高年级与补查的前置/上一解锁年级）。 */
+        val v2701StudyOffers: Map<String, V2701StudyOffer> = emptyMap(),
+        /** 本轮现读到的 v2701 打工委托目录（按 careerType 索引，供 startMain 复用免重复发包）。 */
+        val v2701WorkCatalogs: Map<Long, V2701WorkCatalog> = emptyMap(),
     )
 
     /**
@@ -82,9 +103,16 @@ class CatalogReader(
                 map.forEach { (type, v) ->
                     val arr = JSONArray()
                     v.second.forEach { o ->
-                        arr.put(JSONObject().put("n", o.name).put("s", o.subEventType).put("c", o.canDo).put("cost", o.cost)
+                        val jo = JSONObject().put("n", o.name).put("s", o.subEventType).put("c", o.canDo).put("cost", o.cost)
                             .put("d", o.duration).put("r", o.reward).put("u", o.unavailableReason).put("x", o.extra).put("desc", o.description)
-                            .put("w", o.wageRange))
+                            .put("w", o.wageRange)
+                        if (o.v2701EventId.isNotEmpty()) jo.put("ev", o.v2701EventId)
+                        if (o.quality > 0) jo.put("q", o.quality)
+                        if (o.moodCost > 0) jo.put("mc", o.moodCost)
+                        if (o.isFatigue) jo.put("ft", true)
+                        if (o.ownerNeedCare) jo.put("nc", true)
+                        if (o.durationSecOverride > 0L) jo.put("ds", o.durationSecOverride)
+                        arr.put(jo)
                     }
                     careers.put(type.toString(), JSONObject().put("name", v.first).put("jobs", arr))
                 }
@@ -102,9 +130,23 @@ class CatalogReader(
                     val arr = o.optJSONArray("jobs") ?: return@forEach
                     val jobs = (0 until arr.length()).mapNotNull { i ->
                         val j = arr.optJSONObject(i) ?: return@mapNotNull null
-                        val sub = j.optLong("s", 0L).takeIf { it > 0 } ?: return@mapNotNull null
-                        SceneOption(j.optString("n"), sub, j.optBoolean("c", true), j.optString("cost"), j.optString("d"),
-                            j.optString("r"), j.optString("u"), j.optString("x"), j.optString("desc"), j.optString("w"))
+                        val ev = j.optString("ev", "")
+                        val rawSub = j.optLong("s", 0L)
+                        val sub = when {
+                            rawSub > 0L -> rawSub
+                            ev.isNotEmpty() -> V2701Proto.syntheticSub(ev)
+                            else -> return@mapNotNull null
+                        }
+                        SceneOption(
+                            j.optString("n"), sub, j.optBoolean("c", true), j.optString("cost"), j.optString("d"),
+                            j.optString("r"), j.optString("u"), j.optString("x"), j.optString("desc"), j.optString("w"),
+                            v2701EventId = ev,
+                            quality = j.optInt("q", 0),
+                            moodCost = j.optInt("mc", 0),
+                            isFatigue = j.optBoolean("ft", false),
+                            ownerNeedCare = j.optBoolean("nc", false),
+                            durationSecOverride = j.optLong("ds", 0L),
+                        )
                     }
                     if (jobs.isNotEmpty()) out[type] = o.optString("name") to jobs
                 }
@@ -116,10 +158,18 @@ class CatalogReader(
              * 只有名字、subEvent、时长、工分、体力/清洁消耗，足够开工（startWork 只要名字+subEvent）与比价。
              */
             fun fromTiers(tiers: List<JobCatalog.Tier>): Map<Long, Pair<String, List<SceneOption>>> =
-                tiers.filter { it.careerType > 0 && it.subEventType > 0 }.groupBy { it.careerType }.mapValues { (_, list) ->
+                tiers.filter { it.careerType > 0 && (it.subEventType > 0 || it.eventId.isNotEmpty()) }.groupBy { it.careerType }.mapValues { (_, list) ->
                     list.first().careerName to list.map { t ->
-                        SceneOption(t.jobName, t.subEventType, t.canDo, cost = "体力${t.stamina} 清洁${t.clean}",
-                            duration = t.duration.ifBlank { "${t.minutes}分钟" }, extra = "+${t.points}点")
+                        val sub = if (t.subEventType > 0L) t.subEventType else V2701Proto.syntheticSub(t.eventId)
+                        SceneOption(
+                            t.jobName, sub, t.canDo,
+                            cost = "体力${t.stamina} 清洁${t.clean}",
+                            duration = t.duration.ifBlank { "${t.minutes}分钟" },
+                            reward = if (t.goldBase > 0) "金币${t.goldBase}" else "",
+                            extra = "+${t.points}点",
+                            v2701EventId = t.eventId,
+                            quality = t.quality,
+                        )
                     }
                 }
         }
@@ -183,6 +233,49 @@ class CatalogReader(
     private var lastStage = 0L
     private var lastCourses: List<CourseInfo> = emptyList()
     private var lastRawCourses: List<SceneOption> = emptyList()
+    private var lastV2701StudyCatalog: V2701StudyCatalog? = null
+    private var lastV2701StudyOffers: Map<String, V2701StudyOffer> = emptyMap()
+    private var v2701ConfirmedOwner = ""
+    private var v2701StudyUnsupportedOwner = ""
+    private var v2701WorkUnsupportedOwner = ""
+
+    private fun isOwnerV2701(owner: String): Boolean =
+        (owner.isNotBlank() && v2701ConfirmedOwner == owner) || isV2701Confirmed()
+
+    private fun markOwnerV2701(owner: String) {
+        if (owner.isNotBlank()) v2701ConfirmedOwner = owner
+        v2701StudyUnsupportedOwner = ""
+        v2701WorkUnsupportedOwner = ""
+        onV2701Detected()
+    }
+
+    /** 委托刷新或开工后回写指定职业的最新 v2701 委托列表到内存与磁盘缓存，保持后续焦点职业评分鲜活。 */
+    @Synchronized
+    fun updateV2701WorkCache(careerType: Long, catalog: V2701WorkCatalog, owner: String = currentOwner()) {
+        if (careerType <= 0L || catalog.offers.isEmpty()) return
+        val opts = catalog.offers.map { it.toSceneOption() }
+        val memory = memoryFor(owner)
+        synchronized(memory) {
+            memory.jobs[careerType] = opts
+        }
+        if (owner.isNotBlank()) runCatching {
+            synchronized(cache) {
+                val raw = cache.loadFor(owner)
+                val meta = Meta.decode(raw)
+                val merged = LinkedHashMap(JobCache.decode(raw))
+                val name = catalog.careerName.ifBlank { merged[careerType]?.first ?: "type=$careerType" }
+                merged[careerType] = name to opts
+                val root = JSONObject(JobCache.encode(merged, clock()))
+                    .put("owner", owner)
+                    .put("day", if (meta.day >= 0) meta.day else gameDay(clock()))
+                    .put("stage", if (meta.stage >= 0) meta.stage else lastStage)
+                    .put("career_list", JSONArray().apply {
+                        meta.careers.forEach { put(JSONObject().put("t", it.careerType).put("name", it.name)) }
+                    })
+                cache.save(root.toString())
+            }
+        }
+    }
 
     private fun <T> guarded(what: String, block: () -> T): PetResult<T> =
         if (failRead == what) PetResult.Transport("调试注入：$what 读取失败") else PetResult.read(block)
@@ -201,45 +294,165 @@ class CatalogReader(
             lastStage = 0L
             lastCourses = emptyList()
             lastRawCourses = emptyList()
+            lastV2701StudyCatalog = null
+            lastV2701StudyOffers = emptyMap()
+            v2701StudyUnsupportedOwner = ""
+            v2701WorkUnsupportedOwner = ""
         }
         val rawCache = cache.loadFor(owner)
         val meta = Meta.decode(rawCache)
         val today = gameDay(clock())
+        val cachedBefore = JobCache.decode(rawCache)
         // 进程重启时若磁盘缓存已是当日完整结构，不再重复发起 9 包全量刷新，减少冷启动发包突刺
         if (coldReason == "启动" && meta.day == today && meta.stage > 0 &&
-            meta.careers.isNotEmpty() && JobCache.decode(rawCache).isNotEmpty()
+            meta.careers.isNotEmpty() && cachedBefore.isNotEmpty()
         ) {
             coldReason = ""
         }
-        val full = coldReason.isNotEmpty() || meta.day != today
-        val why = when { coldReason.isNotEmpty() -> coldReason; meta.day != today -> "新的一天（5:00 刷新）"; else -> "" }
-        if (full) {
-            counted("stage") { fetchStage() }.getOrNull()?.let { st ->
-                if (meta.stage >= 0 && st != meta.stage) log("🎓 学院阶段变化 ${meta.stage}→$st，目录全量重读")
-                lastStage = st
-            }
-        } else if (lastStage <= 0 && meta.stage > 0) lastStage = meta.stage
-        val stage = lastStage
+        var full = coldReason.isNotEmpty() || meta.day != today
+        var why = when { coldReason.isNotEmpty() -> coldReason; meta.day != today -> "新的一天（5:00 刷新）"; else -> "" }
 
-        val cr = counted("courses") { fetchCourses(stage) }
-        val rawCourses: List<SceneOption>
-        val courses: List<CourseInfo>
-        if (cr is PetResult.Ok) {
-            rawCourses = cr.value
-            courses = rawCourses.map { SceneEconomics.parseCourse(it) }
-            if (courses.isNotEmpty()) { lastCourses = courses; lastRawCourses = rawCourses }
-        } else {
-            courses = lastCourses; rawCourses = lastRawCourses
-            log("🎓 学院课程本轮读失败（不是没课），沿用上一份 ${courses.size} 门：${cr.describe()}")
+        // —— 1) 学习课程：v2701 优先（0x9fc1_0），仅在旧账号/未实现 v2701 时回退旧版 0x9ab2 ——
+        var stage = if (lastStage > 0) lastStage else meta.stage.coerceAtLeast(0L)
+        var rawCourses: List<SceneOption> = emptyList()
+        var courses: List<CourseInfo> = emptyList()
+        var v27StudyCat: V2701StudyCatalog? = null
+        var v27StudyMap: Map<String, V2701StudyOffer> = emptyMap()
+        var usedV27Study = false
+
+        val studyFetcher = fetchV2701Study
+        val tryV27Study = studyFetcher != null && (isOwnerV2701(owner) || v2701StudyUnsupportedOwner != owner)
+        if (tryV27Study) {
+            val vr = counted("courses") { studyFetcher.invoke() }
+            if (vr is PetResult.Ok && vr.value.offers.isNotEmpty()) {
+                usedV27Study = true
+                markOwnerV2701(owner)
+                val topCat = vr.value
+                val st = topCat.stage.toLong()
+                if (st > 0L) {
+                    if (meta.stage >= 0 && st != meta.stage && full) log("🎓 学院阶段变化 ${meta.stage}→$st，目录全量重读")
+                    lastStage = st
+                    stage = st
+                }
+                val merged = LinkedHashMap<String, V2701StudyOffer>()
+                topCat.offers.forEach { o -> if (o.eventId.isNotBlank()) merged.putIfAbsent(o.eventId, o) }
+                // 若最高年级缺失任一基础属性（力/智/魅）的已解锁课，按缺失属性补读对应前置年级或上一已解锁年级（最多 2 次），
+                // 防止开职业/排班/最优调度在多属性前置分散在不同年级时缺课停摆
+                val unlockedAttrs = merged.values
+                    .filter { !it.locked && it.buttonText != "未解锁" && it.durationSec > 0L }
+                    .flatMap { it.attrLabels() }
+                    .toMutableSet()
+                val missingAttrs = listOf("力量", "智力", "魅力").filter { it !in unlockedAttrs }.toSet()
+                if (missingAttrs.isNotEmpty() && fetchV2701StudyGrade != null) {
+                    val targets = LinkedHashSet<Pair<Int, Int>>()
+                    for (attr in missingAttrs) {
+                        val pr = topCat.offers.firstOrNull { o ->
+                            o.locked && o.prereq != null && attr in o.attrLabels()
+                        }?.prereq
+                        if (pr != null && pr.stage > 0 && pr.grade > 0) {
+                            targets += pr.stage to pr.grade
+                        }
+                    }
+                    if (targets.isEmpty()) {
+                        topCat.offers.firstOrNull { it.locked && it.prereq != null }?.prereq
+                            ?.takeIf { it.stage > 0 && it.grade > 0 }
+                            ?.let { targets += it.stage to it.grade }
+                    }
+                    if (topCat.stage > 0) {
+                        val curGrade = topCat.currentGrade?.grade ?: 0
+                        topCat.grades
+                            .filter { !it.locked && it.grade > 0 && (curGrade <= 0 || it.grade < curGrade) }
+                            .maxByOrNull { it.grade }
+                            ?.let { targets += topCat.stage to it.grade }
+                    }
+                    var fetchedExtra = 0
+                    for ((altStage, altGrade) in targets) {
+                        if (fetchedExtra >= 2 || listOf("力量", "智力", "魅力").all { it in unlockedAttrs }) break
+                        if (altStage == topCat.stage && altGrade == (topCat.currentGrade?.grade ?: 0)) continue
+                        fetchedExtra++
+                        val altRes = counted("courses") { fetchV2701StudyGrade.invoke(altStage, altGrade) }
+                        altRes.getOrNull()?.offers?.forEach { o ->
+                            if (o.eventId.isNotBlank() && !o.locked && o.buttonText != "未解锁") {
+                                merged.putIfAbsent(o.eventId, o)
+                                if (o.durationSec > 0L) unlockedAttrs += o.attrLabels()
+                            }
+                        }
+                    }
+                }
+                val allOffers = merged.values.toList()
+                rawCourses = allOffers.map { it.toSceneOption() }
+                courses = allOffers.map { it.toCourseInfo() }
+                v27StudyCat = topCat
+                v27StudyMap = merged
+                if (courses.isNotEmpty()) {
+                    lastCourses = courses
+                    lastRawCourses = rawCourses
+                    lastV2701StudyCatalog = topCat
+                    lastV2701StudyOffers = merged
+                }
+            } else if (vr is PetResult.Ok || (vr is PetResult.Rejected && !isOwnerV2701(owner))) {
+                // 旧版账号或未模拟 v2701 的单测环境：静默回退旧版目录
+                if (!isOwnerV2701(owner) && owner.isNotBlank()) v2701StudyUnsupportedOwner = owner
+            } else if (isOwnerV2701(owner)) {
+                // 已确认 v2701 账号遇瞬时网络失败：沿用上一份 v2701 课程，绝不混入旧版 0x9ab2
+                usedV27Study = true
+                courses = lastCourses
+                rawCourses = lastRawCourses
+                v27StudyCat = lastV2701StudyCatalog
+                v27StudyMap = lastV2701StudyOffers
+                log("🎓 v2701 学院课程本轮读失败（不是没课），沿用上一份 ${courses.size} 门：${vr.describe()}")
+            }
         }
 
-        val (rawJobs, sources) = readJobs(full, meta, extraFocusCareers, owner, rawCache, today, stage)
+        if (!usedV27Study) {
+            if (full) {
+                counted("stage") { fetchStage() }.getOrNull()?.let { st ->
+                    if (meta.stage >= 0 && st != meta.stage) log("🎓 学院阶段变化 ${meta.stage}→$st，目录全量重读")
+                    lastStage = st
+                }
+            } else if (lastStage <= 0 && meta.stage > 0) lastStage = meta.stage
+            stage = lastStage
+
+            val cr = counted("courses") { fetchCourses(stage) }
+            if (cr is PetResult.Ok) {
+                rawCourses = cr.value
+                courses = rawCourses.map { SceneEconomics.parseCourse(it) }
+                if (courses.isNotEmpty()) { lastCourses = courses; lastRawCourses = rawCourses }
+            } else {
+                courses = lastCourses; rawCourses = lastRawCourses
+                log("🎓 学院课程本轮读失败（不是没课），沿用上一份 ${courses.size} 门：${cr.describe()}")
+            }
+        }
+
+        // 若本号已确认 v2701 但磁盘岗位缓存仍是旧版（缺少 v2701EventId），立即升级全量刷新一次全部已解锁职业的 v2701 委托
+        if (!full && isOwnerV2701(owner) && fetchV2701Work != null && cachedBefore.isNotEmpty() &&
+            cachedBefore.values.none { (_, list) -> list.any { it.v2701EventId.isNotEmpty() } }
+        ) {
+            full = true
+            why = "升级 v2701 动态委托目录"
+        }
+
+        val workRead = readJobs(full, meta, extraFocusCareers, owner, rawCache, today, stage)
+        val rawJobs = workRead.rawJobs
+        val sources = workRead.sources
         val jobs = rawJobs.map { (type, o) -> withLearned(SceneEconomics.parseJob(o, type)) }
         if (full) {
             coldReason = ""
             log("📚 目录结构全量刷新（$why）：职业 ${sources.size} 个，读包 $packets 个")
         }
-        return Catalog(courses, rawCourses, jobs, rawJobs.map { it.second }, stage, sources, packets, full)
+        return Catalog(
+            courses = courses,
+            rawCourses = rawCourses,
+            jobs = jobs,
+            rawJobs = rawJobs.map { it.second },
+            stage = stage,
+            jobSources = sources,
+            packets = packets,
+            fullRefresh = full,
+            v2701StudyCatalog = v27StudyCat,
+            v2701StudyOffers = v27StudyMap,
+            v2701WorkCatalogs = workRead.v2701Catalogs,
+        )
     }
 
     /** 缓存里的结构元数据：游戏日、阶段、已解锁职业（与岗位缓存同一份 JSON）。 */
@@ -261,11 +474,27 @@ class CatalogReader(
         v.second.map { o -> JobCatalog.of(SceneEconomics.parseJob(o, type), v.first, o.duration) }
     }
 
-    /** @return (careerType, 条目) 列表（只含 canDo），以及每个职业的来源。 */
+    private data class WorkReadResult(
+        val rawJobs: List<Pair<Long, SceneOption>>,
+        val sources: Map<Long, String>,
+        val v2701Catalogs: Map<Long, V2701WorkCatalog>,
+    )
+
+    /** 过滤本职业进决策的条目：v2701 下未允许耗心情时优先剥离耗心情委托（全耗心情才兜底）。 */
+    private fun filterJobsForDecision(jobs: List<SceneOption>): List<SceneOption> {
+        val doable = jobs.filter { it.canDo }
+        if (doable.isEmpty() || config.workAllowMoodCost || doable.none { it.v2701EventId.isNotEmpty() }) {
+            return doable
+        }
+        val noMood = doable.filter { it.moodCost <= 0 }
+        return noMood.ifEmpty { doable }
+    }
+
+    /** @return (careerType, 条目) 列表（只含可做项），每个职业来源及本轮现读的 v2701 委托目录。 */
     private fun readJobs(
         full: Boolean, meta: Meta, extraFocusCareers: Set<Long>, owner: String,
         rawCache: String, today: Long, stage: Long,
-    ): Pair<List<Pair<Long, SceneOption>>, Map<Long, String>> {
+    ): WorkReadResult {
         val cached = JobCache.decode(rawCache)
         val memory = memoryFor(owner)
         val careers = if (!full && meta.careers.isNotEmpty()) meta.careers else {
@@ -289,6 +518,7 @@ class CatalogReader(
         val out = ArrayList<Pair<Long, SceneOption>>()
         val sources = LinkedHashMap<Long, String>()
         val fresh = LinkedHashMap<Long, Pair<String, List<SceneOption>>>()
+        val v2701Catalogs = LinkedHashMap<Long, V2701WorkCatalog>()
         val invalid = HashSet<Long>()
         val failedNames = ArrayList<String>()
         // 预设/手动步骤点名的岗位都要现读。其他职业常态下只查单个焦点，失效再扩展。
@@ -300,6 +530,52 @@ class CatalogReader(
 
         fun readCareer(c: CareerInfo, forDecision: Boolean) {
             val type = c.careerType
+            val workFetcher = fetchV2701Work
+            val tryV27 = workFetcher != null && (isOwnerV2701(owner) || v2701WorkUnsupportedOwner != owner)
+            if (tryV27) {
+                val vr = counted("jobs") { workFetcher.invoke(type) }
+                when {
+                    vr is PetResult.Ok && vr.value.offers.isNotEmpty() -> {
+                        markOwnerV2701(owner)
+                        onV2701WorkCatalog(vr.value)
+                        v2701Catalogs[type] = vr.value
+                        val opts = vr.value.offers.map { it.toSceneOption() }
+                        fresh[type] = (vr.value.careerName.ifBlank { c.name }) to opts
+                        sources[type] = "fresh"
+                        if (forDecision) filterJobsForDecision(opts).forEach { out += type to it }
+                        return
+                    }
+                    vr is PetResult.Rejected && (vr.code in Proto.CAREER_GATE_CODES || vr.message.contains("未达到该职业参与要求")) -> {
+                        log("💼 「${c.name}」未达参与要求，跳过")
+                        sources[type] = "gated"
+                        invalid += type
+                        return
+                    }
+                    vr is PetResult.Ok && isOwnerV2701(owner) -> {
+                        sources[type] = "empty"
+                        invalid += type
+                        return
+                    }
+                    vr is PetResult.Ok || (vr is PetResult.Rejected && !isOwnerV2701(owner)) -> {
+                        if (!isOwnerV2701(owner) && owner.isNotBlank()) v2701WorkUnsupportedOwner = owner
+                        // 回落旧版 0x9ab2
+                    }
+                    isOwnerV2701(owner) -> {
+                        // 已确认 v2701 账号遇传输异常：仅回落本号 v2701 缓存，绝不退回旧版 0x9ab2
+                        val mem = synchronized(memory) { memory.jobs[type] }
+                        val fallback = mem ?: cached[type]?.second
+                        sources[type] = when {
+                            mem != null -> "memory"
+                            fallback != null -> "cache"
+                            else -> "missing"
+                        }
+                        failedNames += "${c.name}(${vr.describe().take(30)})"
+                        if (forDecision) filterJobsForDecision(fallback.orEmpty()).forEach { out += type to it }
+                        return
+                    }
+                }
+            }
+
             var r = counted("jobs") { fetchJobs(type, Proto.OUTDOOR_V) }
             if (r is PetResult.Ok && r.value.isEmpty()) {
                 val r3 = counted("jobs") { fetchJobs(type, Proto.ADVENTURE_CATALOG_V) }
@@ -335,7 +611,7 @@ class CatalogReader(
                     fallback.orEmpty()
                 }
             }
-            if (forDecision) jobs.filter { it.canDo }.forEach { out += type to it }
+            if (forDecision) filterJobsForDecision(jobs).forEach { out += type to it }
         }
 
         pool.filter { it.careerType in focus }.forEach { readCareer(it, forDecision = true) }
@@ -382,16 +658,75 @@ class CatalogReader(
                 cache.save(root.toString())
             }
         }
-        return out to sources
+        return WorkReadResult(out, sources, v2701Catalogs)
     }
 
-    /** 缓存里工分/小时最高的职业（只看可做的档）。 */
-    private fun bestCached(pool: List<CareerInfo>, cached: Map<Long, Pair<String, List<SceneOption>>>): Long? =
-        pool.mapNotNull { c ->
-            val best = cached[c.careerType]?.second?.filter { it.canDo }?.map { SceneEconomics.parseJob(it, c.careerType) }
-                ?.maxOfOrNull { j -> if (j.durationMin > 0) j.points * 60.0 / j.durationMin else 0.0 } ?: return@mapNotNull null
-            c.careerType to best
-        }.maxByOrNull { it.second }?.first
+    /**
+     * 按当前调度目标从缓存中挑出最划算的焦点职业（只看可做的档）：
+     * - 工分导向（工分优先 / 冲榜工分榜 / 最优排班工分方案 / 打工优先）：按「工分/小时」降序，
+     *   **工分并列时按「净金币/小时」降序决胜**（防止同为 72 工分/h 时落到排首位的低星职业如涂鸦小徒）；
+     * - 金币/属性/日常导向（金币优先 / 属性优先 / 最优排班金币方案 / 开职业）：按「扣补给净金币/小时」降序，
+     *   确保满级高星职业（如 4 星织梦师）稳稳胜出，不再误锁低级职业。
+     */
+    private fun bestCached(pool: List<CareerInfo>, cached: Map<Long, Pair<String, List<SceneOption>>>): Long? {
+        val preferPoints = config.workFirst ||
+            (config.solverMode && config.autoGoal == AutoGoal.POINTS) ||
+            (config.presetMode && config.presetSchedule == io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_POINTS_SAFE) ||
+            (config.rankMode && config.rankTrack == RankPlanner.Track.WORK)
+        val hirePriced = config.effectiveAutoHireFriend || config.effectiveLinkWorkHireOn
+        val biscuitPrice = config.biscuitPrice.coerceAtLeast(0)
+        val soapPrice = config.soapPrice.coerceAtLeast(0)
+
+        data class CareerMetric(val careerType: Long, val pointsHr: Double, val netGoldHr: Double, val hasGold: Boolean)
+
+        val metrics = pool.mapNotNull { c ->
+            val rawList = filterJobsForDecision(cached[c.careerType]?.second.orEmpty())
+            val jobs = rawList
+                .map { withLearned(SceneEconomics.parseJob(it, c.careerType)) }
+                .filter { it.durationMin > 0 }
+            if (jobs.isEmpty()) return@mapNotNull null
+            val ptsHr = jobs.maxOfOrNull { j -> j.points * 60.0 / j.durationMin } ?: 0.0
+            val priced = jobs.filter { it.incomeKnown }
+            val netGoldHr = priced.maxOfOrNull { j ->
+                val bonus = if (hirePriced) {
+                    val cap = if (j.hireBonusCap > 0) j.hireBonusCap else (daily?.bonusCap(j.careerType, j.durationMin) ?: 0)
+                    cap
+                } else 0
+                val supply = j.staminaCost / 10.0 * biscuitPrice + j.cleanCost / 10.0 * soapPrice
+                (j.income + bonus - supply) * 60.0 / j.durationMin
+            } ?: Double.NEGATIVE_INFINITY
+            CareerMetric(c.careerType, ptsHr, netGoldHr, priced.isNotEmpty())
+        }
+        if (metrics.isEmpty()) return null
+
+        val cmp = Comparator<CareerMetric> { a, b ->
+            if (preferPoints) {
+                val pCmp = compareDouble(b.pointsHr, a.pointsHr)
+                if (pCmp != 0) return@Comparator pCmp
+                val gAvailCmp = b.hasGold.compareTo(a.hasGold)
+                if (gAvailCmp != 0) return@Comparator gAvailCmp
+                compareDouble(b.netGoldHr, a.netGoldHr)
+            } else {
+                val gAvailCmp = b.hasGold.compareTo(a.hasGold)
+                if (gAvailCmp != 0) return@Comparator gAvailCmp
+                val gCmp = compareDouble(b.netGoldHr, a.netGoldHr)
+                if (gCmp != 0) return@Comparator gCmp
+                compareDouble(b.pointsHr, a.pointsHr)
+            }
+        }
+        return metrics.sortedWith(cmp).first().careerType
+    }
+
+    private fun compareDouble(a: Double, b: Double): Int = when {
+        a == b -> 0
+        a.isNaN() && b.isNaN() -> 0
+        a.isNaN() -> -1
+        b.isNaN() -> 1
+        a.isInfinite() || b.isInfinite() -> a.compareTo(b)
+        kotlin.math.abs(a - b) <= 1e-6 -> 0
+        a > b -> 1
+        else -> -1
+    }
 
     /**
      * 目录不报金币时，用结算明细里同一档位的**历史实收均值**补上（定价读数 ≥1 个样本，开关 learn_rewards_on）。

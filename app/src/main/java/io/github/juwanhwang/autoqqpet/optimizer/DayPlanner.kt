@@ -4,6 +4,9 @@ import io.github.juwanhwang.autoqqpet.pet.AdventureInfo
 import io.github.juwanhwang.autoqqpet.pet.Attr
 import io.github.juwanhwang.autoqqpet.pet.CourseInfo
 import io.github.juwanhwang.autoqqpet.pet.JobInfo
+import io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog
+import io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer
+import io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog
 
 /** 决策动作。 */
 enum class Kind { STUDY, WORK, ADVENTURE, PK, FEED, BATH, IDLE }
@@ -28,6 +31,20 @@ data class Decision(
     val trace: String = "",
     /** 短码（进“当日决策统计”）：量级小、只按计数增长，用来回答“为什么一整天都在冒险”。 */
     val cause: String = "",
+    /** 显式指定的学习目标属性（如开职业模式冲刺大明星的 `Attr.CHARM`），供 v2701 选课严守属性边界。 */
+    val targetAttr: Attr? = null,
+    /** v2701 原生选中的课程/委托事件 ID（非空时 startMain 优先直接命中本轮快照中已读到的对象）。 */
+    val v2701EventId: String = "",
+    /** 冲榜周日跨零点卡分标记：要求 v2701 选课/选单必须挑能跨过周一 00:02 的长档。 */
+    val crossMidnight: Boolean = false,
+    /** 冲榜周日跨零点所需的最小任务秒数（>0 时拦截所有跨不过零点的短档）。 */
+    val minDurationSec: Long = 0L,
+    /** 单次任务允许的最大时长秒数（用于最优排班/最优调度/开职业打工午夜不跨 0 点与冲榜尾盘约束；0=不限）。 */
+    val maxDurationSec: Long = 0L,
+    /** 自定义排班钉住的 v2701 学园阶段（1初级/2中级/3高级/4进修；0=跟随宠物当前最高学园）。 */
+    val schoolStage: Int = 0,
+    /** 自定义排班钉住的 v2701 学园年级（1..16；0=跟随目标学园当前年级）。 */
+    val schoolGrade: Int = 0,
 )
 
 /** 快照：喂给规划器的实时状态。 */
@@ -73,6 +90,12 @@ data class Snapshot(
     val bathBlocked: Boolean = false,
     /** 带服务器疲劳文案的档位（这一档做完会跨过 8 小时疲劳线）：只降权该档，不剔整类。 */
     val fatigueTextSubs: Set<Long> = emptySet(),
+    /** 本轮快照读取到的 v2701 最高学园学习目录（供 UI 推送与免重复读包复用）。 */
+    val v2701StudyCatalog: V2701StudyCatalog? = null,
+    /** 本轮快照聚合的 v2701 学习课程映射（按 eventId 索引，含最高年级与补查的前置/上一解锁年级）。 */
+    val v2701StudyOffers: Map<String, V2701StudyOffer> = emptyMap(),
+    /** 本轮快照已现读的 v2701 打工委托目录（按 careerType 索引，免 startMain 重复读包）。 */
+    val v2701WorkCatalogs: Map<Long, V2701WorkCatalog> = emptyMap(),
 )
 
 /**
@@ -206,7 +229,7 @@ class DayPlanner(
             val r = courseRate(it, crossFactor(it.durationMin, s.fatigueMin, it.subEventType in s.fatigueTextSubs))
             if (r > 0) cands += Cand(
                 Kind.STUDY, it.name, r,
-                "+${it.attrGain}${attrLabel(it.attr)} ${it.durationMin}min 学费${it.fee}", 0, it.subEventType,
+                "+${it.attrGain}${attrLabel(it.attr)} ${it.durationMin}min 学费${it.fee}", 0, it.subEventType, it.v2701EventId,
             )
         }
         if (adventureEnabled && s.adventureLeft > 0 && !s.advGoldCapped) {
@@ -221,7 +244,7 @@ class DayPlanner(
         }
         for (j in freshJobs.filter { it.canDo }) {
             val r = jobRate(j, crossFactor(j.durationMin, s.fatigueMin, j.subEventType in s.fatigueTextSubs))
-            if (r > 0) cands += Cand(Kind.WORK, j.name, r, "金币${if (j.incomeKnown) j.income else "?"} 工分${j.points} ${j.durationMin}min", 2, j.subEventType)
+            if (r > 0) cands += Cand(Kind.WORK, j.name, r, "金币${if (j.incomeKnown) j.income else "?"} 工分${j.points} ${j.durationMin}min", 2, j.subEventType, j.v2701EventId)
         }
 
         // ↓↓↓ 以下只用于日志（trace）：全部取上面已经算好的量与纯计数，不参与任何筛选与择优。
@@ -306,7 +329,14 @@ class DayPlanner(
                 " 打工=" + (work?.let { "%.1f".format(it.rate) } ?: "无") +
                 " 冒险=" + (cands.filter { it.kind == Kind.ADVENTURE }.maxOfOrNull { it.rate }?.let { "%.1f".format(it) } ?: "无")
         }.getOrDefault("")
-        return Decision(chosen.kind, chosen.name, "$tag rate=${"%.1f".format(chosen.rate)}等效属性/h ｜ ${chosen.note}$candText", chosen.sub, trace = traceText, cause = rule)
+        val chosenStudyAttr = if (chosen.kind == Kind.STUDY) {
+            bestStudy?.attr?.takeIf { it != Attr.NONE && it != Attr.RANDOM }
+                ?: targetAttr.takeIf { it != Attr.NONE && it != Attr.RANDOM }
+        } else null
+        return Decision(
+            chosen.kind, chosen.name, "$tag rate=${"%.1f".format(chosen.rate)}等效属性/h ｜ ${chosen.note}$candText",
+            chosen.sub, trace = traceText, cause = rule, targetAttr = chosenStudyAttr, v2701EventId = chosen.v2701EventId,
+        )
     }
 
     /**
@@ -314,7 +344,7 @@ class DayPlanner(
      * [sub] 带上目录项编号：执行时按它取原始发包参数，比按名字找可靠（同名条目真机见过）。
      */
     private data class Cand(
-        val kind: Kind, val name: String, val rate: Double, val note: String, val priority: Int, val sub: Long = 0L,
+        val kind: Kind, val name: String, val rate: Double, val note: String, val priority: Int, val sub: Long = 0L, val v2701EventId: String = "",
     )
 
     private fun attrLabel(a: Attr): String = when (a) {

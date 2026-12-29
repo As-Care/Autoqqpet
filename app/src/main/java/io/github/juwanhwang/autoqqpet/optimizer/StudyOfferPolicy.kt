@@ -19,9 +19,15 @@ object StudyOfferPolicy {
     data class Context(
         val preferredName: String = "",
         val preferredAttr: String = "",
+        /** true = 严守 [preferredAttr] 属性边界（自定义排班固定属性/均衡轮转、开职业或常规单属性），绝不跨属性替补。 */
+        val strictAttr: Boolean = false,
         val preferredDurationMin: Int = 0,
         val strictDurationMin: Int = 0,
         val inRankMode: Boolean = false,
+        /** 冲榜周日跨零点卡分模式：必须挑能跨过周一 00:02 的最长课程，绝不被时薪短课覆盖。 */
+        val crossMidnight: Boolean = false,
+        /** 跨零点卡分所需的最小单课秒数（>0 时剔除跨不过零点的短课）。 */
+        val minDurationSec: Long = 0L,
         val maxDurationSec: Long = 0L,
         val goldAvailable: Int = -1,
     )
@@ -34,39 +40,148 @@ object StudyOfferPolicy {
         val reason: String = "",
     )
 
-    /** 提取课程主要关联属性（力量/智力/魅力），优先从奖励名推断，兜底用 `attrTagIds`（1力/2智/3魅）。 */
-    fun attrLabelsOf(offer: V2701StudyOffer): Set<String> {
-        val out = LinkedHashSet<String>()
-        offer.rewards.forEach { r ->
-            if (r.name.contains("力量") || r.code.contains("strength", ignoreCase = true)) out += "力量"
-            if (r.name.contains("智力") || r.code.contains("intel", ignoreCase = true)) out += "智力"
-            if (r.name.contains("魅力") || r.code.contains("charm", ignoreCase = true)) out += "魅力"
-        }
-        if (out.isEmpty()) {
-            offer.attrTagIds.forEach { id ->
-                when (id) {
-                    1 -> out += "力量"
-                    2 -> out += "智力"
-                    3 -> out += "魅力"
-                }
-            }
-        }
-        return out
+    /** 带学园/年级定位信息的 v2701 课程候选，用于跨学园补修未结课课程。 */
+    data class ScopedStudyOffer(
+        val stage: Int,
+        val grade: Int,
+        val schoolName: String = "",
+        val gradeName: String = "",
+        val offer: V2701StudyOffer,
+    ) {
+        val locationLabel: String
+            get() = listOf(schoolName, gradeName).filter { it.isNotBlank() }.joinToString(" · ")
     }
 
-    fun primaryAttrOf(offer: V2701StudyOffer): String? = attrLabelsOf(offer).firstOrNull()
+    data class UnfinishedBonusContext(
+        /** 属性过滤：`"auto"` 或空表示全部属性自动补修；否则仅补修指定属性（`"力量"` / `"智力"` / `"魅力"`）。 */
+        val attrFilter: String = "auto",
+        /** 可用学费预算（已扣 `goldReserve`；`< 0` 表示不限制）。 */
+        val goldAvailable: Int = -1,
+        /** 允许的最大单节课时秒数（用于午夜不跨 0 点保护；`0` 表示不限制）。 */
+        val maxDurationSec: Long = 0L,
+    )
+
+    data class UnfinishedBonusSelection(
+        val target: ScopedStudyOffer? = null,
+        val ownerNeedCare: Boolean = false,
+        val needStamina: Int = 0,
+        val needClean: Int = 0,
+        val reason: String = "",
+    )
+
+    /** 判定当前是否已进入疲劳期（满 8 小时 480 分钟或服务端已确认整体疲劳），可触发疲劳后动作。 */
+    fun isFatiguedForPostAction(fatigueMinutesToday: Int, payTired: Boolean): Boolean =
+        fatigueMinutesToday >= FATIGUE_CAP_MIN || payTired
+
+    /**
+     * 疲劳后补修未结课课程纯逻辑策略：
+     * - 仅选择「已解锁 + 尚未结课（`hasCompletionBonusRemaining`）+ 匹配属性过滤 + 不跨 0 点 + 学费在预算内」的课程；
+     * - 排序优先收割结课额外属性奖励：
+     *   1. 距离结课剩余课时最少（如 `1/2` 差 1 节拿结课奖励优先于 `0/2`）；
+     *   2. 单节耗时更短（疲劳期常规属性打折，短课最快拿到固定结课奖励）；
+     *   3. 学园阶段与年级由高到低（高学园/高年级结课属性奖励更丰厚）；
+     *   4. 学费更低。
+     */
+    fun selectUnfinishedBonus(
+        candidates: List<ScopedStudyOffer>,
+        ctx: UnfinishedBonusContext = UnfinishedBonusContext(),
+    ): UnfinishedBonusSelection {
+        if (candidates.isEmpty()) return UnfinishedBonusSelection(reason = "未扫到任何课程")
+
+        val unfinished = candidates.filter { sc ->
+            val o = sc.offer
+            o.eventId.isNotBlank() && !o.locked && o.buttonText != "未解锁" && o.hasCompletionBonusRemaining
+        }
+        if (unfinished.isEmpty()) return UnfinishedBonusSelection(reason = "当前范围内无未结课课程")
+
+        val cleanAttr = if (ctx.attrFilter.trim().equals("auto", ignoreCase = true) || ctx.attrFilter.isBlank()) {
+            ""
+        } else {
+            normalizeAttr(ctx.attrFilter)
+        }
+        val attrMatched = if (cleanAttr.isNotEmpty()) {
+            unfinished.filter { matchesAttr(it.offer, cleanAttr) }
+        } else {
+            unfinished
+        }
+        if (attrMatched.isEmpty()) {
+            return UnfinishedBonusSelection(reason = "当前范围内无未结课的${cleanAttr}课程")
+        }
+
+        val timeValid = if (ctx.maxDurationSec > 0L) {
+            attrMatched.filter { it.offer.durationSec in 1L..ctx.maxDurationSec }
+        } else {
+            attrMatched
+        }
+        if (timeValid.isEmpty()) {
+            return UnfinishedBonusSelection(reason = "距 00:00 剩余时间不足以完成未结课课程")
+        }
+
+        val affordable = if (ctx.goldAvailable >= 0) {
+            timeValid.filter { it.offer.goldCost <= ctx.goldAvailable.toLong() }
+        } else {
+            timeValid
+        }
+        if (affordable.isEmpty()) {
+            return UnfinishedBonusSelection(reason = "当前可用金币不足以支付未结课课程学费")
+        }
+
+        val ready = affordable.filter { it.offer.canDo && !it.offer.ownerNeedCare }
+        if (ready.isEmpty()) {
+            val careBlocked = affordable.filter { it.offer.ownerNeedCare }
+            if (careBlocked.isNotEmpty()) {
+                val needStamina = careBlocked.filter { it.offer.staminaCost > 0L }.minOfOrNull { it.offer.staminaCost.toInt() } ?: 0
+                val needClean = careBlocked.filter { it.offer.cleanCost > 0L }.minOfOrNull { it.offer.cleanCost.toInt() } ?: 0
+                return UnfinishedBonusSelection(
+                    ownerNeedCare = true,
+                    needStamina = needStamina,
+                    needClean = needClean,
+                    reason = "未结课课程需先补给体力/清洁",
+                )
+            }
+            return UnfinishedBonusSelection(reason = "当前无可直接开课的未结课课程")
+        }
+
+        val picked = ready.minWith(
+            compareBy<ScopedStudyOffer> { it.offer.remainingLessons }
+                .thenBy { if (it.offer.durationSec > 0L) it.offer.durationSec else Long.MAX_VALUE }
+                .thenByDescending { it.stage }
+                .thenByDescending { it.grade }
+                .thenBy { it.offer.goldCost }
+                .thenBy { it.offer.eventId },
+        )
+        val o = picked.offer
+        val prog = "${o.effectiveCompletedLessons}/${o.effectiveTotalLessons}"
+        val attrTag = o.primaryAttrLabel?.let { "·$it" }.orEmpty()
+        return UnfinishedBonusSelection(
+            target = picked,
+            reason = "未结课进度 $prog（差${o.remainingLessons}节拿结课奖励$attrTag）",
+        )
+    }
+
+    /** 提取课程主要关联属性（力量/智力/魅力），优先从奖励推断，兜底用 `attrTagIds`（1智/2力/3魅）。 */
+    fun attrLabelsOf(offer: V2701StudyOffer): Set<String> = offer.attrLabels()
+
+    fun primaryAttrOf(offer: V2701StudyOffer): String? = offer.primaryAttrLabel
 
     fun matchesAttr(offer: V2701StudyOffer, attr: String): Boolean {
         val clean = normalizeAttr(attr)
         if (clean.isEmpty()) return false
-        return clean in attrLabelsOf(offer)
+        return clean in offer.attrLabels()
     }
 
-    private fun normalizeAttr(raw: String): String = when {
-        raw.contains("力") || raw.equals("strength", ignoreCase = true) || raw.equals("str", ignoreCase = true) -> "力量"
-        raw.contains("智") || raw.equals("intel", ignoreCase = true) || raw.equals("int", ignoreCase = true) -> "智力"
-        raw.contains("魅") || raw.equals("charm", ignoreCase = true) || raw.equals("cha", ignoreCase = true) -> "魅力"
-        else -> ""
+    private fun normalizeAttr(raw: String): String {
+        val t = raw.trim()
+        return when {
+            t.contains("智力") || t == "智" || t.equals("intelligence", ignoreCase = true) ||
+                t.equals("intel", ignoreCase = true) || t.equals("int", ignoreCase = true) ||
+                t.equals("iq", ignoreCase = true) -> "智力"
+            t.contains("魅力") || t == "魅" || t.equals("charm", ignoreCase = true) ||
+                t.equals("cha", ignoreCase = true) -> "魅力"
+            t.contains("力量") || t == "力" || t.equals("strength", ignoreCase = true) ||
+                t.equals("str", ignoreCase = true) -> "力量"
+            else -> ""
+        }
     }
 
     fun creditPerHour(offer: V2701StudyOffer): Double {
@@ -79,10 +194,7 @@ object StudyOfferPolicy {
         val sec = offer.durationSec
         if (sec <= 0L) return 0.0
         val clean = normalizeAttr(attr)
-        val gain = offer.rewards.filter { r ->
-            if (clean.isNotEmpty()) r.name.contains(clean)
-            else r.name.contains("力量") || r.name.contains("智力") || r.name.contains("魅力")
-        }.sumOf { it.totalAmount }
+        val gain = offer.attrGain(clean)
         return if (gain > 0L) gain * 3600.0 / sec.toDouble() else 0.0
     }
 
@@ -94,17 +206,33 @@ object StudyOfferPolicy {
         }
         if (unlocked.isEmpty()) return Selection(reason = "当前年级无已解锁课程")
 
-        val timeValid = if (ctx.maxDurationSec > 0L) {
-            unlocked.filter { it.durationSec in 1L..ctx.maxDurationSec }
-        } else {
-            unlocked
+        val timeValid = unlocked.filter { o ->
+            val maxOk = ctx.maxDurationSec <= 0L || o.durationSec in 1L..ctx.maxDurationSec
+            val minOk = ctx.minDurationSec <= 0L || o.durationSec >= ctx.minDurationSec
+            maxOk && minOk
         }
-        if (timeValid.isEmpty()) return Selection(reason = "无满足尾盘剩余时长的课程")
+        if (timeValid.isEmpty()) {
+            val why = if (ctx.crossMidnight || ctx.minDurationSec > 0L) {
+                "当前无满足跨零点最小时长（≥${ctx.minDurationSec}s）的课程"
+            } else {
+                "无满足剩余时间窗口（≤${ctx.maxDurationSec}s）的课程"
+            }
+            return Selection(reason = why)
+        }
 
-        val durPool = if (ctx.strictDurationMin > 0) {
-            timeValid.filter { it.durationMin == ctx.strictDurationMin }.ifEmpty { timeValid }
+        val cleanAttr = normalizeAttr(ctx.preferredAttr)
+        val attrPool = if (ctx.strictAttr && cleanAttr.isNotEmpty()) {
+            timeValid.filter { matchesAttr(it, cleanAttr) }.also {
+                if (it.isEmpty()) return Selection(reason = "当前年级无已解锁的${cleanAttr}课程")
+            }
         } else {
             timeValid
+        }
+
+        val durPool = if (ctx.strictDurationMin > 0) {
+            attrPool.filter { it.durationMin == ctx.strictDurationMin }.ifEmpty { attrPool }
+        } else {
+            attrPool
         }
 
         val affordable = if (ctx.goldAvailable >= 0) {
@@ -128,6 +256,19 @@ object StudyOfferPolicy {
                 )
             }
             return Selection(reason = "当前无可直接开课的课程")
+        }
+
+        // 0. 冲榜周日跨零点卡分：最长可跨零点课程绝对优先（禁止短课凭高时薪抢跑）
+        if (ctx.crossMidnight) {
+            val picked = ready.maxWith(
+                compareBy<V2701StudyOffer> { it.durationSec }
+                    .thenBy { creditPerHour(it) }
+                    .thenBy { if (matchesAttr(it, ctx.preferredAttr)) 1 else 0 }
+                    .thenBy { it.studyCredit }
+                    .thenBy { if (it.recommended) 1 else 0 }
+                    .thenBy { -it.goldCost },
+            )
+            return Selection(offer = picked, reason = "冲榜跨零点最长课程优先")
         }
 
         // 1. 精确同名匹配（非冲榜或冲榜同名且时长允许时优先保留规划意图）

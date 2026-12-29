@@ -68,17 +68,42 @@ data class Step(
     val dur: Int = 0,
     /** 临时禁用：关掉的步执行时整步跳过，配置与当日进度都留着，重新打开接着算（免得切换配置要删了重加）。 */
     val enabled: Boolean = true,
+    /** v2701 学习钉住的学园阶段（1初级/2中级/3高级/4进修；0 = 自动跟随宠物当前最高学园）。 */
+    val schoolStage: Int = 0,
+    /** v2701 学习钉住的学园年级（1..16；0 = 跟随目标学园当前年级）。 */
+    val schoolGrade: Int = 0,
+    /** v2701 学园/年级展示名快照（如 `进修学院 1年级`）；空串时按阶段/年级自动推导。 */
+    val schoolLabel: String = "",
+    /** v2701 钉住的具体课程事件 ID（如 `advanced-g01-02`）；空串 = 该学院该属性自动择优。 */
+    val eventId: String = "",
 ) {
-    /** 界面上的一行，例：`打工 · 闪耀星屋 · 练习室加练 10分钟 · 6 次`。 */
+    val hasPinnedSchool: Boolean get() = kind == StepKind.STUDY && (schoolStage > 0 || schoolGrade > 0)
+    val hasPinnedCourse: Boolean get() = kind == StepKind.STUDY && eventId.isNotBlank()
+
+    /** 学园与年级的友好展示名（如 `进修学院 1年级`）。 */
+    fun schoolDisplayLabel(): String {
+        if (schoolLabel.isNotBlank()) return schoolLabel.trim()
+        return JobCatalog.V2701Schools.formatStageGrade(schoolStage, schoolGrade)
+    }
+
+    /** 界面上的一行，例：`学习 · 进修学院 1年级 · 力量 · 古法机构原理 45分钟 · 3 次`。 */
     fun summary(): String {
         val group = when (kind) {
             StepKind.WORK -> groupName.ifBlank { if (career > 0) "type=$career" else "任意职业" }
-            StepKind.STUDY -> attr.ifBlank { "任意属性" }
+            StepKind.STUDY -> {
+                val attrText = attr.ifBlank { "任意属性" }
+                val schText = if (hasPinnedSchool) schoolDisplayLabel() else ""
+                if (schText.isNotEmpty()) "$schText · $attrText" else attrText
+            }
             StepKind.ADVENTURE -> "冒险"
         }
         val what = when {
+            eventId.isNotBlank() && itemName.isNotBlank() && dur > 0 -> "$itemName ${dur}分钟"
+            eventId.isNotBlank() && itemName.isNotBlank() -> itemName
+            eventId.isNotBlank() -> eventId
             dur > 0 && itemName.isNotBlank() -> "$itemName ${dur}分钟"
             dur > 0 -> "${dur}分钟"
+            hasPinnedSchool -> itemName.ifBlank { "自动（未结课优先）" }
             else -> itemName.ifBlank { if (sub > 0) "#$sub" else "自动（取最划算的一条）" }
         }
         return "${kind.cn} · $group · $what · " + when (goal) {
@@ -231,6 +256,10 @@ data class Schedule(
                         n = st.optInt("n", 1),
                         dur = st.optInt("dur", 0).coerceIn(0, 1440),
                         enabled = st.optBoolean("enabled", true),
+                        schoolStage = st.optInt("school_stage", 0).coerceIn(0, 8),
+                        schoolGrade = st.optInt("school_grade", 0).coerceIn(0, 32),
+                        schoolLabel = st.optString("school_label", "").trim(),
+                        eventId = st.optString("event_id", "").trim(),
                     )
                 }
             }
@@ -267,7 +296,13 @@ data class Schedule(
                             .put("career", it.career).put("attr", it.attr).put("sub", it.sub)
                             .put("group", it.groupName).put("item", it.itemName)
                             .put("goal", it.goal.name).put("n", it.n).put("dur", it.dur)
-                            .put("enabled", it.enabled),
+                            .put("enabled", it.enabled)
+                            .apply {
+                                if (it.schoolStage > 0) put("school_stage", it.schoolStage)
+                                if (it.schoolGrade > 0) put("school_grade", it.schoolGrade)
+                                if (it.schoolLabel.isNotBlank()) put("school_label", it.schoolLabel.trim())
+                                if (it.eventId.isNotBlank()) put("event_id", it.eventId.trim())
+                            },
                     )
                 }
             })
@@ -299,6 +334,10 @@ data class Schedule(
                         n = st.optInt("n", 1),
                         dur = st.optInt("dur", 0).coerceIn(0, 1440),
                         enabled = st.optBoolean("enabled", true),
+                        schoolStage = st.optInt("school_stage", 0).coerceIn(0, 8),
+                        schoolGrade = st.optInt("school_grade", 0).coerceIn(0, 32),
+                        schoolLabel = st.optString("school_label", "").trim(),
+                        eventId = st.optString("event_id", "").trim(),
                     )
                 }
             }

@@ -986,7 +986,10 @@ private fun kindGlyph(k: StepKind): ImageVector = when (k) {
 
 private fun stepGroup(s: Step): String = when (s.kind) {
     StepKind.WORK -> s.groupName.ifBlank { if (s.career > 0) "type=${s.career}" else "任意职业" }
-    StepKind.STUDY -> s.attr.ifBlank { "任意属性" }
+    StepKind.STUDY -> {
+        val attrText = s.attr.ifBlank { "任意属性" }
+        if (s.hasPinnedSchool) "${s.schoolDisplayLabel()} · $attrText" else attrText
+    }
     StepKind.ADVENTURE -> "冒险"
 }
 
@@ -997,6 +1000,12 @@ internal fun stepTitle(s: Step): String {
 }
 
 private fun stepItem(s: Step): String = when {
+    s.hasPinnedCourse -> {
+        val base = s.itemName.ifBlank { s.eventId }
+        val durPart = if (s.dur > 0) " · ${Copy.duration(s.dur)}" else ""
+        "$base$durPart（已钉课程）"
+    }
+    s.hasPinnedSchool && s.itemName.isBlank() && s.dur == 0 -> "自动（未结课优先）"
     s.itemName.isNotBlank() && s.dur > 0 -> "${s.itemName} · ${Copy.duration(s.dur)}"
     s.itemName.isNotBlank() -> s.itemName
     s.dur > 0 -> "${Copy.duration(s.dur)}档（自动选最划算的）"
@@ -1367,8 +1376,9 @@ private fun RuleWizard(onDismiss: () -> Unit, onSave: (Rule) -> Unit) {
 
 // ── 步骤向导 ─────────────────────────────────────
 
-private enum class WizPage { KIND, GROUP, ITEM, GOAL, NUMBER }
+private enum class WizPage { KIND, SCHOOL, GROUP, ITEM, GOAL, NUMBER }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StepWizard(
     live: LiveState,
@@ -1380,7 +1390,8 @@ private fun StepWizard(
     onSave: (Step) -> Unit,
 ) {
     val c = Aevum.colors
-    val prefs = live.backend.prefs
+    val backend = live.backend
+    val prefs = backend.prefs
     var page by remember { mutableStateOf(WizPage.KIND) }
     var draft by remember { mutableStateOf(initial) }
     val history = remember { mutableListOf<WizPage>() }
@@ -1388,20 +1399,86 @@ private fun StepWizard(
     var works by remember { mutableStateOf(JobCatalog.decode(prefs.getString(JobCatalog.KEY_CATALOG, "").orEmpty())) }
     var courses by remember { mutableStateOf(JobCatalog.decodeCourses(prefs.getString(JobCatalog.KEY_COURSES, "").orEmpty())) }
     var advs by remember { mutableStateOf(JobCatalog.decodeAdventures(prefs.getString(JobCatalog.KEY_ADVENTURES, "").orEmpty())) }
+
+    val topDetectedStage = remember(courses) {
+        courses.firstOrNull { it.isV2701 && it.stage > 0L }?.stage?.toInt() ?: 1
+    }
+    var browsingStage by remember {
+        mutableIntStateOf(initial.schoolStage.takeIf { it > 0 } ?: topDetectedStage)
+    }
+    var pinnedGradeCatalog by remember {
+        mutableStateOf(
+            if (initial.schoolStage > 0) backend.cachedStudyGradeCatalog(initial.schoolStage, initial.schoolGrade) else null,
+        )
+    }
+    var stageGradesCache by remember {
+        mutableStateOf(
+            if (browsingStage > 0) backend.cachedStudyStageGrades(browsingStage) else emptyList(),
+        )
+    }
+    var pinnedRefreshing by remember { mutableStateOf(false) }
+    var pinnedStatusMsg by remember { mutableStateOf("") }
+    var showCompletedCourses by remember { mutableStateOf(false) }
+
+    fun fetchPinnedGrade(stage: Int, grade: Int, updateStatus: Boolean = true) {
+        if (stage <= 0) return
+        pinnedRefreshing = true
+        if (updateStatus) pinnedStatusMsg = "正在向 QQ 读取 ${JobCatalog.V2701Schools.formatStageGrade(stage, grade)} 课程…"
+        backend.fetchStudyGradeCatalog(stage, grade) { cat, msg ->
+            pinnedRefreshing = false
+            if (cat != null) {
+                if (draft.schoolStage == stage && (draft.schoolGrade == grade || grade == 0 || cat.grade == draft.schoolGrade)) {
+                    pinnedGradeCatalog = cat
+                }
+                if (browsingStage == cat.stage && cat.grades.isNotEmpty()) {
+                    stageGradesCache = cat.grades
+                }
+            }
+            if (updateStatus) pinnedStatusMsg = msg
+        }
+    }
+
+    // 切换浏览学院时自动带出缓存的年级列表；若尚未缓存则在后台静默探测一次该学园年级解锁情况
+    LaunchedEffect(page, browsingStage) {
+        if (page == WizPage.SCHOOL && draft.kind == StepKind.STUDY && browsingStage > 0) {
+            val cachedGrades = backend.cachedStudyStageGrades(browsingStage)
+            stageGradesCache = cachedGrades
+            if (cachedGrades.isEmpty() && !pinnedRefreshing) {
+                fetchPinnedGrade(browsingStage, 0, updateStatus = false)
+            }
+        }
+    }
+
+    // 进入钉课程页（ITEM）且指定了学院/年级时：若尚未拉取该年级课程，自动向 QQ 请求一次
+    LaunchedEffect(page, draft.schoolStage, draft.schoolGrade) {
+        if (page == WizPage.ITEM && draft.kind == StepKind.STUDY && draft.schoolStage > 0) {
+            showCompletedCourses = false
+            val cached = backend.cachedStudyGradeCatalog(draft.schoolStage, draft.schoolGrade)
+            pinnedGradeCatalog = cached
+            if (cached == null && !pinnedRefreshing) {
+                fetchPinnedGrade(draft.schoolStage, draft.schoolGrade, updateStatus = true)
+            }
+        }
+    }
+
     // 目录原地刷新：点刷新后盯住目录存档时间戳，回传一落盘就重读三份目录，名单当场更新不用重开这一步
     var refreshing by remember { mutableStateOf(false) }
     var refreshStamp by remember { mutableLongStateOf(0L) }
+    var refreshCourseStamp by remember { mutableLongStateOf(0L) }
     fun refreshCatalog() {
         if (refreshing) return
         refreshStamp = prefs.getLong(JobCatalog.KEY_CATALOG_AT, 0L)
-        live.backend.requestCatalog()
+        refreshCourseStamp = prefs.getLong(JobCatalog.KEY_COURSES_AT, 0L)
+        backend.requestCatalog()
         refreshing = true
     }
     LaunchedEffect(refreshing) {
         if (!refreshing) return@LaunchedEffect
         repeat(30) {
             delay(700)
-            if (prefs.getLong(JobCatalog.KEY_CATALOG_AT, 0L) != refreshStamp) {
+            if (prefs.getLong(JobCatalog.KEY_CATALOG_AT, 0L) != refreshStamp ||
+                prefs.getLong(JobCatalog.KEY_COURSES_AT, 0L) != refreshCourseStamp
+            ) {
                 works = JobCatalog.decode(prefs.getString(JobCatalog.KEY_CATALOG, "").orEmpty())
                 courses = JobCatalog.decodeCourses(prefs.getString(JobCatalog.KEY_COURSES, "").orEmpty())
                 advs = JobCatalog.decodeAdventures(prefs.getString(JobCatalog.KEY_ADVENTURES, "").orEmpty())
@@ -1414,12 +1491,14 @@ private fun StepWizard(
 
     val pages = buildList {
         add(WizPage.KIND)
+        if (draft.kind == StepKind.STUDY) add(WizPage.SCHOOL)
         if (draft.kind != StepKind.ADVENTURE) add(WizPage.GROUP)
         add(WizPage.ITEM); add(WizPage.GOAL)
         if (draft.goal != GoalType.FOREVER) add(WizPage.NUMBER)
     }
     val title = when (page) {
         WizPage.KIND -> if (isNew) "新的一步：做什么" else "这一步做什么"
+        WizPage.SCHOOL -> "选学院与年级"
         WizPage.GROUP -> if (draft.kind == StepKind.STUDY) "加哪个属性" else "去哪打工"
         WizPage.ITEM -> "做哪一条"
         WizPage.GOAL -> "做到什么程度"
@@ -1441,13 +1520,175 @@ private fun StepWizard(
                         val nextId = if (kind == initial.kind) initial.id else Schedule.freshStepId(takenIds + initial.id + draft.id)
                         draft = Step(id = nextId, kind = kind, goal = draft.goal, n = draft.n, enabled = draft.enabled)
                     }
-                    go(if (kind == StepKind.ADVENTURE) WizPage.ITEM else WizPage.GROUP)
+                    go(
+                        when (kind) {
+                            StepKind.STUDY -> WizPage.SCHOOL
+                            StepKind.WORK -> WizPage.GROUP
+                            StepKind.ADVENTURE -> WizPage.ITEM
+                        },
+                    )
+                }
+                WizPage.SCHOOL -> {
+                    val topGradeLabel = courses.firstOrNull { it.gradeName.isNotBlank() }?.gradeName.orEmpty()
+                    val autoDetail = if (topGradeLabel.isNotEmpty()) {
+                        "当前：$topGradeLabel · 升学或升年级后自动跟进"
+                    } else {
+                        "自动跟随宠物当前最高学园，升学后无缝跟进"
+                    }
+                    val haptics = rememberHaptics()
+                    Column {
+                        ChoiceList(
+                            items = listOf(ChoiceItem("auto", "自动（当前最高学园）", autoDetail)),
+                            selected = if (draft.schoolStage <= 0) "auto" else null,
+                        ) {
+                            draft = if (draft.schoolStage > 0 || draft.schoolGrade > 0) {
+                                draft.copy(
+                                    schoolStage = 0,
+                                    schoolGrade = 0,
+                                    schoolLabel = "",
+                                    eventId = "",
+                                    sub = 0L,
+                                    itemName = "",
+                                    dur = 0,
+                                )
+                            } else draft
+                            go(WizPage.GROUP)
+                        }
+                        Spacer(Modifier.height(Space.md))
+                        Text(
+                            "或指定学院与年级（可进一步钉住该学院未结课课程）",
+                            style = AevumType.caption,
+                            color = c.inkMuted,
+                        )
+                        Spacer(Modifier.height(Space.sm))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                            verticalArrangement = Arrangement.spacedBy(Space.xs),
+                        ) {
+                            JobCatalog.V2701Schools.ALL.forEach { spec ->
+                                val active = browsingStage == spec.stage
+                                val bg = if (active) c.accentSoft else c.sunken
+                                val fg = if (active) c.accent else c.ink
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(Radius.md))
+                                        .background(bg)
+                                        .border(
+                                            BorderStroke(1.dp, if (active) c.accent else c.line),
+                                            RoundedCornerShape(Radius.md),
+                                        )
+                                        .clickable(role = Role.Button) {
+                                            haptics.tick()
+                                            browsingStage = spec.stage
+                                        }
+                                        .padding(horizontal = Space.md, vertical = Space.sm),
+                                ) {
+                                    Text(spec.name, style = AevumType.label, color = fg)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(Space.md))
+                        val schoolSpec = JobCatalog.V2701Schools.ALL.firstOrNull { it.stage == browsingStage }
+                            ?: JobCatalog.V2701Schools.ALL.first()
+                        val gradeChoices: List<JobCatalog.GradeSummary> = if (stageGradesCache.isNotEmpty()) {
+                            stageGradesCache
+                        } else {
+                            (1..schoolSpec.maxGrade).map { g ->
+                                JobCatalog.GradeSummary(
+                                    grade = g,
+                                    name = JobCatalog.V2701Schools.defaultGradeName(schoolSpec.stage, g),
+                                )
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                            verticalArrangement = Arrangement.spacedBy(Space.xs),
+                        ) {
+                            gradeChoices.forEach { g ->
+                                val selected = draft.schoolStage == schoolSpec.stage && draft.schoolGrade == g.grade
+                                val bg = if (selected) c.accentSoft else c.sunken
+                                val fg = when {
+                                    selected -> c.accent
+                                    g.locked -> c.inkMuted
+                                    else -> c.ink
+                                }
+                                val displayLabel = buildString {
+                                    append(g.name.ifBlank { "${g.grade}年级" })
+                                    if (g.locked) append("·锁")
+                                }
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(Radius.md))
+                                        .background(bg)
+                                        .border(
+                                            BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) c.accent else c.line),
+                                            RoundedCornerShape(Radius.md),
+                                        )
+                                        .clickable(role = Role.Button) {
+                                            haptics.tick()
+                                            val label = JobCatalog.V2701Schools.formatStageGrade(schoolSpec.stage, g.grade, g.name)
+                                            val changed = draft.schoolStage != schoolSpec.stage || draft.schoolGrade != g.grade
+                                            draft = if (changed) {
+                                                draft.copy(
+                                                    schoolStage = schoolSpec.stage,
+                                                    schoolGrade = g.grade,
+                                                    schoolLabel = label,
+                                                    eventId = "",
+                                                    sub = 0L,
+                                                    itemName = "",
+                                                    dur = 0,
+                                                )
+                                            } else {
+                                                draft.copy(schoolLabel = label)
+                                            }
+                                            pinnedGradeCatalog = backend.cachedStudyGradeCatalog(schoolSpec.stage, g.grade)
+                                            if (pinnedGradeCatalog == null) {
+                                                fetchPinnedGrade(schoolSpec.stage, g.grade, updateStatus = false)
+                                            }
+                                            go(WizPage.GROUP)
+                                        }
+                                        .padding(horizontal = Space.md, vertical = Space.sm),
+                                ) {
+                                    Text(displayLabel, style = AevumType.label, color = fg)
+                                }
+                            }
+                        }
+                    }
                 }
                 WizPage.GROUP -> if (draft.kind == StepKind.STUDY) {
-                    val attrs = listOf("", "力量", "智力", "魅力", "随机")
-                    ChoiceList(attrs.map { ChoiceItem(it.ifEmpty { "*" }, it.ifEmpty { "任意属性" }) }, selected = draft.attr.ifEmpty { "*" }) { k ->
-                        draft = draft.copy(attr = if (k == "*") "" else k)
-                        go(WizPage.ITEM)
+                    val hasRandom = courses.any { !it.isV2701 && it.attrLabel == "随机" } || draft.attr == "随机"
+                    val attrs = buildList {
+                        add(""); add("力量"); add("智力"); add("魅力"); add("均衡")
+                        if (hasRandom) add("随机")
+                    }
+                    Column {
+                        if (draft.schoolStage > 0) {
+                            Text(
+                                "已选学园：${draft.schoolDisplayLabel()}（下一步将列出该学园对应属性的未结课课程）",
+                                style = AevumType.caption,
+                                color = c.inkMuted,
+                            )
+                            Spacer(Modifier.height(Space.sm))
+                        }
+                        ChoiceList(
+                            attrs.map {
+                                val detail = when (it) {
+                                    "均衡" -> "力量 / 智力 / 魅力 轮流推进"
+                                    "" -> "不限定属性，列出全部属性课程"
+                                    else -> null
+                                }
+                                ChoiceItem(it.ifEmpty { "*" }, it.ifEmpty { "任意属性" }, detail)
+                            },
+                            selected = draft.attr.ifEmpty { "*" },
+                        ) { k ->
+                            val nextAttr = if (k == "*") "" else k
+                            draft = if (nextAttr != draft.attr) {
+                                draft.copy(attr = nextAttr, eventId = "", sub = 0L, itemName = "", dur = 0)
+                            } else {
+                                draft.copy(attr = nextAttr)
+                            }
+                            go(WizPage.ITEM)
+                        }
                     }
                 } else {
                     val careers = listOf(0L to "任意职业") + JobCatalog.careers(works)
@@ -1457,7 +1698,12 @@ private fun StepWizard(
                         Column {
                             ChoiceList(careers.map { ChoiceItem(it.first.toString(), it.second) }, selected = draft.career.toString()) { k ->
                                 val type = k.toLongOrNull() ?: 0L
-                                draft = draft.copy(career = type, groupName = if (type <= 0L) "" else careers.firstOrNull { it.first == type }?.second.orEmpty())
+                                val nextGroup = if (type <= 0L) "" else careers.firstOrNull { it.first == type }?.second.orEmpty()
+                                draft = if (type != draft.career) {
+                                    draft.copy(career = type, groupName = nextGroup, sub = 0L, itemName = "", dur = 0)
+                                } else {
+                                    draft.copy(career = type, groupName = nextGroup)
+                                }
                                 go(WizPage.ITEM)
                             }
                             Spacer(Modifier.height(Space.lg))
@@ -1465,40 +1711,240 @@ private fun StepWizard(
                         }
                     }
                 }
-                WizPage.ITEM -> {
-                    // (key, 名字, 说明)。冒险的 subEventType 真机为 0（服务端靠名字认），所以冒险按名字钉
+                WizPage.ITEM -> if (draft.kind == StepKind.STUDY) {
+                    val isPinnedSchool = draft.schoolStage > 0
+                    val schoolLabel = if (isPinnedSchool) {
+                        draft.schoolDisplayLabel()
+                    } else {
+                        courses.firstOrNull { it.gradeName.isNotBlank() }?.gradeName.orEmpty()
+                    }
+                    val sourceCourses = if (isPinnedSchool) {
+                        pinnedGradeCatalog?.courses.orEmpty()
+                    } else {
+                        courses
+                    }
+                    val filterSingleAttr = draft.attr in setOf("力量", "智力", "魅力", "随机")
+                    val attrFiltered = if (filterSingleAttr) {
+                        sourceCourses.filter { it.attrLabel == draft.attr }
+                    } else {
+                        sourceCourses
+                    }
+                    val unfinished = attrFiltered.filter { it.isUnfinishedCourse }
+                    val completed = attrFiltered.filter { !it.isUnfinishedCourse }
+                    val showingCompleted = showCompletedCourses ||
+                        (unfinished.isEmpty() && completed.isNotEmpty()) ||
+                        (draft.eventId.isNotBlank() && completed.any { it.eventId == draft.eventId })
+                    val displayed = if (showingCompleted) unfinished + completed else unfinished
+
+                    fun courseChoice(ct: JobCatalog.CourseTier): ChoiceItem {
+                        val gainPart = if (ct.attrGain > 0) "+${ct.attrGain}${ct.attrLabel}" else ct.attrLabel
+                        val creditPart = if (ct.studyCredit > 0) " · +${ct.studyCredit}学分" else ""
+                        val statusPart = when {
+                            !ct.canDo -> {
+                                val prereq = if (ct.prereqName.isNotBlank()) "（前置：${ct.prereqName}）" else ""
+                                " · 当前不可做/未解锁$prereq"
+                            }
+                            ct.effectiveCompleted -> " · 已结课"
+                            ct.totalLessons > 0 -> " · 未结课 ${ct.completedLessons}/${ct.totalLessons}"
+                            else -> ""
+                        }
+                        val key = if (ct.eventId.isNotBlank()) "ev|${ct.eventId}" else "sub|${ct.subEventType}|${ct.name}"
+                        return ChoiceItem(
+                            key = key,
+                            label = ct.name,
+                            detail = "${ct.duration} · $gainPart$creditPart · 学费 ${ct.fee}$statusPart",
+                        )
+                    }
+
+                    val pinnedDurOption = if (!isPinnedSchool && draft.dur > 0 && draft.sub == 0L && draft.itemName.isEmpty() && draft.eventId.isEmpty()) {
+                        listOf(ChoiceItem("dur|${draft.dur}", "保持 ${Copy.duration(draft.dur)}档", "只钉住时长偏好，在同组内自动选最划算的一条"))
+                    } else emptyList()
+
+                    val autoDetail = if (isPinnedSchool) {
+                        "在${schoolLabel}只选所选属性下当前最划算的未结课课程（点名属性就等该属性，不跨属性）"
+                    } else {
+                        "每轮在这一组里选当时最划算的一条"
+                    }
+
+                    val options = pinnedDurOption +
+                        listOf(ChoiceItem("auto", "自动", autoDetail)) +
+                        displayed.map(::courseChoice)
+
+                    val sel = when {
+                        draft.eventId.isNotBlank() -> "ev|${draft.eventId}"
+                        pinnedDurOption.isNotEmpty() -> "dur|${draft.dur}"
+                        draft.sub == 0L && draft.itemName.isEmpty() -> "auto"
+                        else -> "sub|${draft.sub}|${draft.itemName}"
+                    }
+
+                    Column {
+                        val headerHint = if (isPinnedSchool) {
+                            "已指定 $schoolLabel：可点具体课程钉住（职业解锁/拿结课奖励用），也可选「自动」；点名属性时只在该属性未结课课程里择优/等待，不跨属性。"
+                        } else if (schoolLabel.isNotEmpty()) {
+                            "当前学园：$schoolLabel · 可点具体未结课课程钉住，也可选「自动」；升年级后自动按同属性衔接。"
+                        } else {
+                            "可点具体课程钉住，也可选「自动」；点下方刷新可从 QQ 拉取最新课程目录。"
+                        }
+                        Text(headerHint, style = AevumType.caption, color = c.inkMuted)
+                        if (isPinnedSchool && pinnedStatusMsg.isNotBlank()) {
+                            Spacer(Modifier.height(Space.xs))
+                            Text(pinnedStatusMsg, style = AevumType.micro, color = if (pinnedRefreshing) c.accent else c.inkMuted)
+                        }
+                        if (sourceCourses.isEmpty()) {
+                            Spacer(Modifier.height(Space.xs))
+                            Text(
+                                if (pinnedRefreshing || refreshing) "正在从 QQ 读取该学院课程，请稍候…" else "暂未读到该学院课程，可以先选「自动」，或点击下方按钮向 QQ 刷新。",
+                                style = AevumType.caption,
+                                color = c.inkMuted,
+                            )
+                        } else if (unfinished.isEmpty() && completed.isNotEmpty()) {
+                            Spacer(Modifier.height(Space.xs))
+                            Text(
+                                "该学院当前属性下的课程已全部结课，以下列出已结课课程供参考或进阶重修。",
+                                style = AevumType.caption,
+                                color = c.inkMuted,
+                            )
+                        }
+                        Spacer(Modifier.height(Space.sm))
+                        ChoiceList(options, selected = sel) { chosenKey ->
+                            when {
+                                chosenKey == "auto" -> {
+                                    draft = draft.copy(sub = 0L, itemName = "", dur = 0, eventId = "")
+                                }
+                                chosenKey.startsWith("dur|") -> {
+                                    val keepDur = chosenKey.substringAfter('|').toIntOrNull() ?: draft.dur
+                                    draft = draft.copy(sub = 0L, itemName = "", dur = keepDur, eventId = "")
+                                }
+                                chosenKey.startsWith("ev|") -> {
+                                    val evId = chosenKey.removePrefix("ev|")
+                                    val picked = sourceCourses.firstOrNull { it.eventId == evId }
+                                    if (picked != null) {
+                                        val nextStage = if (draft.schoolStage > 0) draft.schoolStage else picked.stage.toInt().coerceAtLeast(0)
+                                        val nextGrade = if (draft.schoolStage > 0) draft.schoolGrade else picked.grade.coerceAtLeast(0)
+                                        val nextLabel = if (draft.schoolStage > 0) {
+                                            draft.schoolDisplayLabel()
+                                        } else {
+                                            picked.gradeName.ifBlank { JobCatalog.V2701Schools.formatStageGrade(nextStage, nextGrade) }
+                                        }
+                                        draft = draft.copy(
+                                            schoolStage = nextStage,
+                                            schoolGrade = nextGrade,
+                                            schoolLabel = nextLabel,
+                                            eventId = picked.eventId,
+                                            sub = 0L,
+                                            itemName = picked.name,
+                                            dur = picked.minutes,
+                                        )
+                                    }
+                                }
+                                chosenKey.startsWith("sub|") -> {
+                                    val rest = chosenKey.removePrefix("sub|")
+                                    val sub = rest.substringBefore('|').toLongOrNull() ?: 0L
+                                    val itemName = rest.substringAfter('|', "")
+                                    val picked = sourceCourses.firstOrNull { it.subEventType == sub && it.name == itemName }
+                                        ?: sourceCourses.firstOrNull { itemName.isNotEmpty() && it.name == itemName }
+                                    draft = draft.copy(
+                                        sub = sub,
+                                        itemName = itemName,
+                                        dur = picked?.minutes ?: 0,
+                                        eventId = picked?.eventId.orEmpty(),
+                                    )
+                                }
+                            }
+                            go(WizPage.GOAL)
+                        }
+                        if (unfinished.isNotEmpty() && completed.isNotEmpty()) {
+                            Spacer(Modifier.height(Space.sm))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(Radius.md))
+                                    .clickable { showCompletedCourses = !showCompletedCourses }
+                                    .padding(vertical = Space.xs, horizontal = Space.xs),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    if (showCompletedCourses) "收起已结课课程（${completed.size} 门）" else "展开已结课课程（${completed.size} 门）",
+                                    style = AevumType.label,
+                                    color = c.accent,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(Space.lg))
+                        if (isPinnedSchool) {
+                            AevumButton(
+                                if (pinnedRefreshing) "正在刷新…" else "刷新该学院课程",
+                                onClick = { fetchPinnedGrade(draft.schoolStage, draft.schoolGrade, updateStatus = true) },
+                                tone = ButtonTone.SECONDARY,
+                                glyph = Glyphs.Refresh,
+                                enabled = !pinnedRefreshing,
+                            )
+                        } else {
+                            AevumButton(
+                                if (refreshing) "正在刷新…" else "刷新课程目录",
+                                onClick = { refreshCatalog() },
+                                tone = ButtonTone.SECONDARY,
+                                glyph = Glyphs.Refresh,
+                                enabled = !refreshing,
+                            )
+                        }
+                    }
+                } else {
+                    val isV2701Work = draft.kind == StepKind.WORK && works.any { it.isV2701 }
+                    // (key, 名字, 说明)。冒险与 v2701 条目的 subEventType 在保存时置 0，按名字/时长匹配
                     val items: List<Triple<String, String, String>> = when (draft.kind) {
                         StepKind.WORK -> works.filter { draft.career <= 0L || it.careerType == draft.career }.map {
-                            Triple(it.subEventType.toString() + "|" + it.jobName, it.jobName,
-                                "${it.duration} · +${it.points} 点 · 约 ${it.pphText} 点/小时" + if (it.canDo) "" else " · 当前不可做")
+                            if (it.isV2701) {
+                                val qTag = if (it.qualityLabel.isNotEmpty()) "${it.qualityLabel} · " else ""
+                                val goldPart = if (it.goldBase > 0) " · +${it.goldBase}金" else ""
+                                val careerPart = if (draft.career <= 0L) "${it.careerName} · " else ""
+                                Triple(
+                                    "0|" + it.jobName,
+                                    "$qTag${it.jobName}",
+                                    "$careerPart${it.duration}$goldPart · +${it.points}工分" + if (it.canDo) "" else " · 当前不可做",
+                                )
+                            } else {
+                                Triple(
+                                    it.subEventType.toString() + "|" + it.jobName,
+                                    it.jobName,
+                                    "${it.duration} · +${it.points} 点 · 约 ${it.pphText} 点/小时" + if (it.canDo) "" else " · 当前不可做",
+                                )
+                            }
                         }
-                        StepKind.STUDY -> courses.filter { draft.attr.isEmpty() || it.attrLabel == draft.attr }.map {
-                            Triple(it.subEventType.toString() + "|" + it.name, it.name,
-                                "${it.duration} · +${it.attrGain}${it.attrLabel} · 学费 ${it.fee}" + if (it.canDo) "" else " · 当前不可做")
-                        }
-                        StepKind.ADVENTURE -> advs.map {
+                        else -> advs.map {
                             Triple("0|" + it.name, it.name, it.duration.ifBlank { "${it.minutes} 分钟" } + if (it.canDo) "" else " · 当前不可做")
                         }
                     }
                     val pinnedDurOption = if (draft.kind != StepKind.ADVENTURE && draft.dur > 0 && draft.sub == 0L && draft.itemName.isEmpty()) {
-                        listOf(ChoiceItem("dur|${draft.dur}", "保持 ${Copy.duration(draft.dur)}档", "只钉住时长，在同组内自动选最划算的一条"))
+                        listOf(ChoiceItem("dur|${draft.dur}", "保持 ${Copy.duration(draft.dur)}档", "只钉住时长偏好，在同组内自动选最划算的一条"))
                     } else emptyList()
+                    val autoDesc = if (isV2701Work) {
+                        "推荐：每轮按委托策略在当前 4 张动态委托中自动择优/刷新"
+                    } else {
+                        "每轮在这一组里选当时最划算的一条"
+                    }
                     val options = pinnedDurOption +
-                        listOf(ChoiceItem("0|", "自动", "每轮在这一组里选当时最划算的一条")) +
+                        listOf(ChoiceItem("0|", if (isV2701Work) "自动（推荐）" else "自动", autoDesc)) +
                         items.map { ChoiceItem(it.first, it.second, it.third) }
                     val sel = when {
                         draft.kind == StepKind.ADVENTURE -> "0|" + draft.itemName
                         pinnedDurOption.isNotEmpty() -> "dur|${draft.dur}"
                         draft.sub == 0L && draft.itemName.isEmpty() -> "0|"
+                        isV2701Work -> "0|" + draft.itemName
                         else -> draft.sub.toString() + "|" + draft.itemName
                     }
                     Column {
                         if (items.isEmpty()) {
-                            Text("这一组还没读到可选项，可以先用“自动”，或稍后刷新目录。", style = AevumType.caption, color = c.inkMuted)
+                            Text("这一组还没读到可选项，可以先用“自动”，或点下方刷新目录。", style = AevumType.caption, color = c.inkMuted)
                             Spacer(Modifier.height(Space.sm))
                         }
                         if (draft.kind != StepKind.ADVENTURE) {
-                            Text("钉住的是这一条的时长，目录里的条目以后换了名字也能接着做。", style = AevumType.caption, color = c.inkMuted)
+                            val hint = if (isV2701Work) {
+                                "新版打工为动态品质委托（每次 4 张随机刷新）：建议选「自动」，若点选具体委托则作为时长偏好，无该时长时自动择优。"
+                            } else {
+                                "钉住的是这一条的时长，目录里的条目以后换了名字也能接着做。"
+                            }
+                            Text(hint, style = AevumType.caption, color = c.inkMuted)
                             Spacer(Modifier.height(Space.sm))
                         }
                         ChoiceList(options, selected = sel) { k ->
@@ -1510,14 +1956,27 @@ private fun StepWizard(
                             }
                             val sub = k.substringBefore('|').toLongOrNull() ?: 0L
                             val itemName = k.substringAfter('|', "")
-                            // 钉住的是组＋时长：把选中这条的时长一并存下，编号/名字只是当时的快照
+                            val isAuto = sub == 0L && itemName.isEmpty()
                             val minutes = when (draft.kind) {
-                                StepKind.STUDY -> courses.firstOrNull { it.subEventType == sub && it.name == itemName }?.minutes ?: 0
-                                StepKind.WORK -> works.firstOrNull { it.subEventType == sub && it.jobName == itemName }?.minutes ?: 0
-                                StepKind.ADVENTURE -> 0
+                                StepKind.WORK -> works.firstOrNull {
+                                    (draft.career <= 0L || it.careerType == draft.career) &&
+                                        ((sub > 0L && it.subEventType == sub && it.jobName == itemName) ||
+                                            (itemName.isNotEmpty() && it.jobName == itemName))
+                                }?.minutes ?: 0
+                                else -> 0
                             }
-                            draft = draft.copy(sub = sub, itemName = itemName, dur = if (sub == 0L) 0 else minutes)
+                            draft = draft.copy(sub = sub, itemName = itemName, dur = if (isAuto) 0 else minutes)
                             go(WizPage.GOAL)
+                        }
+                        if (draft.kind == StepKind.WORK) {
+                            Spacer(Modifier.height(Space.lg))
+                            AevumButton(
+                                if (refreshing) "正在刷新…" else "刷新打工委托",
+                                onClick = { refreshCatalog() },
+                                tone = ButtonTone.SECONDARY,
+                                glyph = Glyphs.Refresh,
+                                enabled = !refreshing,
+                            )
                         }
                     }
                 }

@@ -282,6 +282,7 @@ object OutdoorV2701Parser {
                     itemId = itemId,
                     name = ProtoBuf.firstString(bagItem, 7).trim(),
                     desc = ProtoBuf.firstString(bagItem, 9).trim(),
+                    additionalDesc = ProtoBuf.firstString(bagItem, 12).trim(),
                     effectLabel = ProtoBuf.firstString(wrapper, 8).trim(),
                     count = count,
                     usable = usable,
@@ -369,6 +370,7 @@ object OutdoorV2701Parser {
     private fun parseGrade(msg: Msg): V2701SchoolGrade = V2701SchoolGrade(
         name = ProtoBuf.firstString(msg, 1).trim(),
         locked = ProtoBuf.firstVarint(msg, 2, 0L) != 0L,
+        graduated = ProtoBuf.firstVarint(msg, 3, 0L) != 0L,
         currentCredit = ProtoBuf.firstVarint(msg, 4, 0L),
         targetCredit = ProtoBuf.firstVarint(msg, 5, 0L),
         grade = ProtoBuf.firstVarint(msg, 6, 0L).toInt(),
@@ -383,8 +385,10 @@ object OutdoorV2701Parser {
         val detail = ProtoBuf.sub(msg, 10)
         val btn = ProtoBuf.sub(detail, 30)
         val durationText = ProtoBuf.firstString(detail, 13).trim()
-        val rawDurationSec = ProtoBuf.firstVarint(msg, 7, 0L)
-        val durationSec = if (rawDurationSec > 0L) rawDurationSec else parseDurationSec(durationText)
+        // 0x9fc1_0 中 msg.f7 实际是 string uiTheme，时长优先由 detail.f13 解析，仅缺失时兼容 varint f7
+        val durationSec = parseDurationSec(durationText).takeIf { it > 0L } ?: ProtoBuf.firstVarint(msg, 7, 0L)
+        val isFatigue = ProtoBuf.firstVarint(detail, 20, 0L) != 0L
+        val fatigueDesc = ProtoBuf.firstString(detail, 22).trim()
 
         val prereqMsg = ProtoBuf.sub(ProtoBuf.sub(detail, 16), 11)
         val prereq = if (prereqMsg.isNotEmpty()) {
@@ -407,6 +411,11 @@ object OutdoorV2701Parser {
             !locked && !ownerNeedCare && toastMsg.isEmpty() && buttonText != "未解锁"
         }
 
+        val processMsg = ProtoBuf.sub(detail, 14)
+        val completedLessons = ProtoBuf.firstVarint(processMsg, 1, 0L).toInt().coerceAtLeast(0)
+        val totalLessons = ProtoBuf.firstVarint(processMsg, 2, 0L).toInt().coerceAtLeast(0)
+        val isCompleted = ProtoBuf.firstVarint(processMsg, 4, 0L) != 0L
+
         return V2701StudyOffer(
             eventId = eventId,
             name = name,
@@ -416,7 +425,9 @@ object OutdoorV2701Parser {
             durationSec = durationSec,
             costs = parseCosts(ProtoBuf.sub(detail, 11)),
             rewards = parseRewards(ProtoBuf.sub(detail, 12)),
-            totalLessons = ProtoBuf.firstVarint(ProtoBuf.sub(detail, 14), 2, 0L).toInt(),
+            completedLessons = completedLessons,
+            totalLessons = totalLessons,
+            isCompleted = isCompleted,
             prereq = prereq,
             canDo = canDo,
             ownerNeedCare = ownerNeedCare,
@@ -426,6 +437,8 @@ object OutdoorV2701Parser {
             uiTheme = ProtoBuf.firstString(msg, 7).trim(),
             careerHint = ProtoBuf.firstString(msg, 8).trim(),
             progressText = ProtoBuf.firstString(detail, 10).trim(),
+            isFatigue = isFatigue,
+            fatigueDesc = fatigueDesc,
         )
     }
 

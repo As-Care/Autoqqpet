@@ -35,6 +35,9 @@ object HourglassPolicy {
     /** `burn_all` 尾部补最后一颗的最小剩余秒数门槛。 */
     const val BURN_ALL_TAIL_MIN_SEC = 60L
 
+    /** 单包 `0x9d9e_0` 批量消耗稳妥上限（实机已验证 10 颗稳定通过，超过时自动分片发送防大包被拒）。 */
+    const val MAX_SINGLE_USE_BATCH = 10
+
     /** 疲劳期门限（分钟：每日累计 8 小时满档上线）。 */
     const val FATIGUE_MINUTES_THRESHOLD = WorkOfferPolicy.FATIGUE_MINUTES_THRESHOLD
 
@@ -119,6 +122,10 @@ object HourglassPolicy {
         val fatigueMinutesBeforeTask: Int = -1,
         /** 本趟标称总时长（分钟），用于精准判定跨 8 小时边界任务是否大部分落入折损段。 */
         val taskDurationMin: Int = 0,
+        /** 当前时间戳（秒；`0` 表示不校验倒计时是否已过期）。 */
+        val nowSec: Long = 0L,
+        /** 本号历史曾观察到自动恢复倒计时的沙漏 `(familyId, itemId)` 集合，用于准确识别满仓暂停恢复。 */
+        val knownRecoverableKeys: Set<Pair<Long, Long>> = emptySet(),
     )
 
     data class PlanStep(
@@ -185,6 +192,8 @@ object HourglassPolicy {
         cfg: Config,
         inRankMode: Boolean,
         thresholdAlreadyMet: Boolean = false,
+        knownRecoverable: Boolean = false,
+        nowSec: Long = 0L,
     ): Int {
         if (!stock.canUseNow || remainingSec <= 0L) return 0
         val avail = (stock.count - cfg.reserve.coerceAtLeast(0).toLong()).coerceAtLeast(0L)
@@ -204,7 +213,7 @@ object HourglassPolicy {
         val sp = stock.speedupSec.toLong()
         val want: Long = when (cfg.strategy) {
             Strategy.ANTI_OVERFLOW -> {
-                if (!stock.isRecoverPausedFull) {
+                if (!stock.isRecoverPausedFull(knownRecoverable = knownRecoverable, nowSec = nowSec)) {
                     0L
                 } else {
                     // 避免在最后寥寥几秒浪费一整颗沙漏
@@ -306,6 +315,7 @@ object HourglassPolicy {
 
         for (stock in usable) {
             if (remSec <= 0L) break
+            val knownRec = (stock.familyId to stock.itemId) in ctx.knownRecoverableKeys
             val count = planBatch(
                 stock = stock,
                 remainingSec = remSec,
@@ -313,6 +323,8 @@ object HourglassPolicy {
                 cfg = effectiveCfg,
                 inRankMode = ctx.inRankMode,
                 thresholdAlreadyMet = minRemainThresholdMet,
+                knownRecoverable = knownRec,
+                nowSec = ctx.nowSec,
             )
             if (count <= 0) continue
 
@@ -363,8 +375,10 @@ object HourglassPolicy {
     fun shouldSplitBatch(rejected: UseOutcome.Rejected, batchCount: Int): Boolean {
         if (batchCount <= 1) return false
         if (rejected.splitSuggested) return true
+        if (rejected.code == 1000002) return true
         val msg = rejected.message
-        return msg.contains("上限") || msg.contains("单次") || msg.contains("超过")
+        return msg.contains("上限") || msg.contains("单次") || msg.contains("超过") ||
+            msg.contains("数量") || msg.contains("参数")
     }
 
     /**
@@ -426,33 +440,48 @@ object HourglassPolicy {
             }
         }
 
-        when (val first = sendWithRetry(count)) {
-            is UseOutcome.Ok -> {
-                totalUsed = count
-            }
-            is UseOutcome.Rejected -> {
-                if (shouldSplitBatch(first, count)) {
-                    for (i in 0 until count) {
-                        when (val unit = sendWithRetry(1)) {
-                            is UseOutcome.Ok -> totalUsed++
-                            is UseOutcome.Rejected -> {
-                                lastCode = unit.code
-                                lastErr = unit.message
-                                break
-                            }
-                            is UseOutcome.Failed -> {
-                                lastErr = unit.reason
-                                break
+        var remainingToSend = count
+        var aborted = false
+        while (remainingToSend > 0 && !aborted) {
+            val chunk = minOf(remainingToSend, MAX_SINGLE_USE_BATCH)
+            when (val first = sendWithRetry(chunk)) {
+                is UseOutcome.Ok -> {
+                    totalUsed += chunk
+                    remainingToSend -= chunk
+                }
+                is UseOutcome.Rejected -> {
+                    if (shouldSplitBatch(first, chunk)) {
+                        var unitFailed = false
+                        for (i in 0 until chunk) {
+                            when (val unit = sendWithRetry(1)) {
+                                is UseOutcome.Ok -> {
+                                    totalUsed++
+                                    remainingToSend--
+                                }
+                                is UseOutcome.Rejected -> {
+                                    lastCode = unit.code
+                                    lastErr = unit.message
+                                    unitFailed = true
+                                    break
+                                }
+                                is UseOutcome.Failed -> {
+                                    lastErr = unit.reason
+                                    unitFailed = true
+                                    break
+                                }
                             }
                         }
+                        if (unitFailed) aborted = true
+                    } else {
+                        lastCode = first.code
+                        lastErr = first.message
+                        aborted = true
                     }
-                } else {
-                    lastCode = first.code
-                    lastErr = first.message
                 }
-            }
-            is UseOutcome.Failed -> {
-                lastErr = first.reason
+                is UseOutcome.Failed -> {
+                    lastErr = first.reason
+                    aborted = true
+                }
             }
         }
 

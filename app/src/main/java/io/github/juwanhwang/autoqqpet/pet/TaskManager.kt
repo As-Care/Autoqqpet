@@ -59,10 +59,22 @@ class TaskManager(
     private fun isCareerGate(t: PetResult<*>): Boolean =
         (t as? PetResult.Rejected)?.let { it.code in Proto.CAREER_GATE_CODES || it.message.contains("未达到该职业参与要求") } == true
 
-    /** 开一节课：canDo 中时长最短者。返回 storyId（空=失败）。 */
+    /** 开一节课：优先走 v2701 新版目录（0x9fc1_0）选最短已解锁课，仅旧账号空回包时回退旧版。返回 storyId（空=失败）。 */
     fun learn(): String {
         service.ensurePetId()
         if (busy() || !gateAndReport(service, Proto.SCENE_SCHOOL, strict = true)) return ""
+        val v27 = PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
+            ?.takeIf { it.offers.isNotEmpty() }
+        if (v27 != null) {
+            val offer = v27.offers
+                .filter { it.eventId.isNotBlank() && !it.locked && it.canDo && it.durationSec > 0L }
+                .minByOrNull { it.durationSec }
+                ?: run { PLog.w(TAG, "v2701 无可用课程"); return "" }
+            val sid = service.outdoorV2701.startEvent(Proto.SCENE_SCHOOL, offer.eventId, name = offer.name).storyId
+            PLog.i(TAG, "🎓 [v2701] 开课「${offer.name}」(${offer.durationMin}分钟, id=${offer.eventId}) → storyId=$sid")
+            if (sid.isNotEmpty()) PetResult.write { service.story.encourage(sid) }
+            return sid
+        }
         val stage = service.story.schoolStage()
         val course = service.story.courses(stage).filter { it.canDo }.minByOrNull { minutes(it.duration) }
             ?: run { PLog.w(TAG, "无可用课程"); return "" }
@@ -72,13 +84,39 @@ class TaskManager(
         return sid
     }
 
-    /** 开一个工：只遍历已解锁职业，取本次读数里工分/小时最高的档。[hired]=(uin,petId)。 */
+    /** 开一个工：只遍历已解锁职业，优先走 v2701 动态委托（0x9fc2_0）择优，旧账号空回包时回退旧版。[hired]=(uin,petId)。 */
     fun work(hired: Pair<String, String>? = null, careerType: Long = 0): String {
         service.ensurePetId()
         if (busy() || !gateAndReport(service, Proto.SCENE_WORK, strict = true)) return ""
         val all = PetResult.read { service.story.careers() }.getOrNull().orEmpty().filter { it.unlocked }
         val careers = if (careerType > 0) all.filter { it.careerType == careerType }.ifEmpty { all } else all
         for (career in careers) {
+            val v27 = PetResult.read { service.outdoorV2701.workCatalog(career.careerType, hired?.second.orEmpty()) }
+            val v27Cat = v27.getOrNull()?.takeIf { it.offers.isNotEmpty() }
+            if (v27Cat != null) {
+                val pick = io.github.juwanhwang.autoqqpet.optimizer.WorkOfferPolicy.selectBest(
+                    v27Cat.offers,
+                    io.github.juwanhwang.autoqqpet.optimizer.WorkOfferPolicy.Config(),
+                    io.github.juwanhwang.autoqqpet.optimizer.WorkOfferPolicy.Context(withHire = hired != null),
+                ).best ?: continue
+                var actualHire = hired
+                var r = PetResult.write { service.outdoorV2701.startEvent(Proto.SCENE_WORK, pick.eventId, hired, name = pick.name) }
+                if (hired != null && r is PetResult.Rejected && r.message.contains(HIRE_TIRED)) {
+                    PLog.w(TAG, "🤝 好友 ${hired.first} 已疲劳，改为自己开工")
+                    actualHire = null
+                    r = PetResult.write { service.outdoorV2701.startEvent(Proto.SCENE_WORK, pick.eventId, null, name = pick.name) }
+                }
+                val sid = r.getOrNull()?.storyId.orEmpty()
+                if (sid.isEmpty()) { PLog.w(TAG, "[v2701] 开工失败 ${career.name}/${pick.name}: ${r.describe()}"); continue }
+                PLog.i(TAG, "💼 [v2701] ${if (actualHire != null) "雇佣${actualHire.first}开工" else "开工"}「${pick.name}」(${pick.qualityLabel}/${pick.durationMin}分钟) → storyId=$sid")
+                PetResult.write { service.story.encourage(sid) }
+                actualHire?.let(onHired)
+                return sid
+            }
+            if (isCareerGate(v27)) {
+                PLog.i(TAG, "💼 「${career.name}」未达参与要求，跳过")
+                continue
+            }
             val jr = PetResult.read { service.story.jobs(career.careerType, hired?.second.orEmpty()) }
             val jobs = jr.getOrNull()?.filter { it.canDo }
             if (jobs == null) {

@@ -471,7 +471,10 @@ object HostRuntime {
         if (add.isEmpty()) return 0
         val raw = jobCache.loadFor(owner)
         val have = CatalogReader.JobCache.decode(raw)
-        val missing = add.filterKeys { it !in have }
+        val missing = add.filter { (k, v) ->
+            val prev = have[k]
+            prev == null || (prev.second.none { it.v2701EventId.isNotEmpty() } && v.second.any { it.v2701EventId.isNotEmpty() })
+        }
         if (missing.isEmpty()) return 0
         val root = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: org.json.JSONObject()
         val enc = org.json.JSONObject(CatalogReader.JobCache.encode(LinkedHashMap(have).apply { putAll(missing) }, System.currentTimeMillis()))

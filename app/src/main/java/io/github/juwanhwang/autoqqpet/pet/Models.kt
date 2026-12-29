@@ -94,7 +94,7 @@ data class StoryStatus(
     }
 }
 
-/** 课程/岗位/冒险目录通用条目（f50 canDo, f51 按钮文案或不可用原因, f52 subEvent, f15 额外收益文本）。 */
+/** 课程/岗位/冒险目录通用条目（f50 canDo, f51 按钮文案或不可用原因, f52 subEvent, f15 额外收益文本；兼容 v2701 新版直出）。 */
 data class SceneOption(
     val name: String,
     val subEventType: Long,
@@ -109,6 +109,18 @@ data class SceneOption(
     val description: String = "",
     /** f12（仅岗位）：工资区间展示串，形如 "302～453（雇佣金币加成：0～151）"——前数是本金、括号末尾是这口目录语境下的雇佣加成上限。2026-10-31 抓包证实：结算本金与 f8 的数字分毫不差（71 对 71），雇佣加成实得落在 0～上限内。 */
     val wageRange: String = "",
+    /** v2701 新版事件 ID（非空表示来自 0x9fc1_0 / 0x9fc2_0，而非旧版 0x9ab2）。 */
+    val v2701EventId: String = "",
+    /** v2701 打工委托品质（2蓝/3紫/4金/5红；0=旧版或课程）。 */
+    val quality: Int = 0,
+    /** v2701 心情消耗（>0 时在未允许耗心情配置下会被过滤，全部耗心情才兜底）。 */
+    val moodCost: Int = 0,
+    /** v2701 服务端下发的疲劳标记。 */
+    val isFatigue: Boolean = false,
+    /** v2701 仅因宠物需先照顾导致当前不可直接点开。 */
+    val ownerNeedCare: Boolean = false,
+    /** v2701 精确时长秒数（>0 时优先于 duration 文本解析）。 */
+    val durationSecOverride: Long = 0L,
 )
 
 /** 页面规则 PAGE_RULES(0x96a4_1)：trace 内 JSON 的 count 是【服务端声明的当日剩余次数】，paths 是服务器下发的可执行事件。 */

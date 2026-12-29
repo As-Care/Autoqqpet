@@ -22,7 +22,9 @@ import io.github.juwanhwang.autoqqpet.pet.service.ItemFamily
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import io.github.juwanhwang.autoqqpet.pet.StoryStatus
 import io.github.juwanhwang.autoqqpet.pet.TaskManager
+import io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog
 import io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer
+import io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog
 import io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer
 import io.github.juwanhwang.autoqqpet.pet.parse.OutdoorV2701Parser
 import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
@@ -540,8 +542,24 @@ class AutoRunner(
         }
     }
     private var lastHourglassSendAtMs: Long = 0L
-    private var lastHourglassFatigueLogSid: String = ""
-    private val catalogReader = CatalogReader(service, daily, config, log, jobCache)
+    private var lastHourglassSkipLogKey: String = ""
+    /** 疲劳后补修未结课课程缓存（按 owner+day+attrFilter 隔离）：记录已确认全结课的 `(stage, grade)` 与上次命中目标，减少重复读包。 */
+    private var fatigueStudyCacheScope: String = ""
+    private val fatigueStudyDoneGrades = HashSet<Pair<Int, Int>>()
+    /** 仅含「未解锁前置未结课」的年级暂缓集合：本轮跳过不刷包，一旦任意课程打到结课最后一节（remaining<=1）自动清空重扫。 */
+    private val fatigueStudyLockedOnlyGrades = HashSet<Pair<Int, Int>>()
+    private var fatigueStudyLastTarget: Pair<Int, Int>? = null
+    private var fatigueStudyAllClearUntilMs: Long = 0L
+    private val catalogReader = CatalogReader(
+        service = service,
+        daily = daily,
+        config = config,
+        log = log,
+        cache = jobCache,
+        onV2701Detected = { view.v2701Enabled = true },
+        onV2701WorkCatalog = { wcat -> view.noteV2701Catalog(wcat.freeRefreshLeft, wcat.refreshTicketCount) },
+        isV2701Confirmed = { view.v2701Enabled },
+    )
     private val recall = RecallGuard(service, daily, config, alerts, view, log)
     internal val jobUnlocker = JobAutoUnlocker(
         gateway = jobTreeGateway,
@@ -659,6 +677,7 @@ class AutoRunner(
     private var lastPayNotes: List<String> = emptyList()
     private var lastSettingsPull = 0L
     private var lastCatalogPush = 0L
+    private var lastCatalogPushV2701 = false
 
     fun scheduleStatus(): String {
         if (!scheduleActive) return ""
@@ -915,8 +934,11 @@ class AutoRunner(
             tryFastRankWait(v, owner)?.let { return it }
         }
         val snap = buildSnapshot(v, owner)
-        if (config.careerMode) return runCareerTick(snap)
         if (config.rankMode) return runRankTick(snap)
+        // 疲劳后动作（满 8 小时自动补修未结课课程拿结课属性奖励）：优先级仅低于冲榜与基础照顾/安全护栏；
+        // 未触发、全部结课或金币触底时返回 null，无缝退回用户原本的模式（开职业/最优调度/排班等）。
+        tryRunFatiguePostAction(snap)?.let { return it }
+        if (config.careerMode) return runCareerTick(snap)
         val d = decide(snap)
         return execute(d, snap)
     }
@@ -1639,8 +1661,11 @@ class AutoRunner(
                     ),
                 )
                 if (fallbackDec.kind != Kind.IDLE) {
-                    return fallbackDec.copy(
-                        reason = "开职业回退赚钱（$careerReason）→ 打工/冒险兜底：${fallbackDec.reason}",
+                    val withMax = if (fallbackDec.kind == Kind.WORK || fallbackDec.kind == Kind.STUDY) {
+                        fallbackDec.copy(maxDurationSec = remMin * 60L)
+                    } else fallbackDec
+                    return withMax.copy(
+                        reason = "开职业回退赚钱（$careerReason）→ 打工/冒险兜底：${withMax.reason}",
                         cause = "开职业·赚钱",
                     )
                 }
@@ -1700,9 +1725,13 @@ class AutoRunner(
         val closing = work?.let { need -> available.filter { it.points >= need.goal - need.current }.minByOrNull { it.durationMin } }
         val job = closing ?: available.maxByOrNull { it.pointsPerHour }
         val reason = if (work != null) wait.reason else "「${node.displayName}」需积累工分"
+        val nowMin = minuteOfDayOverride.takeIf { it >= 0 } ?: java.time.LocalTime.now().let { it.hour * 60 + it.minute }
+        val maxDurSec = remainingMinutesToMidnight(nowMin).coerceAtLeast(0) * 60L
         if (job != null) return Decision(
             Kind.WORK, job.name, "$reason，先打工「${job.name}」",
             sub = job.subEventType, cause = "开职业·积累工分",
+            v2701EventId = job.v2701EventId,
+            maxDurationSec = maxDurSec,
         )
         val why = when {
             jobs.isEmpty() -> "暂无该职业可做的工分岗位，请在职业树查看参与条件"
@@ -1918,6 +1947,8 @@ class AutoRunner(
                     reason = dec.reason,
                     sub = dec.course.subEventType,
                     cause = if (dec.stage == CareerPlanner.Stage.HIDDEN) "开职业·三隐藏" else "开职业·万象宗师",
+                    targetAttr = dec.targetAttr,
+                    v2701EventId = dec.course.v2701EventId,
                 )
                 daily.noteDecision(d.kind.name, d.cause)
                 view.lastDecision = "${d.kind} ${d.detail}".trim()
@@ -2232,12 +2263,20 @@ class AutoRunner(
                     dec.isTailFinisher -> "冲榜·尾盘短工"
                     else -> "冲榜·工分连轴"
                 }
+                val zdtNow = java.time.Instant.ofEpochMilli(nowMs).atZone(zone)
+                val nowMinRank = zdtNow.hour * 60 + zdtNow.minute
+                val minCrossSec = if (dec.isCrossMidnight) {
+                    ((24 * 60 - nowMinRank + RankPlanner.CROSS_MIDNIGHT_BUFFER_MIN).coerceAtLeast(1) * 60L)
+                } else 0L
                 val d = Decision(
                     kind = Kind.WORK,
                     detail = dec.job.name,
                     reason = dec.reason,
                     sub = dec.job.subEventType,
                     cause = cause,
+                    v2701EventId = dec.job.v2701EventId,
+                    crossMidnight = dec.isCrossMidnight,
+                    minDurationSec = minCrossSec,
                 )
                 daily.noteDecision(d.kind.name, d.cause)
                 view.lastDecision = "${d.kind} ${d.detail}".trim()
@@ -2252,12 +2291,20 @@ class AutoRunner(
                     dec.isTailFinisher -> "冲榜·尾盘短课"
                     else -> "冲榜·学分连轴"
                 }
+                val zdtNow = java.time.Instant.ofEpochMilli(nowMs).atZone(zone)
+                val nowMinRank = zdtNow.hour * 60 + zdtNow.minute
+                val minCrossSec = if (dec.isCrossMidnight) {
+                    ((24 * 60 - nowMinRank + RankPlanner.CROSS_MIDNIGHT_BUFFER_MIN).coerceAtLeast(1) * 60L)
+                } else 0L
                 val d = Decision(
                     kind = Kind.STUDY,
                     detail = dec.course.name,
                     reason = dec.reason,
                     sub = dec.course.subEventType,
                     cause = cause,
+                    v2701EventId = dec.course.v2701EventId,
+                    crossMidnight = dec.isCrossMidnight,
+                    minDurationSec = minCrossSec,
                 )
                 daily.noteDecision(d.kind.name, d.cause)
                 view.lastDecision = "${d.kind} ${d.detail}".trim()
@@ -2323,23 +2370,20 @@ class AutoRunner(
         if (s.rewards.isEmpty()) { log("🧾 结算明细未认出奖励条目（${s.narrative.size} 行叙事）"); return }
         daily.attachRewards(storyId, s.rewards)   // 统一账本：实收记到这趟自己的台账行上（行未落账先缓冲）
         log("🧾 实收：" + s.rewards.joinToString(" ") { "${it.name}+${it.amount}" })
-        if (kind == "work" && sub > 0) {
-            // 另按「职业+时长」记一份（w2c/hc 键）：岗位编号会随职业升级漂移、名字也可能变，
-            // 职业与时长是固定结构——定价以这份账为准（见 CatalogReader.withLearned），编号账留作兜底。
-            // 职业/时长缺失（接手任务等）时只写编号账，不写残缺键。
-            val dur = daily.pendingDuration()
-            val career = daily.pendingCareer()
+        val pendingDur = daily.pendingDuration()
+        val pendingCareer = daily.pendingCareer()
+        if (kind == "work" && (sub > 0 || (pendingDur > 0 && pendingCareer > 0))) {
+            // 另按「职业+时长」记一份（w2c/hc 键）：岗位编号会随职业升级漂移、v2701 动态委托也不绑定旧 sub，
+            // 职业与时长是固定结构——定价以这份账为准（见 CatalogReader.withLearned），旧编号账仅在非合成旧 sub 时写。
+            val dur = pendingDur
+            val career = pendingCareer
+            val isLegacySub = sub > 0 && !io.github.juwanhwang.autoqqpet.pet.V2701Proto.isSyntheticSub(sub)
             if (pre?.employerSide == true) {
-                // 雇佣工单独记账（h 键）：雇好友的宠物替工，工钱与本职业目录价是两套数，
-                // 混进同一均值两边都失真。雇佣工资实测近似固定、不随本宠疲劳档走，按实收原值记。
-                daily.learnReward("h$sub", s.gold, s.points)
+                if (isLegacySub) daily.learnReward("h$sub", s.gold, s.points)
                 if (dur > 0 && career > 0) daily.learnReward("hc${career}t$dur", s.gold, s.points)
             } else {
-                // 自做工按满档还原后入账（w2 键）：实收被疲劳档折过（低至一折），原值记进均值
-                // 会把满档收益系统性低估，求解时还要再乘一次档位折扣，等于折两道。旧 w 键是
-                // 折后原值的混合均值、口径已污染，自 2.1.4 起不再读写。
                 val full = OptimalPlanner.fullTierEquivalent(s.gold, daily.fatigueMinutes() - dur, dur)
-                daily.learnReward("w2$sub", full, s.points)
+                if (isLegacySub) daily.learnReward("w2$sub", full, s.points)
                 if (dur > 0 && career > 0) daily.learnReward("w2c${career}t$dur", full, s.points)
             }
         }
@@ -2423,9 +2467,15 @@ class AutoRunner(
             OptimalPlanner.ActKind.BATH -> Kind.BATH
         }
         // 求解器按“即时补给”建模（计划里补给已折进各动作）；真开工时体力/清洁不够，先走一趟照顾，下一轮重解接着排
+        val matchedCourse = if (first.kind == OptimalPlanner.ActKind.STUDY) {
+            snap.courses.firstOrNull { it.subEventType == first.sub && it.name == first.name }
+        } else null
+        val matchedJob = if (first.kind == OptimalPlanner.ActKind.WORK) {
+            snap.jobs.firstOrNull { it.subEventType == first.sub && it.name == first.name }
+        } else null
         val costs = when (first.kind) {
-            OptimalPlanner.ActKind.STUDY -> snap.courses.firstOrNull { it.subEventType == first.sub && it.name == first.name }?.let { it.staminaCost to it.cleanCost }
-            OptimalPlanner.ActKind.WORK -> snap.jobs.firstOrNull { it.subEventType == first.sub && it.name == first.name }?.let { it.staminaCost to it.cleanCost }
+            OptimalPlanner.ActKind.STUDY -> matchedCourse?.let { it.staminaCost to it.cleanCost }
+            OptimalPlanner.ActKind.WORK -> matchedJob?.let { it.staminaCost to it.cleanCost }
             OptimalPlanner.ActKind.ADVENTURE -> snap.adventures.firstOrNull { it.subEventType == first.sub && it.name == first.name }?.let { it.staminaCost to it.cleanCost }
             else -> null
         }
@@ -2433,7 +2483,13 @@ class AutoRunner(
             return Decision(Kind.FEED, "biscuit", "最优调度[$goalCn]：先补体力（${snap.stamina} < 需 ${costs.first}）再开工", cause = "最优·先照顾")
         if (costs != null && snap.clean < costs.second)
             return Decision(Kind.BATH, "soap", "最优调度[$goalCn]：先补清洁（${snap.clean} < 需 ${costs.second}）再开工", cause = "最优·先照顾")
-        return Decision(kind, first.name, "最优调度[$goalCn]：${plan.summary}", sub = first.sub, cause = "最优·$goalCn")
+        val maxDurSec = ((input.endMin - input.nowMin).coerceAtLeast(0) * 60L)
+        val v27EventId = matchedCourse?.v2701EventId ?: matchedJob?.v2701EventId ?: ""
+        val chosenAttr = matchedCourse?.attr?.takeIf { it != Attr.NONE && it != Attr.RANDOM }
+        return Decision(
+            kind, first.name, "最优调度[$goalCn]：${plan.summary}", sub = first.sub, cause = "最优·$goalCn",
+            targetAttr = chosenAttr, v2701EventId = v27EventId, maxDurationSec = maxDurSec,
+        )
     }
 
     /**
@@ -2503,30 +2559,38 @@ class AutoRunner(
                     c.attr == io.github.juwanhwang.autoqqpet.pet.Attr.RANDOM -> c.attrGain / 3.0
                     else -> 0.0
                 }
+                // v2701 课程若服务端明确标记非疲劳且本地未满 8h，已是 100% 满档值，不再用跨线系数反推虚高
+                val alreadyFullV27Study = c.v2701EventId.isNotEmpty() &&
+                    snap.v2701StudyOffers[c.v2701EventId]?.isFatigue == false &&
+                    snap.fatigueMin < FATIGUE_CAP_MIN
                 OptimalPlanner.CourseIn(
                     c.name, c.subEventType,
-                    // 服务器目录返回的属性加成已按当前疲劳折算，还原为满档基准再交由求解器按各时段折算
-                    targetGain = OptimalPlanner.fullTierValue(rawGain, snap.fatigueMin, c.durationMin),
+                    targetGain = if (alreadyFullV27Study) rawGain else OptimalPlanner.fullTierValue(rawGain, snap.fatigueMin, c.durationMin),
                     fee = c.fee, staminaCost = c.staminaCost, cleanCost = c.cleanCost, durationMin = c.durationMin,
                 )
             },
             jobs = snap.jobs.filter { it.canDo }.map { j ->
-                // 目录原文（!incomeLearned）来自服务器实时 f8，已按当前疲劳折算，需还原为满档基准；
-                // 结算学习值（incomeLearned）入账时已做过 fullTierEquivalent，不再重复还原。
+                // v2701 动态委托明确上报 isFatigue：未进入疲劳且本地未满 8h 时已是 100% 满档本金，不再误除以跨线系数造成虚高；
+                // 已疲劳或旧版实时 f8 目录则还原为满档基准，结算学习值（incomeLearned）入账时已还原，不再重复还原。
+                val alreadyFullV27 = j.v2701EventId.isNotEmpty() && !j.isFatigue && snap.fatigueMin < FATIGUE_CAP_MIN
                 val baseIncomeFull = if (j.incomeKnown) {
-                    if (j.incomeLearned) j.income.toDouble()
+                    if (j.incomeLearned || alreadyFullV27) j.income.toDouble()
                     else OptimalPlanner.fullTierValue(j.income.toDouble(), snap.fatigueMin, j.durationMin)
                 } else 0.0
-                // 雇佣价 = 满档本金 + 今日所选好友在该岗位的加成上限（两个数都是服务器标的，
-                // 上限由挑人时记进 daily.bonusCaps）；上限还没记到先按本金算——加成只多不少，
-                // 不会低估到自做以下。目录本金也没有时才退回雇佣实收学习值（hc 键、h 键兜底）。
+                val hireBonusEst = when {
+                    j.hireBonusCap > 0 -> j.hireBonusCap
+                    else -> daily.bonusCap(j.careerType, j.durationMin) ?: 0
+                }
                 val hireGold = if (hirePriced) {
-                    if (j.incomeKnown) baseIncomeFull + (daily.bonusCap(j.careerType, j.durationMin) ?: 0)
+                    if (j.incomeKnown) baseIncomeFull + hireBonusEst
                     else daily.learnedGold("hc${j.careerType}t${j.durationMin}", 1) ?: daily.learnedGold("h${j.subEventType}", 1)
                 } else null
                 val hirePoints = if (hirePriced) daily.learnedPoints("hc${j.careerType}t${j.durationMin}", 1) ?: daily.learnedPoints("h${j.subEventType}", 1) else null
-                // 目录工分同样是服务器按当前疲劳折算后的实时读数，还原为满档基准再交给求解器
-                val catalogPointsFull = if (j.points > 0) OptimalPlanner.fullTierValue(j.points.toDouble(), snap.fatigueMin, j.durationMin) else 0.0
+                // 目录工分：未疲劳的 v2701 直接按原值，其余还原为满档基准再交给求解器
+                val catalogPointsFull = if (j.points > 0) {
+                    if (alreadyFullV27) j.points.toDouble()
+                    else OptimalPlanner.fullTierValue(j.points.toDouble(), snap.fatigueMin, j.durationMin)
+                } else 0.0
                 OptimalPlanner.JobIn(
                     j.name, j.subEventType,
                     income = hireGold ?: baseIncomeFull,
@@ -2599,8 +2663,11 @@ class AutoRunner(
                     // 最优排班内置方案永远从第 1 步重算，且前置步联动当日总学工疲劳（满 8h 自动转末尾 45m 步）：
                     // 已达标的前置步会按当日台账进度自动跳过，临时缺钱/目录抖动时不会把游标永久锁死在末尾步上。
                     val before = if (config.presetMode) 0 else storedCursor
+                    val effectivePresetFatigue = if (view.payTired || snap.studyWorkTired) {
+                        maxOf(snap.fatigueMin, FATIGUE_CAP_MIN)
+                    } else snap.fatigueMin
                     val progressFn: (Step) -> Pair<Int, Int> = if (config.presetMode) {
-                        { st -> Schedule.presetProgress(st, daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag), snap.fatigueMin, FATIGUE_CAP_MIN) }
+                        { st -> Schedule.presetProgress(st, daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag), effectivePresetFatigue, FATIGUE_CAP_MIN) }
                     } else {
                         { st -> daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag) }
                     }
@@ -2675,7 +2742,11 @@ class AutoRunner(
                     why = "排班第 ${r.cursor + 1} 步 ${r.step?.summary() ?: "（无步骤）"}；本步做不了的原因=${r.blocked}" +
                         if (maxDurMin < 240) "（距 00:00 限≤${maxDurMin}m）" else ""
                     code = "排班·${r.step?.kind?.cn ?: "?"}/${r.blocked}"
-                    r.decision
+                    if (config.presetMode && maxDurMin < Int.MAX_VALUE && (r.decision.kind == Kind.WORK || r.decision.kind == Kind.STUDY)) {
+                        r.decision.copy(maxDurationSec = maxDurMin.coerceAtLeast(1) * 60L)
+                    } else {
+                        r.decision
+                    }
                 }
             }
         }
@@ -2794,11 +2865,25 @@ class AutoRunner(
         }
         daily.clearWorkMainCapped()
         val caps = if (target != null && target.careerType > 0L) {
-            PetResult.read { service.story.jobs(target.careerType, petId) }.getOrNull()
-                ?.map { SceneEconomics.parseJob(it, target.careerType) }
-                ?.filter { it.hireBonusCap >= 0 }
-                ?.associate { it.durationMin to it.hireBonusCap }
-                .orEmpty()
+            val v27 = PetResult.read { service.outdoorV2701.workCatalog(target.careerType, petId) }
+                .getOrNull()?.takeIf { it.offers.isNotEmpty() }
+            if (v27 != null) {
+                val table = LinkedHashMap<Int, Int>()
+                v27.offers.forEach { o ->
+                    val b = o.goldHireBonus.toInt()
+                    if (o.durationMin > 0 && b >= 0) {
+                        val prev = table[o.durationMin]
+                        if (prev == null || b > prev) table[o.durationMin] = b
+                    }
+                }
+                table
+            } else {
+                PetResult.read { service.story.jobs(target.careerType, petId) }.getOrNull()
+                    ?.map { SceneEconomics.parseJob(it, target.careerType) }
+                    ?.filter { it.hireBonusCap >= 0 }
+                    ?.associate { it.durationMin to it.hireBonusCap }
+                    .orEmpty()
+            }
         } else emptyMap()
         return StrictHireCheck.Ready(mainUin, petId, caps)
     }
@@ -2961,19 +3046,48 @@ class AutoRunner(
         snap: Snapshot,
         strictHireTarget: Pair<String, String>? = null,
         strictBonusCaps: Map<Int, Int> = emptyMap(),
+        preResolvedV2701Study: V2701StudyOffer? = null,
     ): String {
         val kind = d.kind
-        val raw = when (kind) {
-            Kind.STUDY -> snap.rawCourses.bySubOrName(d.sub, d.detail)
-            Kind.WORK -> snap.rawJobs.bySubOrName(d.sub, d.detail)
-            else -> snap.rawAdventures.bySubOrName(d.sub, d.detail)
-        } ?: run { log("⚠️ 找不到决策指定的动作(${kind}/${d.detail})"); arm(60_000, "retry"); return "plan-mismatch" }
+        val raw = if (kind == Kind.STUDY && preResolvedV2701Study != null) {
+            SceneOption(
+                name = preResolvedV2701Study.name,
+                subEventType = 0L,
+                canDo = preResolvedV2701Study.canDo,
+                duration = preResolvedV2701Study.durationText.ifBlank { "${preResolvedV2701Study.durationMin}分钟" },
+            )
+        } else {
+            val found = when (kind) {
+                Kind.STUDY -> snap.rawCourses.bySubOrName(d.sub, d.detail)
+                Kind.WORK -> snap.rawJobs.bySubOrName(d.sub, d.detail)
+                else -> snap.rawAdventures.bySubOrName(d.sub, d.detail)
+            }
+            // 自定义排班钉选跨学园/跨年级 v2701 课程时，该课程可能不在当前最高学园 snap.rawCourses 内：
+            // 构造占位 SceneOption 放行至 resolveV2701StudyOffer 按指定学院/年级与 eventId 精确现读，避免误报 plan-mismatch
+            found ?: if (kind == Kind.STUDY && (d.schoolStage > 0 || d.schoolGrade > 0 || d.v2701EventId.isNotEmpty())) {
+                SceneOption(
+                    name = d.detail,
+                    subEventType = 0L,
+                    canDo = true,
+                    duration = activeStep?.dur?.takeIf { it > 0 }?.let { "${it}分钟" }.orEmpty(),
+                    v2701EventId = d.v2701EventId,
+                )
+            } else {
+                log("⚠️ 找不到决策指定的动作(${kind}/${d.detail})"); arm(60_000, "retry"); return "plan-mismatch"
+            }
+        }
 
         // 预期（开工时目录给的数）与本趟体力/清洁预估消耗
-        val (durSec, expected, rawStaminaCost, rawCleanCost) = when (kind) {
-            Kind.STUDY -> snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }
+        val (durSec, expected, rawStaminaCost, rawCleanCost) = when {
+            kind == Kind.STUDY && preResolvedV2701Study != null -> listOf(
+                preResolvedV2701Study.durationSec.takeIf { it > 0L } ?: 600L,
+                preResolvedV2701Study.studyCredit.toInt(),
+                preResolvedV2701Study.staminaCost.toInt(),
+                preResolvedV2701Study.cleanCost.toInt(),
+            )
+            kind == Kind.STUDY -> snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }
                 .let { listOf(it?.durationSec ?: 600L, it?.attrGain ?: 0, it?.staminaCost ?: 0, it?.cleanCost ?: 0) }
-            Kind.WORK -> snap.jobs.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }
+            kind == Kind.WORK -> snap.jobs.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }
                 .let { listOf(it?.durationSec ?: 600L, it?.points ?: 0, it?.staminaCost ?: 0, it?.cleanCost ?: 0) }
             else -> SceneEconomics.parseAdventure(raw)
                 .let { listOf(it.durationSec, 0, it.staminaCost, it.cleanCost) }
@@ -3038,19 +3152,41 @@ class AutoRunner(
             }
         }
         val hire = if (kind == Kind.WORK && effStrictTarget == null) hirePlan(hireTarget) else null
-        // v2701 打工委托选单与自动刷新：仅在确认账号已切 v2701 且通过强约束大号闸门后触发（绝不在大号不可雇时烧券）
-        val v2701Offer: V2701WorkOffer? = if (kind == Kind.WORK && view.v2701Enabled) {
+        val useV2701 = view.v2701Enabled || raw.v2701EventId.isNotEmpty() || d.v2701EventId.isNotEmpty() || d.schoolStage > 0 || d.schoolGrade > 0
+        // v2701 打工委托选单与自动刷新：通过强约束大号闸门后触发（绝不在大号不可雇时烧券）；
+        // 被时间窗口/跨零点/照顾条件拦截时直接暂缓，绝不违规降级回旧版 startWork！
+        val v2701Offer: V2701WorkOffer? = if (kind == Kind.WORK && useV2701) {
             val targetCareer = hireTarget?.careerType?.takeIf { it > 0L }
                 ?: config.activeWorkCareer.takeIf { it > 0L }
                 ?: snap.jobs.firstOrNull { it.canDo && it.careerType > 0L }?.careerType
                 ?: 0L
             val firstHiredPetId = effStrictTarget?.second ?: hire?.candidates?.firstOrNull()?.petId.orEmpty()
-            if (targetCareer > 0L) resolveV2701WorkOffer(targetCareer, firstHiredPetId, snap) else null
+            if (targetCareer > 0L) {
+                when (val wr = resolveV2701WorkOffer(targetCareer, firstHiredPetId, snap, raw, d)) {
+                    is V2701ResolveResult.Selected -> wr.value
+                    is V2701ResolveResult.Blocked -> {
+                        log("⏸ v2701 打工暂缓：${wr.reason}")
+                        view.noteActivity("waiting", wr.reason.take(40))
+                        arm(wr.waitMs, "v2701-work-blocked")
+                        return "v2701-blocked:${wr.reason}"
+                    }
+                    V2701ResolveResult.NotSupported -> null
+                }
+            } else null
         } else null
         // v2701 新版学习开课（0x9fc1_0 + 0x975e_1 f100=4）：v2701 账号（含冲榜/开职业/日常/排班）优先走新版开课，
-        // 解锁 6100_10_* 加速沙漏完整字段与学习结算广告（rewardType=63）；非 v2701 或目录无可用项时平稳回退旧版 startSchool
-        val v2701Study: V2701StudyOffer? = if (kind == Kind.STUDY && view.v2701Enabled) {
-            resolveV2701StudyOffer(raw, snap)
+        // 解锁 6100_10_* 加速沙漏完整字段与学习结算广告（rewardType=63）；被属性边界/时长/学费拦截时绝不违规降级旧版 startSchool！
+        val v2701Study: V2701StudyOffer? = if (kind == Kind.STUDY && (useV2701 || preResolvedV2701Study != null)) {
+            preResolvedV2701Study ?: when (val sr = resolveV2701StudyOffer(raw, snap, d)) {
+                is V2701ResolveResult.Selected -> sr.value
+                is V2701ResolveResult.Blocked -> {
+                    log("⏸ v2701 学习暂缓：${sr.reason}")
+                    view.noteActivity("waiting", sr.reason.take(40))
+                    arm(sr.waitMs, "v2701-study-blocked")
+                    return "v2701-blocked:${sr.reason}"
+                }
+                V2701ResolveResult.NotSupported -> null
+            }
         } else null
         val effTaskName = v2701Offer?.name?.ifBlank { raw.name }
             ?: v2701Study?.name?.ifBlank { raw.name }
@@ -3267,7 +3403,7 @@ class AutoRunner(
             encourageTarget = if (!inferred && effKind != Kind.ADVENTURE) config.encourageTimes else 0,
             // 派发时刻（发出开始命令那一刻）：冒险耗时记账的起算点，结案时按它算整趟墙钟
             dispatchedAtMs = sentAt,
-            fatigued = v2701Offer?.isFatigue == true)
+            fatigued = v2701Offer?.isFatigue == true || v2701Study?.isFatigue == true)
         daily.clearStartClaim()   // 登记已落账（回包直达与推断生效两条路都汇到这里），认领完成使命
         // 学费在开课时由服务器扣下：记进模块自家支出，免得下轮读金币时被当成用户手动消费、下调今日基线
         if (effKind == Kind.STUDY) {
@@ -3293,7 +3429,7 @@ class AutoRunner(
                 startSec = startSec,
                 baseDeductedSec = 0L,
                 initialProgressRaw = sharedProgressRaw,
-                offerFatigued = v2701Offer?.isFatigue == true,
+                offerFatigued = v2701Offer?.isFatigue == true || v2701Study?.isFatigue == true,
             )
             if (hgRes != null && hgRes.usedCount > 0) {
                 endAt = hgRes.newEndMs
@@ -3636,48 +3772,229 @@ class AutoRunner(
         val finished: Boolean,
     )
 
-    /**
-     * v2701 新版学习课程目录选课（`0x9fc1_0`）：
-     * - 优先查询 `forceHighest = true` 拿到宠物当前最高已解锁学段/年级；
-     * - 若全部可行课因体力/清洁不足被挡，先按最低需要量补给后重读一次；
-     * - 若最高年级因前置课未修或周日冲榜尾盘剩余时长不足而无可开课，自动回查前置年级或上一个已解锁年级（最多补读 1 次）；
-     * - 读不到或无可用项时返回 null，平稳回退至旧版 `startSchool`。
-     */
-    private fun resolveV2701StudyOffer(raw: SceneOption, snap: Snapshot): V2701StudyOffer? {
-        var catalog = PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull() ?: return null
-        if (catalog.offers.isEmpty()) return null
-        val nowMs = System.currentTimeMillis()
-        val maxDurSec = if (config.rankMode) {
+    private sealed interface V2701ResolveResult<out T> {
+        data class Selected<T>(val value: T) : V2701ResolveResult<T>
+        data class Blocked(val reason: String, val waitMs: Long = 60_000L) : V2701ResolveResult<Nothing>
+        data object NotSupported : V2701ResolveResult<Nothing>
+    }
+
+    /** 计算本次 v2701 任务允许的最大时长秒数（冲榜尾盘 21:58 / 非冲榜规划器带入的午夜不跨 0 点窗口）。 */
+    private fun effectiveV2701MaxDurSec(d: Decision, nowMs: Long = System.currentTimeMillis()): Long {
+        if (config.rankMode) {
             val monday = RankPlanner.resolveTargetWeekMonday(config.rankTargetWeekMonday, nowMs)
             val sunday = java.time.LocalDate.ofEpochDay(monday + 6L)
             val zone = java.time.ZoneId.systemDefault()
             val today = java.time.Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
-            if (today < sunday) 0L else {
+            return if (today < sunday) 0L else {
                 val finalEndMs = sunday.atTime(21, 58).atZone(zone).toInstant().toEpochMilli()
                 ((finalEndMs - nowMs) / 1000L).coerceAtLeast(1L)
             }
-        } else 0L
+        }
+        return d.maxDurationSec.coerceAtLeast(0L)
+    }
+
+    private fun fetchV2701StudyStageGrade(stage: Int, grade: Int): V2701StudyCatalog? {
+        if (stage <= 0) {
+            return PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
+        }
+        val first = PetResult.read {
+            service.outdoorV2701.studyCatalog(stage = stage, grade = grade, forceHighest = false)
+        }.getOrNull()
+        if (first != null && first.offers.isNotEmpty() && (first.stage == stage || first.stage <= 0)) {
+            return first
+        }
+        if (grade == 0) {
+            val fallback = PetResult.read {
+                service.outdoorV2701.studyCatalog(stage = stage, grade = 1, forceHighest = false)
+            }.getOrNull()
+            if (fallback != null && fallback.offers.isNotEmpty() && (fallback.stage == stage || fallback.stage <= 0)) {
+                return fallback
+            }
+        }
+        return first?.takeIf { it.offers.isNotEmpty() && (it.stage == stage || it.stage <= 0) }
+    }
+
+    /**
+     * v2701 新版学习课程目录选课（`0x9fc1_0`）：
+     * - 支持自定义排班钉住指定学园/年级（`schoolStage`/`schoolGrade`）与具体课程 `eventId`：
+     *   - 钉具体 `eventId` 时严格只开该门课，未解锁/学费不足/超窗一律暂缓，绝不偷换课程；
+     *   - 钉学院/年级选「自动」时严守该学园年级与所选属性边界，优先未结课课程，不跨属性也不越级；
+     * - 常规模式优先复用本轮 `buildSnapshot` 已读到的 `snap.v2701StudyOffers`（0 额外读包）；未带快照时现查 `forceHighest = true`；
+     * - 严守属性边界（`strictAttr`）、午夜不跨天/冲榜尾盘（`maxDurationSec`）与周日跨零点卡分（`crossMidnight` + `minDurationSec`）；
+     * - 若全部可行课因体力/清洁不足被挡，先按最低需要量补给后重读一次；
+     * - 仅当 `0x9fc1_0` 返回空/不支持且 `raw` 来自旧版时返回 `NotSupported` 平稳回退；已拿到新版目录但被规则约束拦截时返回 `Blocked`，绝不违规降级旧版。
+     */
+    private fun resolveV2701StudyOffer(
+        raw: SceneOption,
+        snap: Snapshot,
+        d: Decision,
+    ): V2701ResolveResult<V2701StudyOffer> {
+        val nowMs = System.currentTimeMillis()
+        val maxDurSec = effectiveV2701MaxDurSec(d, nowMs)
+        val step = activeStep?.takeIf { it.kind == StepKind.STUDY }
+        val pinnedStage = step?.schoolStage?.takeIf { it > 0 } ?: d.schoolStage.takeIf { it > 0 } ?: 0
+        val pinnedGrade = step?.schoolGrade?.takeIf { it > 0 } ?: d.schoolGrade.takeIf { it > 0 } ?: 0
+        val pinnedEventId = step?.eventId?.trim().orEmpty()
+        val goldNow = view.values?.gold?.toInt() ?: snap.gold
+        val goldBudget = if (config.rankMode) goldNow else (goldNow - config.goldReserve).coerceAtLeast(0)
+
+        var catalog: V2701StudyCatalog?
+        var offers: List<V2701StudyOffer>
+
+        if (pinnedStage > 0 || pinnedEventId.isNotEmpty()) {
+            val snapCat = snap.v2701StudyCatalog
+            val matchedSnapCat = snapCat?.takeIf { c ->
+                pinnedStage > 0 && c.offers.isNotEmpty() && c.stage == pinnedStage &&
+                    (pinnedGrade <= 0 || c.currentGrade?.grade == pinnedGrade)
+            }
+            val cachedByEvent = if (pinnedStage == 0 && pinnedEventId.isNotEmpty()) {
+                snap.v2701StudyOffers[pinnedEventId]
+            } else null
+
+            if (cachedByEvent != null) {
+                catalog = snapCat
+                offers = listOf(cachedByEvent)
+            } else if (matchedSnapCat != null) {
+                catalog = matchedSnapCat
+                offers = matchedSnapCat.offers
+            } else {
+                val fetched = fetchV2701StudyStageGrade(pinnedStage, pinnedGrade)
+                if (fetched == null || fetched.offers.isEmpty()) {
+                    val loc = step?.schoolDisplayLabel().orEmpty().ifBlank { "学园$pinnedStage" }
+                    return V2701ResolveResult.Blocked("读取指定学园「$loc」课程目录失败，稍后重试")
+                }
+                catalog = fetched
+                offers = fetched.offers
+            }
+
+            // 场景 A1：排班明确钉死了具体课程 eventId —— 严格只开该门课，绝不静默替换成其他课
+            if (pinnedEventId.isNotEmpty()) {
+                var target = offers.firstOrNull { it.eventId == pinnedEventId }
+                    ?: return V2701ResolveResult.Blocked("指定课程「${step?.itemName?.ifBlank { pinnedEventId } ?: pinnedEventId}」不在当前学园目录中")
+                if (target.locked || target.buttonText == "未解锁") {
+                    val prereqTip = target.prereq?.name?.takeIf { it.isNotBlank() }?.let { "，需先结课《$it》" }.orEmpty()
+                    return V2701ResolveResult.Blocked("指定课程「${target.name}」当前未解锁$prereqTip")
+                }
+                if (maxDurSec > 0L && target.durationSec > maxDurSec) {
+                    return V2701ResolveResult.Blocked("指定课程「${target.name}」超出当前允许时间窗口")
+                }
+                if (target.goldCost > goldBudget.toLong()) {
+                    return V2701ResolveResult.Blocked("可用金币不足以支付指定课程「${target.name}」学费（需 ${target.goldCost}，可用 $goldBudget）")
+                }
+                if (target.ownerNeedCare || !target.canDo) {
+                    if (target.ownerNeedCare) {
+                        ensurePreTaskCare(
+                            taskName = "排班钉课「${target.name}」",
+                            snap = snap,
+                            estStaminaCost = target.staminaCost.toInt(),
+                            estCleanCost = target.cleanCost.toInt(),
+                            currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                            currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                        )
+                        fetchV2701StudyStageGrade(pinnedStage, pinnedGrade)?.offers
+                            ?.firstOrNull { it.eventId == pinnedEventId }
+                            ?.let { target = it }
+                    }
+                    if (!target.canDo || target.ownerNeedCare) {
+                        return V2701ResolveResult.Blocked("指定课程「${target.name}」当前不可开课（${target.toastMsg.ifBlank { "暂不可做" }}）")
+                    }
+                }
+                val gradeTag = catalog?.let { c ->
+                    listOf(c.schoolName, c.currentGrade?.name.orEmpty()).filter { it.isNotBlank() }.joinToString(" ")
+                }.orEmpty().ifBlank { step?.schoolDisplayLabel().orEmpty() }
+                log(
+                    "📌 v2701 排班钉课${if (gradeTag.isNotEmpty()) "[$gradeTag]" else ""}：精确命中「${target.name}」" +
+                        "（${target.durationMin}分/学分${target.studyCredit}/学费${target.goldCost}，eventId=${target.eventId}）",
+                )
+                return V2701ResolveResult.Selected(target)
+            }
+        } else {
+            catalog = snap.v2701StudyCatalog
+            offers = snap.v2701StudyOffers.values.toList()
+            if (offers.isEmpty()) {
+                val fetched = PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
+                if (fetched == null || fetched.offers.isEmpty()) {
+                    return if (raw.v2701EventId.isNotEmpty() || d.v2701EventId.isNotEmpty()) {
+                        V2701ResolveResult.Blocked("v2701 学习目录读取为空，稍后重试")
+                    } else {
+                        V2701ResolveResult.NotSupported
+                    }
+                }
+                catalog = fetched
+                offers = fetched.offers
+            }
+        }
         val plannedCourse = snap.courses.firstOrNull { it.subEventType == raw.subEventType && it.name == raw.name }
-        val prefAttrEnum = plannedCourse?.attr?.takeIf { it != Attr.NONE && it != Attr.RANDOM } ?: config.targetAttr
-        val prefAttr = when (prefAttrEnum) {
+        val forcedAttrLabel = when (d.targetAttr) {
+            Attr.STRENGTH -> "力量"
+            Attr.INTEL -> "智力"
+            Attr.CHARM -> "魅力"
+            else -> null
+        }
+        val stepFixedAttr = step?.attr?.trim().orEmpty().takeIf { it == "力量" || it == "智力" || it == "魅力" }
+        val plannedAttr = when (plannedCourse?.attr) {
             Attr.STRENGTH -> "力量"
             Attr.INTEL -> "智力"
             Attr.CHARM -> "魅力"
             else -> ""
         }
-        val prefDurMin = plannedCourse?.durationMin?.takeIf { it > 0 } ?: SceneEconomics.durationMinutes(raw.duration)
-        val strictDurMin = activeStep?.takeIf { it.kind == StepKind.STUDY }?.dur ?: 0
-        val goldNow = view.values?.gold?.toInt() ?: snap.gold
+        val configAttr = when (config.targetAttr) {
+            Attr.STRENGTH -> "力量"
+            Attr.INTEL -> "智力"
+            Attr.CHARM -> "魅力"
+            else -> ""
+        }
+        val prefAttr = when {
+            forcedAttrLabel != null -> forcedAttrLabel
+            stepFixedAttr != null -> stepFixedAttr
+            step != null && step.attr == "均衡" -> plannedAttr
+            step != null && (step.attr.isBlank() || step.attr == "随机") -> plannedAttr
+            plannedAttr.isNotEmpty() -> plannedAttr
+            else -> configAttr
+        }
+        // 非冲榜且明确指定单属性（开职业目标属性、自定义排班固定属性/均衡轮转或常规单属性目标）时严守属性边界，
+        // 绝不因同档锁定/不可做而跨属性替补（避免选智力/魅力却跑去学力量）。
+        val strictAttr = !config.rankMode && prefAttr.isNotEmpty() && when {
+            forcedAttrLabel != null -> true
+            stepFixedAttr != null -> true
+            step != null && step.attr == "均衡" -> true
+            step != null -> false
+            else -> true
+        }
+        val prefName = if (pinnedStage > 0 && pinnedEventId.isEmpty()) "" else step?.itemName?.trim().orEmpty().ifBlank { raw.name }
+        val prefDurMin = step?.dur?.takeIf { it > 0 }
+            ?: plannedCourse?.durationMin?.takeIf { it > 0 }
+            ?: SceneEconomics.durationMinutes(raw.duration)
+        val strictDurMin = step?.dur ?: 0
         val ctx = StudyOfferPolicy.Context(
-            preferredName = raw.name,
+            preferredName = prefName,
             preferredAttr = prefAttr,
+            strictAttr = strictAttr,
             preferredDurationMin = prefDurMin,
             strictDurationMin = strictDurMin,
             inRankMode = config.rankMode,
+            crossMidnight = d.crossMidnight,
+            minDurationSec = d.minDurationSec,
             maxDurationSec = maxDurSec,
-            goldAvailable = goldNow,
+            goldAvailable = goldBudget,
         )
-        var sel = StudyOfferPolicy.selectBest(catalog.offers, ctx)
+
+        fun selectFrom(pool: List<V2701StudyOffer>): StudyOfferPolicy.Selection {
+            // 排班指定学园/年级选「自动」时：优先在该学园该属性的未结课课程里择优（拿结课属性奖励）
+            if (pinnedStage > 0 && pinnedEventId.isEmpty()) {
+                val unfinished = pool.filter { it.hasCompletionBonusRemaining }
+                val unfinishedSel = StudyOfferPolicy.selectBest(unfinished, ctx)
+                if (unfinishedSel.offer != null || unfinishedSel.ownerNeedCare) return unfinishedSel
+                // 若该属性在本年级仍有未结课课程但均未解锁/预算不足，则等待不退到已结课或跨属性
+                val hasLockedUnfinishedSameAttr = unfinished.any { o ->
+                    !strictAttr || StudyOfferPolicy.matchesAttr(o, prefAttr)
+                }
+                if (hasLockedUnfinishedSameAttr) return unfinishedSel
+            }
+            return StudyOfferPolicy.selectBest(pool, ctx)
+        }
+
+        var sel = selectFrom(offers)
         if (sel.offer == null && sel.ownerNeedCare && (sel.needStamina > 0 || sel.needClean > 0)) {
             ensurePreTaskCare(
                 taskName = "v2701 新版学习",
@@ -3687,24 +4004,28 @@ class AutoRunner(
                 currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                 currentClean = view.values?.clean?.toInt() ?: snap.clean,
             )
-            PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()?.let { refreshed ->
+            fetchV2701StudyStageGrade(pinnedStage, pinnedGrade)?.let { refreshed ->
                 if (refreshed.offers.isNotEmpty()) {
                     catalog = refreshed
-                    sel = StudyOfferPolicy.selectBest(catalog.offers, ctx)
+                    offers = refreshed.offers
+                    sel = selectFrom(offers)
                 }
             }
         }
-        // 最高年级无合适课（例如前置课未完或周日尾盘只剩短窗口）：顺手探测前置课年级或上一已解锁年级（最多 1 次额外读包）
-        if (sel.offer == null) {
-            val prereq = catalog.offers.firstOrNull { it.locked && it.prereq != null }?.prereq
+        // 未钉学院时，最高年级无合适课（例如同属性前置课未完、跨零点需长课或尾盘只剩短窗口）：顺手探测前置年级或上一已解锁年级（最多 1 次额外读包）
+        val baseCat = catalog
+        if (sel.offer == null && pinnedStage == 0 && baseCat != null) {
+            val prereq = baseCat.offers.firstOrNull {
+                it.locked && it.prereq != null && (!strictAttr || StudyOfferPolicy.matchesAttr(it, prefAttr))
+            }?.prereq ?: baseCat.offers.firstOrNull { it.locked && it.prereq != null }?.prereq
             val altStageGrade: Pair<Int, Int>? = when {
                 prereq != null && prereq.stage > 0 && prereq.grade > 0 -> prereq.stage to prereq.grade
-                catalog.stage > 0 -> {
-                    val curGrade = catalog.currentGrade?.grade ?: 0
-                    val prevUnlocked = catalog.grades
+                baseCat.stage > 0 -> {
+                    val curGrade = baseCat.currentGrade?.grade ?: 0
+                    val prevUnlocked = baseCat.grades
                         .filter { !it.locked && it.grade > 0 && (curGrade <= 0 || it.grade < curGrade) }
                         .maxByOrNull { it.grade }
-                    prevUnlocked?.let { catalog.stage to it.grade }
+                    prevUnlocked?.let { baseCat.stage to it.grade }
                 }
                 else -> null
             }
@@ -3720,25 +4041,311 @@ class AutoRunner(
                 }
             }
         }
-        val picked = sel.offer ?: return null
-        val gradeTag = catalog.currentGrade?.name?.ifBlank { catalog.schoolName } ?: catalog.schoolName
+        val picked = sel.offer ?: return V2701ResolveResult.Blocked(
+            reason = sel.reason.ifBlank { "当前无满足条件的 v2701 课程" },
+            waitMs = if (maxDurSec in 1L..30 * 60L) (maxDurSec * 1000L).coerceAtMost(5 * 60_000L) else 60_000L,
+        )
+        val gradeTag = catalog?.let { c ->
+            listOf(c.schoolName, c.currentGrade?.name.orEmpty()).filter { it.isNotBlank() }.joinToString(" ")
+        }.orEmpty()
         log(
             "📚 v2701 新版选课${if (gradeTag.isNotEmpty()) "[$gradeTag]" else ""}：${sel.reason} → " +
                 "选中「${picked.name}」（${picked.durationMin}分/学分${picked.studyCredit}/学费${picked.goldCost}，eventId=${picked.eventId}）",
         )
-        return picked
+        return V2701ResolveResult.Selected(picked)
     }
 
     /**
-     * v2701 打工委托选单与自动刷新（仅在确认 v2701 账号且已过强约束雇大号闸门后调用）。
-     * - 未开启自动刷新时，若处于最优调度「工分优先/金币优先」，按主页目标择优；
-     * - 若全部委托因体力/清洁不足返回 `NeedCare`，先按最低消耗预补后再重读一次目录；
-     * - 刷新失败或无结果时返回 null，平稳回退至原有派单路径，绝不阻塞开工。
+     * 基于服务端 v2701 目录 `detail.f20`（`isFatigue`）判定整体是否已进入疲劳期：
+     * - 当全部可学 v2701 课程都已标 `isFatigue=true` 时，说明连最短课程都已疲劳；
+     * - 或全部可打 v2701 委托（含 ≤60 分钟短单）均标 `isFatigue=true` 且本地计时落后于 7h（典型于手动先玩满 8h 再开托管、
+     *   首读基线已折损导致 `payTired=false` 的场景）或已触发报酬折损时，同样确认进入疲劳。
      */
-    private fun resolveV2701WorkOffer(careerType: Long, hiredPetId: String, snap: Snapshot? = null): V2701WorkOffer? {
-        var initial = PetResult.read { service.outdoorV2701.workCatalog(careerType, hiredPetId) }.getOrNull() ?: return null
+    internal fun isServerAllFatigued(
+        studyOffers: Collection<V2701StudyOffer>,
+        jobs: List<JobInfo>,
+        fatigueMin: Int,
+        payTiredNow: Boolean = view.payTired,
+    ): Boolean {
+        val playableStudy = studyOffers.filter { o ->
+            o.eventId.isNotBlank() && !o.locked && o.buttonText != "未解锁" && o.durationSec > 0L
+        }
+        if (playableStudy.isNotEmpty() && playableStudy.all { it.isFatigue }) return true
+        val playableWork = jobs.filter { it.v2701EventId.isNotEmpty() && it.canDo }
+        val shortWorkAllFatigued = playableWork.isNotEmpty() &&
+            playableWork.all { it.isFatigue } &&
+            playableWork.any { it.durationMin in 1..60 }
+        if (shortWorkAllFatigued && (fatigueMin < FATIGUE_CAP_MIN - 60 || payTiredNow)) return true
+        return false
+    }
+
+    /**
+     * 疲劳后动作入口（优先级仅低于冲榜与基础安全护栏）：
+     * 满 8 小时疲劳后（或服务端确认整体疲劳）自动扫描 v2701 各学园已解锁年级的未结课课程，
+     * 以收割高额「结课额外属性奖励」；若全部已结课、金币触及预留底线或距 00:00 不足，返回 null 平滑退回原模式。
+     */
+    internal fun tryRunFatiguePostAction(snap: Snapshot, minuteOfDayOverride: Int = -1): String? {
+        val isV27 = view.v2701Enabled || snap.v2701StudyCatalog != null || snap.v2701WorkCatalogs.isNotEmpty()
+        if (config.rankMode || !config.fatigueStudyUnfinishedOn || !isV27) return null
+        val serverFatigued = isServerAllFatigued(
+            studyOffers = snap.v2701StudyOffers.values,
+            jobs = snap.jobs,
+            fatigueMin = snap.fatigueMin,
+            payTiredNow = view.payTired || snap.studyWorkTired,
+        )
+        if (!StudyOfferPolicy.isFatiguedForPostAction(snap.fatigueMin, view.payTired || snap.studyWorkTired || serverFatigued)) return null
+        val picked = scanUnfinishedV2701StudyOffer(snap, minuteOfDayOverride) ?: return null
+
+        val moodAdv = pickMoodRecoveryAdventure(snap)
+        if (moodAdv != null) {
+            daily.noteDecision(moodAdv.kind.name, moodAdv.cause)
+            view.lastDecision = "${moodAdv.kind} ${moodAdv.detail}".trim()
+            log("🧮 决策[疲劳补修·低心情恢复]: ${moodAdv.kind} ${moodAdv.detail} —— ${moodAdv.reason}")
+            return execute(moodAdv, snap)
+        }
+
+        val offer = picked.offer
+        val targetAttr = when (StudyOfferPolicy.primaryAttrOf(offer)) {
+            "力量" -> Attr.STRENGTH
+            "智力" -> Attr.INTEL
+            "魅力" -> Attr.CHARM
+            else -> null
+        }
+        val prog = "${offer.effectiveCompletedLessons}/${offer.effectiveTotalLessons}"
+        val loc = picked.locationLabel.ifBlank { "学园${picked.stage}·${picked.grade}年级" }
+        val reason = "疲劳后补修未结课[$loc]：进度 $prog（差${offer.remainingLessons}节拿结课奖励，${offer.durationMin}分/学费${offer.goldCost}）"
+        val d = Decision(
+            kind = Kind.STUDY,
+            detail = offer.name,
+            reason = reason,
+            sub = 0L,
+            cause = "疲劳补修·结课奖励",
+            targetAttr = targetAttr,
+        )
+        // 这节上完即结课（remainingLessons <= 1）：清掉「仅剩前置未解锁课程」的年级缓存，下轮立刻发现新解锁高年级课
+        if (offer.remainingLessons <= 1) {
+            fatigueStudyLockedOnlyGrades.clear()
+            fatigueStudyAllClearUntilMs = 0L
+        }
+        activeStep = null
+        daily.noteDecision(d.kind.name, d.cause)
+        view.lastDecision = "${d.kind} ${d.detail}".trim()
+        log("🎓 疲劳后动作接管：$reason → 开学「${offer.name}」（eventId=${offer.eventId}）")
+        return startMain(d, snap, preResolvedV2701Study = offer.copy(isFatigue = true))
+    }
+
+    /**
+     * 跨学园/跨年级低包耗扫描 v2701 未结课课程：
+     * - 优先 1 包复查上次正在清的 `(stage, grade)`（方便 `0/2 → 1/2 → 2/2` 连续拿结课奖励）；
+     * - 当日已确认无未结课课程的年级缓存在 `fatigueStudyDoneGrades` 中跳过，避免重复发包；
+     * - 含前置未解锁未结课课程的年级仅记入 `fatigueStudyLockedOnlyGrades`，任意课程结课后自动清空重扫；
+     * - 复用本轮快照的最高学园目录，跨学园 `grade=0` 返回错学园或空时自动回退 `grade=1`；
+     * - 从最高已解锁学园向低学园、高年级向低年级扫描，命中即早停。
+     */
+    internal fun scanUnfinishedV2701StudyOffer(
+        snap: Snapshot,
+        minuteOfDayOverride: Int = -1,
+        nowMs: Long = System.currentTimeMillis(),
+    ): StudyOfferPolicy.ScopedStudyOffer? {
+        val minuteOfDay = if (minuteOfDayOverride >= 0) minuteOfDayOverride else {
+            val lt = java.time.LocalTime.now()
+            lt.hour * 60 + lt.minute
+        }
+        val remainMin = remainingMinutesToMidnight(minuteOfDay)
+        if (remainMin <= 0) return null
+        val maxDurSec = remainMin * 60L
+
+        val attrFilter = config.fatigueStudyAttr.trim().ifBlank { RunnerConfig.FATIGUE_ATTR_AUTO }
+        val scopeKey = "${currentOwnerKey()}|${java.time.LocalDate.now()}|$attrFilter"
+        if (fatigueStudyCacheScope != scopeKey) {
+            fatigueStudyCacheScope = scopeKey
+            fatigueStudyDoneGrades.clear()
+            fatigueStudyLockedOnlyGrades.clear()
+            fatigueStudyLastTarget = null
+            fatigueStudyAllClearUntilMs = 0L
+        }
+        if (fatigueStudyAllClearUntilMs > nowMs) return null
+
+        val goldNow = view.values?.gold?.toInt() ?: snap.gold
+        val goldBudget = (goldNow - config.goldReserve).coerceAtLeast(0)
+        val ctx = StudyOfferPolicy.UnfinishedBonusContext(
+            attrFilter = attrFilter,
+            goldAvailable = goldBudget,
+            maxDurationSec = maxDurSec,
+        )
+        val visited = HashSet<Pair<Int, Int>>()
+        var sawUnfinishedBlocked = false
+        var blockedReason = ""
+
+        fun checkCatalog(cat: V2701StudyCatalog, reqStage: Int, reqGrade: Int): StudyOfferPolicy.ScopedStudyOffer? {
+            if (cat.offers.isEmpty()) return null
+            val st = if (cat.stage > 0) cat.stage else reqStage
+            val gr = cat.currentGrade?.grade?.takeIf { it > 0 } ?: reqGrade
+            val key = st to gr
+            visited += key
+
+            val scoped = cat.offers.map { o ->
+                StudyOfferPolicy.ScopedStudyOffer(
+                    stage = st,
+                    grade = gr,
+                    schoolName = cat.schoolName,
+                    gradeName = cat.currentGrade?.name.orEmpty(),
+                    offer = o,
+                )
+            }
+            var hasUnlockedUnfinished = false
+            var hasLockedUnfinished = false
+            for (sc in scoped) {
+                val o = sc.offer
+                if (o.eventId.isBlank() || !o.hasCompletionBonusRemaining) continue
+                val attrOk = attrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true) ||
+                    StudyOfferPolicy.matchesAttr(o, attrFilter)
+                if (!attrOk) continue
+                if (!o.locked && o.buttonText != "未解锁") {
+                    hasUnlockedUnfinished = true
+                } else {
+                    hasLockedUnfinished = true
+                }
+            }
+            if (!hasUnlockedUnfinished) {
+                if (st > 0 && gr > 0) {
+                    if (hasLockedUnfinished) {
+                        fatigueStudyLockedOnlyGrades += key
+                    } else {
+                        fatigueStudyDoneGrades += key
+                        fatigueStudyLockedOnlyGrades -= key
+                    }
+                }
+                return null
+            }
+
+            var sel = StudyOfferPolicy.selectUnfinishedBonus(scoped, ctx)
+            if (sel.target == null && sel.ownerNeedCare && (sel.needStamina > 0 || sel.needClean > 0)) {
+                ensurePreTaskCare(
+                    taskName = "疲劳补修未结课课程",
+                    snap = snap,
+                    estStaminaCost = sel.needStamina,
+                    estCleanCost = sel.needClean,
+                    currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                    currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                )
+                val reread = PetResult.read {
+                    service.outdoorV2701.studyCatalog(stage = st, grade = gr, forceHighest = false)
+                }.getOrNull()
+                if (reread != null && reread.offers.isNotEmpty()) {
+                    val rereadScoped = reread.offers.map { o ->
+                        StudyOfferPolicy.ScopedStudyOffer(
+                            stage = st,
+                            grade = gr,
+                            schoolName = reread.schoolName,
+                            gradeName = reread.currentGrade?.name.orEmpty(),
+                            offer = o,
+                        )
+                    }
+                    sel = StudyOfferPolicy.selectUnfinishedBonus(rereadScoped, ctx)
+                }
+            }
+            if (sel.target != null) {
+                fatigueStudyLastTarget = key
+                return sel.target
+            }
+            sawUnfinishedBlocked = true
+            if (blockedReason.isEmpty()) blockedReason = sel.reason
+            return null
+        }
+
+        // 1) 优先 1 包续学上次正在补修的年级（0/2 → 1/2 → 2/2 连贯清完拿结课奖励）
+        val last = fatigueStudyLastTarget
+        if (last != null && last !in fatigueStudyDoneGrades && last !in fatigueStudyLockedOnlyGrades &&
+            last.first > 0 && last.second > 0
+        ) {
+            PetResult.read {
+                service.outdoorV2701.studyCatalog(stage = last.first, grade = last.second, forceHighest = false)
+            }.getOrNull()?.let { cat ->
+                checkCatalog(cat, last.first, last.second)?.let { return it }
+            }
+        }
+
+        // 2) 从最高学园逐级向低学园、高年级向低年级扫描已解锁年级，命中即早停
+        val top = snap.v2701StudyCatalog?.takeIf { it.offers.isNotEmpty() && it.stage > 0 }
+            ?: PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
+            ?: return null
+        val maxStage = top.stage.takeIf { it > 0 } ?: 1
+        for (stage in maxStage downTo 1) {
+            val stageRoot = if (stage == top.stage) {
+                top
+            } else {
+                val firstTry = PetResult.read {
+                    service.outdoorV2701.studyCatalog(stage = stage, grade = 0, forceHighest = false)
+                }.getOrNull()
+                if (firstTry != null && firstTry.offers.isNotEmpty() && (firstTry.stage == stage || firstTry.stage <= 0)) {
+                    firstTry
+                } else {
+                    // 兜底：部分服务端省略 f12 时不切学园，显式带 grade=1 切入目标学园（4 个学园均含 1 年级）
+                    PetResult.read {
+                        service.outdoorV2701.studyCatalog(stage = stage, grade = 1, forceHighest = false)
+                    }.getOrNull()?.takeIf { it.offers.isNotEmpty() && (it.stage == stage || it.stage <= 0) }
+                        ?: continue
+                }
+            }
+            val rootGrade = stageRoot.currentGrade?.grade ?: 0
+            val rootKey = stage to rootGrade
+            if (rootKey !in visited && rootKey !in fatigueStudyDoneGrades && rootKey !in fatigueStudyLockedOnlyGrades) {
+                checkCatalog(stageRoot, stage, rootGrade)?.let { return it }
+            }
+            val unlockedGrades = stageRoot.grades
+                .filter { !it.locked && it.grade > 0 }
+                .map { it.grade }
+                .distinct()
+                .sortedDescending()
+                .ifEmpty { if (rootGrade > 1) ((rootGrade - 1) downTo 1).toList() else emptyList() }
+            for (g in unlockedGrades) {
+                val gKey = stage to g
+                if (gKey in visited || gKey in fatigueStudyDoneGrades || gKey in fatigueStudyLockedOnlyGrades) continue
+                val gCat = PetResult.read {
+                    service.outdoorV2701.studyCatalog(stage = stage, grade = g, forceHighest = false)
+                }.getOrNull() ?: continue
+                if (gCat.stage > 0 && gCat.stage != stage) continue
+                checkCatalog(gCat, stage, g)?.let { return it }
+            }
+        }
+
+        val attrDesc = if (attrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true)) "全属性" else attrFilter
+        if (!sawUnfinishedBlocked) {
+            fatigueStudyAllClearUntilMs = nowMs + 30 * 60_000L
+            log("🎓 疲劳后补修：当前所有已解锁学园均无未结课的${attrDesc}课程，30 分钟内退回原模式继续")
+        } else if (blockedReason.isNotEmpty()) {
+            log("🎓 疲劳后补修暂退回原模式：$blockedReason")
+        }
+        return null
+    }
+
+    /**
+     * v2701 打工委托选单与自动刷新（仅在通过强约束雇大号闸门后调用）。
+     * - 未雇佣好友且本轮 `buildSnapshot` 已现读该职业 `0x9fc2_0` 时直接复用（0 重复读包）；雇人时必带 `hiredPetId` 现读；
+     * - 补齐非冲榜午夜不跨 0 点 `maxDurationSec` 与冲榜周日跨零点卡分 `crossMidnight`/`minDurationSec`；
+     * - 最优排班不再将旧版固定 `45m/240m` 当作硬刷单条件，避免在动态 4 委托体系下白烧刷新券；
+     * - 刷新后同步回写 `catalogReader.updateV2701WorkCache`；被时间/跨零点/照顾条件挡住时返回 `Blocked`，绝不违规降级旧版 `startWork`。
+     */
+    private fun resolveV2701WorkOffer(
+        careerType: Long,
+        hiredPetId: String,
+        snap: Snapshot? = null,
+        raw: SceneOption? = null,
+        d: Decision = Decision(Kind.WORK, "", ""),
+    ): V2701ResolveResult<V2701WorkOffer> {
+        val loaded = (if (hiredPetId.isEmpty()) {
+            snap?.v2701WorkCatalogs?.get(careerType)?.takeIf { it.offers.isNotEmpty() }
+        } else null) ?: PetResult.read { service.outdoorV2701.workCatalog(careerType, hiredPetId) }.getOrNull()
+        if (loaded == null || loaded.offers.isEmpty()) {
+            return if (raw?.v2701EventId?.isNotEmpty() == true || d.v2701EventId.isNotEmpty()) {
+                V2701ResolveResult.Blocked("v2701 打工委托目录为空，稍后重试")
+            } else {
+                V2701ResolveResult.NotSupported
+            }
+        }
+        var initial: V2701WorkCatalog = loaded
         view.noteV2701Catalog(initial.freeRefreshLeft, initial.refreshTicketCount)
-        if (initial.offers.isEmpty()) return null
         val nowMs = System.currentTimeMillis()
         val rankFinaleLockout = config.rankMode && run {
             val monday = RankPlanner.resolveTargetWeekMonday(config.rankTargetWeekMonday, nowMs)
@@ -3750,26 +4357,46 @@ class AutoRunner(
                 lockMs - nowMs < 30 * 60_000L
             }
         }
-        val maxDurSec = if (config.rankMode) {
-            val monday = RankPlanner.resolveTargetWeekMonday(config.rankTargetWeekMonday, nowMs)
-            val sunday = java.time.LocalDate.ofEpochDay(monday + 6L)
-            val zone = java.time.ZoneId.systemDefault()
-            val today = java.time.Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
-            if (today < sunday) 0L else {
-                val finalEndMs = sunday.atTime(21, 58).atZone(zone).toInstant().toEpochMilli()
-                ((finalEndMs - nowMs) / 1000L).coerceAtLeast(1L)
-            }
-        } else 0L
-        val goalOverride = if (!config.workRefreshOn && !config.rankMode && config.mode == "auto") {
-            when (config.autoGoal) {
-                AutoGoal.POINTS -> WorkOfferPolicy.Strategy.POINTS_HR
-                AutoGoal.GOLD -> WorkOfferPolicy.Strategy.NET_GOLD_HR
+        val maxDurSec = effectiveV2701MaxDurSec(d, nowMs)
+        val isGoldGoalMode = !config.rankMode && (
+            (config.solverMode && config.autoGoal == AutoGoal.GOLD) ||
+                (config.presetMode && config.presetSchedule == io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_GOLD_SAFE) ||
+                d.cause == "开职业·赚钱"
+            )
+        val isPointsGoalMode = !config.rankMode && (
+            (config.solverMode && config.autoGoal == AutoGoal.POINTS) ||
+                (config.presetMode && config.presetSchedule == io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_POINTS_SAFE) ||
+                config.workFirst ||
+                d.cause == "开职业·积累工分"
+            )
+        val goalOverride = when {
+            !config.workRefreshOn && !config.rankMode && (config.mode == "auto" || config.mode == "preset" || config.workFirst) -> when {
+                isPointsGoalMode -> WorkOfferPolicy.Strategy.POINTS_HR
+                isGoldGoalMode -> WorkOfferPolicy.Strategy.NET_GOLD_HR
                 else -> null
             }
-        } else null
+            // 主页选了「金币优先」但设置里残留了之前冲工分留下的 points_hr 委托策略时，自动切回净时薪金币，防止选单目标打架
+            isGoldGoalMode && config.workOfferConfig.strategy == WorkOfferPolicy.Strategy.POINTS_HR ->
+                WorkOfferPolicy.Strategy.NET_GOLD_HR
+            // 主页选了「工分优先」但设置仍是默认的 net_gold_hr 时，自动切到时薪工分
+            isPointsGoalMode && config.workOfferConfig.strategy == WorkOfferPolicy.Strategy.NET_GOLD_HR ->
+                WorkOfferPolicy.Strategy.POINTS_HR
+            else -> null
+        }
+        val stepDur = activeStep?.takeIf { it.kind == StepKind.WORK }?.dur ?: 0
+        val isPreset4h = config.presetMode && config.presetSchedule == io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_WORK_4H
         val ctx = WorkOfferPolicy.Context(
             withHire = hiredPetId.isNotEmpty(),
-            requiredDurationMin = activeStep?.takeIf { it.kind == StepKind.WORK }?.dur ?: 0,
+            // 动态委托无固定时长档：最优排班与自定义排班均用软偏好（不白烧刷新券），4h 低频挂机直接偏好最长可完成委托
+            requiredDurationMin = 0,
+            preferredDurationMin = when {
+                config.presetMode -> 0
+                stepDur > 0 -> stepDur
+                else -> 0
+            },
+            preferLongest = isPreset4h,
+            crossMidnight = d.crossMidnight,
+            minDurationSec = d.minDurationSec,
             maxDurationSec = maxDurSec,
             inRankMode = config.rankMode,
             rankFinaleLockout = rankFinaleLockout,
@@ -3814,6 +4441,9 @@ class AutoRunner(
             },
             delayBeforeRefresh = { v2701Sleep(WorkOfferPolicy.refreshDelayMs()) },
         )
+        if (session.stepsDone > 0 && hiredPetId.isEmpty()) {
+            catalogReader.updateV2701WorkCache(careerType, session.finalCatalog, currentOwnerKey())
+        }
         if (session.chosen != null || session.freeRefreshUsed > 0 || session.ticketRefreshUsed > 0 || session.refreshFailed) {
             val strategyLabel = WorkOfferPolicy.effectiveStrategy(config.workOfferConfig, ctx).label
             val refreshNote = if (session.freeRefreshUsed > 0 || session.ticketRefreshUsed > 0) {
@@ -3829,7 +4459,15 @@ class AutoRunner(
                     if (session.refreshFailed) "（${session.failureReason}）" else "",
             )
         }
-        return session.chosen
+        val chosen = session.chosen ?: return V2701ResolveResult.Blocked(
+            reason = when (val act = session.action) {
+                is WorkOfferPolicy.StepAction.NeedCare -> act.reason
+                is WorkOfferPolicy.StepAction.NoneAvailable -> act.reason
+                else -> "当前无满足条件的 v2701 打工委托"
+            },
+            waitMs = if (maxDurSec in 1L..30 * 60L) (maxDurSec * 1000L).coerceAtMost(5 * 60_000L) else 60_000L,
+        )
+        return V2701ResolveResult.Selected(chosen)
     }
 
     /**
@@ -3856,8 +4494,23 @@ class AutoRunner(
         } ?: return null
 
         val stocks = OutdoorV2701Parser.progressHourglasses(raw, familyHint)
-        if (stocks.isNotEmpty()) view.noteV2701Hourglasses(stocks)
-        if (!config.hourglassOn || stocks.isEmpty()) return null
+        if (stocks.isNotEmpty()) {
+            view.noteV2701Hourglasses(stocks)
+            stocks.forEach { st ->
+                if (st.hasRecover || st.recoverEndTsSec > 0L) {
+                    daily.noteRecoverableHourglass(st.familyId, st.itemId)
+                }
+            }
+        }
+        if (!config.hourglassOn) return null
+        if (stocks.isEmpty()) {
+            val skipKey = "$sid:empty"
+            if (lastHourglassSkipLogKey != skipKey) {
+                lastHourglassSkipLogKey = skipKey
+                log("⏳ 加速沙漏暂未触发：当前进度包中无可用沙漏库存（或旧版故事无沙漏入口）")
+            }
+            return null
+        }
 
         val now0 = System.currentTimeMillis()
         val timing0 = OutdoorV2701Parser.progressTiming(raw)
@@ -3882,12 +4535,16 @@ class AutoRunner(
             serverFatigued = serverFatigued,
             fatigueMinutesBeforeTask = fatigueBeforeTask,
             taskDurationMin = taskDurMin,
+            nowSec = now0 / 1000L,
+            knownRecoverableKeys = daily.knownRecoverableHourglasses(),
         )
         val plan = HourglassPolicy.plan(stocks, config.hourglassConfig, ctx)
         if (plan.isEmpty) {
-            if (plan.blockedByFatigue && lastHourglassFatigueLogSid != sid) {
-                lastHourglassFatigueLogSid = sid
-                log("⏳ 加速沙漏：${plan.skippedReason}")
+            val reason = plan.skippedReason.ifBlank { "未满足加速触发条件" }
+            val skipKey = "$sid:$reason"
+            if (lastHourglassSkipLogKey != skipKey) {
+                lastHourglassSkipLogKey = skipKey
+                log("⏳ 加速沙漏：$reason")
             }
             return null
         }
@@ -4361,27 +5018,53 @@ class AutoRunner(
         val soap = if (skipSupplyRead) 0 else PetResult.read { service.inventory.soap().toInt() }.getOrNull() ?: 0
         check(currentOwnerKey() == catalogOwner) { "读取冒险和补给期间账号或宠物已切换" }
         val advLeft = if (config.adventureMaxPerDay > 0) (config.adventureMaxPerDay - daily.count("adventure")).coerceAtLeast(0) else Int.MAX_VALUE
-        (cat.rawCourses + cat.rawJobs).forEach { o -> io.github.juwanhwang.autoqqpet.pet.FatigueText.detect(o)?.let { noteTiredText(o.subEventType, it, "目录") } }
+        (cat.rawCourses + cat.rawJobs).forEach { o ->
+            val tiredHit = io.github.juwanhwang.autoqqpet.pet.FatigueText.detect(o)
+                ?: if (o.isFatigue) (o.unavailableReason.ifBlank { "v2701服务端疲劳" }) else null
+            tiredHit?.let { noteTiredText(o.subEventType, it, "目录") }
+        }
         val pay = assessPay(cat.courses, cat.jobs)
         applyPay(pay)
+        val serverTiredNow = isServerAllFatigued(
+            studyOffers = cat.v2701StudyOffers.values,
+            jobs = cat.jobs,
+            fatigueMin = daily.fatigueMinutes(),
+            payTiredNow = view.payTired || pay.allGone,
+        )
+        if (serverTiredNow && !view.payTired) {
+            view.payTired = true
+            daily.setCount(KEY_PAY_TIRED_NOW, 1)
+        }
         if (cat.courses.isNotEmpty()) {
             view.noteCourses(cat.courses, cat.stage, daily.fatigueMinutes()) { k ->
                 runCatching { daily.payFirstOf(k) }.getOrDefault(0)
             }
         }
         val now = System.currentTimeMillis()
-        if (cat.fullRefresh || now - lastCatalogPush >= 30 * 60_000L) {
+        val needV2701UpgradePush = view.v2701Enabled && !lastCatalogPushV2701
+        if (cat.fullRefresh || needV2701UpgradePush || now - lastCatalogPush >= 30 * 60_000L) {
             lastCatalogPush = now
             runCatching {
+                // 直接复用本轮 CatalogReader 已读到的 v2701 课程目录（0 额外读包）；未带时再兜底补读一次
+                val v2701Cat = cat.v2701StudyCatalog ?: if (view.v2701Enabled) {
+                    PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
+                } else null
+                val v2701Courses = v2701Cat?.takeIf { it.offers.isNotEmpty() }
+                    ?.let { JobCatalog.ofV2701Catalog(it) }
+                    .orEmpty()
+                lastCatalogPushV2701 = v2701Courses.isNotEmpty()
                 val restoredBySub = view.cachedCourses.associateBy { it.subEventType }
-                // 与界面共用一个数据源：岗位用 runner 维护的结构缓存（全部职业），时间戳随之更新
-                pushCatalog(
-                    catalogReader.cachedTiers(catalogOwner),
+                val uiCourses = v2701Courses.ifEmpty {
                     cat.rawCourses.map { raw ->
                         val parsed = SceneEconomics.parseCourse(raw)
                         val peakGain = restoredBySub[parsed.subEventType]?.attrGain ?: parsed.attrGain
                         JobCatalog.ofCourse(parsed.copy(attrGain = maxOf(parsed.attrGain, peakGain)), raw.duration, cat.stage)
-                    },
+                    }
+                }
+                // 与界面共用一个数据源：岗位用 runner 维护的 v2701 委托结构缓存（全部职业），课程同步推送新版目录
+                pushCatalog(
+                    catalogReader.cachedTiers(catalogOwner),
+                    uiCourses,
                     rawAdv.map { JobCatalog.ofAdventure(SceneEconomics.parseAdventure(it), it.duration) },
                     catalogOwner,
                 )
@@ -4400,19 +5083,28 @@ class AutoRunner(
             feedBlocked = care.feedBlocked() || care.noFood(), bathBlocked = care.bathBlocked() || care.noSoap(),
             penalizedSubs = pay.penalized, studyWorkTired = pay.allGone,
             fatigueTextSubs = textTired.keys,
+            v2701StudyCatalog = cat.v2701StudyCatalog,
+            v2701StudyOffers = cat.v2701StudyOffers,
+            v2701WorkCatalogs = cat.v2701WorkCatalogs,
         )
     }
 
     /** 诊断快照（只读只算，不开任务不结算）。 */
-    fun diagnose(): String = RunnerDiagnostics.render(
-        config, daily, planner, scheduleActive, schedule, scheduleStatus(),
-        snapshot = runCatching { buildSnapshot(service.readValues(), includeAllAux = true) }.getOrNull(),
-        stage = runCatching { service.story.schoolStage() }.getOrNull(),
-        careerSnapshot = view.careerSnapshot,
-        unlockSummary = currentUnlockSummary(),
-        rankSnapshot = view.rankSnapshot,
-        view = view,
-    )
+    fun diagnose(): String {
+        val snap = runCatching { buildSnapshot(service.readValues(), includeAllAux = true) }.getOrNull()
+        val stageVal = snap?.v2701StudyCatalog?.stage?.takeIf { it > 0 }?.toLong()
+            ?: view.stage.takeIf { it > 0L }
+            ?: runCatching { service.story.schoolStage() }.getOrNull()
+        return RunnerDiagnostics.render(
+            config, daily, planner, scheduleActive, schedule, scheduleStatus(),
+            snapshot = snap,
+            stage = stageVal,
+            careerSnapshot = view.careerSnapshot,
+            unlockSummary = currentUnlockSummary(),
+            rankSnapshot = view.rankSnapshot,
+            view = view,
+        )
+    }
 
     /** 给 dry-run `plan` 用：用循环同一套快照与规划器口径算一次（不落盘、不执行）。 */
     fun dryRun(): Pair<Decision, Snapshot> {

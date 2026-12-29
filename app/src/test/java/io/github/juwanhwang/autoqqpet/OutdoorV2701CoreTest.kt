@@ -1059,4 +1059,353 @@ class OutdoorV2701CoreTest {
         assertEquals(10, rankExemptPlan.totalCount)
         assertFalse(rankExemptPlan.blockedByFatigue)
     }
+
+    @Test
+    fun hourglassPolicyRecognizesRealDeviceFullPausedRecoverAndChunksLargeBatches() {
+        // QQ 9.3.95 真机实证：晨光沙漏满仓(10/10)停止恢复时，服务端发 hasRecover=false, recoverEndTsSec=0
+        val morningFullByName = V2701HourglassStock(
+            familyId = 357L, itemId = 7L, name = "晨光沙漏",
+            desc = "缩短1分钟", additionalDesc = "每30分钟自动恢复1个，上限10个",
+            count = 10L, usable = true, speedupSec = 60,
+            hasRecover = false, recoverEndTsSec = 0L,
+        )
+        // 未知名字但历史曾观察到过恢复倒计时的沙漏，满仓时同样 hasRecover=false, recoverEndTsSec=0
+        val unknownSkuFullByHistory = V2701HourglassStock(
+            familyId = 9001L, itemId = 5555L, name = "未知沙漏",
+            count = 10L, usable = true, speedupSec = 60,
+            hasRecover = false, recoverEndTsSec = 0L,
+        )
+        // 正在倒计时恢复中（recoverEndTsSec > nowSec）：未满仓，疲劳期防溢出应返回 0
+        val recoveringNow = morningFullByName.copy(count = 7L, hasRecover = true, recoverEndTsSec = 1_800_001_200L)
+        // 商城购买不可恢复大沙漏：未记入 knownRecoverableKeys、文案无恢复 → 严格 0 消耗
+        val boughtLarge = V2701HourglassStock(
+            familyId = 357L, itemId = 99L, name = "星光沙漏",
+            desc = "立即加速30分钟", count = 5L, usable = true, speedupSec = 1800,
+            hasRecover = false, recoverEndTsSec = 0L,
+        )
+
+        val cfg = HourglassPolicy.Config(
+            enabled = true,
+            scope = HourglassPolicy.Scope.WORK,
+            strategy = HourglassPolicy.Strategy.BURN_ALL,
+            reserve = 0,
+            maxPerTask = 0, // 不限
+            fatigueMode = HourglassPolicy.FatigueMode.ANTI_OVERFLOW,
+        )
+        val fatiguedCtx = HourglassPolicy.TaskContext(
+            taskKind = "work", isMine = true, hiredNow = false, remainingSec = 2700L,
+            fatigueMinutesBeforeTask = 500, taskDurationMin = 45,
+            nowSec = 1_800_000_000L,
+            knownRecoverableKeys = setOf(9001L to 5555L),
+        )
+
+        // 1) 晨光沙漏真机满仓（hasRecover=false, recoverEndTsSec=0）→ 精准消耗 1 颗防溢出重启倒计时！
+        val p1 = HourglassPolicy.plan(listOf(morningFullByName), cfg, fatiguedCtx)
+        assertEquals(1, p1.totalCount)
+        assertTrue(p1.fatigueDowngraded)
+        assertFalse(p1.blockedByFatigue)
+
+        // 2) 历史曾观察到恢复的未知沙漏满仓 → 精准消耗 1 颗
+        val p2 = HourglassPolicy.plan(listOf(unknownSkuFullByHistory), cfg, fatiguedCtx)
+        assertEquals(1, p2.totalCount)
+
+        // 3) 正在恢复中（未满仓）→ 0 颗
+        val p3 = HourglassPolicy.plan(listOf(recoveringNow), cfg, fatiguedCtx)
+        assertTrue(p3.isEmpty)
+        assertTrue(p3.blockedByFatigue)
+
+        // 4) 不可恢复大沙漏 → 严格 0 颗，绝不误烧
+        val p4 = HourglassPolicy.plan(listOf(boughtLarge), cfg, fatiguedCtx)
+        assertTrue(p4.isEmpty)
+        assertTrue(p4.blockedByFatigue)
+
+        // 5) 单趟不限大批量消耗（25 颗）自动按 MAX_SINGLE_USE_BATCH=10 分片（10+10+5），且每片间隔 >= 600ms
+        var clk = 200_000L
+        val chunks = mutableListOf<Int>()
+        val times = mutableListOf<Long>()
+        val exec = HourglassPolicy.executeBatch(
+            stock = morningFullByName.copy(count = 30L),
+            count = 25,
+            send = { _, _, n ->
+                chunks += n
+                times += clk
+                HourglassPolicy.UseOutcome.Ok
+            },
+            sleepMs = { ms -> clk += ms },
+            nowMs = { clk },
+            throttleMs = { 750L },
+        )
+        assertEquals(25, exec.usedCount)
+        assertEquals(listOf(10, 10, 5), chunks)
+        for (i in 1 until times.size) {
+            assertTrue(times[i] - times[i - 1] >= HourglassPolicy.MIN_THROTTLE_MS)
+        }
+    }
+
+    @Test
+    fun parsesStudyEventProcessCompletionAndSelectsUnfinishedBonusCourses() {
+        val body = pb {
+            msg(1) {
+                str(1, "中级学园")
+                msg(2) { str(1, "四年级"); num(2, 0); num(3, 1); num(4, 900); num(5, 900); num(6, 4) }
+                msg(3) { str(1, "四年级"); num(2, 0); num(3, 1); num(4, 900); num(5, 900); num(6, 4) }
+                num(6, 2)
+            }
+            // 课 1：已结课 (2/2, f4=true) — 不再有结课奖励，必须跳过
+            msg(10) {
+                str(1, "密室结构勘查")
+                str(3, "mid-g4-done")
+                bytes(5, byteArrayOf(2)) // 力量
+                msg(10) {
+                    str(13, "45分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, -100L) } }
+                    msg(12) { msg(2) { str(1, "strength"); str(2, "力量"); num(4, 49) } }
+                    msg(14) { num(1, 2); num(2, 2); num(4, 1) }
+                    msg(30) { num(22, 1); str(24, "去学习") }
+                }
+            }
+            // 课 2：力量未结课 1/2 (45分钟) — 只差 1 节拿结课奖励
+            msg(10) {
+                str(1, "果木烤制技法")
+                str(3, "mid-g4-str-1of2")
+                bytes(5, byteArrayOf(2)) // 力量
+                msg(10) {
+                    str(13, "45分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, -100L) } }
+                    msg(12) { msg(2) { str(1, "strength"); str(2, "力量"); num(4, 49) } }
+                    msg(14) { num(1, 1); num(2, 2); num(4, 0) }
+                    msg(30) { num(22, 1); str(24, "去学习") }
+                }
+            }
+            // 课 3：智力未结课 0/2 (20分钟) — 差 2 节
+            msg(10) {
+                str(1, "空间储物符文")
+                str(3, "mid-g4-int-0of2")
+                bytes(5, byteArrayOf(1)) // 智力
+                msg(10) {
+                    str(13, "20分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, -79L) } }
+                    msg(12) { msg(2) { str(1, "intel"); str(2, "智力"); num(4, 25) } }
+                    msg(14) { num(1, 0); num(2, 2); num(4, 0) }
+                    msg(30) { num(22, 1); str(24, "去学习") }
+                }
+            }
+        }
+
+        val cat = OutdoorV2701Parser.studyCatalog(body)
+        assertTrue(cat.currentGrade?.graduated == true)
+        assertEquals(3, cat.offers.size)
+        val doneOffer = cat.offers[0]
+        val str1of2 = cat.offers[1]
+        val int0of2 = cat.offers[2]
+
+        assertTrue(doneOffer.isCompleted)
+        assertEquals(0, doneOffer.remainingLessons)
+        assertFalse(doneOffer.hasCompletionBonusRemaining)
+
+        assertFalse(str1of2.isCompleted)
+        assertEquals(1, str1of2.completedLessons)
+        assertEquals(2, str1of2.totalLessons)
+        assertEquals(1, str1of2.remainingLessons)
+        assertTrue(str1of2.hasCompletionBonusRemaining)
+
+        val scoped = cat.offers.map {
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.ScopedStudyOffer(
+                stage = cat.stage, grade = 4, schoolName = cat.schoolName, gradeName = "四年级", offer = it,
+            )
+        }
+
+        // 自动模式（全属性）：跳过已结课，优先差 1 节结课的「果木烤制技法」
+        val autoPick = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectUnfinishedBonus(
+            scoped,
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.UnfinishedBonusContext(attrFilter = "auto", goldAvailable = 500),
+        )
+        assertEquals("mid-g4-str-1of2", autoPick.target?.offer?.eventId)
+
+        // 指定智力属性：严格过滤只选智力未结课「空间储物符文」，绝不跨属性学力量
+        val intelPick = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectUnfinishedBonus(
+            scoped,
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.UnfinishedBonusContext(attrFilter = "智力", goldAvailable = 500),
+        )
+        assertEquals("mid-g4-int-0of2", intelPick.target?.offer?.eventId)
+
+        // 指定魅力属性：无未结课魅力课 → 返回 null
+        val charmPick = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectUnfinishedBonus(
+            scoped,
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.UnfinishedBonusContext(attrFilter = "魅力", goldAvailable = 500),
+        )
+        assertNull(charmPick.target)
+
+        // 午夜不跨零点保护（只剩 30 分钟）：45 分钟力量课被挡，自动改选 20 分钟智力课
+        val midnightPick = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectUnfinishedBonus(
+            scoped,
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.UnfinishedBonusContext(
+                attrFilter = "auto", goldAvailable = 500, maxDurationSec = 30 * 60L,
+            ),
+        )
+        assertEquals("mid-g4-int-0of2", midnightPick.target?.offer?.eventId)
+
+        // 金币预留保护（预算仅 50 金币）：两门课学费均超预算 → 返回 null
+        val poorPick = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectUnfinishedBonus(
+            scoped,
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.UnfinishedBonusContext(attrFilter = "auto", goldAvailable = 50),
+        )
+        assertNull(poorPick.target)
+    }
+
+    @Test
+    fun studyOfferCompletionHandlesAdvancedButtonFractionMismatchAndFatigueField() {
+        val body = pb {
+            msg(1) {
+                str(1, "初级学园")
+                msg(3) { str(1, "1年级"); num(6, 1) }
+                num(6, 1)
+            }
+            // 实盘形态 1：f14 省略 f1/f4 只下发 f2=1，但 buttonText="进阶学习" 且 progressText="已完成课时 1/1"
+            msg(10) {
+                str(1, "基础跨栏")
+                str(3, "primary-g1-01")
+                bytes(5, byteArrayOf(2))
+                str(7, "ui_study_default")
+                msg(10) {
+                    str(10, "已完成课时 1/1")
+                    str(13, "10分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, -15L) } }
+                    msg(12) { msg(2) { str(1, "strength"); str(2, "力量"); num(4, 1) } }
+                    msg(14) { num(2, 1) }
+                    num(20, 1)
+                    str(22, "今日疲劳收益下降")
+                    msg(30) { num(22, 1); str(24, "进阶学习") }
+                }
+            }
+            // 实盘形态 2：f14.f2 为标志位 1，但 progressText="已完成课时 0/4" 且 buttonText="去学习"
+            msg(10) {
+                str(1, "陶泥塑形入门")
+                str(3, "primary-g5-01")
+                bytes(5, byteArrayOf(2))
+                str(7, "ui_study_default")
+                msg(10) {
+                    str(10, "已完成课时 0/4")
+                    str(13, "10分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, -27L) } }
+                    msg(12) { msg(2) { str(1, "strength"); str(2, "力量"); num(4, 2) } }
+                    msg(14) { num(2, 1) }
+                    num(20, 1)
+                    msg(30) { num(22, 1); str(24, "去学习") }
+                }
+            }
+        }
+
+        val cat = OutdoorV2701Parser.studyCatalog(body)
+        assertEquals(2, cat.offers.size)
+
+        val doneByText = cat.offers[0]
+        assertTrue("进阶学习 + 1/1 必须判为已结课防死循环", doneByText.effectiveIsCompleted)
+        assertEquals(1, doneByText.effectiveTotalLessons)
+        assertEquals(1, doneByText.effectiveCompletedLessons)
+        assertEquals(0, doneByText.remainingLessons)
+        assertFalse(doneByText.hasCompletionBonusRemaining)
+        assertTrue(doneByText.isFatigue)
+        assertEquals("今日疲劳收益下降", doneByText.fatigueDesc)
+        assertTrue(doneByText.toSceneOption().isFatigue)
+
+        val todo0of4 = cat.offers[1]
+        assertFalse(todo0of4.effectiveIsCompleted)
+        assertEquals(4, todo0of4.effectiveTotalLessons)
+        assertEquals(0, todo0of4.effectiveCompletedLessons)
+        assertEquals(4, todo0of4.remainingLessons)
+        assertTrue(todo0of4.hasCompletionBonusRemaining)
+        assertTrue(todo0of4.isFatigue)
+
+        val scoped = cat.offers.map {
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.ScopedStudyOffer(
+                stage = 1, grade = 1, schoolName = "初级学园", gradeName = "1年级", offer = it,
+            )
+        }
+        val sel = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectUnfinishedBonus(
+            scoped,
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.UnfinishedBonusContext(attrFilter = "auto", goldAvailable = 500),
+        )
+        assertEquals("primary-g5-01", sel.target?.offer?.eventId)
+    }
+
+    @Test
+    fun yesterdayStatGridResponsiveColumnsAndPinnedScheduleModelsRoundTrip() {
+        // 1) 响应式统计卡片列数：小屏/6位大数值(+40838)/大字体切 3 列，大屏维持 4 列
+        assertEquals(3, io.github.juwanhwang.autoqqpet.ui.screens.statGridColumns(296f, 1.0f, 6, 4, 3))
+        assertEquals(4, io.github.juwanhwang.autoqqpet.ui.screens.statGridColumns(352f, 1.0f, 6, 4, 3))
+        assertEquals(3, io.github.juwanhwang.autoqqpet.ui.screens.statGridColumns(328f, 1.15f, 5, 4, 3))
+        assertEquals(3, io.github.juwanhwang.autoqqpet.ui.screens.statGridColumns(350f, 1.0f, 7, 4, 3))
+        assertEquals(4, io.github.juwanhwang.autoqqpet.ui.screens.statGridColumns(420f, 1.0f, 7, 4, 3))
+
+        // 2) Step 学院/年级/钉课程 JSON 双向序列化与老排班向后兼容
+        val pinned = io.github.juwanhwang.autoqqpet.pet.Step(
+            id = "s_pin",
+            kind = io.github.juwanhwang.autoqqpet.pet.StepKind.STUDY,
+            attr = "力量",
+            itemName = "古法机构原理",
+            dur = 45,
+            goal = io.github.juwanhwang.autoqqpet.pet.GoalType.COUNT,
+            n = 5,
+            schoolStage = 4,
+            schoolGrade = 1,
+            schoolLabel = "进修学院 1年级",
+            eventId = "advanced-g01-01",
+        )
+        val encoded = io.github.juwanhwang.autoqqpet.pet.Schedule.encode(
+            io.github.juwanhwang.autoqqpet.pet.Schedule(steps = listOf(pinned)),
+        )
+        val decoded = io.github.juwanhwang.autoqqpet.pet.Schedule.parse(encoded).steps.single()
+        assertEquals(4, decoded.schoolStage)
+        assertEquals(1, decoded.schoolGrade)
+        assertEquals("进修学院 1年级", decoded.schoolLabel)
+        assertEquals("advanced-g01-01", decoded.eventId)
+        assertEquals("古法机构原理", decoded.itemName)
+        assertTrue(decoded.hasPinnedSchool)
+        assertTrue(decoded.hasPinnedCourse)
+        assertTrue(decoded.summary().contains("进修学院 1年级"))
+        assertTrue(decoded.summary().contains("古法机构原理"))
+
+        // 3) JobCatalog.SchoolGradeCatalog 双向编解码保留未结课课时与前置课名
+        val rawCat = io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog(
+            schoolName = "进修学院",
+            stage = 4,
+            currentGrade = io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade(name = "1年级", grade = 1),
+            grades = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade(name = "1年级", locked = false, grade = 1),
+                io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade(name = "2年级", locked = true, grade = 2),
+            ),
+            offers = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+                    eventId = "advanced-g01-01",
+                    name = "古法机构原理",
+                    locked = true,
+                    attrTagIds = listOf(2),
+                    durationText = "45分钟",
+                    durationSec = 2700L,
+                    costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 198L)),
+                    rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("strength", "力量", 32L)),
+                    completedLessons = 0,
+                    totalLessons = 5,
+                    prereq = io.github.juwanhwang.autoqqpet.pet.V2701PrereqCourse("high-g5-01", 3, 5, "室内造景"),
+                    canDo = false,
+                    buttonText = "未解锁",
+                    progressText = "已完成课时 0/5",
+                ),
+            ),
+        )
+        val snap = io.github.juwanhwang.autoqqpet.pet.JobCatalog.SchoolGradeCatalog.fromV2701(rawCat, nowMs = 12345L)
+        val parsed = io.github.juwanhwang.autoqqpet.pet.JobCatalog.SchoolGradeCatalog.parseJson(snap.encodeJson())!!
+        assertEquals(4, parsed.stage)
+        assertEquals(1, parsed.grade)
+        assertEquals(2, parsed.grades.size)
+        assertTrue(parsed.grades[1].locked)
+        val course = parsed.courses.single()
+        assertEquals("advanced-g01-01", course.eventId)
+        assertEquals(1, course.grade)
+        assertEquals(0, course.completedLessons)
+        assertEquals(5, course.totalLessons)
+        assertTrue(course.isUnfinishedCourse)
+        assertEquals("室内造景", course.prereqName)
+    }
 }

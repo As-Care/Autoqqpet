@@ -2298,4 +2298,33 @@ class DailyStore(
                 .putLong(unlockKey("last_at", owner), atMs))
         }
     }
+
+    /**
+     * 跨天记录曾经观察到自动恢复倒计时的加速沙漏 `(familyId, itemId)`：
+     * QQ 9.3.95 满仓停止恢复时会把 `f6.f1(hasRecover)` 置为 `false`、`f6.f2` 置为 `0`，
+     * 记忆该 SKU 属于可恢复型沙漏，确保「防满仓溢出」在满仓时稳定触发 1 颗重启恢复倒计时。
+     */
+    fun noteRecoverableHourglass(familyId: Long, itemId: Long) {
+        if (itemId <= 0L) return
+        val token = "${familyId.coerceAtLeast(0L)}:$itemId"
+        val cur = prefs.getString("hg_recoverable_skus", "").orEmpty()
+            .split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableSet()
+        if (cur.add(token)) {
+            prefs.edit().putString("hg_recoverable_skus", cur.joinToString(",")).apply()
+        }
+    }
+
+    fun knownRecoverableHourglasses(): Set<Pair<Long, Long>> {
+        val raw = prefs.getString("hg_recoverable_skus", "").orEmpty()
+        if (raw.isBlank()) return emptySet()
+        val out = LinkedHashSet<Pair<Long, Long>>()
+        for (part in raw.split(',')) {
+            val idx = part.indexOf(':')
+            if (idx <= 0) continue
+            val fam = part.substring(0, idx).trim().toLongOrNull() ?: continue
+            val id = part.substring(idx + 1).trim().toLongOrNull() ?: continue
+            if (id > 0L) out += fam to id
+        }
+        return out
+    }
 }

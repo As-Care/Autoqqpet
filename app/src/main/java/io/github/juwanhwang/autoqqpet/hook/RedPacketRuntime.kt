@@ -2,6 +2,8 @@ package io.github.juwanhwang.autoqqpet.hook
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import android.os.PowerManager
 import io.github.juwanhwang.autoqqpet.log.PLog
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory
@@ -39,6 +41,15 @@ object RedPacketRuntime {
     /** 实时监听连续风控熔断阈值与冷却时长（30 分钟）。 */
     private const val RISK_BREAKER_THRESHOLD = 2
     private const val RISK_COOLDOWN_MS = 30L * 60_000L
+    /**
+     * 熄屏拆包唤醒锁参数：收到红包瞬间在 `onRecvMsg` 同步持锁，覆盖「固定/随机延迟 + 发口令 + 双步拆包 + 可选感谢文案」，
+     * 防止 QQ 释放推送短锁后 Android 立刻挂起 CPU 导致 `Thread.sleep(delayMs)` 冻结至亮屏。
+     */
+    private const val WAKE_LOCK_TAG = "autoqqpet:redpacket"
+    private const val WAKE_BUFFER_MS = 35_000L
+    private const val WAKE_MIN_MS = 30_000L
+    private const val WAKE_MAX_MS = 120_000L
+    private const val SKIP_LOG_CAP = 128
 
     private val lock = Any()
     private val recordLock = Any()
@@ -52,6 +63,11 @@ object RedPacketRuntime {
     private val seenBillNos: MutableSet<String> = Collections.synchronizedSet(
         Collections.newSetFromMap(object : LinkedHashMap<String, Boolean>(SEEN_CAP, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > SEEN_CAP
+        }),
+    )
+    private val seenSkipLogBillNos: MutableSet<String> = Collections.synchronizedSet(
+        Collections.newSetFromMap(object : LinkedHashMap<String, Boolean>(SKIP_LOG_CAP, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > SKIP_LOG_CAP
         }),
     )
     private val groupNameCache = ConcurrentHashMap<String, String>()
@@ -82,7 +98,12 @@ object RedPacketRuntime {
             selectedGroups = RedPacketPolicy.parseIdCsv(SettingKeys.string(sp, SettingKeys.RED_PACKET_GROUPS)),
             selectedFriends = RedPacketPolicy.parseIdCsv(SettingKeys.string(sp, SettingKeys.RED_PACKET_FRIENDS)),
             skipSelf = SettingKeys.bool(sp, SettingKeys.RED_PACKET_SKIP_SELF),
+            normalOn = SettingKeys.bool(sp, SettingKeys.RED_PACKET_NORMAL_ON),
             passwordOn = SettingKeys.bool(sp, SettingKeys.RED_PACKET_PASSWORD_ON),
+            voiceOn = SettingKeys.bool(sp, SettingKeys.RED_PACKET_VOICE_ON),
+            keywordFilterOn = SettingKeys.bool(sp, SettingKeys.RED_PACKET_KEYWORD_FILTER_ON),
+            filterKeywords = RedPacketPolicy.parseKeywords(SettingKeys.string(sp, SettingKeys.RED_PACKET_FILTER_KEYWORDS)),
+            notifyOn = SettingKeys.bool(sp, SettingKeys.RED_PACKET_NOTIFY_ON),
             delayMode = RedPacketPolicy.DelayMode.of(SettingKeys.string(sp, SettingKeys.RED_PACKET_DELAY_MODE)),
             delayFixedMs = SettingKeys.int(sp, SettingKeys.RED_PACKET_DELAY_FIXED_MS),
             delayMinMs = SettingKeys.int(sp, SettingKeys.RED_PACKET_DELAY_MIN_MS),
@@ -119,11 +140,17 @@ object RedPacketRuntime {
             val curApi = ensureApi(ctx) ?: return
             if (!curApi.isLoggedIn()) return
             val curUin = curApi.currentAccountUin().orEmpty()
-            if (handle != null && curUin.isNotEmpty() && curUin == boundUin) return
+            val curSvc = curApi.currentKernelMsgService()
+            val prevHandle = handle
+            val sameService = curSvc == null || prevHandle?.msgService === curSvc
+            if (prevHandle != null && curUin.isNotEmpty() && curUin == boundUin && sameService) return
+            if (prevHandle != null && curUin == boundUin && !sameService) {
+                PLog.i(TAG, "🧧 检测到 QQNT IKernelMsgService 重建，重新绑定红包消息监听")
+            }
             consecutiveRiskCount.set(0)
             riskCooldownUntilMs = 0L
-            if (handle != null) {
-                curApi.unregisterMsgListener(handle)
+            if (prevHandle != null) {
+                curApi.unregisterMsgListener(prevHandle)
                 handle = null
             }
             handle = curApi.registerMsgListener { pkt -> onIncomingPacket(pkt) }
@@ -363,7 +390,7 @@ object RedPacketRuntime {
             val outcome = curApi.grabRedPacket(
                 pkt = pkt,
                 channel = dec.channel,
-                passwordAnswer = if (dec.needSendPassword) dec.passwordText else null,
+                passwordAnswer = dec.answerText.ifBlank { null },
             )
             when (outcome) {
                 is RedPacketPolicy.GrabOutcome.Grabbed -> {
@@ -464,6 +491,29 @@ object RedPacketRuntime {
         }
     }
 
+    private fun isScreenInteractive(): Boolean = runCatching {
+        val ctx = HostRuntime.appContext() ?: return true
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) pm.isInteractive
+        else @Suppress("DEPRECATION") pm.isScreenOn
+    }.getOrDefault(true)
+
+    private fun acquireGrabWakeLock(timeoutMs: Long): PowerManager.WakeLock? = runCatching {
+        val ctx = HostRuntime.appContext() ?: return null
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
+        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+            setReferenceCounted(false)
+            acquire(timeoutMs.coerceIn(WAKE_MIN_MS, WAKE_MAX_MS))
+        }
+    }.onFailure {
+        PLog.w(TAG, "获取抢红包短期唤醒锁失败：${it.message}")
+    }.getOrNull()
+
+    private fun releaseWakeLock(wl: PowerManager.WakeLock?) {
+        if (wl == null) return
+        runCatching { if (wl.isHeld) wl.release() }
+    }
+
     private fun onIncomingPacket(pkt: RedPacketPolicy.IncomingPacket) {
         val cfg = readConfig(HostRuntime.settings())
         if (!cfg.enabled) return
@@ -475,12 +525,41 @@ object RedPacketRuntime {
         val decision = RedPacketPolicy.decide(cfg, pkt)
         when (decision) {
             is RedPacketPolicy.Decision.Skip -> {
-                PLog.d(TAG, "跳过红包 billNo=${pkt.billNo.take(12)}（${decision.reason}）")
+                if (decision.reason.startsWith("命中过滤关键词")) {
+                    if (pkt.billNo.isBlank() || seenSkipLogBillNos.add(pkt.billNo)) {
+                        val srcLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+                            "群「${pkt.peerName.ifBlank { groupNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
+                        } else {
+                            "好友「${pkt.senderName.ifBlank { friendNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
+                        }
+                        noteLog("🛡️ 关键词过滤跳过红包（${decision.reason}）：$srcLabel「${pkt.title}」")
+                    }
+                } else {
+                    PLog.d(TAG, "跳过红包 billNo=${pkt.billNo.take(12)}（${decision.reason}）")
+                }
                 return
             }
             is RedPacketPolicy.Decision.Grab -> {
                 if (!seenBillNos.add(pkt.billNo)) return
-                worker.execute { executeGrab(pkt, decision) }
+                // 必须在 onRecvMsg 返回前同步拿到短期 PARTIAL_WAKE_LOCK，彻底消除熄屏延迟（如 5000ms）期间 CPU 休眠挂起窗口
+                val thanksBudgetMs = if (cfg.thanksOn) {
+                    cfg.thanksDelaySec.coerceIn(0, RedPacketPolicy.MAX_THANKS_DELAY_SEC) * 1000L + 15_000L
+                } else {
+                    0L
+                }
+                val wakeTimeoutMs = (decision.delayMs + thanksBudgetMs + WAKE_BUFFER_MS).coerceIn(WAKE_MIN_MS, WAKE_MAX_MS)
+                val screenOn = isScreenInteractive()
+                val wl = acquireGrabWakeLock(wakeTimeoutMs)
+                PLog.i(
+                    TAG,
+                    "🧧 捕获${decision.kind.label}（${if (screenOn) "亮屏" else "熄屏"}，延迟 ${decision.delayMs}ms，wakeLock=${wl != null}）billNo=${pkt.billNo.take(12)}",
+                )
+                try {
+                    worker.execute { executeGrab(pkt, decision, wl, screenOn) }
+                } catch (t: Throwable) {
+                    releaseWakeLock(wl)
+                    PLog.w(TAG, "提交自动抢红包任务失败：${t.message}")
+                }
             }
         }
     }
@@ -502,20 +581,30 @@ object RedPacketRuntime {
         if (waitMs > 0L) Thread.sleep(waitMs)
     }
 
-    private fun executeGrab(pkt: RedPacketPolicy.IncomingPacket, decision: RedPacketPolicy.Decision.Grab) {
-        val curApi = ensureApi(null) ?: return
-        val sourceLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
-            "群「${pkt.peerName.ifBlank { groupNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
-        } else {
-            "好友「${pkt.senderName.ifBlank { friendNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
-        }
+    private fun executeGrab(
+        pkt: RedPacketPolicy.IncomingPacket,
+        decision: RedPacketPolicy.Decision.Grab,
+        wakeLock: PowerManager.WakeLock? = null,
+        startedScreenOn: Boolean = true,
+    ) {
         try {
+            val curApi = ensureApi(null) ?: return
+            val sourceLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+                "群「${pkt.peerName.ifBlank { groupNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
+            } else {
+                "好友「${pkt.senderName.ifBlank { friendNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
+            }
+            val screenTag = if (startedScreenOn) "" else "熄屏·"
             if (decision.delayMs > 0L) {
                 Thread.sleep(decision.delayMs)
             }
             // 延迟结束后复查开关与风控冷却，防止用户刚刚关掉开关或刚触发熔断仍发出拆包请求
             val liveCfg = readConfig(HostRuntime.settings())
             if (!liveCfg.enabled || System.currentTimeMillis() < riskCooldownUntilMs) return
+            if (curApi.isLocallyHandledInQQ(pkt.billNo, pkt.selfUin)) {
+                PLog.i(TAG, "🧧 延迟期间该红包已在 QQ 内处理，跳过重复拆包：$sourceLabel billNo=${pkt.billNo.take(12)}")
+                return
+            }
 
             acquireGrabPaceSlot()
 
@@ -532,7 +621,7 @@ object RedPacketRuntime {
             val outcome = curApi.grabRedPacket(
                 pkt = pkt,
                 channel = decision.channel,
-                passwordAnswer = if (decision.needSendPassword) decision.passwordText else null,
+                passwordAnswer = decision.answerText.ifBlank { null },
             )
             when (outcome) {
                 is RedPacketPolicy.GrabOutcome.Grabbed -> {
@@ -546,7 +635,24 @@ object RedPacketRuntime {
                         )
                     }
                     recordOutcome(pkt, decision, RedPacketRecord.STATUS_OK, outcome.amountFen, outcome.retMsg)
-                    noteLog("🧧 抢到${decision.kind.label}：$sourceLabel +${outcome.amountYuanText}元（延迟 ${decision.delayMs}ms）")
+                    noteLog("🧧 抢到${decision.kind.label}：$sourceLabel +${outcome.amountYuanText}元（${screenTag}延迟 ${decision.delayMs}ms）")
+                    if (liveCfg.notifyOn) {
+                        val resolvedPeerName = pkt.peerName.ifBlank {
+                            if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+                                groupNameCache[pkt.peerUin].orEmpty()
+                            } else {
+                                friendNameCache[pkt.peerUin].orEmpty().ifBlank { pkt.senderName }
+                            }
+                        }
+                        val resolvedSenderName = pkt.senderName.ifBlank { friendNameCache[pkt.senderUin].orEmpty() }
+                        curApi.showGrabResultNotification(
+                            pkt = pkt,
+                            kind = decision.kind,
+                            amountFen = outcome.amountFen,
+                            resolvedPeerName = resolvedPeerName,
+                            resolvedSenderName = resolvedSenderName,
+                        )
+                    }
                     if (RedPacketPolicy.shouldSendThanks(liveCfg, outcome, pkt.isFromSelf)) {
                         val waitSec = liveCfg.thanksDelaySec.coerceIn(0, RedPacketPolicy.MAX_THANKS_DELAY_SEC)
                         if (waitSec > 0) Thread.sleep(waitSec * 1000L)
@@ -563,7 +669,7 @@ object RedPacketRuntime {
                 }
                 is RedPacketPolicy.GrabOutcome.EmptyOrAlready -> {
                     recordOutcome(pkt, decision, RedPacketRecord.STATUS_MISSED, 0L, outcome.retMsg)
-                    noteLog("🧧 没抢到${decision.kind.label}：$sourceLabel（${outcome.retMsg}）")
+                    noteLog("🧧 没抢到${decision.kind.label}：$sourceLabel（${screenTag}${outcome.retMsg}）")
                 }
                 is RedPacketPolicy.GrabOutcome.RiskBlocked -> {
                     recordOutcome(pkt, decision, RedPacketRecord.STATUS_RISK, 0L, outcome.retMsg)
@@ -577,13 +683,15 @@ object RedPacketRuntime {
                 }
                 is RedPacketPolicy.GrabOutcome.Failed -> {
                     recordOutcome(pkt, decision, RedPacketRecord.STATUS_FAIL, 0L, outcome.retMsg.ifBlank { "code=${outcome.retCode}" })
-                    noteLog("⚠️ 拆红包失败：$sourceLabel（code=${outcome.retCode} ${outcome.retMsg}）")
+                    noteLog("⚠️ 拆红包失败：$sourceLabel（${screenTag}code=${outcome.retCode} ${outcome.retMsg}）")
                 }
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         } catch (t: Throwable) {
             PLog.w(TAG, "执行自动抢红包异常：${t.message}")
+        } finally {
+            releaseWakeLock(wakeLock)
         }
     }
 

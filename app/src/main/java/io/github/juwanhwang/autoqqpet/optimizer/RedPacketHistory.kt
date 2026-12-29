@@ -39,6 +39,7 @@ data class RedPacketRecord(
         get() = when (kind) {
             KIND_EXCLUSIVE -> "专属红包"
             KIND_PASSWORD -> "口令红包"
+            KIND_VOICE -> "语音红包"
             else -> "普通/拼手气红包"
         }
 
@@ -92,6 +93,7 @@ data class RedPacketRecord(
         const val KIND_NORMAL = "normal"
         const val KIND_EXCLUSIVE = "exclusive"
         const val KIND_PASSWORD = "password"
+        const val KIND_VOICE = "voice"
 
         const val STATUS_OK = "ok"
         const val STATUS_MISSED = "missed"
@@ -101,6 +103,7 @@ data class RedPacketRecord(
         fun kindCodeOf(kind: RedPacketPolicy.PacketKind): String = when (kind) {
             RedPacketPolicy.PacketKind.EXCLUSIVE -> KIND_EXCLUSIVE
             RedPacketPolicy.PacketKind.PASSWORD -> KIND_PASSWORD
+            RedPacketPolicy.PacketKind.VOICE -> KIND_VOICE
             else -> KIND_NORMAL
         }
 

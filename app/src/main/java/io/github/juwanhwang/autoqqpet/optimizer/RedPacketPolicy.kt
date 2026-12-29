@@ -11,10 +11,14 @@ import kotlin.random.Random
  *  1. 名单模式严格遵循：
  *     - 白名单（`wl`）：只抢勾选的群聊和好友；一个都不勾选 = 全都不抢；
  *     - 黑名单（`bl`）：不抢勾选的群聊和好友；一个都不勾选 = 全部都抢；
- *  2. 红包类型：支持普通红包、拼手气红包（`redChannel=1`）、给自己的专属红包（`redChannel=1024` 且 `selfUin ∈ grapUin`）
- *     与普通口令红包（`redChannel=32` 且开启口令开关）；语音/画图/接龙等不支持类型一律跳过；
- *  3. 延迟策略：支持固定延迟（`fixed`）或范围随机延迟（`range`，自动纠正 `min > max`）；
- *  4. 感谢文案：独立开关，仅在确认拆包领到金额且非自己发出的红包时按配置秒数延迟发送。
+ *  2. 红包类型三开关：
+ *     - 普通及拼手气（`normalOn`）：普通红包、拼手气红包（`redChannel=1`）及给自己的专属红包（`redChannel=1024` 且 `selfUin ∈ grapUin`）；
+ *     - 口令（`passwordOn`）：文字口令红包（`redChannel=32/6`，先发口令文本再拆包）；
+ *     - 语音（`voiceOn`）：语音口令红包（`redChannel=65536`，后台直接携带口令文本拆包，不发文字消息）；
+ *     画图/K歌/接龙/表情等其余类型一律跳过；
+ *  3. 关键词过滤：命中过滤关键词（忽略大小写与零宽/空格干扰）一律跳过不抢（实时监听与历史补领均生效）；
+ *  4. 延迟策略：支持固定延迟（`fixed`）或范围随机延迟（`range`，自动纠正 `min > max`）；
+ *  5. 感谢文案与系统通知：均独立开关，仅在确认拆包领到金额后触发。
  */
 object RedPacketPolicy {
 
@@ -26,6 +30,8 @@ object RedPacketPolicy {
     const val CHANNEL_PASSWORD_LEGACY = 6
     const val CHANNEL_PASSWORD = 32
     const val CHANNEL_EXCLUSIVE = 1024
+    /** QQ 9.3.95 `HBUtil.HB_VOICE_LING`：语音口令红包（与 K 歌红包 131072 区分）。 */
+    const val CHANNEL_VOICE = 65536
     /** QQ 9.3.95 `GrapHbActivity.ERR_GRPB_HB_RETRY`：大群高并发抢包限流重试码。 */
     const val ERR_GRAB_RETRY = 109028013
     /** QQ `HBUtil.isH5CommonHb`：hb_from >= 100 属于 H5 活动跳转红包，后台直拆无意义。 */
@@ -34,6 +40,11 @@ object RedPacketPolicy {
     const val MAX_DELAY_MS = 60_000
     const val MAX_THANKS_DELAY_SEC = 60
     const val DEFAULT_THANKS_TEXT = "谢谢老板"
+    /** 默认防钓鱼/防测挂过滤关键词（与用户界面预设一致，可自由增删清空）。 */
+    val DEFAULT_FILTER_KEYWORDS_LIST: List<String> = listOf(
+        "挂", "瓜", "外挂", "卦", "外卦", "外瓜", "桂", "开桂", "测挂", "钓鱼",
+    )
+    const val DEFAULT_FILTER_KEYWORDS: String = "挂,瓜,外挂,卦,外卦,外瓜,桂,开桂,测挂,钓鱼"
     /** 仅处理新鲜消息，防止断线重连拉取离线历史消息时误抢旧红包或误发感谢。 */
     const val FRESH_WINDOW_SEC = 90L
     /** 手动补领历史未领红包窗口：QQ 红包有效期 24 小时。 */
@@ -73,6 +84,7 @@ object RedPacketPolicy {
         NORMAL_OR_LUCKY("普通/拼手气红包"),
         EXCLUSIVE("专属红包"),
         PASSWORD("口令红包"),
+        VOICE("语音红包"),
         UNSUPPORTED("不支持类型"),
     }
 
@@ -82,7 +94,12 @@ object RedPacketPolicy {
         val selectedGroups: Set<String> = emptySet(),
         val selectedFriends: Set<String> = emptySet(),
         val skipSelf: Boolean = true,
+        val normalOn: Boolean = true,
         val passwordOn: Boolean = true,
+        val voiceOn: Boolean = false,
+        val keywordFilterOn: Boolean = true,
+        val filterKeywords: List<String> = DEFAULT_FILTER_KEYWORDS_LIST,
+        val notifyOn: Boolean = true,
         val delayMode: DelayMode = DelayMode.RANGE,
         val delayFixedMs: Int = 1_500,
         val delayMinMs: Int = 1_000,
@@ -110,6 +127,7 @@ object RedPacketPolicy {
         val grapUin: List<Long> = emptyList(),
         val msgTimeSec: Long = 0L,
         val msgSeq: Long = 0L,
+        val msgId: Long = 0L,
         val grabState: Int = 0,
         val sendType: Int = 0,
         val payFlag: Int = 0,
@@ -133,6 +151,8 @@ object RedPacketPolicy {
             val delayMs: Long,
             val needSendPassword: Boolean,
             val passwordText: String,
+            /** 传递给财付通 `qpay_hb_na_grap` 的 `answer` 字段（文字口令与语音口令均需携带）。 */
+            val answerText: String = passwordText,
         ) : Decision
 
         data class Skip(val reason: String) : Decision
@@ -165,12 +185,76 @@ object RedPacketPolicy {
             .sorted()
             .joinToString(",")
 
+    /** 解析过滤关键词列表（支持中英文逗号、顿号、分号、空格、竖线与换行分隔，按大小写无关去重保序）。 */
+    fun parseKeywords(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        val out = ArrayList<String>()
+        for (part in raw.split(',', '，', '、', ';', '；', '|', '\n', '\r', '\t', ' ')) {
+            val clean = stripZeroWidth(part).trim()
+            if (clean.isEmpty()) continue
+            val key = clean.lowercase()
+            if (seen.add(key)) out += clean
+        }
+        return out
+    }
+
+    fun encodeKeywords(keywords: Collection<String>): String {
+        val seen = LinkedHashSet<String>()
+        val out = ArrayList<String>()
+        for (item in keywords) {
+            val clean = stripZeroWidth(item).trim()
+            if (clean.isEmpty()) continue
+            val key = clean.lowercase()
+            if (seen.add(key)) out += clean
+        }
+        return out.joinToString(",")
+    }
+
+    /** 界面摘要展示（如 `挂、瓜、外挂、卦、外卦、外瓜、桂、开桂、…`）。 */
+    fun formatKeywordsPreview(keywords: List<String>, maxShow: Int = 8): String {
+        if (keywords.isEmpty()) return "未设置（不过滤）"
+        val head = keywords.take(maxShow).joinToString("、")
+        return if (keywords.size > maxShow) "$head、…" else head
+    }
+
+    private fun stripZeroWidth(s: String): String =
+        s.replace("\u200B", "")
+            .replace("\u200C", "")
+            .replace("\u200D", "")
+            .replace("\uFEFF", "")
+
+    private fun compactForKeywordMatch(s: String): String = buildString(s.length) {
+        for (ch in stripZeroWidth(s)) {
+            if (!ch.isWhitespace()) append(ch)
+        }
+    }
+
+    /**
+     * 判断红包标题/祝福语或口令是否命中过滤关键词；命中则返回命中的关键词，否则返回 null。
+     * 同时检测原文与去除零宽字符/空白后的紧凑文本，可拦住「外 挂」「开\u200B桂」等插空变体。
+     */
+    fun matchBlockedKeyword(title: String, keywords: Collection<String>): String? {
+        if (title.isBlank() || keywords.isEmpty()) return null
+        val cleanTitle = stripZeroWidth(title)
+        val compactTitle = compactForKeywordMatch(cleanTitle)
+        for (rawKw in keywords) {
+            val kw = stripZeroWidth(rawKw).trim()
+            if (kw.isEmpty()) continue
+            if (cleanTitle.contains(kw, ignoreCase = true)) return kw
+            val compactKw = compactForKeywordMatch(kw)
+            if (compactKw.isNotEmpty() && compactTitle.contains(compactKw, ignoreCase = true)) return kw
+        }
+        return null
+    }
+
     fun classifyKind(redChannel: Int, channelId: Int, grapUin: List<Long>): PacketKind {
         val ch = if (redChannel > 0) redChannel else channelId
         return when (ch) {
             CHANNEL_NORMAL_OR_LUCKY -> if (grapUin.isNotEmpty()) PacketKind.EXCLUSIVE else PacketKind.NORMAL_OR_LUCKY
             CHANNEL_EXCLUSIVE -> PacketKind.EXCLUSIVE
             CHANNEL_PASSWORD, CHANNEL_PASSWORD_LEGACY -> PacketKind.PASSWORD
+            CHANNEL_VOICE -> PacketKind.VOICE
             else -> PacketKind.UNSUPPORTED
         }
     }
@@ -256,17 +340,24 @@ object RedPacketPolicy {
         val kind = classifyKind(pkt.redChannel, pkt.channelId, pkt.grapUin)
         when (kind) {
             PacketKind.UNSUPPORTED -> return Decision.Skip("跳过不支持的红包类型（channel=${pkt.effectiveChannel}）")
+            PacketKind.NORMAL_OR_LUCKY -> {
+                if (!cfg.normalOn) return Decision.Skip("未开启普通及拼手气红包")
+            }
             PacketKind.EXCLUSIVE -> {
+                if (!cfg.normalOn) return Decision.Skip("未开启普通及拼手气红包")
                 val selfLong = normalizeId(pkt.selfUin).toLongOrNull()
                 if (selfLong == null || selfLong !in pkt.grapUin) {
                     return Decision.Skip("专属红包接收人不是自己，跳过")
                 }
             }
             PacketKind.PASSWORD -> {
-                if (!cfg.passwordOn) return Decision.Skip("未开启自动抢口令红包")
+                if (!cfg.passwordOn) return Decision.Skip("未开启口令红包")
                 if (pkt.title.isBlank()) return Decision.Skip("口令红包口令为空")
             }
-            PacketKind.NORMAL_OR_LUCKY -> Unit
+            PacketKind.VOICE -> {
+                if (!cfg.voiceOn) return Decision.Skip("未开启语音红包")
+                if (pkt.title.isBlank()) return Decision.Skip("语音红包口令为空")
+            }
         }
 
         val targetId = if (pkt.chatType == CHAT_TYPE_C2C) {
@@ -281,25 +372,35 @@ object RedPacketPolicy {
             )
         }
 
+        if (cfg.keywordFilterOn && cfg.filterKeywords.isNotEmpty()) {
+            val hit = matchBlockedKeyword(pkt.title, cfg.filterKeywords)
+            if (hit != null) {
+                return Decision.Skip("命中过滤关键词「$hit」，跳过")
+            }
+        }
+
         val delayMs = computeDelayMs(cfg, rng)
         val ch = when (kind) {
             PacketKind.PASSWORD -> if (pkt.effectiveChannel == CHANNEL_PASSWORD_LEGACY) CHANNEL_PASSWORD_LEGACY else CHANNEL_PASSWORD
+            PacketKind.VOICE -> CHANNEL_VOICE
             PacketKind.EXCLUSIVE -> if (pkt.effectiveChannel > 0) pkt.effectiveChannel else CHANNEL_EXCLUSIVE
             else -> if (pkt.effectiveChannel > 0) pkt.effectiveChannel else CHANNEL_NORMAL_OR_LUCKY
         }
+        val cleanTitle = pkt.title.trim()
         return Decision.Grab(
             kind = kind,
             channel = ch,
             delayMs = delayMs,
             needSendPassword = kind == PacketKind.PASSWORD,
-            passwordText = if (kind == PacketKind.PASSWORD) pkt.title.trim() else "",
+            passwordText = if (kind == PacketKind.PASSWORD) cleanTitle else "",
+            answerText = if (kind == PacketKind.PASSWORD || kind == PacketKind.VOICE) cleanTitle else "",
         )
     }
 
     /**
      * 手动一键补领历史未领红包判定（独立于自动监听总开关 `enabled`）：
      * - 仅允许 24 小时有效期内的未处理红包（`grabState == 0`）；
-     * - 严格遵守用户的黑白名单、跳过自己发的、口令红包开关与专属红包接收人过滤；
+     * - 严格遵守用户的黑白名单、跳过自己发的、三大红包类型开关、关键词过滤与专属红包接收人过滤；
      * - 补领节流由外层慢速循环统一控制（`delayMs = 0`），且补领绝不自动发送感谢文案。
      */
     fun decideSweep(
@@ -326,17 +427,24 @@ object RedPacketPolicy {
         val kind = classifyKind(pkt.redChannel, pkt.channelId, pkt.grapUin)
         when (kind) {
             PacketKind.UNSUPPORTED -> return Decision.Skip("跳过不支持的红包类型")
+            PacketKind.NORMAL_OR_LUCKY -> {
+                if (!cfg.normalOn) return Decision.Skip("未开启普通及拼手气红包")
+            }
             PacketKind.EXCLUSIVE -> {
+                if (!cfg.normalOn) return Decision.Skip("未开启普通及拼手气红包")
                 val selfLong = normalizeId(pkt.selfUin).toLongOrNull()
                 if (selfLong == null || selfLong !in pkt.grapUin) {
                     return Decision.Skip("专属红包接收人不是自己")
                 }
             }
             PacketKind.PASSWORD -> {
-                if (!cfg.passwordOn) return Decision.Skip("未开启自动抢口令红包")
+                if (!cfg.passwordOn) return Decision.Skip("未开启口令红包")
                 if (pkt.title.isBlank()) return Decision.Skip("口令红包口令为空")
             }
-            PacketKind.NORMAL_OR_LUCKY -> Unit
+            PacketKind.VOICE -> {
+                if (!cfg.voiceOn) return Decision.Skip("未开启语音红包")
+                if (pkt.title.isBlank()) return Decision.Skip("语音红包口令为空")
+            }
         }
 
         val targetId = if (pkt.chatType == CHAT_TYPE_C2C) {
@@ -348,17 +456,27 @@ object RedPacketPolicy {
             return Decision.Skip(if (cfg.listMode == ListMode.WHITELIST) "不在白名单内" else "在黑名单内")
         }
 
+        if (cfg.keywordFilterOn && cfg.filterKeywords.isNotEmpty()) {
+            val hit = matchBlockedKeyword(pkt.title, cfg.filterKeywords)
+            if (hit != null) {
+                return Decision.Skip("命中过滤关键词「$hit」，跳过")
+            }
+        }
+
         val ch = when (kind) {
             PacketKind.PASSWORD -> if (pkt.effectiveChannel == CHANNEL_PASSWORD_LEGACY) CHANNEL_PASSWORD_LEGACY else CHANNEL_PASSWORD
+            PacketKind.VOICE -> CHANNEL_VOICE
             PacketKind.EXCLUSIVE -> if (pkt.effectiveChannel > 0) pkt.effectiveChannel else CHANNEL_EXCLUSIVE
             else -> if (pkt.effectiveChannel > 0) pkt.effectiveChannel else CHANNEL_NORMAL_OR_LUCKY
         }
+        val cleanTitle = pkt.title.trim()
         return Decision.Grab(
             kind = kind,
             channel = ch,
             delayMs = 0L,
             needSendPassword = kind == PacketKind.PASSWORD,
-            passwordText = if (kind == PacketKind.PASSWORD) pkt.title.trim() else "",
+            passwordText = if (kind == PacketKind.PASSWORD) cleanTitle else "",
+            answerText = if (kind == PacketKind.PASSWORD || kind == PacketKind.VOICE) cleanTitle else "",
         )
     }
 
@@ -416,6 +534,44 @@ object RedPacketPolicy {
             cfg.thanksText.trim().isNotEmpty() &&
             outcome is GrabOutcome.Grabbed &&
             outcome.amountFen > 0L
+
+    /** 系统通知栏文案（纯逻辑，供单测直接验证）。 */
+    data class GrabNotificationCopy(
+        val title: String,
+        val content: String,
+        val bigText: String,
+    )
+
+    fun formatGrabNotification(
+        pkt: IncomingPacket,
+        kind: PacketKind,
+        amountFen: Long,
+        resolvedPeerName: String = pkt.peerName,
+        resolvedSenderName: String = pkt.senderName,
+    ): GrabNotificationCopy {
+        val yuan = RedPacketHistory.formatYuan(amountFen)
+        val kindPrefix = when (kind) {
+            PacketKind.PASSWORD -> "口令红包"
+            PacketKind.VOICE -> "语音红包"
+            PacketKind.EXCLUSIVE -> "专属红包"
+            else -> "红包"
+        }
+        val title = "领到$kindPrefix +$yuan 元"
+        val peerLabel = resolvedPeerName.trim().ifBlank { pkt.peerUin }
+        val senderLabel = resolvedSenderName.trim().ifBlank { pkt.senderUin }
+        val cleanWish = pkt.title.trim()
+        val content = buildString {
+            if (pkt.chatType == CHAT_TYPE_GROUP) {
+                append("群「").append(peerLabel).append("」")
+                if (senderLabel.isNotEmpty()) append(" · ").append(senderLabel)
+            } else {
+                append("好友「").append(peerLabel.ifBlank { senderLabel }).append("」")
+            }
+            if (cleanWish.isNotEmpty()) append("：「").append(cleanWish.take(36)).append("」")
+        }
+        val bigText = "$content\n点击定位到原红包消息"
+        return GrabNotificationCopy(title = title, content = content, bigText = bigText)
+    }
 }
 
 /** 供 UI 勾选的群聊/好友条目。 */

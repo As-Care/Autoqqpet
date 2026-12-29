@@ -273,6 +273,10 @@ data class PetSnapshot(
     val modeReturnTo: String = "",
     /** 定时切回绑定的当前模式。 */
     val modeReturnFrom: String = "",
+    /** 疲劳后动作（none=跟随原模式 / study_unfinished=满 8 小时后优先补修未结课课程拿结课奖励）。 */
+    val fatigueAction: String = "none",
+    /** 疲劳后补修未结课课程的属性范围（auto=全属性 / 力量 / 智力 / 魅力）。 */
+    val fatigueStudyAttr: String = "auto",
 ) {
     companion object {
         val EMPTY = PetSnapshot(

@@ -368,6 +368,14 @@ class Backend(context: Context) {
         setOpt(SettingKeys.RED_PACKET_THANKS_TEXT.key, clean)
     }
 
+    fun setRedPacketFilterKeywords(keywords: Collection<String>) = guard {
+        val encoded = io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy.encodeKeywords(keywords)
+        prefs.edit().putString(SettingKeys.RED_PACKET_FILTER_KEYWORDS.key, encoded).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.RED_PACKET_FILTER_KEYWORDS.key to encoded))
+        setOpt(SettingKeys.RED_PACKET_FILTER_KEYWORDS.key, encoded)
+    }
+
     /** 读取主存持久化的全部抢红包历史记录（最新在前）。 */
     fun readRedPacketRecords(): List<io.github.juwanhwang.autoqqpet.optimizer.RedPacketRecord> =
         Store.readRedPacketRecords(ctx)
@@ -542,6 +550,30 @@ class Backend(context: Context) {
     /** 最优排班所选的低风控预设方案（gold_safe/points_safe/attr_fast/attr_self/work_4h）。 */
     val presetSchedule: String
         get() = prefs.getString(KEY_PRESET_SCHEDULE, Schedule.PRESET_GOLD_SAFE) ?: Schedule.PRESET_GOLD_SAFE
+
+    /** 疲劳后动作（none / study_unfinished）。 */
+    val fatigueAction: String
+        get() = prefs.getString(SettingKeys.FATIGUE_ACTION.key, "none") ?: "none"
+
+    /** 疲劳后补修未结课课程的属性范围（auto / 力量 / 智力 / 魅力）。 */
+    val fatigueStudyAttr: String
+        get() = prefs.getString(SettingKeys.FATIGUE_STUDY_ATTR.key, "auto") ?: "auto"
+
+    fun setFatigueAction(value: String) = guard {
+        if (value !in SettingKeys.FATIGUE_ACTION.choices) return@guard
+        prefs.edit().putString(SettingKeys.FATIGUE_ACTION.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.FATIGUE_ACTION.key to value))
+        setOpt(SettingKeys.FATIGUE_ACTION.key, value)
+    }
+
+    fun setFatigueStudyAttr(value: String) = guard {
+        if (value !in SettingKeys.FATIGUE_STUDY_ATTR.choices) return@guard
+        prefs.edit().putString(SettingKeys.FATIGUE_STUDY_ATTR.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.FATIGUE_STUDY_ATTR.key to value))
+        setOpt(SettingKeys.FATIGUE_STUDY_ATTR.key, value)
+    }
 
     fun setAutoGoal(value: String) = guard {
         prefs.edit().putString(KEY_AUTO_GOAL, value).apply()
@@ -852,6 +884,91 @@ class Backend(context: Context) {
     }
 
     fun requestCatalog() = send("joblist")
+
+    private var studyGradeCatalogToken: Any? = null
+
+    /** 读取本地已缓存的指定 v2701 学园/年级课程快照（命中同阶段同年级的主课程目录时也可直接回落）。 */
+    fun cachedStudyGradeCatalog(stage: Int, grade: Int): JobCatalog.SchoolGradeCatalog? {
+        if (stage <= 0) return null
+        val exactKey = "study_grade_cat_${stage}_${grade.coerceAtLeast(0)}"
+        JobCatalog.SchoolGradeCatalog.parseJson(prefs.getString(exactKey, null))?.let { return it }
+        if (grade > 0) {
+            JobCatalog.SchoolGradeCatalog.parseJson(prefs.getString("study_grade_cat_${stage}_0", null))
+                ?.takeIf { it.grade == grade }
+                ?.let { return it }
+        }
+        val mainCourses = JobCatalog.decodeCourses(prefs.getString(JobCatalog.KEY_COURSES, "").orEmpty())
+            .filter { it.isV2701 && it.stage.toInt() == stage && (grade <= 0 || it.grade == grade) }
+        if (mainCourses.isNotEmpty()) {
+            val first = mainCourses.first()
+            return JobCatalog.SchoolGradeCatalog(
+                stage = stage,
+                schoolName = JobCatalog.V2701Schools.nameOf(stage),
+                grade = if (grade > 0) grade else first.grade,
+                gradeName = first.gradeName.removePrefix(JobCatalog.V2701Schools.nameOf(stage)).trim()
+                    .ifBlank { JobCatalog.V2701Schools.defaultGradeName(stage, if (grade > 0) grade else first.grade) },
+                grades = cachedStudyStageGrades(stage),
+                courses = mainCourses,
+                fetchedAtMs = prefs.getLong(JobCatalog.KEY_COURSES_AT, 0L),
+            )
+        }
+        return null
+    }
+
+    /** 读取指定学园已缓存的年级解锁/结业摘要（没有时返回空，界面回退静态年级表）。 */
+    fun cachedStudyStageGrades(stage: Int): List<JobCatalog.GradeSummary> {
+        if (stage <= 0) return emptyList()
+        return JobCatalog.SchoolGradeCatalog.parseJson(prefs.getString("study_stage_meta_$stage", null))?.grades.orEmpty()
+    }
+
+    /**
+     * 按学园/年级实时向 QQ 宿主现读 v2701 课程目录（`0x9fc1_0`），返回未结课进度与年级列表并写入本地缓存。
+     */
+    fun fetchStudyGradeCatalog(
+        stage: Int,
+        grade: Int,
+        onDone: (JobCatalog.SchoolGradeCatalog?, String) -> Unit,
+    ) {
+        val token = Any()
+        studyGradeCatalogToken = token
+        val main = Handler(Looper.getMainLooper())
+        val timeout = Runnable {
+            if (studyGradeCatalogToken === token) {
+                studyGradeCatalogToken = null
+                onDone(cachedStudyGradeCatalog(stage, grade), "暂未收到 QQ 回应，请确认 QQ 在运行后重试")
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (studyGradeCatalogToken === token) {
+                main.removeCallbacks(timeout)
+                studyGradeCatalogToken = null
+                val ok = msg.arg1 == 1
+                val text = msg.data.getString("text").orEmpty()
+                val rawJson = msg.data.getString("json").orEmpty()
+                val parsed = if (ok && rawJson.isNotBlank()) JobCatalog.SchoolGradeCatalog.parseJson(rawJson) else null
+                if (parsed != null) {
+                    val ed = prefs.edit()
+                    ed.putString("study_grade_cat_${parsed.stage}_${parsed.grade}", rawJson)
+                    if (stage > 0 && grade >= 0) {
+                        ed.putString("study_grade_cat_${stage}_$grade", rawJson)
+                    }
+                    if (parsed.grades.isNotEmpty()) {
+                        ed.putString("study_stage_meta_${parsed.stage}", rawJson)
+                    }
+                    ed.apply()
+                    touched()
+                }
+                onDone(parsed ?: cachedStudyGradeCatalog(stage, grade), text.ifBlank { if (ok) "已刷新课程" else "读取失败" })
+            }
+            true
+        })
+        main.postDelayed(timeout, 15_000L)
+        send("study_grade_catalog") {
+            putExtra("stage", stage)
+            putExtra("grade", grade)
+            putExtra("reply", reply)
+        }
+    }
 
     fun requestRoster() = send("roster")
 

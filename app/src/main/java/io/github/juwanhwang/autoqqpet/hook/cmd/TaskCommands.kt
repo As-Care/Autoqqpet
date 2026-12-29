@@ -75,7 +75,20 @@ object TaskCommands {
         CommandSpec("scenes", Lane.CMD, "场景只读校准：状态/学园/职业/冒险/好友池") { c ->
             val s = c.service() ?: return@CommandSpec
             c.log("📍 " + PetResult.read { s.story.status() }.describe())
-            c.log("🎓 " + PetResult.read { val st = s.story.schoolStage(); "阶段=$st " + s.story.courses(st).joinToString(";") { "${it.name}[sub=${it.subEventType},can=${it.canDo},${it.duration}]" } }.describe())
+            val v27Study = PetResult.read { s.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()?.takeIf { it.offers.isNotEmpty() }
+            if (v27Study != null) {
+                HostRuntime.view.v2701Enabled = true
+                val gName = v27Study.currentGrade?.name.orEmpty()
+                c.log(
+                    "🎓 [v2701] ${v27Study.schoolName} $gName(stage=${v27Study.stage}) " +
+                        v27Study.offers.joinToString(";") { o ->
+                            val prog = if (o.effectiveTotalLessons > 0) " ${o.effectiveCompletedLessons}/${o.effectiveTotalLessons}" else ""
+                            "${o.name}[id=${o.eventId},can=${!o.locked && o.canDo},${o.durationMin}m,学分=${o.studyCredit},学费=${o.goldCost}$prog]"
+                        },
+                )
+            } else {
+                c.log("🎓 " + PetResult.read { val st = s.story.schoolStage(); "阶段=$st " + s.story.courses(st).joinToString(";") { "${it.name}[sub=${it.subEventType},can=${it.canDo},${it.duration}]" } }.describe())
+            }
             c.log("💼 " + PetResult.read { s.story.careers().joinToString(";") { "${it.name}(type=${it.careerType},status=${it.statusCode})" } }.describe())
             c.log("🗺️ " + PetResult.read { s.story.adventures().joinToString(";") { "${it.name}[can=${it.canDo},${it.duration}${if (it.unavailableReason.isNotEmpty()) ",${it.unavailableReason}" else ""}]" } }.describe())
             c.log("⚔️ " + PetResult.read { s.friend.pool().take(5).joinToString(";") { "${it.uin}(power=${it.power})" } }.describe())
@@ -155,13 +168,25 @@ object TaskCommands {
             val r = PetResult.read { s.friend.status(c.uin, c.pet) }
             c.log("🤝 ${c.uin} → " + (r.getOrNull()?.let { "可雇=${it.hireable} 每日上限=${it.hireDailyCap} 文案=${it.notices}" } ?: r.describe()))
         },
-        CommandSpec("joblist", Lane.CMD, "枚举已解锁职业×档位并回传界面（同时回传课程与冒险）") { c ->
+        CommandSpec("joblist", Lane.CMD, "枚举已解锁职业×委托并回传界面（同时回传新版课程与冒险）") { c ->
             val s = c.service() ?: return@CommandSpec
             val owner = s.session.careerOwner()
             val careers = PetResult.read { s.story.careers() }.getOrNull() ?: run { c.log("读职业列表失败"); return@CommandSpec }
             val catalog = ArrayList<JobCatalog.Tier>()
             c.log("🧭 职业 ${careers.size} 个，其中可做 ${careers.count { it.unlocked }} 个")
             careers.filter { it.unlocked }.forEach { cr ->
+                // v2701 优先读 0x9fc2_0 动态委托，不支持/空时再回退旧版 0x9ab2
+                val v27Work = PetResult.read { s.outdoorV2701.workCatalog(cr.careerType) }.getOrNull()?.takeIf { it.offers.isNotEmpty() }
+                if (v27Work != null) {
+                    HostRuntime.view.v2701Enabled = true
+                    HostRuntime.view.noteV2701Catalog(v27Work.freeRefreshLeft, v27Work.refreshTicketCount)
+                    val tiers = JobCatalog.ofV2701WorkCatalog(v27Work, cr.name)
+                    catalog += tiers
+                    tiers.forEach { t ->
+                        c.log("      · [v2701/${t.qualityLabel}] ${t.careerName}/${t.jobName} ｜ ${t.duration} ｜ +${t.goldBase}金 +${t.points}工分 ≈ ${t.pphText} 点/小时｜ ${if (t.canDo) "可做" else "不可做"}")
+                    }
+                    return@forEach
+                }
                 val jobs = PetResult.read { s.story.jobs(cr.careerType) }.getOrNull() ?: run { c.log("   💼「${cr.name}」读岗位失败"); return@forEach }
                 jobs.forEach { j ->
                     val info = SceneEconomics.parseJob(j, cr.careerType)
@@ -174,10 +199,63 @@ object TaskCommands {
             val catalogOwner = s.session.careerOwner()
             if (!s.session.matchesCareerOwner(owner)) return@CommandSpec
             runCatching { HostRuntime.seedJobCache(JobCatalog.encode(catalog), catalogOwner) }
-            val stage = PetResult.read { s.story.schoolStage() }.getOrNull() ?: 0L
-            val courses = PetResult.read { s.story.courses(stage) }.getOrNull().orEmpty().map { JobCatalog.ofCourse(SceneEconomics.parseCourse(it), it.duration, stage) }
+            // v2701 新版课程目录直接优先读取（不依赖提前检出 v2701Enabled），仅旧账号空回包时回退旧版
+            val v2701Courses = PetResult.read { s.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
+                ?.takeIf { it.offers.isNotEmpty() }
+                ?.also { HostRuntime.view.v2701Enabled = true }
+                ?.let { JobCatalog.ofV2701Catalog(it) }
+                .orEmpty()
+            val courses = v2701Courses.ifEmpty {
+                val stage = PetResult.read { s.story.schoolStage() }.getOrNull() ?: 0L
+                PetResult.read { s.story.courses(stage) }.getOrNull().orEmpty()
+                    .map { JobCatalog.ofCourse(SceneEconomics.parseCourse(it), it.duration, stage) }
+            }
             val advs = PetResult.read { s.story.adventures() }.getOrNull().orEmpty().map { JobCatalog.ofAdventure(SceneEconomics.parseAdventure(it), it.duration) }
             HostRuntime.sendCatalog(catalog, courses, advs, catalogOwner)
+        },
+        CommandSpec("study_grade_catalog", Lane.CMD, "按学园与年级现读 v2701 学习课程目录（含未结课进度），通过 Messenger 回传 UI") { c ->
+            @Suppress("DEPRECATION")
+            val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
+            fun reply(ok: Boolean, text: String, json: String = "") {
+                runCatching {
+                    receiver?.send(android.os.Message.obtain().apply {
+                        arg1 = if (ok) 1 else 0
+                        data = android.os.Bundle().apply {
+                            putString("text", text)
+                            if (json.isNotEmpty()) putString("json", json)
+                        }
+                    })
+                }
+            }
+            val s = c.service() ?: run {
+                reply(false, "QQ 宠物服务暂未就绪，请稍后重试")
+                return@CommandSpec
+            }
+            val reqStage = c.int("stage", 0).coerceIn(0, 8)
+            val reqGrade = c.int("grade", 0).coerceIn(0, 32)
+            var res = PetResult.read {
+                s.outdoorV2701.studyCatalog(stage = reqStage, grade = reqGrade, forceHighest = reqStage <= 0)
+            }
+            var cat = res.getOrNull()
+            // 兜底：部分服务端省略 grade 时不切学园，显式带 grade=1 再拉一次
+            if (reqStage > 0 && reqGrade == 0 && (cat == null || cat.offers.isEmpty() || (cat.stage > 0 && cat.stage != reqStage))) {
+                res = PetResult.read {
+                    s.outdoorV2701.studyCatalog(stage = reqStage, grade = 1, forceHighest = false)
+                }
+                cat = res.getOrNull()
+            }
+            if (cat == null || cat.offers.isEmpty()) {
+                reply(false, "未能读到该学园课程目录（${res.describe()}）")
+                return@CommandSpec
+            }
+            HostRuntime.view.v2701Enabled = true
+            val snap = JobCatalog.SchoolGradeCatalog.fromV2701(cat)
+            val unfinished = snap.courses.count { it.isUnfinishedCourse }
+            reply(
+                true,
+                "已刷新 ${snap.schoolName} ${snap.gradeName}：共 ${snap.courses.size} 门课（未结课 $unfinished 门）",
+                snap.encodeJson(),
+            )
         },
         CommandSpec("rules", Lane.CMD, "页面规则 --ei page（默认 6000）") { c ->
             val s = c.service() ?: return@CommandSpec

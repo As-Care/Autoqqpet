@@ -880,7 +880,7 @@ class OutdoorV2701IntegrationTest {
                                 str(1, "高等跨栏")
                                 str(3, "study_evt_99")
                                 num(4, 0)
-                                num(5, 1)
+                                num(5, 2)
                                 num(7, 2700)
                                 msg(10) {
                                     str(13, "45分钟")
@@ -957,5 +957,1422 @@ class OutdoorV2701IntegrationTest {
         assertEquals(201L, ProtoBuf.firstVarint(reqLegacy, 7))
         assertEquals(Proto.OUTDOOR_V, ProtoBuf.firstVarint(reqLegacy, 100, 0L))
         assertEquals("6100_study_legacy", ds.pendingId())
+    }
+
+    @Test
+    fun studyOfferPolicyAttrTagIdsMatchQQWireAndEnforceStrictAttr() {
+        // QQ 9.3.95 0x9fc1_0 实包口径：tagId 1 = 智力, 2 = 力量, 3 = 魅力（即便奖励项省略属性名/code 亦必须准确区分）
+        val strengthByTagOnly = io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+            eventId = "middle-g5-03",
+            name = "水培绿植培育",
+            attrTagIds = listOf(2),
+            durationText = "20分钟",
+            durationSec = 1200L,
+            costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 79)),
+            rewards = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 20),
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("", "", 18),
+            ),
+            canDo = true,
+        )
+        val intelByTagOnly = io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+            eventId = "middle-g5-06",
+            name = "引雷魔法入门",
+            attrTagIds = listOf(1),
+            durationText = "20分钟",
+            durationSec = 1200L,
+            costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 79)),
+            rewards = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 20),
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("", "", 18),
+            ),
+            canDo = true,
+        )
+        val intelNamed = io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+            eventId = "middle-g5-07",
+            name = "逻辑密码拼图",
+            attrTagIds = listOf(1),
+            durationText = "20分钟",
+            durationSec = 1200L,
+            costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 79)),
+            rewards = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 20),
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("intelligence", "智力", 18),
+            ),
+            canDo = true,
+        )
+        val charmByTagOnly = io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+            eventId = "middle-g5-11",
+            name = "分格漫画绘制",
+            attrTagIds = listOf(3),
+            durationText = "20分钟",
+            durationSec = 1200L,
+            costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 79)),
+            rewards = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 20),
+                io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("", "", 18),
+            ),
+            canDo = true,
+        )
+
+        assertEquals(setOf("力量"), io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.attrLabelsOf(strengthByTagOnly))
+        assertEquals(setOf("智力"), io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.attrLabelsOf(intelByTagOnly))
+        assertEquals(setOf("魅力"), io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.attrLabelsOf(charmByTagOnly))
+        assertEquals(18L, intelByTagOnly.attrGain("智力"))
+        assertEquals(0L, intelByTagOnly.attrGain("力量"))
+
+        // 1) 旧排班「智力 · 机器人拆解课 20分钟」映射到新版目录时必须选智力课，绝不能跑去学水培绿植培育(力量)
+        val legacySchedulePick = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectBest(
+            listOf(strengthByTagOnly, intelByTagOnly, charmByTagOnly),
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.Context(
+                preferredName = "机器人拆解课",
+                preferredAttr = "智力",
+                strictAttr = true,
+                preferredDurationMin = 20,
+                strictDurationMin = 20,
+                goldAvailable = 500,
+            ),
+        )
+        assertEquals("middle-g5-06", legacySchedulePick.offer?.eventId)
+
+        // 1b) 魅力同样不能被「力」子串误伤成力量
+        val charmPick = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectBest(
+            listOf(strengthByTagOnly, intelByTagOnly, charmByTagOnly),
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.Context(
+                preferredName = "旧魅力课",
+                preferredAttr = "魅力",
+                strictAttr = true,
+                preferredDurationMin = 20,
+                strictDurationMin = 20,
+                goldAvailable = 500,
+            ),
+        )
+        assertEquals("middle-g5-11", charmPick.offer?.eventId)
+
+        // 2) 新排班直接选中新版课名「逻辑密码拼图」时精确命中该门课
+        val v2701NamedPick = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectBest(
+            listOf(strengthByTagOnly, intelByTagOnly, intelNamed, charmByTagOnly),
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.Context(
+                preferredName = "逻辑密码拼图",
+                preferredAttr = "智力",
+                strictAttr = true,
+                preferredDurationMin = 20,
+                strictDurationMin = 20,
+                goldAvailable = 500,
+            ),
+        )
+        assertEquals("middle-g5-07", v2701NamedPick.offer?.eventId)
+
+        // 3) strictAttr=true 且当前年级智力课全锁时绝不跨属性改学力量，应返回 null 交给上层回查低年级/回退
+        val lockedIntel = intelByTagOnly.copy(locked = true, canDo = false, buttonText = "未解锁")
+        val strictNoCross = io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.selectBest(
+            listOf(strengthByTagOnly, lockedIntel, charmByTagOnly),
+            io.github.juwanhwang.autoqqpet.optimizer.StudyOfferPolicy.Context(
+                preferredName = "机器人拆解课",
+                preferredAttr = "智力",
+                strictAttr = true,
+                strictDurationMin = 20,
+                goldAvailable = 500,
+            ),
+        )
+        assertNull(strictNoCross.offer)
+        assertTrue(strictNoCross.reason.contains("智力"))
+    }
+
+    @Test
+    fun jobCatalogV2701StudyConversionRoundtripAndMerge() {
+        val cat = io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog(
+            schoolName = "中级学园",
+            stage = 2,
+            currentGrade = io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade("5年级", grade = 5),
+            offers = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+                    eventId = "middle-g5-08",
+                    name = "月相周期观测",
+                    locked = true,
+                    attrTagIds = listOf(1),
+                    durationText = "60分钟",
+                    durationSec = 3600L,
+                    costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 237)),
+                    rewards = listOf(
+                        io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 13),
+                        io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("intelligence", "智力", 12),
+                    ),
+                    canDo = false,
+                    buttonText = "未解锁",
+                ),
+                io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+                    eventId = "middle-g5-03",
+                    name = "水培绿植培育",
+                    locked = false,
+                    attrTagIds = listOf(2),
+                    durationText = "20分钟",
+                    durationSec = 1200L,
+                    costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 79)),
+                    rewards = listOf(
+                        io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 20),
+                        io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("", "", 18),
+                    ),
+                    // 模拟刷新瞬间体力不足导致 canDo=false，但课程本身已解锁，目录应标可做
+                    canDo = false,
+                    ownerNeedCare = true,
+                    buttonText = "去学习",
+                ),
+                io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+                    eventId = "middle-g5-07",
+                    name = "逻辑密码拼图",
+                    locked = false,
+                    attrTagIds = listOf(1),
+                    durationText = "20分钟",
+                    durationSec = 1200L,
+                    costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 79)),
+                    rewards = listOf(
+                        io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 20),
+                        io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("intelligence", "智力", 18),
+                    ),
+                    canDo = true,
+                    buttonText = "去学习",
+                ),
+            ),
+        )
+
+        val tiers = io.github.juwanhwang.autoqqpet.pet.JobCatalog.ofV2701Catalog(cat)
+        assertEquals(3, tiers.size)
+        // 已解锁排在前面，锁定排在末尾
+        assertEquals("水培绿植培育", tiers[0].name)
+        assertEquals("力量", tiers[0].attrLabel)
+        assertEquals(18, tiers[0].attrGain)
+        assertTrue(tiers[0].canDo)
+        assertEquals("逻辑密码拼图", tiers[1].name)
+        assertEquals("智力", tiers[1].attrLabel)
+        assertEquals(20, tiers[1].studyCredit)
+        assertEquals("中级学园 5年级", tiers[1].gradeName)
+        assertEquals("月相周期观测", tiers[2].name)
+        assertFalse(tiers[2].canDo)
+
+        // 编码/解码往返保持 v2701 扩展字段完整，且不破坏旧 11 字段解码兼容
+        val roundtrip = io.github.juwanhwang.autoqqpet.pet.JobCatalog.decodeCourses(
+            io.github.juwanhwang.autoqqpet.pet.JobCatalog.encodeCourses(tiers),
+        )
+        assertEquals(tiers, roundtrip)
+
+        // 旧版课程目录切到新版 v2701 目录时整套替换（不混杂旧课）
+        val legacy = listOf(
+            io.github.juwanhwang.autoqqpet.pet.JobCatalog.CourseTier(6101, "机器人拆解课", "20分钟", 20, "智力", 20, 70, 10, 4, true, stage = 2L),
+        )
+        val upgraded = io.github.juwanhwang.autoqqpet.pet.JobCatalog.mergeCourseTiersKeepingPeak(legacy, tiers)
+        assertEquals(tiers, upgraded)
+
+        // 同年级夜间疲劳折损读数合并时保留白天满额属性与学分
+        val fatigued = tiers.map { it.copy(attrGain = 5, studyCredit = 5) }
+        val kept = io.github.juwanhwang.autoqqpet.pet.JobCatalog.mergeCourseTiersKeepingPeak(tiers, fatigued)
+        assertEquals(18, kept[1].attrGain)
+        assertEquals(20, kept[1].studyCredit)
+    }
+
+    @Test
+    fun customScheduleV2701StudyRespectsStepAttrAndExactV2701CourseName() {
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) = Unit
+            override fun scheduleAfter(delayMillis: Long, tag: String) = Unit
+        }
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10002"
+        var lastStartedEventId = ""
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10002"); str(8, "pet_2") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb {
+                        msg(1) { num(1, 0); num(2, 0); num(30, 4) }
+                        msg(101) { num(1, 4) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STUDY_V2701_CATALOG.name ->
+                    cb.onResult(0, pb {
+                        msg(1) {
+                            str(1, "中级学园")
+                            num(6, 2)
+                            msg(3) { str(1, "5年级"); num(6, 5) }
+                        }
+                        // 第 1 门是力量课（tagId=2，故意省略奖励文字，模拟实机只靠 tagIds 判属性）
+                        msg(10) {
+                            str(1, "水培绿植培育")
+                            str(3, "middle-g5-03")
+                            num(4, 0)
+                            bytes(5, byteArrayOf(2))
+                            msg(10) {
+                                str(13, "20分钟")
+                                msg(11) {
+                                    msg(2) { str(1, "金币"); num(3, -79L) }
+                                    msg(2) { str(1, "体力"); num(3, -10L) }
+                                    msg(2) { str(1, "清洁"); num(3, -4L) }
+                                }
+                                msg(12) {
+                                    msg(2) { str(1, "study_credit"); str(2, "学分"); num(4, 20) }
+                                    msg(2) { str(1, ""); str(2, ""); num(4, 18) }
+                                }
+                                msg(30) { num(20, 0); num(22, 1); str(24, "去学习") }
+                            }
+                        }
+                        // 第 2 门是智力课（tagId=1）
+                        msg(10) {
+                            str(1, "引雷魔法入门")
+                            str(3, "middle-g5-06")
+                            num(4, 0)
+                            bytes(5, byteArrayOf(1))
+                            msg(10) {
+                                str(13, "20分钟")
+                                msg(11) {
+                                    msg(2) { str(1, "金币"); num(3, -79L) }
+                                    msg(2) { str(1, "体力"); num(3, -10L) }
+                                    msg(2) { str(1, "清洁"); num(3, -4L) }
+                                }
+                                msg(12) {
+                                    msg(2) { str(1, "study_credit"); str(2, "学分"); num(4, 20) }
+                                    msg(2) { str(1, ""); str(2, ""); num(4, 18) }
+                                }
+                                msg(30) { num(20, 0); num(22, 1); str(24, "去学习") }
+                            }
+                        }
+                        // 第 3 门也是智力课（tagId=1），检验新版排班点名命中
+                        msg(10) {
+                            str(1, "逻辑密码拼图")
+                            str(3, "middle-g5-07")
+                            num(4, 0)
+                            bytes(5, byteArrayOf(1))
+                            msg(10) {
+                                str(13, "20分钟")
+                                msg(11) {
+                                    msg(2) { str(1, "金币"); num(3, -79L) }
+                                    msg(2) { str(1, "体力"); num(3, -10L) }
+                                    msg(2) { str(1, "清洁"); num(3, -4L) }
+                                }
+                                msg(12) {
+                                    msg(2) { str(1, "study_credit"); str(2, "学分"); num(4, 20) }
+                                    msg(2) { str(1, ""); str(2, ""); num(4, 18) }
+                                }
+                                msg(30) { num(20, 0); num(22, 1); str(24, "去学习") }
+                            }
+                        }
+                        // 第 4 门是魅力课（tagId=3），检验开隐藏职业(大明星/魅力)即便是随机旧课兜底也绝不学力量
+                        msg(10) {
+                            str(1, "分格漫画绘制")
+                            str(3, "middle-g5-11")
+                            num(4, 0)
+                            bytes(5, byteArrayOf(3))
+                            msg(10) {
+                                str(13, "20分钟")
+                                msg(11) {
+                                    msg(2) { str(1, "金币"); num(3, -79L) }
+                                    msg(2) { str(1, "体力"); num(3, -10L) }
+                                    msg(2) { str(1, "清洁"); num(3, -4L) }
+                                }
+                                msg(12) {
+                                    msg(2) { str(1, "study_credit"); str(2, "学分"); num(4, 20) }
+                                    msg(2) { str(1, ""); str(2, ""); num(4, 18) }
+                                }
+                                msg(30) { num(20, 0); num(22, 1); str(24, "去学习") }
+                            }
+                        }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    val parsed = ProtoBuf.parseMessage(body)
+                    lastStartedEventId = ProtoBuf.firstString(parsed, 8)
+                    cb.onResult(0, pb {
+                        str(1, "6100_10_sched_test")
+                        msg(4) { num(1, 51); num(2, 1200); num(3, 1200); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+
+        val rawLegacyIntel = io.github.juwanhwang.autoqqpet.pet.SceneOption("机器人拆解课", 6101L, true, duration = "20分钟", reward = "智力+20")
+        val legacyIntelInfo = io.github.juwanhwang.autoqqpet.pet.CourseInfo(
+            name = "机器人拆解课", subEventType = 6101L, attr = io.github.juwanhwang.autoqqpet.pet.Attr.INTEL,
+            attrGain = 20, fee = 70, staminaCost = 10, cleanCost = 4, durationMin = 20, durationSec = 1200L, canDo = true,
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = listOf(legacyIntelInfo), jobs = emptyList(), biscuits = 10, soap = 10,
+            rawCourses = listOf(rawLegacyIntel), rawJobs = emptyList(),
+        )
+
+        // 场景 A：旧排班（学习·智力·机器人拆解课 20分钟），主页目标属性故意设为默认 STRENGTH 力量
+        val dsA = DailyStore(ctx)
+        val viewA = RunnerView().apply { v2701Enabled = true }
+        val stepLegacy = io.github.juwanhwang.autoqqpet.pet.Step(
+            id = "s1", kind = io.github.juwanhwang.autoqqpet.pet.StepKind.STUDY,
+            attr = "智力", sub = 6101L, itemName = "机器人拆解课", dur = 20,
+            goal = io.github.juwanhwang.autoqqpet.pet.GoalType.COUNT, n = 3,
+        )
+        val cfgA = RunnerConfig(
+            scheduleMode = true, targetAttr = io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH,
+            scheduleJson = io.github.juwanhwang.autoqqpet.pet.Schedule.encode(
+                io.github.juwanhwang.autoqqpet.pet.Schedule(steps = listOf(stepLegacy)),
+            ),
+            pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, studyItemOn = false, hourglassOn = false,
+        )
+        val runnerA = AutoRunner(svc, dsA, null, null, sched, cfgA, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), viewA)
+        val (decA, stepA) = runnerA.decideForTest(snap)
+        assertEquals("s1", stepA?.id)
+        val resA = runnerA.startMain(decA, snap)
+        assertEquals("started:study:引雷魔法入门", resA)
+        assertEquals("middle-g5-06", lastStartedEventId)
+
+        // 场景 B：新版排班（学习·智力·逻辑密码拼图 20分钟，sub=0, dur=20），直接精确命中「逻辑密码拼图」
+        dsA.clearPending()
+        val dsB = DailyStore(ctx)
+        val viewB = RunnerView().apply { v2701Enabled = true }
+        val stepV27 = io.github.juwanhwang.autoqqpet.pet.Step(
+            id = "s2", kind = io.github.juwanhwang.autoqqpet.pet.StepKind.STUDY,
+            attr = "智力", sub = 0L, itemName = "逻辑密码拼图", dur = 20,
+            goal = io.github.juwanhwang.autoqqpet.pet.GoalType.COUNT, n = 3,
+        )
+        val cfgB = cfgA.copy(
+            scheduleJson = io.github.juwanhwang.autoqqpet.pet.Schedule.encode(
+                io.github.juwanhwang.autoqqpet.pet.Schedule(steps = listOf(stepV27)),
+            ),
+        )
+        val runnerB = AutoRunner(svc, dsB, null, null, sched, cfgB, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), viewB)
+        val (decB, stepB) = runnerB.decideForTest(snap)
+        assertEquals("s2", stepB?.id)
+        val resB = runnerB.startMain(decB, snap)
+        assertEquals("started:study:逻辑密码拼图", resB)
+        assertEquals("middle-g5-07", lastStartedEventId)
+
+        // 场景 C：开隐藏职业冲大明星(魅力)——即便旧目录退选随机课且主页默认 STRENGTH，凭借 Decision.targetAttr=CHARM 仍精准学魅力课
+        dsB.clearPending()
+        val rawRandom = io.github.juwanhwang.autoqqpet.pet.SceneOption("综合拓展课", 6199L, true, duration = "20分钟", reward = "随机属性+20")
+        val randomInfo = io.github.juwanhwang.autoqqpet.pet.CourseInfo(
+            name = "综合拓展课", subEventType = 6199L, attr = io.github.juwanhwang.autoqqpet.pet.Attr.RANDOM,
+            attrGain = 20, fee = 70, staminaCost = 10, cleanCost = 4, durationMin = 20, durationSec = 1200L, canDo = true,
+        )
+        val snapC = snap.copy(courses = listOf(randomInfo), rawCourses = listOf(rawRandom))
+        val cfgC = RunnerConfig(
+            careerMode = true, targetAttr = io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH,
+            pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, studyItemOn = false, hourglassOn = false,
+        )
+        val runnerC = AutoRunner(svc, DailyStore(ctx), null, null, sched, cfgC, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        val resC = runnerC.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(
+                kind = io.github.juwanhwang.autoqqpet.optimizer.Kind.STUDY,
+                detail = "综合拓展课",
+                reason = "冲刺大明星(魅力)",
+                sub = 6199L,
+                cause = "开职业·三隐藏",
+                targetAttr = io.github.juwanhwang.autoqqpet.pet.Attr.CHARM,
+            ),
+            snapC,
+        )
+        assertEquals("started:study:分格漫画绘制", resC)
+        assertEquals("middle-g5-11", lastStartedEventId)
+    }
+
+    @Test
+    fun fatiguePostActionScansUnfinishedCoursesAcrossStagesAndYieldsToRankMode() {
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) = Unit
+            override fun scheduleAfter(delayMillis: Long, tag: String) = Unit
+        }
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10003"
+        var lastStartedEventId = ""
+        val queriedStageGrades = mutableListOf<Pair<Int, Int>>()
+
+        fun studyCatBody(stage: Int, grade: Int, schoolName: String, gradeName: String, allGrades: List<Int>, offers: List<ByteArray>): ByteArray = pb {
+            msg(1) {
+                str(1, schoolName)
+                allGrades.forEach { g ->
+                    msg(2) { str(1, "${g}年级"); num(2, 0); num(4, 900); num(5, 900); num(6, g) }
+                }
+                msg(3) { str(1, gradeName); num(2, 0); num(4, 900); num(5, 900); num(6, grade) }
+                num(6, stage)
+            }
+            offers.forEach { bytes(10, it) }
+        }
+
+        fun offerBytes(name: String, eventId: String, attrTag: Int, durMin: Int, fee: Long, done: Int, total: Int, completed: Boolean): ByteArray = pb {
+            str(1, name)
+            str(3, eventId)
+            bytes(5, byteArrayOf(attrTag.toByte()))
+            msg(10) {
+                str(13, "${durMin}分钟")
+                msg(11) {
+                    msg(2) { str(1, "金币"); num(3, -fee) }
+                    msg(2) { str(1, "体力"); num(3, -10L) }
+                    msg(2) { str(1, "清洁"); num(3, -4L) }
+                }
+                msg(12) {
+                    msg(2) { str(1, "study_credit"); str(2, "学分"); num(4, 45) }
+                }
+                msg(14) { num(1, done); num(2, total); num(4, if (completed) 1 else 0) }
+                msg(30) { num(22, 1); str(24, "去学习") }
+            }
+        }
+
+        var markAllDone = false
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10003"); str(8, "pet_fatigue") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb {
+                        msg(1) { num(1, 0); num(2, 0); num(30, 4) }
+                        msg(101) { num(1, 4) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STUDY_V2701_CATALOG.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    val st = ProtoBuf.firstVarint(req, 11, 0L).toInt()
+                    val gr = ProtoBuf.firstVarint(req, 12, 0L).toInt()
+                    val forceHi = ProtoBuf.firstVarint(req, 13, 0L) != 0L
+                    queriedStageGrades += st to gr
+                    val resp = when {
+                        // 最高学园（stage=2 中级学园 2年级）：全部已结课
+                        forceHi || (st == 2 && (gr == 0 || gr == 2)) -> studyCatBody(
+                            stage = 2, grade = 2, schoolName = "中级学园", gradeName = "二年级", allGrades = listOf(1, 2),
+                            offers = listOf(offerBytes("中级结课力量", "mid-g2-done", 2, 45, 100, 2, 2, true)),
+                        )
+                        // stage=2 中级学园 1年级：全部已结课
+                        st == 2 && gr == 1 -> studyCatBody(
+                            stage = 2, grade = 1, schoolName = "中级学园", gradeName = "一年级", allGrades = listOf(1, 2),
+                            offers = listOf(offerBytes("中级一年级已结", "mid-g1-done", 1, 45, 100, 2, 2, true)),
+                        )
+                        // stage=1 初级学园：有一门 1/2 未结课智力课和一门 0/2 力量课
+                        st == 1 -> studyCatBody(
+                            stage = 1, grade = 1, schoolName = "初级学园", gradeName = "一年级", allGrades = listOf(1),
+                            offers = if (markAllDone) {
+                                listOf(
+                                    offerBytes("初级符文基础", "pri-g1-int", 1, 20, 50, 2, 2, true),
+                                    offerBytes("初级力量基础", "pri-g1-str", 2, 20, 50, 2, 2, true),
+                                )
+                            } else {
+                                listOf(
+                                    offerBytes("初级符文基础", "pri-g1-int", 1, 20, 50, 1, 2, false),
+                                    offerBytes("初级力量基础", "pri-g1-str", 2, 20, 50, 0, 2, false),
+                                )
+                            },
+                        )
+                        else -> ByteArray(0)
+                    }
+                    cb.onResult(0, resp, null)
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    lastStartedEventId = ProtoBuf.firstString(req, 8)
+                    cb.onResult(0, pb {
+                        str(1, "6100_10_fatigue_01")
+                        msg(4) { num(1, 51); num(2, 1200); num(3, 1200); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+
+        val baseSnap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 480,
+            courses = emptyList(), jobs = emptyList(), biscuits = 10, soap = 10,
+        )
+        val baseCfg = RunnerConfig(
+            solverMode = true, autoGoal = io.github.juwanhwang.autoqqpet.optimizer.AutoGoal.GOLD,
+            fatigueAction = RunnerConfig.FATIGUE_ACTION_STUDY_UNFINISHED,
+            fatigueStudyAttr = RunnerConfig.FATIGUE_ATTR_AUTO,
+            goldReserve = 300, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, studyItemOn = false, hourglassOn = false,
+        )
+
+        // 1) 未满 8 小时疲劳（300m）→ 不触发疲劳补修，返回 null 交回原模式
+        val runnerFresh = AutoRunner(svc, DailyStore(ctx), null, null, sched, baseCfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        assertNull(runnerFresh.tryRunFatiguePostAction(baseSnap.copy(fatigueMin = 300), minuteOfDayOverride = 12 * 60))
+
+        // 2) 冲榜模式（优先级高于疲劳后动作）→ 即使满 8 小时疲劳也绝不接管
+        val runnerRank = AutoRunner(svc, DailyStore(ctx), null, null, sched, baseCfg.copy(solverMode = false, rankMode = true), {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        assertNull(runnerRank.tryRunFatiguePostAction(baseSnap, minuteOfDayOverride = 14 * 60))
+
+        // 3) 满 8 小时疲劳 + 自动属性：跳过已结课的中级学园 2/1 年级，跨学园找到初级学园 1/2 未结课「初级符文基础」并开课！
+        val ds3 = DailyStore(ctx)
+        val runnerAuto = AutoRunner(svc, ds3, null, null, sched, baseCfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        val res3 = runnerAuto.tryRunFatiguePostAction(baseSnap, minuteOfDayOverride = 15 * 60)
+        assertEquals("started:study:初级符文基础", res3)
+        assertEquals("pri-g1-int", lastStartedEventId)
+
+        // 4) 指定仅补修「力量」：即使智力课 1/2 更近，也严格只选力量未结课「初级力量基础」
+        ds3.clearPending()
+        val ds4 = DailyStore(ctx)
+        val runnerStr = AutoRunner(svc, ds4, null, null, sched, baseCfg.copy(fatigueStudyAttr = "力量"), {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        val res4 = runnerStr.tryRunFatiguePostAction(baseSnap, minuteOfDayOverride = 16 * 60)
+        assertEquals("started:study:初级力量基础", res4)
+        assertEquals("pri-g1-str", lastStartedEventId)
+
+        // 5) 全部课程都已结课 → 返回 null 自动退回原模式
+        markAllDone = true
+        ds4.clearPending()
+        val runnerClear = AutoRunner(svc, DailyStore(ctx), null, null, sched, baseCfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        assertNull(runnerClear.tryRunFatiguePostAction(baseSnap, minuteOfDayOverride = 17 * 60))
+    }
+
+    @Test
+    fun fatiguePostActionDetectsServerFatigueUnlocksPrereqAndFallsBackOnStageRootMismatch() {
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) = Unit
+            override fun scheduleAfter(delayMillis: Long, tag: String) = Unit
+        }
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10019"
+        val queried = ArrayList<Pair<Int, Int>>()
+        var startedEventId = ""
+        var prereqDone = false
+
+        fun studyCatBody(stage: Int, grade: Int, schoolName: String, gradeName: String, allGrades: List<Int>, offers: List<ByteArray>): ByteArray = pb {
+            msg(1) {
+                str(1, schoolName)
+                allGrades.forEach { g ->
+                    msg(2) { str(1, "${g}年级"); num(2, 0); num(4, 900); num(5, 900); num(6, g) }
+                }
+                msg(3) { str(1, gradeName); num(2, 0); num(4, 900); num(5, 900); num(6, grade) }
+                num(6, stage)
+            }
+            offers.forEach { bytes(10, it) }
+        }
+
+        fun offerBytes(
+            name: String,
+            eventId: String,
+            attrTag: Int,
+            durMin: Int,
+            fee: Long,
+            progressText: String,
+            buttonText: String,
+            locked: Boolean = false,
+            isFatigue: Boolean = true,
+        ): ByteArray = pb {
+            str(1, name)
+            str(3, eventId)
+            if (locked) num(4, 1)
+            bytes(5, byteArrayOf(attrTag.toByte()))
+            msg(10) {
+                str(10, progressText)
+                str(13, "${durMin}分钟")
+                msg(11) {
+                    msg(2) { str(1, "金币"); num(3, -fee) }
+                    msg(2) { str(1, "体力"); num(3, -5L) }
+                    msg(2) { str(1, "清洁"); num(3, -2L) }
+                }
+                msg(12) {
+                    msg(2) { str(1, "study_credit"); str(2, "学分"); num(4, 12) }
+                }
+                msg(14) { num(2, 1) } // 模拟实盘仅下发 f2=1，依赖 progressText/buttonText 准确判定
+                if (isFatigue) num(20, 1)
+                msg(30) { num(22, if (locked) 0 else 1); str(24, buttonText) }
+            }
+        }
+
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10019"); str(8, "pet_fatigue_edge") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb {
+                        msg(1) { num(1, 0); num(2, 0); num(30, 4) }
+                        msg(101) { num(1, 4) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STUDY_V2701_CATALOG.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    val st = ProtoBuf.firstVarint(req, 11, 0L).toInt()
+                    val gr = ProtoBuf.firstVarint(req, 12, 0L).toInt()
+                    val forceHi = ProtoBuf.firstVarint(req, 13, 0L) != 0L
+                    queried += st to gr
+                    val resp = when {
+                        // stage=2 中级学园 1年级：有一门已结课（进阶学习 1/1）+ 一门被前置锁住的智力课（0/4）
+                        forceHi || (st == 2) || (st == 1 && gr == 0) -> {
+                            // 故意让 (stage=1, grade=0) 返回错误学园 stage=2，验证自动回退到 (stage=1, grade=1)！
+                            studyCatBody(
+                                stage = 2, grade = 1, schoolName = "中级学园", gradeName = "1年级", allGrades = listOf(1),
+                                offers = listOf(
+                                    offerBytes("已结课基础", "mid-g1-done", 1, 10, 20, "已完成课时 1/1", "进阶学习", locked = false),
+                                    offerBytes(
+                                        "基础魔法护盾",
+                                        "mid-g1-shield",
+                                        1,
+                                        10,
+                                        27,
+                                        "已完成课时 0/4",
+                                        if (prereqDone) "去学习" else "未解锁",
+                                        locked = !prereqDone,
+                                    ),
+                                ),
+                            )
+                        }
+                        // stage=1 初级学园 1年级（仅显式带 grade=1 才能切入）：前置课「照明魔法入门」1/2
+                        st == 1 && gr == 1 -> studyCatBody(
+                            stage = 1, grade = 1, schoolName = "初级学园", gradeName = "1年级", allGrades = listOf(1),
+                            offers = listOf(
+                                offerBytes(
+                                    "照明魔法入门",
+                                    "pri-g1-light",
+                                    1,
+                                    30,
+                                    75,
+                                    if (prereqDone) "已完成课时 2/2" else "已完成课时 1/2",
+                                    if (prereqDone) "进阶学习" else "去学习",
+                                    locked = false,
+                                ),
+                            ),
+                        )
+                        else -> ByteArray(0)
+                    }
+                    cb.onResult(0, resp, null)
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    startedEventId = ProtoBuf.firstString(req, 8)
+                    cb.onResult(0, pb {
+                        str(1, "6100_10_edge_${startedEventId}")
+                        msg(4) { num(1, 51); num(2, 600); num(3, 600); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val ds = DailyStore(ctx)
+        val view = RunnerView().apply { v2701Enabled = true; payTired = false }
+        val cfg = RunnerConfig(
+            solverMode = true, autoGoal = io.github.juwanhwang.autoqqpet.optimizer.AutoGoal.GOLD,
+            fatigueAction = RunnerConfig.FATIGUE_ACTION_STUDY_UNFINISHED,
+            fatigueStudyAttr = "智力",
+            goldReserve = 100, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, studyItemOn = false, hourglassOn = false,
+        )
+        val runner = AutoRunner(svc, ds, null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), view)
+
+        val fatiguedStudyOffer = io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+            eventId = "mid-g1-done", name = "已结课基础", attrTagIds = listOf(1),
+            durationSec = 600L, canDo = true, buttonText = "进阶学习",
+            progressText = "已完成课时 1/1", isFatigue = true,
+        )
+        // 本地疲劳计为 0 且 payTired=false，但服务端课程全标 isFatigue=true → 必须识别为已疲劳并接管！
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 1000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = emptyList(), jobs = emptyList(), biscuits = 10, soap = 10,
+            v2701StudyOffers = mapOf(fatiguedStudyOffer.eventId to fatiguedStudyOffer),
+        )
+
+        // 第 1 轮：跳过 stage=2 进阶学习 1/1 与未解锁护盾，(1,0) 返回错学园后自动回退 (1,1) 找到「照明魔法入门」1/2 并开课
+        val r1 = runner.tryRunFatiguePostAction(snap, minuteOfDayOverride = 14 * 60)
+        assertEquals("started:study:照明魔法入门", r1)
+        assertEquals("pri-g1-light", startedEventId)
+        assertTrue("stage=1 grade=0 错学园时应回退查询 grade=1", (1 to 1) in queried)
+
+        // 第 2 轮：前置课刚结课（2/2 进阶学习）→ 之前被锁的 stage=2「基础魔法护盾」解锁，绝不能被永久缓存跳过，应立刻开课！
+        prereqDone = true
+        ds.clearPending()
+        val r2 = runner.tryRunFatiguePostAction(snap, minuteOfDayOverride = 15 * 60)
+        assertEquals("started:study:基础魔法护盾", r2)
+        assertEquals("mid-g1-shield", startedEventId)
+    }
+
+    @Test
+    fun customSchedulePinnedSchoolGradeAndCourseRespectsExactEventIdAndUnfinishedPriority() {
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) = Unit
+            override fun scheduleAfter(delayMillis: Long, tag: String) = Unit
+        }
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10025"
+        var startedEventId = ""
+        val queried = ArrayList<Pair<Int, Int>>()
+
+        fun offerBytes(
+            name: String,
+            eventId: String,
+            attrTag: Int,
+            durMin: Int,
+            fee: Long,
+            progressText: String,
+            buttonText: String,
+            locked: Boolean = false,
+        ): ByteArray = pb {
+            str(1, name)
+            str(3, eventId)
+            if (locked) num(4, 1)
+            bytes(5, byteArrayOf(attrTag.toByte()))
+            msg(10) {
+                str(10, progressText)
+                str(13, "${durMin}分钟")
+                msg(11) {
+                    msg(2) { str(1, "金币"); num(3, -fee) }
+                    msg(2) { str(1, "体力"); num(3, -10L) }
+                    msg(2) { str(1, "清洁"); num(3, -4L) }
+                }
+                msg(12) {
+                    msg(2) { str(1, "study_credit"); str(2, "学分"); num(4, 30) }
+                }
+                msg(14) { num(2, 1) }
+                msg(30) { num(22, if (locked) 0 else 1); str(24, buttonText) }
+            }
+        }
+
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10025"); str(8, "pet_pin_course") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb {
+                        msg(1) { num(1, 0); num(2, 0); num(30, 4) }
+                        msg(101) { num(1, 4) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STUDY_V2701_CATALOG.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    val st = ProtoBuf.firstVarint(req, 11, 0L).toInt()
+                    val gr = ProtoBuf.firstVarint(req, 12, 0L).toInt()
+                    queried += st to gr
+                    val resp = when {
+                        st == 1 && gr == 4 -> pb {
+                            msg(1) {
+                                str(1, "初级学园")
+                                msg(3) { str(1, "4年级"); num(6, 4) }
+                                num(6, 1)
+                            }
+                            bytes(10, offerBytes("饼干烘焙入门", "primary-g4-01", 2, 30, 75, "已完成课时 0/3", "去学习"))
+                            bytes(10, offerBytes("照明魔法入门", "primary-g4-04", 1, 30, 75, "已完成课时 1/3", "去学习"))
+                        }
+                        st == 4 && gr == 1 -> pb {
+                            msg(1) {
+                                str(1, "进修学院")
+                                msg(3) { str(1, "1年级"); num(6, 1) }
+                                num(6, 4)
+                            }
+                            // 力量 1：已结课 1/1
+                            bytes(10, offerBytes("旧力量已结课", "adv-g1-str-done", 2, 45, 198, "已完成课时 1/1", "进阶学习"))
+                            // 力量 2：未结课但未解锁
+                            bytes(10, offerBytes("古法机构原理", "adv-g1-str-lock", 2, 45, 198, "已完成课时 0/5", "未解锁", locked = true))
+                            // 力量 3：未结课且已解锁
+                            bytes(10, offerBytes("千层开酥工艺", "adv-g1-str-open", 2, 45, 198, "已完成课时 0/5", "去学习"))
+                            // 智力 1：未结课且更短（测试绝对不跨属性）
+                            bytes(10, offerBytes("符文阵列推演", "adv-g1-int-open", 1, 20, 90, "已完成课时 0/2", "去学习"))
+                        }
+                        else -> ByteArray(0)
+                    }
+                    cb.onResult(0, resp, null)
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    startedEventId = ProtoBuf.firstString(req, 8)
+                    cb.onResult(0, pb {
+                        str(1, "6100_10_pin_$startedEventId")
+                        msg(4) { num(1, 51); num(2, 1800); num(3, 1800); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        // 当前快照处于中级学园 5年级（不包含初级学园 4年级或进修学院 1年级的课程）
+        val snapMid = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 60,
+            courses = emptyList(), jobs = emptyList(), biscuits = 10, soap = 10,
+        )
+
+        // 1) 跨学园精确钉课：钉住 初级学园 4年级 · 智力 · 照明魔法入门（primary-g4-04）→ 精确拉 (1,4) 并开课
+        val sch1 = io.github.juwanhwang.autoqqpet.pet.Schedule(
+            steps = listOf(
+                io.github.juwanhwang.autoqqpet.pet.Step(
+                    id = "p1", kind = io.github.juwanhwang.autoqqpet.pet.StepKind.STUDY,
+                    attr = "智力", itemName = "照明魔法入门", dur = 30,
+                    schoolStage = 1, schoolGrade = 4, schoolLabel = "初级学园 4年级", eventId = "primary-g4-04",
+                    goal = io.github.juwanhwang.autoqqpet.pet.GoalType.COUNT, n = 2,
+                ),
+            ),
+        )
+        val cfg1 = RunnerConfig(
+            scheduleMode = true, scheduleJson = io.github.juwanhwang.autoqqpet.pet.Schedule.encode(sch1),
+            goldReserve = 200, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, studyItemOn = false, hourglassOn = false,
+        )
+        val ds1 = DailyStore(ctx)
+        val r1 = AutoRunner(svc, ds1, null, null, sched, cfg1, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        val (d1, _) = r1.decideForTest(snapMid)
+        val out1 = r1.startMain(d1, snapMid)
+        assertEquals("started:study:照明魔法入门", out1)
+        assertEquals("primary-g4-04", startedEventId)
+        assertTrue((1 to 4) in queried)
+
+        // 2) 钉住未解锁的课程（adv-g1-str-lock）→ 必须暂缓拦截，绝不偷换成同年级其他课程！
+        ds1.clearPending()
+        startedEventId = ""
+        val sch2 = io.github.juwanhwang.autoqqpet.pet.Schedule(
+            steps = listOf(
+                io.github.juwanhwang.autoqqpet.pet.Step(
+                    id = "p2", kind = io.github.juwanhwang.autoqqpet.pet.StepKind.STUDY,
+                    attr = "力量", itemName = "古法机构原理", dur = 45,
+                    schoolStage = 4, schoolGrade = 1, schoolLabel = "进修学院 1年级", eventId = "adv-g1-str-lock",
+                    goal = io.github.juwanhwang.autoqqpet.pet.GoalType.COUNT, n = 2,
+                ),
+            ),
+        )
+        val ds2 = DailyStore(ctx)
+        val r2 = AutoRunner(
+            svc, ds2, null, null, sched,
+            cfg1.copy(scheduleJson = io.github.juwanhwang.autoqqpet.pet.Schedule.encode(sch2)),
+            {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true },
+        )
+        val (d2, _) = r2.decideForTest(snapMid)
+        val out2 = r2.startMain(d2, snapMid)
+        assertTrue("未解锁钉课必须被拦截：$out2", out2.startsWith("v2701-blocked:"))
+        assertEquals("", startedEventId)
+
+        // 3) 钉住学院/年级 + 属性选「自动」：跳过已结课与未解锁，优先选未结课力量「千层开酥工艺」，绝不跨属性学智力
+        ds2.clearPending()
+        val sch3 = io.github.juwanhwang.autoqqpet.pet.Schedule(
+            steps = listOf(
+                io.github.juwanhwang.autoqqpet.pet.Step(
+                    id = "p3", kind = io.github.juwanhwang.autoqqpet.pet.StepKind.STUDY,
+                    attr = "力量", itemName = "", dur = 0,
+                    schoolStage = 4, schoolGrade = 1, schoolLabel = "进修学院 1年级", eventId = "",
+                    goal = io.github.juwanhwang.autoqqpet.pet.GoalType.COUNT, n = 2,
+                ),
+            ),
+        )
+        val ds3 = DailyStore(ctx)
+        val r3 = AutoRunner(
+            svc, ds3, null, null, sched,
+            cfg1.copy(scheduleJson = io.github.juwanhwang.autoqqpet.pet.Schedule.encode(sch3)),
+            {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true },
+        )
+        val (d3, _) = r3.decideForTest(snapMid)
+        val out3 = r3.startMain(d3, snapMid)
+        assertEquals("started:study:千层开酥工艺", out3)
+        assertEquals("adv-g1-str-open", startedEventId)
+        ds3.clearPending()
+    }
+
+    @Test
+    fun goldGoalOverridesLingeringPointsHrOfferStrategyOnV2701Work() {
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) = Unit
+            override fun scheduleAfter(delayMillis: Long, tag: String) = Unit
+        }
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10004"
+        var startedEventId = ""
+        val workCatalogBody = pb {
+            str(1, "云朵梦舍")
+            num(8, 6)
+            num(21, 0)
+            // 单 1：高工分/h 但低金币/h（45m: 金币 300, 工分 54 → 72 工分/h, 392 净金/h）
+            msg(10) {
+                str(1, "高工分低金币单")
+                str(3, "dream-pts-high")
+                num(6, 4) // 金
+                num(7, 2700)
+                msg(10) {
+                    str(13, "45分钟")
+                    msg(11) { msg(2) { str(1, "体力"); num(3, -10L) }; msg(2) { str(1, "清洁"); num(3, -4L) } }
+                    msg(12) {
+                        msg(2) { str(1, "gold"); str(2, "金币"); num(4, 300); num(10, 1) }
+                        msg(2) { str(1, "work_credit"); str(2, "工分"); num(4, 54); num(10, 2) }
+                    }
+                    msg(30) { num(22, 1); str(24, "去打工") }
+                }
+            }
+            // 单 2：高净金币/h 但工分/h 略低（10m: 金币 130, 工分 10 → 60 工分/h, 762 净金/h）
+            msg(10) {
+                str(1, "高净时薪金币单")
+                str(3, "dream-gold-high")
+                num(6, 4) // 金
+                num(7, 600)
+                msg(10) {
+                    str(13, "10分钟")
+                    msg(11) { msg(2) { str(1, "体力"); num(3, -5L) }; msg(2) { str(1, "清洁"); num(3, -2L) } }
+                    msg(12) {
+                        msg(2) { str(1, "gold"); str(2, "金币"); num(4, 130); num(10, 1) }
+                        msg(2) { str(1, "work_credit"); str(2, "工分"); num(4, 10); num(10, 2) }
+                    }
+                    msg(30) { num(22, 1); str(24, "去打工") }
+                }
+            }
+        }
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10004"); str(8, "pet_gold") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb {
+                        msg(1) { num(1, 0); num(2, 0); num(30, 4) }
+                        msg(101) { num(1, 4) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.WORK_V2701_CATALOG.name ->
+                    cb.onResult(0, workCatalogBody, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    startedEventId = ProtoBuf.firstString(ProtoBuf.parseMessage(body), 8)
+                    cb.onResult(0, pb {
+                        str(1, "6400_10_gold_01")
+                        msg(4) { num(1, 51); num(2, 600); num(3, 600); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+
+        val rawJob = io.github.juwanhwang.autoqqpet.pet.SceneOption("定制造梦剧场", 6464501L, true, duration = "10分钟", reward = "119", extra = "+10点")
+        val jobInfo = io.github.juwanhwang.autoqqpet.pet.JobInfo(
+            name = "定制造梦剧场", subEventType = 6464501L, careerType = 6L,
+            income = 119, incomeKnown = true, points = 10, staminaCost = 5, cleanCost = 2, durationMin = 10, durationSec = 600L, credit = 10, canDo = true,
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = emptyList(), jobs = listOf(jobInfo), biscuits = 10, soap = 10,
+            rawJobs = listOf(rawJob),
+        )
+        // 主页设为「金币优先」，同时开启刷单且策略残留着之前的 points_hr
+        val cfg = RunnerConfig(
+            solverMode = true, autoGoal = io.github.juwanhwang.autoqqpet.optimizer.AutoGoal.GOLD,
+            workRefreshOn = true, workOfferStrategy = WorkOfferPolicy.Strategy.POINTS_HR.key,
+            pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, workItemOn = false, hourglassOn = false,
+        )
+        val runner = AutoRunner(svc, DailyStore(ctx), null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        val res = runner.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, "定制造梦剧场", "金币优先", sub = 6464501L),
+            snap,
+        )
+        assertEquals("started:work:高净时薪金币单", res)
+        assertEquals("dream-gold-high", startedEventId)
+    }
+
+    @Test
+    fun catalogReaderV2701FirstColdStartUpgradesLegacyCacheAndMergesMissingAttrGrade() {
+        io.github.juwanhwang.autoqqpet.optimizer.CatalogReader.resetMemoryForTest()
+        val cache = object : io.github.juwanhwang.autoqqpet.optimizer.CatalogReader.JobCache {
+            var json = ""
+            override fun load() = json
+            override fun save(json: String) { this.json = json }
+        }
+        // 预先塞入一份今天的旧版磁盘岗位缓存（缺少 v2701EventId），模拟从旧版本刚升级
+        val nowMs = java.time.ZonedDateTime.of(2026, 12, 29, 10, 0, 0, 0, java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val today = io.github.juwanhwang.autoqqpet.optimizer.CatalogReader.gameDay(nowMs)
+        val legacyCache = JSONObject(
+            io.github.juwanhwang.autoqqpet.optimizer.CatalogReader.JobCache.encode(
+                mapOf(1L to ("彩虹画室" to listOf(io.github.juwanhwang.autoqqpet.pet.SceneOption("涂鸦小徒", 6401L, true, duration = "45分钟", reward = "288", extra = "+54点")))),
+                nowMs,
+            ),
+        )
+            .put("owner", "u1:p1")
+            .put("day", today)
+            .put("stage", 2L)
+            .put("career_list", org.json.JSONArray().put(JSONObject().put("t", 1L).put("name", "彩虹画室")).put(JSONObject().put("t", 6L).put("name", "云朵梦舍")))
+        cache.save(legacyCache.toString())
+
+        var legacyStudyCalls = 0
+        var legacyWorkCalls = 0
+        var v27Detected = false
+        val gradeCalls = mutableListOf<Pair<Int, Int>>()
+
+        val topStudy = io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog(
+            schoolName = "中级学园",
+            stage = 2,
+            currentGrade = io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade("6年级", locked = false, grade = 6),
+            grades = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade("5年级", locked = false, grade = 5),
+                io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade("6年级", locked = false, grade = 6),
+            ),
+            offers = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+                    eventId = "mid-g6-str", name = "六年级力量课", locked = false, attrTagIds = listOf(2),
+                    durationText = "30分钟", durationSec = 1800L,
+                    costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 90), io.github.juwanhwang.autoqqpet.pet.V2701CostItem("体力", 10)),
+                    rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("strength", "力量", 28), io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 36)),
+                ),
+                io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+                    eventId = "mid-g6-int", name = "六年级智力课", locked = false, attrTagIds = listOf(1),
+                    durationText = "30分钟", durationSec = 1800L,
+                    costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 90)),
+                    rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("intel", "智力", 28), io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 36)),
+                ),
+                io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+                    eventId = "mid-g6-cha", name = "六年级魅力课", locked = true, attrTagIds = listOf(3),
+                    durationText = "30分钟", durationSec = 1800L,
+                    prereq = io.github.juwanhwang.autoqqpet.pet.V2701PrereqCourse("mid-g5-cha", stage = 2, grade = 5, name = "五年级魅力课"),
+                    canDo = false, buttonText = "未解锁",
+                ),
+            ),
+        )
+        val g5Study = io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog(
+            schoolName = "中级学园",
+            stage = 2,
+            currentGrade = io.github.juwanhwang.autoqqpet.pet.V2701SchoolGrade("5年级", locked = false, grade = 5),
+            offers = listOf(
+                io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+                    eventId = "mid-g5-cha", name = "五年级魅力课", locked = false, attrTagIds = listOf(3),
+                    durationText = "20分钟", durationSec = 1200L,
+                    costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 79)),
+                    rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("charm", "魅力", 20), io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 24)),
+                ),
+            ),
+        )
+
+        val reader = io.github.juwanhwang.autoqqpet.optimizer.CatalogReader(
+            service = null,
+            daily = null,
+            config = RunnerConfig(solverMode = true, autoGoal = io.github.juwanhwang.autoqqpet.optimizer.AutoGoal.GOLD, workAllowMoodCost = false),
+            log = {},
+            cache = cache,
+            fetchJobs = { _, _ -> legacyWorkCalls++; emptyList() },
+            fetchCareers = {
+                listOf(
+                    io.github.juwanhwang.autoqqpet.pet.CareerInfo("彩虹画室", 1L),
+                    io.github.juwanhwang.autoqqpet.pet.CareerInfo("云朵梦舍", 6L),
+                )
+            },
+            fetchStage = { legacyStudyCalls++; 2L },
+            fetchCourses = { legacyStudyCalls++; emptyList() },
+            currentOwner = { "u1:p1" },
+            fetchV2701Study = { topStudy },
+            fetchV2701StudyGrade = { st, gr -> gradeCalls += st to gr; g5Study },
+            fetchV2701Work = { type ->
+                if (type == 6L) {
+                    io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog(
+                        careerName = "云朵梦舍", careerType = 6L, freeRefreshLeft = 2, refreshTicketCount = 5,
+                        offers = listOf(
+                            io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer(
+                                eventId = "dream-gold-60", name = "织梦星河", quality = 4,
+                                durationText = "60分钟", durationSec = 3600L,
+                                costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("体力", 10), io.github.juwanhwang.autoqqpet.pet.V2701CostItem("清洁", 4)),
+                                rewards = listOf(
+                                    io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("gold", "金币", 720, hireBonusAmount = 180, rewardType = 1),
+                                    io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("work_credit", "工分", 72),
+                                ),
+                            ),
+                            io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer(
+                                eventId = "dream-mood-30", name = "耗心情高薪单", quality = 5,
+                                durationText = "30分钟", durationSec = 1800L,
+                                costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("心情", 10)),
+                                rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("gold", "金币", 900, rewardType = 1)),
+                            ),
+                        ),
+                    )
+                } else {
+                    io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog(
+                        careerName = "彩虹画室", careerType = 1L, freeRefreshLeft = 2, refreshTicketCount = 5,
+                        offers = listOf(
+                            io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer(
+                                eventId = "paint-blue-45", name = "涂鸦壁画", quality = 2,
+                                durationText = "45分钟", durationSec = 2700L,
+                                costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("体力", 10), io.github.juwanhwang.autoqqpet.pet.V2701CostItem("清洁", 4)),
+                                rewards = listOf(
+                                    io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("gold", "金币", 288, rewardType = 1),
+                                    io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("work_credit", "工分", 54),
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            },
+            onV2701Detected = { v27Detected = true },
+        ).also { it.clock = { nowMs } }
+
+        val cat = reader.read()
+        // 1) 空闲冷启动自动点亮 v2701，0 次旧版学工目录读包，并自动触发旧版缓存升级全刷
+        assertTrue(v27Detected)
+        assertTrue(cat.fullRefresh)
+        assertEquals(0, legacyStudyCalls)
+        assertEquals(0, legacyWorkCalls)
+        // 2) 最高年级缺失已解锁魅力课时自动补查前置 5 年级并合并进来
+        assertEquals(listOf(2 to 5), gradeCalls)
+        assertTrue(cat.courses.any { it.v2701EventId == "mid-g5-cha" && it.attr == io.github.juwanhwang.autoqqpet.pet.Attr.CHARM && it.canDo })
+        assertTrue(cat.courses.any { it.v2701EventId == "mid-g6-int" && it.credit == 36 })
+        // 3) 耗心情委托在 workAllowMoodCost=false 且存在无耗心情单时被过滤，不污染规划器
+        assertTrue(cat.jobs.any { it.v2701EventId == "dream-gold-60" && it.income == 540 && it.hireBonusCap == 180 })
+        assertFalse(cat.jobs.any { it.v2701EventId == "dream-mood-30" })
+        // 4) 第二轮温缓存读：自动选出净金币/h 更高的 6 号职业「云朵梦舍」为焦点
+        val cat2 = reader.read()
+        assertFalse(cat2.fullRefresh)
+        assertEquals("fresh", cat2.jobSources[6L])
+        assertEquals("cache", cat2.jobSources[1L])
+        // 5) UI 目录缓存包含完整 v2701 品质与金币信息
+        val tiers = reader.cachedTiers("u1:p1")
+        assertTrue(tiers.any { it.isV2701 && it.eventId == "dream-gold-60" && it.goldBase == 540 && it.quality == 4 })
+    }
+
+    @Test
+    fun v2701MidnightGuardBlocksOversizedOffersWithoutLeakingToLegacyAndAllowsFittingOffer() {
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10005"
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) {}
+            override fun scheduleAfter(delayMillis: Long, tag: String) {}
+        }
+        val startedIds = mutableListOf<String>()
+        var onlyLongOffers = true
+
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10005"); str(8, "pet_mid") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb { msg(1) { num(1, 0); num(2, 0); num(30, 4) }; msg(101) { num(1, 4) } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    startedIds += ProtoBuf.firstString(ProtoBuf.parseMessage(body), 8)
+                    cb.onResult(0, pb {
+                        str(1, "6400_10_mid_${startedIds.size}")
+                        msg(4) { num(1, 51); num(2, 1200); num(3, 1200); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+
+        val offerLong = io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer(
+            eventId = "dream-red-120", name = "超长红单", quality = 5, durationText = "120分钟", durationSec = 7200L,
+            rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("gold", "金币", 1200, rewardType = 1)),
+        )
+        val offerShort = io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer(
+            eventId = "dream-blue-20", name = "短蓝单", quality = 2, durationText = "20分钟", durationSec = 1200L,
+            rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("gold", "金币", 180, rewardType = 1)),
+        )
+        val cfg = RunnerConfig(
+            presetMode = true, presetSchedule = io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_GOLD_SAFE,
+            workRefreshOn = false, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, workItemOn = false, hourglassOn = false,
+        )
+
+        // 场景 A：23:30 仅剩 25 分钟（1500s），但 4 张委托全是 120 分钟 → 必须拦截，绝不违规降级旧版开工
+        val catLongOnly = io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog(careerName = "云朵梦舍", careerType = 6L, offers = listOf(offerLong))
+        val snapA = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = emptyList(), jobs = listOf(offerLong.toJobInfo(6L)), biscuits = 10, soap = 10,
+            rawJobs = listOf(offerLong.toSceneOption()),
+            v2701WorkCatalogs = mapOf(6L to catLongOnly),
+        )
+        val runnerA = AutoRunner(svc, DailyStore(ctx), null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        val resA = runnerA.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(
+                io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, offerLong.name, "午夜护栏测试",
+                sub = offerLong.toJobInfo(6L).subEventType, v2701EventId = offerLong.eventId, maxDurationSec = 1500L,
+            ),
+            snapA,
+        )
+        assertTrue("超时委托应被 v2701 拦截而非跨零点：$resA", resA.startsWith("v2701-blocked:"))
+        assertTrue("拦截时不得发出任何 STORY_START 包", startedIds.isEmpty())
+
+        // 场景 B：同样 23:30（1500s 上限），存在 20m 短单 + 120m 高薪红单 → 必须跳过 120m 红单、只开 20m 短单
+        val catMixed = io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog(careerName = "云朵梦舍", careerType = 6L, offers = listOf(offerLong, offerShort))
+        val snapB = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = emptyList(), jobs = listOf(offerLong.toJobInfo(6L), offerShort.toJobInfo(6L)), biscuits = 10, soap = 10,
+            rawJobs = listOf(offerLong.toSceneOption(), offerShort.toSceneOption()),
+            v2701WorkCatalogs = mapOf(6L to catMixed),
+        )
+        val resB = runnerA.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(
+                io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, offerShort.name, "午夜放行短单",
+                sub = offerShort.toJobInfo(6L).subEventType, v2701EventId = offerShort.eventId, maxDurationSec = 1500L,
+            ),
+            snapB,
+        )
+        assertEquals("started:work:短蓝单", resB)
+        assertEquals(listOf("dream-blue-20"), startedIds)
+    }
+
+    @Test
+    fun v2701RankCrossMidnightPicksLongestOfferAndMondayStudyRanksByCreditPerHour() {
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10006"
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) {}
+            override fun scheduleAfter(delayMillis: Long, tag: String) {}
+        }
+        val startedEvents = mutableListOf<String>()
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10006"); str(8, "pet_rank") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb { msg(1) { num(1, 0); num(2, 0); num(30, 4) }; msg(101) { num(1, 4) } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    startedEvents += ProtoBuf.firstString(ProtoBuf.parseMessage(body), 8)
+                    cb.onResult(0, pb {
+                        str(1, "6100_10_rank_${startedEvents.size}")
+                        msg(4) { num(1, 51); num(2, 8100); num(3, 8100); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+
+        // 短课学分时薪更高（20m +30学分 = 90/h），长课学分时薪低但可跨零点（135m +120学分 = 53.3/h）
+        val shortHighRate = io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+            eventId = "rank-short-20", name = "高效短课", locked = false, attrTagIds = listOf(1),
+            durationText = "20分钟", durationSec = 1200L,
+            costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 50)),
+            rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("intel", "智力", 20), io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 30)),
+        )
+        val longCross = io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer(
+            eventId = "rank-long-135", name = "跨零点长课", locked = false, attrTagIds = listOf(1),
+            durationText = "135分钟", durationSec = 8100L,
+            costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("金币", 200)),
+            rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("intel", "智力", 60), io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("study_credit", "学分", 120)),
+        )
+        val studyCat = io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog(
+            schoolName = "高级学园", stage = 3, offers = listOf(shortHighRate, longCross),
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 60_000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = listOf(shortHighRate.toCourseInfo(), longCross.toCourseInfo()),
+            jobs = emptyList(), biscuits = 20, soap = 20,
+            rawCourses = listOf(shortHighRate.toSceneOption(), longCross.toSceneOption()),
+            v2701StudyCatalog = studyCat,
+            v2701StudyOffers = mapOf(shortHighRate.eventId to shortHighRate, longCross.eventId to longCross),
+        )
+        val zone = java.time.ZoneId.systemDefault()
+        // 周日 21:48（距离下周一 00:00 还有 132 分钟，135 分钟长课刚好周一 00:03 结算）
+        val sunday2148 = java.time.ZonedDateTime.of(2026, 12, 27, 21, 48, 0, 0, zone).toInstant().toEpochMilli()
+        val mondayEpochDay = java.time.LocalDate.of(2026, 12, 28).toEpochDay().toInt()
+        val cfg = RunnerConfig(
+            rankMode = true, rankTrack = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.Track.STUDY,
+            rankTargetWeekMonday = mondayEpochDay, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, studyItemOn = false, hourglassOn = false,
+        )
+        val runner = AutoRunner(svc, DailyStore(ctx), null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), RunnerView().apply { v2701Enabled = true })
+        val resSun = runner.runRankTick(snap, nowMs = sunday2148, zone = zone)
+        assertEquals("started:study:跨零点长课", resSun)
+        assertEquals(listOf("rank-long-135"), startedEvents)
+
+        // 周一正常连轴：按 v2701 学分时薪最高应选中「高效短课」（90/h > 53.3/h）
+        val monday1000 = java.time.ZonedDateTime.of(2026, 12, 28, 10, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val monPlan = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.decide(
+            io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.Input(
+                track = io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.Track.STUDY,
+                nowMs = monday1000, zone = zone, targetWeekMonday = mondayEpochDay,
+                gold = 60_000, stamina = 90, clean = 90,
+                courses = snap.courses,
+            ),
+        )
+        val monDec = monPlan.decision as io.github.juwanhwang.autoqqpet.optimizer.RankPlanner.RankDecision.DispatchStudy
+        assertEquals("rank-short-20", monDec.course.v2701EventId)
+    }
+
+    @Test
+    fun v2701PresetAndCustomScheduleAdaptToDynamicWorkDurationsWithoutStallingOrWastingTickets() {
+        // 1) 最优排班「金币优先·最优排班」满 8h 疲劳后步骤写着 dur=45，但 v2701 动态委托只有 30m 蓝单 & 60m 金单（无 45m）
+        val offer30Blue = io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer(
+            eventId = "dyn-30-blue", name = "短蓝委托", quality = 2, durationText = "30分钟", durationSec = 1800L,
+            costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("体力", 5), io.github.juwanhwang.autoqqpet.pet.V2701CostItem("清洁", 2)),
+            rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("gold", "金币", 200, rewardType = 1), io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("work_credit", "工分", 30)),
+        )
+        val offer60Gold = io.github.juwanhwang.autoqqpet.pet.V2701WorkOffer(
+            eventId = "dyn-60-gold", name = "高薪金委托", quality = 4, durationText = "60分钟", durationSec = 3600L,
+            costs = listOf(io.github.juwanhwang.autoqqpet.pet.V2701CostItem("体力", 10), io.github.juwanhwang.autoqqpet.pet.V2701CostItem("清洁", 4)),
+            rewards = listOf(io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("gold", "金币", 640, rewardType = 1), io.github.juwanhwang.autoqqpet.pet.V2701RewardItem("work_credit", "工分", 72)),
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 2000, stamina = 90, clean = 90, fatigueMin = 480,
+            courses = emptyList(),
+            jobs = listOf(offer30Blue.toJobInfo(6L), offer60Gold.toJobInfo(6L)),
+            biscuits = 10, soap = 10, studyWorkTired = true,
+        )
+        val schPlanner = io.github.juwanhwang.autoqqpet.optimizer.SchedulePlanner(
+            io.github.juwanhwang.autoqqpet.optimizer.DayPlanner(io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH),
+        )
+        val goldPreset = io.github.juwanhwang.autoqqpet.pet.Schedule.presetSchedule(io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_GOLD_SAFE)
+        val res = schPlanner.decide(
+            goldPreset, 0,
+            { st -> io.github.juwanhwang.autoqqpet.pet.Schedule.presetProgress(st, 0 to 0, totalFatigueMin = 480) },
+            snap, maxDurationMin = 300,
+        )
+        // 不得因无 45m 委托报 NO_SUCH_SUB 停摆
+        assertEquals(io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, res.decision.kind)
+        assertEquals(io.github.juwanhwang.autoqqpet.optimizer.BlockReason.NONE, res.blocked)
+
+        // 2) WorkOfferPolicy 在「已有达标金单 + 非硬性时长偏好」下绝不白烧刷新券
+        var refreshCalls = 0
+        val wCat = io.github.juwanhwang.autoqqpet.pet.V2701WorkCatalog(
+            careerName = "云朵梦舍", careerType = 6L, freeRefreshLeft = 2, refreshTicketCount = 10,
+            offers = listOf(offer30Blue, offer60Gold),
+        )
+        val session = WorkOfferPolicy.runSession(
+            initial = wCat,
+            cfg = WorkOfferPolicy.Config(
+                refreshEnabled = true, freeRefreshEnabled = true, ticketRefreshEnabled = true,
+                strategy = WorkOfferPolicy.Strategy.NET_GOLD_HR, minQuality = WorkOfferPolicy.MinQuality.GOLD,
+            ),
+            ctx = WorkOfferPolicy.Context(preferredDurationMin = 45),
+            refresh = { refreshCalls++; WorkOfferPolicy.RefreshOutcome.Ok(wCat) },
+        )
+        assertEquals(0, refreshCalls)
+        assertEquals("dyn-60-gold", session.chosen?.eventId)
+
+        // 3) JobCatalog v2701 打工目录编解码无损 + SettingsRegistry 职业提示走新版口径
+        val tiers = io.github.juwanhwang.autoqqpet.pet.JobCatalog.ofV2701WorkCatalog(wCat)
+        val decoded = io.github.juwanhwang.autoqqpet.pet.JobCatalog.decode(io.github.juwanhwang.autoqqpet.pet.JobCatalog.encode(tiers))
+        assertEquals(2, decoded.size)
+        assertTrue(decoded.all { it.isV2701 })
+        assertEquals(640, decoded.first { it.eventId == "dyn-60-gold" }.goldBase)
+        assertEquals(4, decoded.first { it.eventId == "dyn-60-gold" }.quality)
+        val sp = ctx.getSharedPreferences("v2701_test_settings", Context.MODE_PRIVATE)
+        sp.edit().putString(io.github.juwanhwang.autoqqpet.pet.JobCatalog.KEY_CATALOG, io.github.juwanhwang.autoqqpet.pet.JobCatalog.encode(tiers)).commit()
+        val note = SettingsRegistry.careerNote(sp)
+        assertNotNull(note)
+        assertTrue("v2701 职业提示应展示新版动态委托与金币：$note", note!!.contains("新版动态委托") && note.contains("云朵梦舍"))
     }
 }

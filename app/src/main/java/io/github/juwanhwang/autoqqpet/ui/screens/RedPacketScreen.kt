@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.toggleable
@@ -27,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -120,6 +124,7 @@ fun RedPacketScreen(
     @Suppress("UNUSED_VARIABLE") val dataVersion = live.dataVersion
     var dialog by remember { mutableStateOf<DialogSpec?>(null) }
     var showTargetSheet by remember { mutableStateOf(false) }
+    var showKeywordSheet by remember { mutableStateOf(false) }
     var contactSnap by remember { mutableStateOf(backend.cachedRedPacketContacts()) }
 
     val enabled = backend.bool(SettingKeys.RED_PACKET_ON.key, false)
@@ -131,7 +136,18 @@ fun RedPacketScreen(
         RedPacketPolicy.parseIdCsv(backend.string(SettingKeys.RED_PACKET_FRIENDS.key, ""))
     }
     val skipSelf = backend.bool(SettingKeys.RED_PACKET_SKIP_SELF.key, true)
+    val normalOn = backend.bool(SettingKeys.RED_PACKET_NORMAL_ON.key, true)
     val passwordOn = backend.bool(SettingKeys.RED_PACKET_PASSWORD_ON.key, true)
+    val voiceOn = backend.bool(SettingKeys.RED_PACKET_VOICE_ON.key, false)
+    val keywordFilterOn = backend.bool(SettingKeys.RED_PACKET_KEYWORD_FILTER_ON.key, true)
+    val rawFilterKeywords = backend.string(
+        SettingKeys.RED_PACKET_FILTER_KEYWORDS.key,
+        RedPacketPolicy.DEFAULT_FILTER_KEYWORDS,
+    )
+    val filterKeywords = remember(rawFilterKeywords) {
+        RedPacketPolicy.parseKeywords(rawFilterKeywords)
+    }
+    val notifyOn = backend.bool(SettingKeys.RED_PACKET_NOTIFY_ON.key, true)
     val delayMode = RedPacketPolicy.DelayMode.of(backend.string(SettingKeys.RED_PACKET_DELAY_MODE.key, "range"))
     val fixedMs = backend.int(SettingKeys.RED_PACKET_DELAY_FIXED_MS.key, 1500)
     val minMs = backend.int(SettingKeys.RED_PACKET_DELAY_MIN_MS.key, 1000)
@@ -213,7 +229,7 @@ fun RedPacketScreen(
         Page(
             title = "自动抢红包",
             onBack = onBack,
-            subtitle = "支持普通、拼手气、给自己的专属与口令红包，独立于宠物托管。",
+            subtitle = "支持普通及拼手气、口令与语音红包，支持关键词过滤与通知定位，独立于宠物托管。",
         ) {
             // ── 0. 领取统计（置顶） ──
             item(key = "stats_label") { SectionLabel("领取统计") }
@@ -376,6 +392,12 @@ fun RedPacketScreen(
                             fill = false,
                         )
                     }
+                    Spacer(Modifier.height(Space.sm))
+                    Text(
+                        "息屏提示：拆包延迟期间会自动持短期唤醒锁防休眠挂起；若息屏仍不触发，请把 QQ 设为电池无限制、允许后台运行，并移出系统/第三方墓碑冻结。",
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                    )
                 }
             }
 
@@ -441,23 +463,31 @@ fun RedPacketScreen(
                 }
             }
 
-            // ── 3. 红包类型与过滤 ──
-            item(key = "type_label") { SectionLabel("红包类型与过滤") }
+            // ── 3. 红包类型（三开关：普通及拼手气、口令、语音） ──
+            item(key = "type_label") { SectionLabel("红包类型") }
             item(key = "type_card") {
                 AevumCard(contentPadding = PaddingValues(0.dp)) {
                     ToggleItemRow(
-                        title = "不抢自己发的红包",
-                        subtitle = if (skipSelf) "默认跳过自己发出的红包，避免自抢。" else "允许抢自己发出的红包（仍不发送感谢文案）。",
-                        checked = skipSelf,
+                        title = "普通及拼手气",
+                        subtitle = if (normalOn) {
+                            "自动领取普通红包、拼手气红包及给自己的专属红包（他人专属自动跳过）。"
+                        } else {
+                            "已关闭，遇到普通、拼手气或专属红包直接跳过。"
+                        },
+                        checked = normalOn,
                         onToggle = {
                             haptics.tick()
-                            backend.setToggle(SettingKeys.RED_PACKET_SKIP_SELF.key, it, Backend.SETOPT)
+                            backend.setToggle(SettingKeys.RED_PACKET_NORMAL_ON.key, it, Backend.SETOPT)
                         },
                     )
                     Hairline(inset = Space.lg)
                     ToggleItemRow(
-                        title = "自动抢口令红包",
-                        subtitle = if (passwordOn) "收到普通口令红包时先发口令文本再拆包；若被禁言发口令失败则自动取消。" else "遇到口令红包直接跳过，不发口令也不拆包。",
+                        title = "口令",
+                        subtitle = if (passwordOn) {
+                            "收到文字口令红包时先发口令文本再拆包；若被禁言发口令失败则自动取消。"
+                        } else {
+                            "已关闭，遇到文字口令红包直接跳过。"
+                        },
                         checked = passwordOn,
                         onToggle = {
                             haptics.tick()
@@ -465,11 +495,105 @@ fun RedPacketScreen(
                         },
                     )
                     Hairline(inset = Space.lg)
-                    Text(
-                        "自动支持：普通红包、拼手气红包、给自己的专属红包（他人专属自动跳过）及普通口令红包；语音、画图、接龙等类型自动跳过。",
-                        style = AevumType.caption,
-                        color = c.inkMuted,
-                        modifier = Modifier.padding(Space.lg),
+                    ToggleItemRow(
+                        title = "语音",
+                        subtitle = if (voiceOn) {
+                            "收到语音口令红包时后台直接按语音口令拆包（不发送文字消息）。"
+                        } else {
+                            "已关闭，遇到语音红包直接跳过。"
+                        },
+                        checked = voiceOn,
+                        onToggle = {
+                            haptics.tick()
+                            backend.setToggle(SettingKeys.RED_PACKET_VOICE_ON.key, it, Backend.SETOPT)
+                        },
+                    )
+                    if (!normalOn && !passwordOn && !voiceOn) {
+                        Hairline(inset = Space.lg)
+                        Text(
+                            "提示：当前三个红包类型开关均已关闭，将不会自动抢任何红包。",
+                            style = AevumType.caption,
+                            color = c.care,
+                            modifier = Modifier.padding(Space.lg),
+                        )
+                    }
+                }
+            }
+
+            // ── 3.5 过滤规则（跳过自己 + 关键词过滤） ──
+            item(key = "filter_label") { SectionLabel("过滤与防误抢") }
+            item(key = "filter_card") {
+                AevumCard(contentPadding = PaddingValues(0.dp)) {
+                    ToggleItemRow(
+                        title = "不抢自己发的红包",
+                        subtitle = if (skipSelf) "默认跳过自己发出的红包，避免自抢。" else "允许抢自己发出的群红包（私聊自发不可领，仍不发感谢）。",
+                        checked = skipSelf,
+                        onToggle = {
+                            haptics.tick()
+                            backend.setToggle(SettingKeys.RED_PACKET_SKIP_SELF.key, it, Backend.SETOPT)
+                        },
+                    )
+                    Hairline(inset = Space.lg)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 64.dp)
+                            .clickable(onClickLabel = "设置关键词过滤") {
+                                haptics.tick()
+                                showKeywordSheet = true
+                            }
+                            .padding(horizontal = Space.lg, vertical = Space.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Glyphs.Shield,
+                            null,
+                            tint = if (keywordFilterOn && filterKeywords.isNotEmpty()) c.accent else c.inkMuted,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(Space.md))
+                        Column(Modifier.weight(1f)) {
+                            Text("关键词过滤", style = AevumType.bodyStrong, color = c.ink)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                if (!keywordFilterOn) {
+                                    "已关闭（不按关键词过滤）"
+                                } else {
+                                    RedPacketPolicy.formatKeywordsPreview(filterKeywords)
+                                },
+                                style = AevumType.caption,
+                                color = c.inkMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(Space.sm))
+                        Pill(
+                            text = when {
+                                !keywordFilterOn -> "已关"
+                                filterKeywords.isEmpty() -> "未设"
+                                else -> "${filterKeywords.size} 词"
+                            },
+                            color = if (keywordFilterOn && filterKeywords.isNotEmpty()) c.accent else c.inkMuted,
+                        )
+                        Spacer(Modifier.width(Space.xs))
+                        Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            // ── 3.8 领取成功通知 ──
+            item(key = "notify_label") { SectionLabel("领取成功通知") }
+            item(key = "notify_card") {
+                AevumCard(contentPadding = PaddingValues(0.dp)) {
+                    ToggleItemRow(
+                        title = "系统通知",
+                        subtitle = "通知栏显示领取结果，点击定位原消息",
+                        checked = notifyOn,
+                        onToggle = {
+                            haptics.tick()
+                            backend.setToggle(SettingKeys.RED_PACKET_NOTIFY_ON.key, it, Backend.SETOPT)
+                        },
                     )
                 }
             }
@@ -653,6 +777,24 @@ fun RedPacketScreen(
                 backend.setRedPacketFriends(friends)
                 showTargetSheet = false
                 toast.show("已保存：${groups.size} 个群聊 · ${friends.size} 位好友")
+            },
+        )
+    }
+
+    if (showKeywordSheet) {
+        RedPacketKeywordFilterSheet(
+            initialEnabled = keywordFilterOn,
+            initialKeywords = filterKeywords,
+            onDismiss = { showKeywordSheet = false },
+            onSave = { nextOn, nextList ->
+                backend.setToggle(SettingKeys.RED_PACKET_KEYWORD_FILTER_ON.key, nextOn, Backend.SETOPT)
+                backend.setRedPacketFilterKeywords(nextList)
+                showKeywordSheet = false
+                toast.show(
+                    if (!nextOn) "已关闭关键词过滤"
+                    else if (nextList.isEmpty()) "已保存关键词过滤（当前为空）"
+                    else "已保存 ${nextList.size} 个过滤关键词",
+                )
             },
         )
     }
@@ -946,6 +1088,155 @@ private fun RedPacketTargetPickerSheet(
                 onClick = { onSave(groups, friends) },
                 tone = ButtonTone.PRIMARY,
                 modifier = Modifier.weight(1.4f),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RedPacketKeywordFilterSheet(
+    initialEnabled: Boolean,
+    initialKeywords: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (Boolean, List<String>) -> Unit,
+) {
+    val c = Aevum.colors
+    val sheetFocus = LocalFocusManager.current
+    var enabled by remember(initialEnabled) { mutableStateOf(initialEnabled) }
+    var keywords by remember(initialKeywords) { mutableStateOf(initialKeywords) }
+    var input by remember { mutableStateOf("") }
+
+    fun addFromInput() {
+        val parsed = RedPacketPolicy.parseKeywords(input)
+        if (parsed.isNotEmpty()) {
+            val seen = keywords.map { it.lowercase() }.toMutableSet()
+            val merged = ArrayList(keywords)
+            for (w in parsed) {
+                if (seen.add(w.lowercase())) merged += w
+            }
+            keywords = merged
+            input = ""
+        }
+        sheetFocus.clearFocus()
+    }
+
+    AevumSheet(
+        onDismiss = onDismiss,
+        sheetGesturesEnabled = false,
+        title = "关键词过滤",
+        subtitle = "识别到红包祝福语或口令包含任意关键词时不抢（实时与补领均生效）",
+    ) {
+        AevumCard(contentPadding = PaddingValues(0.dp)) {
+            ToggleItemRow(
+                title = "启用关键词过滤",
+                subtitle = if (enabled) "命中下方任意关键词或关键字将自动跳过该红包。" else "关闭后暂不按关键词跳过红包（保留词表）。",
+                checked = enabled,
+                onToggle = { enabled = it },
+            )
+        }
+        Spacer(Modifier.height(Space.sm))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(Radius.md))
+                    .background(c.sunken)
+                    .padding(horizontal = Space.md, vertical = Space.sm),
+            ) {
+                if (input.isEmpty()) {
+                    Text(
+                        "输入关键词（多个用顿号/逗号/空格分隔）",
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                    )
+                }
+                BasicTextField(
+                    value = input,
+                    onValueChange = { input = it.take(120) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { addFromInput() }),
+                    textStyle = AevumType.body.copy(color = c.ink),
+                    cursorBrush = SolidColor(c.accent),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            AevumButton(
+                text = "添加",
+                onClick = { addFromInput() },
+                tone = ButtonTone.SECONDARY,
+                fill = false,
+            )
+        }
+        Spacer(Modifier.height(Space.sm))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 84.dp, max = 220.dp)
+                .clip(RoundedCornerShape(Radius.md))
+                .background(c.sunken)
+                .verticalScroll(rememberScrollState())
+                .padding(Space.md),
+        ) {
+            if (keywords.isEmpty()) {
+                Text(
+                    "当前未设置过滤关键词；可输入新增或点下方「恢复默认」。",
+                    style = AevumType.caption,
+                    color = c.inkMuted,
+                )
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                    verticalArrangement = Arrangement.spacedBy(Space.xs),
+                ) {
+                    keywords.forEach { kw ->
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(c.surface)
+                                .clickable(onClickLabel = "删除关键词 $kw") {
+                                    keywords = keywords.filterNot { it == kw }
+                                }
+                                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(kw, style = AevumType.caption, color = c.ink)
+                            Spacer(Modifier.width(4.dp))
+                            Icon(Glyphs.Close, null, tint = c.inkMuted, modifier = Modifier.size(13.dp))
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(Space.sm))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+            AevumButton(
+                text = "恢复默认",
+                onClick = { keywords = RedPacketPolicy.DEFAULT_FILTER_KEYWORDS_LIST },
+                tone = ButtonTone.SECONDARY,
+                modifier = Modifier.weight(1f),
+            )
+            AevumButton(
+                text = "清空",
+                onClick = { keywords = emptyList() },
+                tone = ButtonTone.SECONDARY,
+                modifier = Modifier.weight(0.75f),
+            )
+            AevumButton(
+                text = "保存（${keywords.size}）",
+                onClick = {
+                    val pending = RedPacketPolicy.parseKeywords(input)
+                    val finalList = if (pending.isEmpty()) keywords else {
+                        val seen = keywords.map { it.lowercase() }.toMutableSet()
+                        ArrayList(keywords).apply {
+                            for (w in pending) if (seen.add(w.lowercase())) add(w)
+                        }
+                    }
+                    onSave(enabled, finalList)
+                },
+                tone = ButtonTone.PRIMARY,
+                modifier = Modifier.weight(1.2f),
             )
         }
     }

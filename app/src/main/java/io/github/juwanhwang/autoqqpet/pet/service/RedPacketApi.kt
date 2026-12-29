@@ -1,7 +1,12 @@
 package io.github.juwanhwang.autoqqpet.pet.service
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import io.github.juwanhwang.autoqqpet.log.PLog
 import io.github.juwanhwang.autoqqpet.net.ProtoBuf
@@ -92,11 +97,18 @@ class RedPacketApi(
         private const val DIRECT_QWALLET_PB_SERVLET = "com.tencent.mobileqq.qwallet.servlet.QWalletPbServlet"
         private const val QWALLET_DB_MANAGER_CLASS = "com.tencent.qqnt.qwallet.db.QWalletDBManager"
         private const val HONGBAO_STATE_HELPER_CLASS = "com.tenpay.sdk.util.HongBaoStateHelper"
+        private const val SPLASH_ACTIVITY_CLASS = "com.tencent.mobileqq.activity.SplashActivity"
+        private const val ACTION_QQ_MAIN_ACTIVITY = "com.tencent.mobileqq.action.MAINACTIVITY"
+        private const val NOTIF_CHANNEL_ID = "autoqqpet_red_packet_result"
+        private const val NOTIF_CHANNEL_NAME = "红包领取结果"
+        private const val NOTIF_ID_BASE = 24_000
+        private const val NOTIF_ID_SPAN = 4_000
         private const val MAX_GRAB_RETRY_ON_BUSY = 2
 
         private const val SSO_TIMEOUT_MS = 20_000L
         private const val SEND_TIMEOUT_MS = 15_000L
         private const val MAX_GROUPS = 1000
+        private val fallbackNotifSeq = AtomicInteger(0)
     }
 
     @Volatile private var cachedServletClass: Class<*>? = null
@@ -436,6 +448,9 @@ class RedPacketApi(
         val proxy: Any,
     )
 
+    /** 返回当前 QQNT `IKernelMsgService` 实例（供运行时检测重连/切号后的服务重建）。 */
+    fun currentKernelMsgService(): Any? = kernelMsgService()
+
     private fun kernelMsgService(): Any? {
         val rt = appRuntime() ?: return null
         val ks = runtimeService(rt, KERNEL_SERVICE_CLASS) ?: return null
@@ -473,6 +488,17 @@ class RedPacketApi(
                         "onAddSendMsg" -> {
                             val record = args?.firstOrNull()
                             if (record != null) extractPacketFromRecord(record)?.let(onPacket)
+                        }
+                        "onMsgInfoListUpdate" -> {
+                            val list = args?.firstOrNull() as? Iterable<*>
+                            if (list != null) {
+                                for (record in list) {
+                                    if (record != null) {
+                                        val pkt = extractPacketFromRecord(record)
+                                        if (pkt != null && pkt.grabState == 0) onPacket(pkt)
+                                    }
+                                }
+                            }
                         }
                         "hashCode" -> return@InvocationHandler System.identityHashCode(this)
                         "equals" -> return@InvocationHandler false
@@ -539,6 +565,7 @@ class RedPacketApi(
         ).trim()
         val msgTime = readLongFieldOrGetter(record, "msgTime", "getMsgTime")
         val msgSeq = readLongFieldOrGetter(record, "msgSeq", "getMsgSeq")
+        val msgId = readLongFieldOrGetter(record, "msgId", "getMsgId")
         val sendType = readIntFieldOrGetter(record, "sendType", "getSendType")
 
         val peerUin = when {
@@ -581,6 +608,7 @@ class RedPacketApi(
             grapUin = grapUin,
             msgTimeSec = msgTime,
             msgSeq = msgSeq,
+            msgId = msgId,
             grabState = grabState,
             sendType = sendType,
             payFlag = payFlag,
@@ -662,6 +690,8 @@ class RedPacketApi(
             senderUin = senderUin,
             preGrabToken = preToken,
             answer = passwordAnswer,
+            msgSeq = pkt.msgSeq,
+            msgId = pkt.msgId,
         )
     }
 
@@ -758,6 +788,7 @@ class RedPacketApi(
                 put("hb_from", pkt.hbFrom.toString())
                 if (preGrabToken.isNotEmpty()) put("pre_grap_token", preGrabToken)
                 if (pkt.msgSeq > 0L) put("msg_seq", pkt.msgSeq.toString())
+                if (pkt.msgId > 0L) put("msg_id", pkt.msgId.toString())
             }
             var attempt = 0
             while (true) {
@@ -1168,6 +1199,8 @@ class RedPacketApi(
         senderUin: String,
         preGrabToken: String,
         answer: String?,
+        msgSeq: Long = 0L,
+        msgId: Long = 0L,
     ): RedPacketPolicy.GrabOutcome {
         return try {
             val reqMap = LinkedHashMap<String, String?>().apply {
@@ -1190,8 +1223,8 @@ class RedPacketApi(
                 put("name", nick)
                 put("uin", uin)
                 put("msg_md5", null)
-                put("msg_seq", null)
-                put("msg_id", null)
+                put("msg_seq", msgSeq.takeIf { it > 0L }?.toString())
+                put("msg_id", msgId.takeIf { it > 0L }?.toString())
             }
 
             val psKeyProcCls = loader.loadClass(PSKEY_PROCESSOR_CLASS)
@@ -1403,6 +1436,155 @@ class RedPacketApi(
         }
     }
 
+    // ———————————————— 系统通知（显示领取结果，点击定位原消息） ————————————————
+
+    /**
+     * 构造 QQ 9.3.95 原生聊天与原消息定位 Intent（对齐 `BaseUinTypeProcessor.j()`、`NotificationInitTask$qIntentProcessor$1`、
+     * `AIOConvertApiImpl.handleAIOIntent` 与 `FirstScreenHelperImpl` 的 `key_navigate_*` 参数）：
+     * - 优先通过 `SplashActivity.getAliasIntent(context)` 获取入口（兼容用户自定义 QQ 桌面图标别名）；
+     * - 群聊定位使用 `key_navigate_msgseq` + `searched_timeorseq`；
+     * - 私聊定位使用 `key_navigate_msgid` + `key_navigate_time` + `searched_timeorseq`。
+     */
+    fun buildLocateMessageIntent(
+        pkt: RedPacketPolicy.IncomingPacket,
+        resolvedPeerName: String = pkt.peerName,
+    ): Intent? = runCatching {
+        val intent = runCatching {
+            val splashCls = loader.loadClass(SPLASH_ACTIVITY_CLASS)
+            splashCls.getMethod("getAliasIntent", Context::class.java).invoke(null, context) as? Intent
+        }.getOrNull()
+            ?: context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: Intent().setClassName(context, SPLASH_ACTIVITY_CLASS)
+
+        val cleanPeerUin = RedPacketPolicy.normalizeId(pkt.peerUin)
+        val effectiveUid = when (pkt.chatType) {
+            RedPacketPolicy.CHAT_TYPE_GROUP -> cleanPeerUin.ifBlank { pkt.peerUid }
+            RedPacketPolicy.CHAT_TYPE_C2C -> {
+                val resolved = if (pkt.peerUid.startsWith("u_")) pkt.peerUid else resolveUidFromUin(cleanPeerUin).ifBlank { pkt.peerUid }
+                if (cleanPeerUin.isNotEmpty() && resolved.startsWith("u_")) {
+                    saveUidByUin(cleanPeerUin, resolved)
+                }
+                resolved
+            }
+            else -> pkt.peerUid
+        }
+        val chatName = resolvedPeerName.trim().ifBlank { cleanPeerUin.ifBlank { effectiveUid } }
+
+        intent.action = ACTION_QQ_MAIN_ACTIVITY
+        intent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP,
+        )
+        intent.putExtra("open_chatfragment", true)
+        intent.putExtra("open_chatfragment_withanim", true)
+        intent.putExtra("key_notification_click_action", true)
+        intent.putExtra("entrance", 6)
+        intent.putExtra("key_chat_type", pkt.chatType)
+        if (effectiveUid.isNotEmpty()) intent.putExtra("key_peerId", effectiveUid)
+        cleanPeerUin.toLongOrNull()?.takeIf { it > 0L }?.let { intent.putExtra("key_peerUin", it) }
+        intent.putExtra("key_chat_name", chatName)
+        if (cleanPeerUin.isNotEmpty()) intent.putExtra("uin", cleanPeerUin)
+        intent.putExtra("uintype", if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) 1 else 0)
+        intent.putExtra("uinname", chatName)
+
+        if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+            if (pkt.msgSeq > 0L) {
+                intent.putExtra("key_navigate_msgseq", pkt.msgSeq)
+                intent.putExtra("key_msg_seq", pkt.msgSeq)
+                intent.putExtra("searched_timeorseq", pkt.msgSeq)
+            }
+            if (pkt.msgId > 0L) {
+                intent.putExtra("key_msg_id", pkt.msgId)
+                if (pkt.msgSeq <= 0L) intent.putExtra("key_navigate_msgid", pkt.msgId)
+            }
+            if (pkt.msgTimeSec > 0L) {
+                intent.putExtra("key_msg_time", pkt.msgTimeSec)
+            }
+        } else {
+            if (pkt.msgId > 0L) {
+                intent.putExtra("key_navigate_msgid", pkt.msgId)
+                intent.putExtra("key_msg_id", pkt.msgId)
+            }
+            if (pkt.msgTimeSec > 0L) {
+                intent.putExtra("key_navigate_time", pkt.msgTimeSec)
+                intent.putExtra("key_msg_time", pkt.msgTimeSec)
+                intent.putExtra("searched_timeorseq", pkt.msgTimeSec)
+            }
+            if (pkt.msgSeq > 0L) {
+                intent.putExtra("key_msg_seq", pkt.msgSeq)
+                if (pkt.msgId <= 0L) intent.putExtra("key_navigate_msgseq", pkt.msgSeq)
+            }
+        }
+        intent
+    }.onFailure {
+        PLog.w(TAG, "构造红包原消息定位 Intent 失败：${it.message}")
+    }.getOrNull()
+
+    /**
+     * 在 QQ 宿主进程直接弹出领取成功系统通知，点击后直接打开对应会话并定位到原红包消息。
+     * 全程仅使用 Android 框架原生 `Notification.Builder` 与系统图标，避免跨 ClassLoader / 跨包资源冲突，完全非致命。
+     */
+    fun showGrabResultNotification(
+        pkt: RedPacketPolicy.IncomingPacket,
+        kind: RedPacketPolicy.PacketKind,
+        amountFen: Long,
+        resolvedPeerName: String = pkt.peerName,
+        resolvedSenderName: String = pkt.senderName,
+    ): Boolean = runCatching {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
+                val ch = NotificationChannel(NOTIF_CHANNEL_ID, NOTIF_CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "自动领取红包成功时显示金额并支持点击定位原消息"
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(ch)
+            }
+        }
+        val copy = RedPacketPolicy.formatGrabNotification(
+            pkt = pkt,
+            kind = kind,
+            amountFen = amountFen,
+            resolvedPeerName = resolvedPeerName,
+            resolvedSenderName = resolvedSenderName,
+        )
+        val notifId = if (pkt.billNo.isNotBlank()) {
+            NOTIF_ID_BASE + ((pkt.billNo.hashCode() and 0x7FFF) % NOTIF_ID_SPAN)
+        } else {
+            NOTIF_ID_BASE + (fallbackNotifSeq.incrementAndGet() and 0x7FFF) % NOTIF_ID_SPAN
+        }
+        val locateIntent = buildLocateMessageIntent(pkt, resolvedPeerName)
+        val immutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        val contentPi = locateIntent?.let {
+            PendingIntent.getActivity(context, notifId, it, PendingIntent.FLAG_UPDATE_CURRENT or immutableFlag)
+        }
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(context, NOTIF_CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(context)
+        }
+        builder
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle(copy.title)
+            .setContentText(copy.content)
+            .setStyle(Notification.BigTextStyle().bigText(copy.bigText))
+            .setAutoCancel(true)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .setCategory(Notification.CATEGORY_MESSAGE)
+        if (contentPi != null) builder.setContentIntent(contentPi)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            @Suppress("DEPRECATION")
+            builder.setPriority(Notification.PRIORITY_HIGH)
+        }
+        nm.notify(notifId, builder.build())
+        true
+    }.onFailure {
+        PLog.w(TAG, "发送红包领取系统通知失败：${it.message}")
+    }.getOrDefault(false)
+
     // ———————————————— 辅助反射工具 ————————————————
 
     private fun currentNickname(rt: Any, uin: String): String {
@@ -1448,6 +1630,15 @@ class RedPacketApi(
         }
         ""
     }.getOrDefault("")
+
+    private fun saveUidByUin(uin: String, uid: String) {
+        if (uin.isBlank() || uid.isBlank()) return
+        runCatching {
+            val api = qRouteApi(UID_API_CLASS) ?: return@runCatching
+            api.javaClass.getMethod("saveUidByUin", String::class.java, String::class.java)
+                .invoke(api, uin, uid)
+        }
+    }
 
     private fun resolveUinFromUid(uid: String): String = runCatching {
         if (uid.isBlank()) return ""

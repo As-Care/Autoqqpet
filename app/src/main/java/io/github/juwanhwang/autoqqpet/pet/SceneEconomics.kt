@@ -3,7 +3,7 @@ package io.github.juwanhwang.autoqqpet.pet
 /** 属性类型。 */
 enum class Attr { STRENGTH, INTEL, CHARM, RANDOM, NONE }
 
-/** 一门课的结构化经济数据（从 cost/duration/reward markdown 解析）。 */
+/** 一门课的结构化经济数据（支持旧版 markdown 与 v2701 新版 `0x9fc1_0` 直出）。 */
 data class CourseInfo(
     val name: String,
     val subEventType: Long,
@@ -15,9 +15,24 @@ data class CourseInfo(
     val durationMin: Int,    // 时长(分钟，向上取整，用于疲劳/预算统计)
     val durationSec: Long = 0,   // 精确秒数，用于排到期结算
     val canDo: Boolean,
-)
+    /** v2701 新版课程 eventId（非空表示原生新版课程）。 */
+    val v2701EventId: String = "",
+    /** v2701 单课学分收益（供冲榜学分榜按学分时薪择优）。 */
+    val credit: Int = 0,
+    /** v2701 仅因自身需先补给导致暂不可直接开课。 */
+    val ownerNeedCare: Boolean = false,
+) {
+    /** 学分/小时（v2701 冲榜学分榜用）。 */
+    val creditPerHour: Double
+        get() = when {
+            credit <= 0 -> 0.0
+            durationSec > 0L -> credit * 3600.0 / durationSec.toDouble()
+            durationMin > 0 -> credit * 60.0 / durationMin.toDouble()
+            else -> 0.0
+        }
+}
 
-/** 一个岗位的结构化经济数据。 */
+/** 一个岗位的结构化经济数据（支持旧版与 v2701 新版 `0x9fc2_0` 动态委托）。 */
 data class JobInfo(
     val name: String,
     val careerType: Long,
@@ -35,6 +50,16 @@ data class JobInfo(
     val incomeLearned: Boolean = false,
     /** 本次目录读数语境下的雇佣加成上限（f12 括号末尾；带好友读目录时就是那位好友的上限，自己读是服务器展示上限）。-1 = 目录没给。 */
     val hireBonusCap: Int = -1,
+    /** v2701 新版打工委托 eventId（非空表示来自 0x9fc2_0 动态委托）。 */
+    val v2701EventId: String = "",
+    /** v2701 打工委托品质（2蓝/3紫/4金/5红；0=旧版）。 */
+    val quality: Int = 0,
+    /** v2701 委托心情消耗。 */
+    val moodCost: Int = 0,
+    /** v2701 服务端疲劳标记。 */
+    val isFatigue: Boolean = false,
+    /** v2701 仅因自身需先补给导致暂不可直接开工。 */
+    val ownerNeedCare: Boolean = false,
 ) {
     /** 本次读数下的“工分/小时”（横比档位的唯一可比量）。 */
     val pointsPerHour: Double get() = if (durationMin <= 0) 0.0 else points * 60.0 / durationMin
@@ -104,13 +129,18 @@ object SceneEconomics {
             "随机属性" -> Attr.RANDOM; else -> Attr.NONE
         }
         val gain = m?.groupValues?.get(2)?.toIntOrNull() ?: 0
+        val durSec = if (c.durationSecOverride > 0L) c.durationSecOverride else durationSecondsOf(c.duration)
+        val durMin = if (c.durationSecOverride > 0L) ((c.durationSecOverride + 30L) / 60L).toInt().coerceAtLeast(1) else durationMinutes(c.duration)
         return CourseInfo(
             name = c.name, subEventType = c.subEventType, attr = attr, attrGain = gain,
             fee = firstInt(FEE_RE, c.cost) ?: firstInt(NUM_RE, c.cost) ?: 0,
             staminaCost = STAMINA_RE.find(c.cost)?.groupValues?.get(1)?.toIntOrNull() ?: 0,
             cleanCost = CLEAN_RE.find(c.cost)?.groupValues?.get(1)?.toIntOrNull() ?: 0,
-            durationMin = durationMinutes(c.duration), durationSec = durationSecondsOf(c.duration),
+            durationMin = durMin, durationSec = durSec,
             canDo = c.canDo,
+            v2701EventId = c.v2701EventId,
+            credit = pointsOf(c.extra),
+            ownerNeedCare = c.ownerNeedCare,
         )
     }
 
@@ -118,18 +148,27 @@ object SceneEconomics {
      * 岗位：f6=体力/清洁消耗, f7=时长, f15="+N点"(工分)；金币在本金字段 f8（图标 markdown + 数字，
      * 2026-10-31 抓包证实与结算本金一致）与工资区间 f12（雇佣加成上限）。income 优先取 f8 本金，
      * 抠不到才认文本里的“金币N”，再没有就 incomeKnown=false 交由学习账/点数定价兜底。
+     * v2701 动态委托（`c.v2701EventId.isNotEmpty()`）天然上报精确金币，即使为 0 亦视为 `incomeKnown = true`。
      */
     fun parseJob(c: SceneOption, careerType: Long): JobInfo {
         // 本金优先认 f8 的目录原文（服务器现读、与结算本金分毫不差）；抠不到才回退旧口径的文本线索
         val gold = baseGoldOf(c.reward) ?: goldOf(c.reward, c.cost, c.extra, c.description)
+        val durSec = if (c.durationSecOverride > 0L) c.durationSecOverride else durationSecondsOf(c.duration)
+        val durMin = if (c.durationSecOverride > 0L) ((c.durationSecOverride + 30L) / 60L).toInt().coerceAtLeast(1) else durationMinutes(c.duration)
+        val isV27 = c.v2701EventId.isNotEmpty()
         return JobInfo(
             name = c.name, careerType = careerType, subEventType = c.subEventType,
-            income = gold ?: 0, incomeKnown = gold != null, points = pointsOf(c.extra, c.reward),
+            income = gold ?: 0, incomeKnown = isV27 || gold != null, points = pointsOf(c.extra, c.reward),
             staminaCost = STAMINA_RE.find(c.cost)?.groupValues?.get(1)?.toIntOrNull() ?: 0,
             cleanCost = CLEAN_RE.find(c.cost)?.groupValues?.get(1)?.toIntOrNull() ?: 0,
-            durationMin = durationMinutes(c.duration), durationSec = durationSecondsOf(c.duration),
+            durationMin = durMin, durationSec = durSec,
             credit = pointsOf(c.extra), canDo = c.canDo,
             hireBonusCap = wageCapOf(c.wageRange) ?: -1,
+            v2701EventId = c.v2701EventId,
+            quality = c.quality,
+            moodCost = c.moodCost,
+            isFatigue = c.isFatigue,
+            ownerNeedCare = c.ownerNeedCare,
         )
     }
 

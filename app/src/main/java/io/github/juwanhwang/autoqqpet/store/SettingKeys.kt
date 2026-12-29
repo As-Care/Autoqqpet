@@ -359,6 +359,18 @@ object SettingKeys {
         0L..50L,
     )
 
+    // —— 疲劳后动作（满 8 小时自动接管，优先级仅低于冲榜） ——
+    val FATIGUE_ACTION = Def(
+        "fatigue_action", Type.STRING, "none", "疲劳后动作",
+        "none=跟随原模式；study_unfinished=满 8 小时疲劳后自动扫描并补修各学园未结课课程，领取结课额外属性奖励（优先级仅低于冲榜；全部结课或触及金币底线自动退回原模式）",
+        choices = listOf("none", "study_unfinished"),
+    )
+    val FATIGUE_STUDY_ATTR = Def(
+        "fatigue_study_attr", Type.STRING, "auto", "疲劳补修课程属性",
+        "auto=自动（只要未结课有结课奖励的课程都自动学）；力量/智力/魅力=仅补修对应属性的未结课课程",
+        choices = listOf("auto", "力量", "智力", "魅力"),
+    )
+
     // —— 特殊功能（非 QQ 宠物）：自动抢红包 ——
     val RED_PACKET_ON = b(
         "red_packet_on", false, "自动抢红包",
@@ -381,9 +393,31 @@ object SettingKeys {
         "red_packet_skip_self", true, "不抢自己发的红包",
         "默认跳过自己发出的红包，避免自抢",
     )
+    val RED_PACKET_NORMAL_ON = b(
+        "red_packet_normal_on", true, "普通及拼手气红包",
+        "自动领取普通红包、拼手气红包及给自己的专属红包（他人专属自动跳过）",
+    )
     val RED_PACKET_PASSWORD_ON = b(
-        "red_packet_password_on", true, "自动抢口令红包",
-        "收到普通口令红包时先发送口令文本再拆包；若被禁言发口令失败则自动取消拆包",
+        "red_packet_password_on", true, "口令红包",
+        "收到文字口令红包时先发送口令文本再拆包；若被禁言发口令失败则自动取消拆包",
+    )
+    val RED_PACKET_VOICE_ON = b(
+        "red_packet_voice_on", false, "语音红包",
+        "收到语音口令红包（channel=65536）时后台直接按语音口令文本拆包",
+    )
+    val RED_PACKET_KEYWORD_FILTER_ON = b(
+        "red_packet_keyword_filter_on", true, "开启关键词过滤",
+        "识别到红包标题/祝福语或口令命中过滤关键词时自动跳过不抢",
+    )
+    val RED_PACKET_FILTER_KEYWORDS = Def(
+        "red_packet_filter_keywords", Type.STRING,
+        io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy.DEFAULT_FILTER_KEYWORDS,
+        "抢红包过滤关键词",
+        "命中任意关键词时不抢（逗号分隔）",
+    )
+    val RED_PACKET_NOTIFY_ON = b(
+        "red_packet_notify_on", true, "领取成功系统通知",
+        "抢到红包后在系统通知栏显示领取结果，点击直接打开 QQ 并定位到原红包消息",
     )
     val RED_PACKET_DELAY_MODE = Def(
         "red_packet_delay_mode", Type.STRING, "range", "抢红包延迟模式",
@@ -442,8 +476,11 @@ object SettingKeys {
         AD_STUDY_ON,
         HOURGLASS_ON, HOURGLASS_SCOPE, HOURGLASS_STRATEGY, HOURGLASS_FATIGUE_MODE,
         HOURGLASS_MIN_REMAIN_MIN, HOURGLASS_RESERVE, HOURGLASS_MAX_PER_TASK,
+        FATIGUE_ACTION, FATIGUE_STUDY_ATTR,
         RED_PACKET_ON, RED_PACKET_LIST_MODE, RED_PACKET_GROUPS, RED_PACKET_FRIENDS,
-        RED_PACKET_SKIP_SELF, RED_PACKET_PASSWORD_ON, RED_PACKET_DELAY_MODE,
+        RED_PACKET_SKIP_SELF, RED_PACKET_NORMAL_ON, RED_PACKET_PASSWORD_ON, RED_PACKET_VOICE_ON,
+        RED_PACKET_KEYWORD_FILTER_ON, RED_PACKET_FILTER_KEYWORDS, RED_PACKET_NOTIFY_ON,
+        RED_PACKET_DELAY_MODE,
         RED_PACKET_DELAY_FIXED_MS, RED_PACKET_DELAY_MIN_MS, RED_PACKET_DELAY_MAX_MS,
         RED_PACKET_THANKS_ON, RED_PACKET_THANKS_DELAY_SEC, RED_PACKET_THANKS_TEXT,
     )

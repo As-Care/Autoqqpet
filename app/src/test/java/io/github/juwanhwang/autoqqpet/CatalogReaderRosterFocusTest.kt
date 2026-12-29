@@ -155,4 +155,64 @@ class CatalogReaderRosterFocusTest {
         assertTrue(cache.loadFor("b:2").isBlank())
         assertTrue(r.cachedTiers().isEmpty())
     }
+
+    @Test fun goldGoalAndPointsTieBreakerPreferHigherGoldCareerOverFirstListedLowStarCareer() {
+        // 复现真机实测：彩虹画室(type=1, 1星涂鸦小徒) 排第 1 位，云朵梦舍(type=6, 4星织梦师) 排后面，
+        // 两者 45 分钟工分均为 +54 点(72/h)，但云朵梦舍 45 分钟 484 金币远高于彩虹画室 288 金币。
+        val careers = listOf(CareerInfo("彩虹画室", 1), CareerInfo("迷雾侦探所", 2), CareerInfo("云朵梦舍", 6))
+        fun jobsOf(type: Long): List<SceneOption> = when (type) {
+            1L -> listOf(
+                SceneOption("帮店主补招牌", 6411201L, true, cost = "体力5，清洁2", duration = "10分钟", reward = "71", extra = "+10点"),
+                SceneOption("公园写生摆摊", 6411202L, true, cost = "体力10，清洁4", duration = "45分钟", reward = "288", extra = "+54点"),
+            )
+            2L -> listOf(
+                SceneOption("跟踪可疑目标", 6421002L, true, cost = "体力10，清洁4", duration = "45分钟", reward = "263", extra = "+54点"),
+            )
+            6L -> listOf(
+                SceneOption("定制造梦剧场", 6464501L, true, cost = "体力5，清洁2", duration = "10分钟", reward = "119", extra = "+10点"),
+                SceneOption("解救失控噩梦", 6464502L, true, cost = "体力10，清洁4", duration = "45分钟", reward = "484", extra = "+54点"),
+            )
+            else -> emptyList()
+        }
+
+        // 1) 金币优先（solverMode=true, autoGoal=GOLD）：常态焦点必须选中云朵梦舍(type=6)，绝不落到涂鸦小徒(type=1)
+        CatalogReader.resetMemoryForTest()
+        val cacheGold = MemCache()
+        var now = at(9)
+        val goldReader = CatalogReader(
+            null, null,
+            RunnerConfig(solverMode = true, autoGoal = AutoGoal.GOLD, workCareerType = 0L),
+            {}, cacheGold,
+            fetchJobs = { t, _ -> jobsOf(t) },
+            fetchCareers = { careers },
+            fetchStage = { 4L },
+            fetchCourses = { emptyList() },
+            learnedGold = { null },
+        ).also { it.clock = { now } }
+        goldReader.read() // 全量首读暖缓存
+        now = at(9, 30)
+        val goldWarm = goldReader.read()
+        assertFalse(goldWarm.fullRefresh)
+        assertTrue(goldWarm.jobs.isNotEmpty())
+        assertTrue("金币优先应只拉最高净时薪职业云朵梦舍(type=6)，实际=${goldWarm.jobs.map { it.careerType }}", goldWarm.jobs.all { it.careerType == 6L })
+
+        // 2) 工分优先（solverMode=true, autoGoal=POINTS, workCareerType=0 自动）：工分并列 72/h 时按净金币决胜，同样优先云朵梦舍(type=6)
+        CatalogReader.resetMemoryForTest()
+        val cachePts = MemCache()
+        val ptsReader = CatalogReader(
+            null, null,
+            RunnerConfig(solverMode = true, autoGoal = AutoGoal.POINTS, workCareerType = 0L),
+            {}, cachePts,
+            fetchJobs = { t, _ -> jobsOf(t) },
+            fetchCareers = { careers },
+            fetchStage = { 4L },
+            fetchCourses = { emptyList() },
+            learnedGold = { null },
+        ).also { it.clock = { now } }
+        ptsReader.read()
+        now = at(10, 0)
+        val ptsWarm = ptsReader.read()
+        assertFalse(ptsWarm.fullRefresh)
+        assertTrue("工分并列时应按净金币决胜选中云朵梦舍(type=6)，实际=${ptsWarm.jobs.map { it.careerType }}", ptsWarm.jobs.all { it.careerType == 6L })
+    }
 }

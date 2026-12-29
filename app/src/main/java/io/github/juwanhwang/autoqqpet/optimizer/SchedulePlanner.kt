@@ -199,17 +199,28 @@ class SchedulePlanner(private val auto: DayPlanner) {
         st: Step, group: List<T>, pool: List<T>,
         subOf: (T) -> Long, durOf: (T) -> Int, nameOf: (T) -> String,
         maxDurationMin: Int = Int.MAX_VALUE,
+        allowClosestFallback: Boolean = false,
     ): List<T>? {
         val bounded = if (maxDurationMin < Int.MAX_VALUE) group.filter { durOf(it) <= maxDurationMin } else group
         if (bounded.isEmpty()) return null
+        // v2701 新版排班直接按课名/条目名点选（sub == 0）：同名仍在时间窗口内时精确命中该条目
+        if (st.sub <= 0L && st.itemName.isNotBlank()) {
+            val exactByName = bounded.filter { nameOf(it) == st.itemName }
+            if (exactByName.isNotEmpty()) return exactByName
+        }
         if (st.sub <= 0L && st.dur <= 0) return bounded
         val target = when {
             st.dur > 0 -> st.dur
             else -> group.firstOrNull { subOf(it) == st.sub }?.let(durOf)
                 ?: pool.firstOrNull { st.itemName.isNotBlank() && nameOf(it) == st.itemName }?.let(durOf)
-        } ?: return null
+        } ?: return if (allowClosestFallback) bounded else null
         if (target <= maxDurationMin) {
-            return bounded.filter { durOf(it) == target }.ifEmpty { null }
+            val exact = bounded.filter { durOf(it) == target }
+            if (exact.isNotEmpty()) return exact
+            if (!allowClosestFallback) return null
+            // v2701 动态委托（4 张随机时长）或升年级后课程时长变化：在同组内平滑就近匹配，绝不误报 NO_SUCH_SUB 停摆
+            val minDiff = bounded.minOf { kotlin.math.abs(durOf(it) - target) }
+            return bounded.filter { kotlin.math.abs(durOf(it) - target) == minDiff }.ifEmpty { bounded }
         }
         // 临近零点等时间窗口上限保护：目标时长超过剩余时间时自动降档，选不超过上限的最大可行档位
         val bestFitDur = bounded.maxOfOrNull(durOf) ?: return null
@@ -225,6 +236,56 @@ class SchedulePlanner(private val auto: DayPlanner) {
         // 不看 s.penalizedSubs：降效是自动模式的取舍依据；排班里用户点名要做的档，降效了也做。
         return when (st.kind) {
             StepKind.STUDY -> {
+                // v2701 自定义排班钉住学院/年级或精确课程 eventId：该课程可能不在宠物当前最高年级快照中，
+                // 优先尝试在当前快照中校验学费/时长，若跨学园/跨年级则直接透传给 AutoRunner.resolveV2701StudyOffer 按指定学院/年级现读。
+                if (st.hasPinnedSchool || st.hasPinnedCourse) {
+                    val explicitAttr = when (st.attr) {
+                        "力量" -> io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH
+                        "智力" -> io.github.juwanhwang.autoqqpet.pet.Attr.INTEL
+                        "魅力" -> io.github.juwanhwang.autoqqpet.pet.Attr.CHARM
+                        "均衡" -> auto.studyAttrOrder.firstOrNull()
+                        else -> null
+                    }
+                    val snapMatch = if (st.hasPinnedCourse) {
+                        s.courses.firstOrNull { it.v2701EventId == st.eventId }
+                    } else null
+                    if (snapMatch != null) {
+                        if (!snapMatch.canDo) return block(BlockReason.NOT_DOABLE)
+                        if (maxDurationMin < Int.MAX_VALUE && snapMatch.durationMin > maxDurationMin) {
+                            return block(BlockReason.NO_SUCH_SUB)
+                        }
+                        if (s.gold - snapMatch.fee < auto.goldReserve) return block(BlockReason.NO_MONEY)
+                        return Pick(
+                            Decision(
+                                kind = Kind.STUDY,
+                                detail = snapMatch.name,
+                                reason = "排班钉课「${snapMatch.name}」",
+                                sub = snapMatch.subEventType,
+                                targetAttr = explicitAttr ?: snapMatch.attr.takeIf { it != io.github.juwanhwang.autoqqpet.pet.Attr.NONE && it != io.github.juwanhwang.autoqqpet.pet.Attr.RANDOM },
+                                v2701EventId = snapMatch.v2701EventId,
+                                schoolStage = st.schoolStage,
+                                schoolGrade = st.schoolGrade,
+                            ),
+                        )
+                    }
+                    if (s.gold < auto.goldReserve) return block(BlockReason.NO_MONEY)
+                    val label = st.itemName.ifBlank {
+                        val sch = st.schoolDisplayLabel()
+                        if (sch.isNotEmpty()) "$sch·${st.attr.ifBlank { "自动" }}" else st.eventId
+                    }
+                    return Pick(
+                        Decision(
+                            kind = Kind.STUDY,
+                            detail = label,
+                            reason = if (st.hasPinnedCourse) "排班钉课「$label」" else "排班指定学园「${st.schoolDisplayLabel()}」",
+                            sub = 0L,
+                            targetAttr = explicitAttr,
+                            v2701EventId = st.eventId,
+                            schoolStage = st.schoolStage,
+                            schoolGrade = st.schoolGrade,
+                        ),
+                    )
+                }
                 val pool = s.courses.filter { it.canDo && it.durationMin > 0 }
                 if (pool.isEmpty()) return block(BlockReason.NOT_DOABLE)
                 val group = when {
@@ -234,25 +295,48 @@ class SchedulePlanner(private val auto: DayPlanner) {
                     else -> pool.filter { attrCn(it.attr) == st.attr }
                 }
                 if (group.isEmpty()) return block(BlockReason.NO_SUCH_SUB)
-                val tiered = pinnedPool(st, group, pool, { it.subEventType }, { it.durationMin }, { it.name }, maxDurationMin)
-                    ?: return block(BlockReason.NO_SUCH_SUB)
+                val isV2701 = group.any { it.v2701EventId.isNotEmpty() }
+                val tiered = pinnedPool(
+                    st, group, pool, { it.subEventType }, { it.durationMin }, { it.name },
+                    maxDurationMin, allowClosestFallback = isV2701,
+                ) ?: return block(BlockReason.NO_SUCH_SUB)
                 val canPay = tiered.filter { s.gold - it.fee >= auto.goldReserve }
                 if (canPay.isEmpty()) return block(BlockReason.NO_MONEY)
                 // rate 只排序不拦步：疲劳后读数变低、甚至 rate ≤ 0，用户排的课照上
                 // （与 v2.1.1 冒险“目录写属性+0 不等于白跑”的口径一致）
                 val best = canPay.maxByOrNull { auto.courseRate(it) } ?: return block(BlockReason.NOT_DOABLE)
-                Pick(Decision(Kind.STUDY, best.name, "学习 rate=${"%.1f".format(auto.courseRate(best))}", best.subEventType))
+                val explicitAttr = when (st.attr) {
+                    "力量" -> io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH
+                    "智力" -> io.github.juwanhwang.autoqqpet.pet.Attr.INTEL
+                    "魅力" -> io.github.juwanhwang.autoqqpet.pet.Attr.CHARM
+                    "均衡" -> best.attr.takeIf { it != io.github.juwanhwang.autoqqpet.pet.Attr.NONE && it != io.github.juwanhwang.autoqqpet.pet.Attr.RANDOM }
+                    else -> null
+                }
+                Pick(
+                    Decision(
+                        Kind.STUDY, best.name, "学习 rate=${"%.1f".format(auto.courseRate(best))}",
+                        best.subEventType, targetAttr = explicitAttr, v2701EventId = best.v2701EventId,
+                    ),
+                )
             }
             StepKind.WORK -> {
                 val pool = s.jobs.filter { it.canDo && it.durationMin > 0 }
                 if (pool.isEmpty()) return block(BlockReason.NOT_DOABLE)
                 val group = if (st.career <= 0L) pool else pool.filter { it.careerType == st.career }
                 if (group.isEmpty()) return block(BlockReason.NO_SUCH_SUB)
-                val tiered = pinnedPool(st, group, pool, { it.subEventType }, { it.durationMin }, { it.name }, maxDurationMin)
-                    ?: return block(BlockReason.NO_SUCH_SUB)
+                val isV2701 = group.any { it.v2701EventId.isNotEmpty() }
+                val tiered = pinnedPool(
+                    st, group, pool, { it.subEventType }, { it.durationMin }, { it.name },
+                    maxDurationMin, allowClosestFallback = isV2701,
+                ) ?: return block(BlockReason.NO_SUCH_SUB)
                 // 同学习：rate 只排序不拦步，用户排的工照打
                 val best = tiered.maxByOrNull { auto.jobRate(it) } ?: return block(BlockReason.NOT_DOABLE)
-                Pick(Decision(Kind.WORK, best.name, "打工 rate=${"%.1f".format(auto.jobRate(best))}", best.subEventType))
+                Pick(
+                    Decision(
+                        Kind.WORK, best.name, "打工 rate=${"%.1f".format(auto.jobRate(best))}",
+                        best.subEventType, v2701EventId = best.v2701EventId,
+                    ),
+                )
             }
             StepKind.ADVENTURE -> {
                 if (s.adventureLeft <= 0) return block(BlockReason.QUOTA)

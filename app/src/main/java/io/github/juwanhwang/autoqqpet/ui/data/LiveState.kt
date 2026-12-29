@@ -269,6 +269,8 @@ class LiveState(context: Context) {
             modeReturnAt = backend.modeReturnAt,
             modeReturnTo = backend.modeReturnTo,
             modeReturnFrom = backend.modeReturnFrom,
+            fatigueAction = backend.fatigueAction,
+            fatigueStudyAttr = backend.fatigueStudyAttr,
             status = status,
             lastHeartbeatAt = hbAt,
             nextWakeAt = StatusStore.nextWakeAt,

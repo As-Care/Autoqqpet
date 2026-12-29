@@ -65,9 +65,14 @@ object RunnerDiagnostics {
                     if (d.trace.isNotEmpty()) appendLine("【依据】${d.trace}")
                 }
             }
-            s.courses.take(12).forEach { appendLine("  课 ${it.name} ${it.durationMin}min +${it.attrGain}${it.attr} 学费${it.fee} can=${it.canDo} rate=${"%.1f".format(planner.courseRate(it))}") }
+            s.courses.take(12).forEach {
+                val v27Tag = if (it.v2701EventId.isNotEmpty()) "[v2701]" else ""
+                val creditTag = if (it.credit > 0) " 学分${it.credit}" else ""
+                appendLine("  课$v27Tag ${it.name} ${it.durationMin}min +${it.attrGain}${it.attr}$creditTag 学费${it.fee} can=${it.canDo} rate=${"%.1f".format(planner.courseRate(it))}")
+            }
             s.jobs.take(16).forEach {
-                appendLine("  岗 ${it.name} ${it.durationMin}min 金币${if (it.incomeKnown) it.income.toString() + (if (it.incomeLearned) "(实收均值)" else "") else "?"} 工分${it.points} can=${it.canDo} rate=${"%.1f".format(planner.jobRate(it))}")
+                val v27Tag = if (it.v2701EventId.isNotEmpty()) "[v2701/${io.github.juwanhwang.autoqqpet.pet.V2701Proto.qualityLabel(it.quality)}]" else ""
+                appendLine("  岗$v27Tag ${it.name} ${it.durationMin}min 金币${if (it.incomeKnown) it.income.toString() + (if (it.incomeLearned) "(实收均值)" else "") else "?"} 工分${it.points} can=${it.canDo} rate=${"%.1f".format(planner.jobRate(it))}")
             }
             s.adventures.forEach { appendLine("  冒险 ${it.name} ${if (it.durationSec in 1..299) "${it.durationSec}s" else "${it.durationMin}min"} can=${it.canDo} rate=${"%.1f".format(planner.adventureRate(it))}") }
         }

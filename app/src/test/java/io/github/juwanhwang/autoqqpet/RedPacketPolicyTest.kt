@@ -118,8 +118,9 @@ class RedPacketPolicyTest {
         assertEquals("新年快乐", grabPwd.passwordText)
         assertTrue(RedPacketPolicy.decide(cfg.copy(passwordOn = false), pwdPkt, now) is RedPacketPolicy.Decision.Skip)
 
-        // 4. 语音/画图等不支持红包自动跳过
-        assertTrue(RedPacketPolicy.decide(cfg, basePacket(redChannel = 65536), now) is RedPacketPolicy.Decision.Skip)
+        // 4. 语音红包默认关闭开关时跳过；K歌(131072)/画图(1000001)等不支持红包自动跳过
+        assertTrue(RedPacketPolicy.decide(cfg, basePacket(redChannel = 65536, title = "新年快乐"), now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(cfg, basePacket(redChannel = 131072, title = "唱歌"), now) is RedPacketPolicy.Decision.Skip)
         assertTrue(RedPacketPolicy.decide(cfg, basePacket(redChannel = 1000001), now) is RedPacketPolicy.Decision.Skip)
 
         // 5. 超过 90 秒的历史消息跳过（防重连同步历史误抢）
@@ -426,5 +427,152 @@ class RedPacketPolicyTest {
         assertTrue(already1 is RedPacketPolicy.GrabOutcome.AlreadyGrabbedByMe)
         assertTrue(already10 is RedPacketPolicy.GrabOutcome.AlreadyGrabbedByMe)
         assertFalse(RedPacketPolicy.shouldSendThanks(cfgAllowSelf.copy(thanksOn = true), already1, isFromSelf = false))
+    }
+
+    @Test
+    fun threeTypeSwitchesNormalPasswordVoiceControlLiveAndSweepIndependently() {
+        val now = 1_798_100_000L
+        val normalPkt = basePacket(redChannel = 1, title = "恭喜发财", msgTimeSec = now - 5L)
+        val exclusivePkt = basePacket(redChannel = 1024, grapUin = listOf(10001L), title = "给你的", msgTimeSec = now - 5L)
+        val pwdPkt = basePacket(redChannel = 32, title = "新年快乐", msgTimeSec = now - 5L)
+        val voicePkt = basePacket(redChannel = 65536, title = "大家发财", msgTimeSec = now - 5L)
+
+        // 1. 关闭「普通及拼手气」，仅开「口令」与「语音」
+        val onlyPwdAndVoice = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.BLACKLIST,
+            normalOn = false,
+            passwordOn = true,
+            voiceOn = true,
+        )
+        assertTrue(RedPacketPolicy.decide(onlyPwdAndVoice, normalPkt, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(onlyPwdAndVoice, normalPkt, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(onlyPwdAndVoice, exclusivePkt, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decideSweep(onlyPwdAndVoice, exclusivePkt, now) is RedPacketPolicy.Decision.Skip)
+
+        val grabPwd = RedPacketPolicy.decide(onlyPwdAndVoice, pwdPkt, now) as RedPacketPolicy.Decision.Grab
+        assertEquals(RedPacketPolicy.PacketKind.PASSWORD, grabPwd.kind)
+        assertTrue(grabPwd.needSendPassword)
+        assertEquals("新年快乐", grabPwd.passwordText)
+        assertEquals("新年快乐", grabPwd.answerText)
+
+        // 语音红包：不发文字消息（needSendPassword=false），但 answerText 携带语音口令，channel=65536
+        val grabVoice = RedPacketPolicy.decide(onlyPwdAndVoice, voicePkt, now) as RedPacketPolicy.Decision.Grab
+        assertEquals(RedPacketPolicy.PacketKind.VOICE, grabVoice.kind)
+        assertEquals(RedPacketPolicy.CHANNEL_VOICE, grabVoice.channel)
+        assertFalse("语音红包不应在群里发送文字消息", grabVoice.needSendPassword)
+        assertEquals("", grabVoice.passwordText)
+        assertEquals("大家发财", grabVoice.answerText)
+
+        val sweepVoice = RedPacketPolicy.decideSweep(onlyPwdAndVoice, voicePkt, now) as RedPacketPolicy.Decision.Grab
+        assertEquals(RedPacketPolicy.PacketKind.VOICE, sweepVoice.kind)
+        assertEquals(RedPacketPolicy.CHANNEL_VOICE, sweepVoice.channel)
+        assertFalse(sweepVoice.needSendPassword)
+        assertEquals("大家发财", sweepVoice.answerText)
+
+        // 语音口令为空时跳过
+        assertTrue(RedPacketPolicy.decide(onlyPwdAndVoice, voicePkt.copy(title = "   "), now) is RedPacketPolicy.Decision.Skip)
+
+        // 2. 仅开「普通及拼手气」，关闭「口令」与「语音」
+        val onlyNormal = onlyPwdAndVoice.copy(normalOn = true, passwordOn = false, voiceOn = false)
+        assertTrue(RedPacketPolicy.decide(onlyNormal, normalPkt, now) is RedPacketPolicy.Decision.Grab)
+        assertTrue(RedPacketPolicy.decide(onlyNormal, exclusivePkt, now) is RedPacketPolicy.Decision.Grab)
+        assertTrue(RedPacketPolicy.decide(onlyNormal, pwdPkt, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(onlyNormal, voicePkt, now) is RedPacketPolicy.Decision.Skip)
+    }
+
+    @Test
+    fun keywordFilterBlocksBaitPacketsIncludingObfuscatedTextAndRespectsListOrder() {
+        val now = 1_798_100_000L
+        // 1. 解析、编码与预览格式
+        val parsed = RedPacketPolicy.parseKeywords("挂、瓜，外挂, 卦\n外卦 外瓜|桂;开桂；测挂 钓鱼 挂")
+        assertEquals(RedPacketPolicy.DEFAULT_FILTER_KEYWORDS_LIST, parsed)
+        assertEquals(RedPacketPolicy.DEFAULT_FILTER_KEYWORDS, RedPacketPolicy.encodeKeywords(parsed))
+        assertEquals("挂、瓜、外挂、卦、外卦、外瓜、桂、开桂、…", RedPacketPolicy.formatKeywordsPreview(parsed))
+        assertEquals("未设置（不过滤）", RedPacketPolicy.formatKeywordsPreview(emptyList()))
+
+        // 2. 直接命中、大小写忽略、插空格与零宽字符混淆均拦截
+        assertEquals("外挂", RedPacketPolicy.matchBlockedKeyword("测试外挂专用", listOf("外挂")))
+        assertEquals("外挂", RedPacketPolicy.matchBlockedKeyword("领了是外 挂", listOf("外挂")))
+        assertEquals("开桂", RedPacketPolicy.matchBlockedKeyword("开\u200B桂死全家", listOf("开桂")))
+        assertEquals("bot", RedPacketPolicy.matchBlockedKeyword("Anti-BOT Trap", listOf("bot")))
+        assertNull(RedPacketPolicy.matchBlockedKeyword("恭喜发财大吉大利", parsed))
+
+        val cfg = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.WHITELIST,
+            selectedGroups = setOf("900001"),
+            normalOn = true,
+            passwordOn = true,
+            voiceOn = true,
+            keywordFilterOn = true,
+            filterKeywords = parsed,
+        )
+
+        // 3. 白名单内群聊命中关键词 → 实时与补领一律跳过（覆盖普通/口令/语音）
+        val baitNormal = basePacket(peerUin = "900001", redChannel = 1, title = "领的都是开桂", msgTimeSec = now - 5L)
+        val baitPwd = basePacket(peerUin = "900001", redChannel = 32, title = "我是外 挂", msgTimeSec = now - 5L)
+        val baitVoice = basePacket(peerUin = "900001", redChannel = 65536, title = "测挂红包", msgTimeSec = now - 5L)
+
+        val skipNormal = RedPacketPolicy.decide(cfg, baitNormal, now) as RedPacketPolicy.Decision.Skip
+        assertTrue(skipNormal.reason.contains("命中过滤关键词"))
+        assertTrue(RedPacketPolicy.decideSweep(cfg, baitNormal, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(cfg, baitPwd, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(RedPacketPolicy.decide(cfg, baitVoice, now) is RedPacketPolicy.Decision.Skip)
+
+        // 4. 不在白名单的群聊先被白名单拦截，不会误报关键词过滤日志
+        val outOfWlBait = baitNormal.copy(peerUin = "999999")
+        val skipWl = RedPacketPolicy.decide(cfg, outOfWlBait, now) as RedPacketPolicy.Decision.Skip
+        assertTrue(skipWl.reason.contains("不在白名单内"))
+
+        // 5. 关闭关键词过滤开关或清空词表后恢复正常放行
+        assertTrue(RedPacketPolicy.decide(cfg.copy(keywordFilterOn = false), baitNormal, now) is RedPacketPolicy.Decision.Grab)
+        assertTrue(RedPacketPolicy.decide(cfg.copy(filterKeywords = emptyList()), baitNormal, now) is RedPacketPolicy.Decision.Grab)
+    }
+
+    @Test
+    fun notificationCopyVoiceHistoryAndNewSettingKeysWorkCorrectly() {
+        val grpPkt = basePacket(
+            chatType = RedPacketPolicy.CHAT_TYPE_GROUP,
+            peerUin = "900001",
+            senderUin = "20002",
+            redChannel = 65536,
+            title = "恭喜发财",
+        ).copy(peerName = "核心玩家群", senderName = "张三", msgSeq = 12345L, msgId = 987654321L)
+        val grpCopy = RedPacketPolicy.formatGrabNotification(grpPkt, RedPacketPolicy.PacketKind.VOICE, 666L)
+        assertEquals("领到语音红包 +6.66 元", grpCopy.title)
+        assertEquals("群「核心玩家群」 · 张三：「恭喜发财」", grpCopy.content)
+        assertTrue(grpCopy.bigText.contains("点击定位到原红包消息"))
+
+        val c2cPkt = basePacket(
+            chatType = RedPacketPolicy.CHAT_TYPE_C2C,
+            peerUin = "20002",
+            senderUin = "20002",
+            title = "喝奶茶",
+        ).copy(peerName = "阿龙", senderName = "阿龙")
+        val c2cCopy = RedPacketPolicy.formatGrabNotification(c2cPkt, RedPacketPolicy.PacketKind.NORMAL_OR_LUCKY, 1888L)
+        assertEquals("领到红包 +18.88 元", c2cCopy.title)
+        assertEquals("好友「阿龙」：「喝奶茶」", c2cCopy.content)
+
+        // 语音红包记录编解码与展示名
+        assertEquals(RedPacketRecord.KIND_VOICE, RedPacketRecord.kindCodeOf(RedPacketPolicy.PacketKind.VOICE))
+        val voiceRec = RedPacketRecord(
+            id = "voice_1",
+            atMs = 1_798_100_000_000L,
+            chatType = RedPacketPolicy.CHAT_TYPE_GROUP,
+            peerUin = "900001",
+            kind = RedPacketRecord.KIND_VOICE,
+            status = RedPacketRecord.STATUS_OK,
+            amountFen = 666L,
+        )
+        assertEquals("语音红包", RedPacketRecord.parse(voiceRec.encode())?.kindLabel)
+
+        // 新增 SettingKeys 默认值核验
+        assertEquals(true, SettingKeys.RED_PACKET_NORMAL_ON.default)
+        assertEquals(true, SettingKeys.RED_PACKET_PASSWORD_ON.default)
+        assertEquals(false, SettingKeys.RED_PACKET_VOICE_ON.default)
+        assertEquals(true, SettingKeys.RED_PACKET_KEYWORD_FILTER_ON.default)
+        assertEquals(RedPacketPolicy.DEFAULT_FILTER_KEYWORDS, SettingKeys.RED_PACKET_FILTER_KEYWORDS.default)
+        assertEquals(true, SettingKeys.RED_PACKET_NOTIFY_ON.default)
     }
 }

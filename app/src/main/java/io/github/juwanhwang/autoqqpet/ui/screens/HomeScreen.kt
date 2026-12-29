@@ -76,6 +76,7 @@ import io.github.juwanhwang.autoqqpet.ui.UpdateChecker
 import io.github.juwanhwang.autoqqpet.ui.components.AevumButton
 import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
 import io.github.juwanhwang.autoqqpet.ui.components.AevumDialogHost
+import io.github.juwanhwang.autoqqpet.ui.components.AevumSwitch
 import io.github.juwanhwang.autoqqpet.ui.components.BigToggle
 import io.github.juwanhwang.autoqqpet.ui.components.ButtonTone
 import io.github.juwanhwang.autoqqpet.ui.components.DialogSpec
@@ -603,6 +604,23 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                     contentDescription = "只冒险时固定刷哪个冒险",
                                 )
                             }
+                        }
+                        AnimatedVisibility(
+                            visible = snap.mode != "rank",
+                            enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                            exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+                        ) {
+                            FatiguePostActionCard(
+                                snap = snap,
+                                onToggle = { enabled ->
+                                    backend.setFatigueAction(if (enabled) "study_unfinished" else "none")
+                                    live.refresh()
+                                },
+                                onSelectAttr = { attr ->
+                                    backend.setFatigueStudyAttr(attr)
+                                    live.refresh()
+                                },
+                            )
                         }
                     }
                 }
@@ -1545,5 +1563,108 @@ private fun ForceRestartQQBar(
         }
         Spacer(Modifier.width(Space.sm))
         Pill(if (busy) "处理中" else "重启", tint)
+    }
+}
+
+/**
+ * 首页「疲劳后动作」快捷卡片：挂在「怎么干活」卡片区下方（冲榜模式隐藏，优先级仅低于冲榜）。
+ * 满 8 小时进入疲劳期后，优先扫描各学园未结课课程并补修，收割结课额外属性奖励；
+ * 支持一键开关与属性筛选（自动=全属性 / 力量 / 智力 / 魅力）。
+ */
+@Composable
+private fun FatiguePostActionCard(
+    snap: PetSnapshot,
+    onToggle: (Boolean) -> Unit,
+    onSelectAttr: (String) -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val reduced = reducedMotion
+    val enabled = snap.fatigueAction == "study_unfinished"
+    val todayMin = snap.today?.planningStudyWorkMinutes ?: snap.today?.studyWorkMinutes ?: 0
+    val isTiredNow = snap.today?.tired == true || todayMin >= io.github.juwanhwang.autoqqpet.optimizer.FATIGUE_CAP_MIN
+    val statusBadge = when {
+        !enabled -> null
+        isTiredNow -> "已疲劳 · 接管中"
+        todayMin > 0 -> "今日 ${Copy.duration(todayMin)} / 8小时"
+        else -> "满 8 小时自动接管"
+    }
+    Column {
+        SectionLabel(
+            "疲劳后动作",
+            trailing = {
+                statusBadge?.let {
+                    Text(it, style = AevumType.label, color = if (isTiredNow) c.accent else c.inkMuted)
+                }
+            },
+        )
+        AevumCard(contentPadding = PaddingValues(Space.lg)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(Radius.md))
+                    .clickable(role = Role.Switch) {
+                        if (!enabled) haptics.toggleOn() else haptics.toggleOff()
+                        onToggle(!enabled)
+                    }
+                    .padding(vertical = Space.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GlyphBadge(Glyphs.Book, if (enabled) c.study else c.inkMuted, size = 34.dp)
+                Spacer(Modifier.width(Space.md))
+                Column(Modifier.weight(1f)) {
+                    Text("疲劳后补修未结课课程", style = AevumType.bodyStrong, color = c.ink)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        if (enabled) {
+                            "优先级仅低于冲榜；满 8 小时后自动学未结课课程拿结课属性奖励，清完或触底回原模式"
+                        } else {
+                            "满 8 小时疲劳后自动扫描并补修以前未结课的课程，专门赚取结课额外属性奖励"
+                        },
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                    )
+                }
+                Spacer(Modifier.width(Space.sm))
+                AevumSwitch(checked = enabled)
+            }
+            AnimatedVisibility(
+                visible = enabled,
+                enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+            ) {
+                Column {
+                    Spacer(Modifier.height(Space.md))
+                    Text(
+                        "补修课程属性",
+                        style = AevumType.label,
+                        color = c.inkMuted,
+                        modifier = Modifier.padding(bottom = Space.xs),
+                    )
+                    val attrOptions = listOf(
+                        SegmentOption("auto", "自动"),
+                        SegmentOption("力量", "力量"),
+                        SegmentOption("智力", "智力"),
+                        SegmentOption("魅力", "魅力"),
+                    )
+                    SegmentedPicker(
+                        options = attrOptions,
+                        selectedKey = snap.fatigueStudyAttr.ifBlank { "auto" },
+                        onSelect = { onSelectAttr(it) },
+                        contentDescription = "疲劳后补修课程属性",
+                    )
+                    Spacer(Modifier.height(Space.xs))
+                    Text(
+                        when (snap.fatigueStudyAttr) {
+                            "力量", "智力", "魅力" -> "仅补修「${snap.fatigueStudyAttr}」属性中尚未结课（有结课奖励）的课程，优先差 1 节结课的短课"
+                            else -> "自动：只要是尚未结课、还有结课属性奖励的课程（力/智/魅）都会自动补修，优先差 1 节结课的短课"
+                        },
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                        modifier = Modifier.padding(horizontal = Space.xs),
+                    )
+                }
+            }
+        }
     }
 }

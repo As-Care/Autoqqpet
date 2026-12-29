@@ -198,6 +198,9 @@ data class RunnerConfig(
     val hourglassMinRemainMin: Int = 30,
     val hourglassReserve: Int = 0,
     val hourglassMaxPerTask: Int = 10,
+    // —— 疲劳后动作（优先级仅低于冲榜） ——
+    val fatigueAction: String = FATIGUE_ACTION_NONE,
+    val fatigueStudyAttr: String = FATIGUE_ATTR_AUTO,
 ) {
     /** 聚合后的大小号联动策略配置快照。 */
     val linkConfig: AccountLinkPolicy.Config
@@ -312,6 +315,10 @@ data class RunnerConfig(
     val effectiveStudyItemOn: Boolean get() = studyItemOn || (rankMode && rankTrack == RankPlanner.Track.STUDY)
     val effectiveHiredPollOn: Boolean get() = hiredPollOn || rankMode
 
+    /** 疲劳后动作是否开启「补修未结课课程」（优先级仅低于冲榜）。 */
+    val fatigueStudyUnfinishedOn: Boolean
+        get() = !rankMode && fatigueAction == FATIGUE_ACTION_STUDY_UNFINISHED
+
     /** 是否应由结算后/定时杂事触发职业树自动解锁。 */
     fun shouldRunPeriodicJobUnlock(): Boolean =
         jobAutoUnlockOn && (jobAutoUnlockScope == JobAutoUnlocker.SCOPE_ALL || careerMode)
@@ -321,6 +328,10 @@ data class RunnerConfig(
         const val RANK_SETTLE_BUFFER_MS: Long = 2_000L
         /** 极致冲榜模式结算缓冲（ms）：配合 135004 短重试将每轮衔接压缩至 3~5s。 */
         const val RANK_TURBO_SETTLE_BUFFER_MS: Long = 1_200L
+
+        const val FATIGUE_ACTION_NONE = "none"
+        const val FATIGUE_ACTION_STUDY_UNFINISHED = "study_unfinished"
+        const val FATIGUE_ATTR_AUTO = "auto"
 
         fun attrOf(name: String): Attr = when (name) { "智力" -> Attr.INTEL; "魅力" -> Attr.CHARM; else -> Attr.STRENGTH }
 
@@ -466,6 +477,8 @@ data class RunnerConfig(
                 hourglassMinRemainMin = K.int(sp, K.HOURGLASS_MIN_REMAIN_MIN),
                 hourglassReserve = K.int(sp, K.HOURGLASS_RESERVE),
                 hourglassMaxPerTask = K.int(sp, K.HOURGLASS_MAX_PER_TASK),
+                fatigueAction = K.string(sp, K.FATIGUE_ACTION),
+                fatigueStudyAttr = K.string(sp, K.FATIGUE_STUDY_ATTR),
             )
         }
     }
@@ -481,5 +494,5 @@ data class RunnerConfig(
             "冲榜=${rankTrack.key}/${rankAfterDone}/${rankPrevMode}${if (rankPkOn) "/带PK" else ""}${if (rankTurboOn) "/极致" else ""}${if (rankTargetWeekMonday > 0) "/周=$rankTargetWeekMonday" else ""} " +
             "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"} " +
             "大小号联动=${if (!linkOn) "关" else "开(大号=${linkConfig.cleanMainUin.ifEmpty { "无" }} 保镖PK=${if (linkPkHireOn) "$linkPkHireTarget${if (linkPkCycleRehireOn) if (linkPkFillTenOn) "/刷金满10" else "/刷金" else ""}" else "0"} 强雇打工=${if (effectiveLinkWorkHireOn) "$linkWorkWaitPolicy${if (linkWorkCapFallback) "/上限放行" else ""}" else "关"} 送败=${if (linkPkLoseOn) "$linkPkLoseTarget/$linkPkLoseTiming" else "关"} 伙伴=${linkConfig.partnerUinSet().size}/$linkPartnerRecallMode)"} " +
-            "v2701=(刷单=${if (workRefreshOn) "$workOfferStrategy/$workRefreshMinQuality/券=${if (workRefreshTicketOn) "≤$workRefreshMaxTickets(留$workRefreshTicketReserve)" else "关"}" else "关"} 沙漏=${if (hourglassOn) "$hourglassScope/$hourglassStrategy/$hourglassFatigueMode(留$hourglassReserve/趟≤$hourglassMaxPerTask)" else "关"} 学广告=$effectiveAdStudyOn)"
+            "v2701=(刷单=${if (workRefreshOn) "$workOfferStrategy/$workRefreshMinQuality/券=${if (workRefreshTicketOn) "≤$workRefreshMaxTickets(留$workRefreshTicketReserve)" else "关"}" else "关"} 沙漏=${if (hourglassOn) "$hourglassScope/$hourglassStrategy/$hourglassFatigueMode(留$hourglassReserve/趟≤$hourglassMaxPerTask)" else "关"} 学广告=$effectiveAdStudyOn 疲劳动作=${if (fatigueAction == FATIGUE_ACTION_STUDY_UNFINISHED) "补修未结课/$fatigueStudyAttr" else "关"})"
 }

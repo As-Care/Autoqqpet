@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -23,7 +24,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,9 +39,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.juwanhwang.autoqqpet.pet.DailyReport
 import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 import io.github.juwanhwang.autoqqpet.ui.Copy
@@ -186,12 +193,13 @@ internal fun AttrsCard(attrs: FullSnapshot.Attrs?, exp: FullSnapshot.Exp?, targe
         })
         AevumCard(contentPadding = PaddingValues(Space.lg)) {
             if (attrs != null) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                val attrTiles = buildList {
                     listOf("力量" to attrs.strength, "智力" to attrs.intel, "魅力" to attrs.charm).forEach { (k, v) ->
-                        Stat(k, "$v", if (k == target) c.accent else c.ink, Modifier.weight(1f))
+                        add(StatTile(k, "$v", if (k == target) c.accent else c.ink))
                     }
-                    Stat("战力", "${attrs.power}", c.warning, Modifier.weight(1f))
+                    add(StatTile("战力", "${attrs.power}", c.warning))
                 }
+                ResponsiveStatGrid(items = attrTiles, preferredColumns = 4, compactColumns = 2)
             }
             if (exp != null && exp.cap > 0) {
                 if (attrs != null) Spacer(Modifier.height(Space.lg))
@@ -245,20 +253,17 @@ internal fun YesterdayCard(r: FullSnapshot.DayReport, onOpenHistory: (() -> Unit
         ) {
             Text(headline(r), style = AevumType.bodyStrong, color = c.ink)
             Spacer(Modifier.height(Space.md))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
-                Stat("学习", "${r.study}", c.study, Modifier.weight(1f), unit = "次")
-                Stat("打工", "${r.work}", c.work, Modifier.weight(1f), unit = "次")
-                Stat("冒险", "${r.adventure}", c.adventure, Modifier.weight(1f), unit = "次")
-                Stat("金币", (if (up) "+" else "−") + abs(r.goldDelta), if (up) c.success else c.danger, Modifier.weight(1f))
-            }
-            // 第二排：昨日实收涨幅（魅力/智力/力量/工分），紧贴第一排正下方，口径固定、不随今日目标变；没有就是 +0
-            Spacer(Modifier.height(Space.sm))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
-                Stat("魅力", "+${r.rewardGain("魅力")}", c.care, Modifier.weight(1f))
-                Stat("智力", "+${r.rewardGain("智力")}", c.study, Modifier.weight(1f))
-                Stat("力量", "+${r.rewardGain("力量")}", c.adventure, Modifier.weight(1f))
-                Stat("工分", "+${r.rewardGain("工分")}", c.work, Modifier.weight(1f))
-            }
+            val tiles = listOf(
+                StatTile("学习", "${r.study}", c.study, unit = "次"),
+                StatTile("打工", "${r.work}", c.work, unit = "次"),
+                StatTile("冒险", "${r.adventure}", c.adventure, unit = "次"),
+                StatTile("金币", (if (up) "+" else "−") + abs(r.goldDelta), if (up) c.success else c.danger),
+                StatTile("魅力", "+${r.rewardGain("魅力")}", c.care),
+                StatTile("智力", "+${r.rewardGain("智力")}", c.study),
+                StatTile("力量", "+${r.rewardGain("力量")}", c.adventure),
+                StatTile("工分", "+${r.rewardGain("工分")}", c.work),
+            )
+            ResponsiveStatGrid(items = tiles, preferredColumns = 4, compactColumns = 3)
             val extras = buildList {
                 if (r.pk > 0) add("PK ${r.pk} 场赢 ${r.pkWin}")
                 if (r.hire > 0) add("雇佣 ${r.hire} 次")
@@ -281,22 +286,106 @@ private fun headline(r: FullSnapshot.DayReport): String {
     return if (busy <= 0) "昨天基本在休息，金币$sign。" else "忙了 ${Copy.duration(busy)}，金币$sign。"
 }
 
+private data class StatTile(
+    val label: String,
+    val value: String,
+    val tint: Color,
+    val unit: String? = null,
+) {
+    /** 估算单格文本占用字符数（带单位时额外计 2 字符宽）。 */
+    val displayChars: Int get() = value.length + if (unit != null) 2 else 0
+}
+
+/**
+ * 响应式统计格子列数决策（纯函数，可直接单测）：
+ * - 大屏（4 列下单格有效宽度足够容纳当前最大数值）保持每行 4 个；
+ * - 小屏、系统大字体，或出现 `+40838` 等 6 位以上大数值在 4 列下单格放不下时，自动降为每行 [compactColumns] 个（昨日卡片为 3 个），
+ *   彻底避免小屏下金币/战力末尾数字被裁切。
+ */
+internal fun statGridColumns(
+    availableWidthDp: Float,
+    fontScale: Float,
+    maxDisplayChars: Int,
+    preferredColumns: Int = 4,
+    compactColumns: Int = 3,
+    gapDp: Float = 8f,
+): Int {
+    if (preferredColumns <= compactColumns) return preferredColumns.coerceAtLeast(1)
+    val safeScale = fontScale.coerceAtLeast(1f)
+    val perTileDp = (availableWidthDp - gapDp * (preferredColumns - 1)) / preferredColumns
+    val effectiveTileDp = perTileDp / safeScale
+    val minTileFor4 = when {
+        maxDisplayChars >= 7 -> 88f
+        maxDisplayChars >= 6 -> 80f
+        else -> 74f
+    }
+    return if (effectiveTileDp >= minTileFor4) preferredColumns else compactColumns
+}
+
+@Composable
+private fun ResponsiveStatGrid(
+    items: List<StatTile>,
+    preferredColumns: Int = 4,
+    compactColumns: Int = 3,
+) {
+    val fontScale = LocalDensity.current.fontScale
+    val maxChars = items.maxOfOrNull { it.displayChars } ?: 0
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val cols = statGridColumns(
+            availableWidthDp = maxWidth.value,
+            fontScale = fontScale,
+            maxDisplayChars = maxChars,
+            preferredColumns = preferredColumns,
+            compactColumns = compactColumns,
+            gapDp = Space.sm.value,
+        )
+        val rows = items.chunked(cols)
+        Column(verticalArrangement = Arrangement.spacedBy(Space.sm)) {
+            rows.forEach { rowItems ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                    rowItems.forEach { tile ->
+                        Stat(tile.label, tile.value, tile.tint, Modifier.weight(1f), unit = tile.unit)
+                    }
+                    repeat(cols - rowItems.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun Stat(label: String, value: String, tint: Color, modifier: Modifier, unit: String? = null) {
     val c = Aevum.colors
+    val baseSp = AevumType.bodyStrong.fontSize.value.takeIf { it > 0f } ?: 15f
+    var fontSizeSp by remember(value, unit) { mutableFloatStateOf(baseSp) }
     Column(
         modifier
             .clip(RoundedCornerShape(Radius.md))
             .background(c.sunken)
             .padding(horizontal = Space.sm, vertical = Space.md),
     ) {
-        Text(label, style = AevumType.micro, color = c.inkMuted)
+        Text(label, style = AevumType.micro, color = c.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth()) {
-            Text(value, style = AevumType.bodyStrong, color = tint, maxLines = 1)
+            Text(
+                text = value,
+                style = AevumType.bodyStrong.copy(fontSize = fontSizeSp.sp),
+                color = tint,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { res ->
+                    if (res.didOverflowWidth && fontSizeSp > 11f) {
+                        fontSizeSp = (fontSizeSp - 1.5f).coerceAtLeast(11f)
+                    }
+                },
+                modifier = if (unit != null) Modifier.weight(1f, fill = false) else Modifier.fillMaxWidth(),
+            )
             if (unit != null) {
                 Spacer(Modifier.weight(1f))
-                Text(unit, style = AevumType.micro, color = c.inkMuted)
+                Text(unit, style = AevumType.micro, color = c.inkMuted, maxLines = 1, softWrap = false)
             }
         }
     }

@@ -398,6 +398,7 @@ object HostEntry {
                 healClassLoader(onBridgeReady)
                 runCatching { HostRuntime.maybeCfgCheck() }
                 runCatching { DailySparkScheduler.maybeCatchUpIfOverdue() }
+                runCatching { RedPacketRuntime.sync() }
             }
         }.apply { name = "AsyncWorker-Hb"; isDaemon = true; start() }
     }

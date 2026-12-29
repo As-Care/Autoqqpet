@@ -467,6 +467,30 @@ object SettingsRegistry {
             sheetNote = "防止单趟异常清空背包；设不限时仍受服务端单趟上限约束。",
             visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
         ),
+        // ── 疲劳后动作（优先级仅低于冲榜） ──
+        Choice(
+            K.FATIGUE_ACTION.key, Group.PLAN, "疲劳后动作", Glyphs.Book,
+            options = listOf(
+                Option("none", "跟随原模式", "满 8 小时疲劳后不做特殊切换，按当前干活方式继续运行"),
+                Option(
+                    "study_unfinished",
+                    "补修未结课课程（拿结课奖励）",
+                    "满 8 小时疲劳后自动扫描各学园未结课课程并补修，收割结课额外属性奖励（优先级仅低于冲榜；全部结课或触及金币底线自动退回原模式）",
+                ),
+            ),
+            default = sd(K.FATIGUE_ACTION), action = Backend.SETOPT,
+        ),
+        Choice(
+            K.FATIGUE_STUDY_ATTR.key, Group.PLAN, "疲劳补修课程属性", Glyphs.Target,
+            options = listOf(
+                Option("auto", "自动（全部未结课）", "力量、智力、魅力只要未结课且有结课奖励的课程都自动学"),
+                Option("力量", "仅力量", "只补修力量属性的未结课课程"),
+                Option("智力", "仅智力", "只补修智力属性的未结课课程"),
+                Option("魅力", "仅魅力", "只补修魅力属性的未结课课程"),
+            ),
+            default = sd(K.FATIGUE_STUDY_ATTR), action = Backend.SETOPT,
+            visible = { env -> env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "study_unfinished" },
+        ),
         NumberSetting(
             K.ENCOURAGE_TIMES.key, Group.PLAN, "学习/打工鼓励次数", Glyphs.Sparkle,
             unit = "次", range = 0..10, default = id(K.ENCOURAGE_TIMES), presets = listOf(0, 1, 3, 5, 10),
@@ -1396,6 +1420,24 @@ object SettingsRegistry {
         val t = tiers(p)
         if (t.isEmpty()) return "还没有目录：托管跑起来后会自动读到。"
         val pinned = p.getLong(JobCatalog.KEY_CAREER, 0L)
+        if (t.any { it.isV2701 }) {
+            val scoped = t.filter { it.canDo && (pinned <= 0L || it.careerType == pinned) && it.minutes > 0 }
+            val topGold = scoped.maxByOrNull { it.goldBase * 60.0 / it.minutes }
+            val topPts = scoped.maxByOrNull { it.pointsPerHour }
+            val parts = buildList {
+                topGold?.takeIf { it.goldBase > 0 }?.let {
+                    add("金币最高 ${it.careerName}（约 ${"%.0f".format(it.goldBase * 60.0 / it.minutes)} 金/时）")
+                }
+                topPts?.takeIf { it.points > 0 }?.let {
+                    add("工分最高 ${it.pphText} 点/时")
+                }
+            }
+            return if (parts.isEmpty()) {
+                "新版动态委托：开工前自动按当前策略在 4 张委托中择优。"
+            } else {
+                "新版动态委托（开工前自动择优）：${parts.joinToString(" · ")}。"
+            }
+        }
         val best = JobCatalog.best(t, if (pinned > 0) pinned else 0L) ?: return null
         val tie = if (best.unique) "" else "，多个档位并列"
         return "时长档位每轮自动取最划算的一档。当前最高约 ${best.perHour} 点/小时$tie。"

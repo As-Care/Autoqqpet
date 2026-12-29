@@ -77,9 +77,17 @@ object WorkOfferPolicy {
 
     data class Context(
         val withHire: Boolean = false,
-        /** 排班步指定分钟数（0=不限）。 */
+        /** 排班步指定分钟数（0=不限；硬匹配并在开启刷新时纳入达标条件）。 */
         val requiredDurationMin: Int = 0,
-        /** 剩余可用时间上限秒数（如冲榜尾盘；0=不限）。 */
+        /** 软偏好时长分钟数（如 4 小时慢工偏好；有匹配优先选，绝不为了凑时长白烧刷新券）。 */
+        val preferredDurationMin: Int = 0,
+        /** 优先最长可用委托（如冲榜跨零点卡分 / 4h 低频挂机）。 */
+        val preferLongest: Boolean = false,
+        /** 冲榜周日跨零点卡分：必须挑选时长 >= [minDurationSec] 且最长的可跨零点委托。 */
+        val crossMidnight: Boolean = false,
+        /** 跨零点卡分所需的最小委托秒数（>0 时拦截跨不过零点的短委托）。 */
+        val minDurationSec: Long = 0L,
+        /** 剩余可用时间上限秒数（如午夜不跨 0 点保护、冲榜尾盘；0=不限）。 */
         val maxDurationSec: Long = 0L,
         /** 冲榜打工赛道：强制按 `points_hr` 评分。 */
         val inRankMode: Boolean = false,
@@ -139,8 +147,8 @@ object WorkOfferPolicy {
         if (withHire) offer.goldTotal else offer.goldBase
 
     fun supplyCost(offer: V2701WorkOffer, biscuitPrice: Int, soapPrice: Int): Double =
-        offer.staminaCost / 20.0 * biscuitPrice.coerceAtLeast(0) +
-            offer.cleanCost / 20.0 * soapPrice.coerceAtLeast(0)
+        offer.staminaCost / 10.0 * biscuitPrice.coerceAtLeast(0) +
+            offer.cleanCost / 10.0 * soapPrice.coerceAtLeast(0)
 
     fun netGold(offer: V2701WorkOffer, cfg: Config, withHire: Boolean): Double =
         effectiveGold(offer, withHire).toDouble() - supplyCost(offer, cfg.biscuitPrice, cfg.soapPrice)
@@ -171,20 +179,30 @@ object WorkOfferPolicy {
             return PickResult(best = null, ownerNeedCare = needCare, reason = why)
         }
 
-        val timeBounded = if (ctx.maxDurationSec > 0L) {
-            playable.filter { it.durationSec <= ctx.maxDurationSec }
-        } else {
-            playable
+        val timeBounded = playable.filter { o ->
+            val maxOk = ctx.maxDurationSec <= 0L || o.durationSec <= ctx.maxDurationSec
+            val minOk = ctx.minDurationSec <= 0L || o.durationSec >= ctx.minDurationSec
+            maxOk && minOk
         }
         if (timeBounded.isEmpty()) {
-            return PickResult(best = null, reason = "剩余时间窗口（${ctx.maxDurationSec}s）内无适配委托")
+            val why = if (ctx.crossMidnight || ctx.minDurationSec > 0L) {
+                "当前无满足跨零点最小时长（≥${ctx.minDurationSec}s）的打工委托"
+            } else {
+                "剩余时间窗口（≤${ctx.maxDurationSec}s）内无适配委托"
+            }
+            return PickResult(best = null, reason = why)
         }
 
-        val (durPool, matchedDuration) = if (ctx.requiredDurationMin > 0) {
-            val exact = timeBounded.filter { it.durationMin == ctx.requiredDurationMin }
-            if (exact.isNotEmpty()) exact to true else timeBounded to false
-        } else {
-            timeBounded to true
+        val (durPool, matchedDuration) = when {
+            ctx.requiredDurationMin > 0 -> {
+                val exact = timeBounded.filter { it.durationMin == ctx.requiredDurationMin }
+                if (exact.isNotEmpty()) exact to true else timeBounded to false
+            }
+            ctx.preferredDurationMin > 0 && !ctx.crossMidnight && !ctx.preferLongest -> {
+                val exact = timeBounded.filter { it.durationMin == ctx.preferredDurationMin }
+                if (exact.isNotEmpty()) exact to true else timeBounded to true
+            }
+            else -> timeBounded to true
         }
 
         val (moodPool, usedMoodFallback) = if (!cfg.allowMoodCost) {
@@ -196,6 +214,10 @@ object WorkOfferPolicy {
 
         val strategy = effectiveStrategy(cfg, ctx)
         val comparator = Comparator<V2701WorkOffer> { a, b ->
+            if (ctx.crossMidnight || ctx.preferLongest) {
+                val longCmp = b.durationSec.compareTo(a.durationSec)
+                if (longCmp != 0) return@Comparator longCmp
+            }
             val sc = score(b, strategy, cfg, ctx.withHire).compareTo(score(a, strategy, cfg, ctx.withHire))
             if (sc != 0) return@Comparator sc
             if (strategy == Strategy.MAX_GOLD) {
@@ -214,6 +236,8 @@ object WorkOfferPolicy {
         val best = moodPool.sortedWith(comparator).first()
         val bestScore = score(best, strategy, cfg, ctx.withHire)
         val reason = buildString {
+            if (ctx.crossMidnight) append("跨零点最长")
+            else if (ctx.preferLongest) append("低频长档")
             append("${strategy.label}最优「${best.name}」（${best.qualityLabel}/${best.durationMin}分）")
             if (usedMoodFallback) append("·心情耗损兜底")
             if (!matchedDuration) append("·未命中指定${ctx.requiredDurationMin}分档")

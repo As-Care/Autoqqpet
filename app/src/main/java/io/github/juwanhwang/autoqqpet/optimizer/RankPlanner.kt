@@ -482,9 +482,9 @@ object RankPlanner {
         }
         val needStamina = job.staminaCost
         val needClean = job.cleanCost
-        if (!job.canDo) {
-            val lowStamina = needStamina > 0 && input.stamina < needStamina
-            val lowClean = needClean > 0 && input.clean < needClean
+        val lowStamina = needStamina > 0 && input.stamina < needStamina
+        val lowClean = needClean > 0 && input.clean < needClean
+        if (!job.canDo || job.ownerNeedCare || lowStamina || lowClean) {
             if ((lowStamina && input.canFeed) || (lowClean && input.canBath)) {
                 val reason = "冲榜开工「${job.name}」前先补给（需体力$needStamina/清洁$needClean）"
                 return PlanResult(
@@ -492,13 +492,15 @@ object RankPlanner {
                     snap(if (isCrossMidnight) Phase.CROSS_MIDNIGHT else Phase.RUSHING, dayIdx, milestone, milestoneAt, reason),
                 )
             }
-            val why = buildString {
-                append("岗位「${job.name}」暂不可做")
-                if (lowStamina && !input.canFeed) append("（体力不足且无法喂食）")
-                else if (lowClean && !input.canBath) append("（清洁不足且无法洗澡）")
-                append("，60 秒后复查")
+            if (!job.canDo || lowStamina || lowClean) {
+                val why = buildString {
+                    append("岗位「${job.name}」暂不可做")
+                    if (lowStamina && !input.canFeed) append("（体力不足且无法喂食）")
+                    else if (lowClean && !input.canBath) append("（清洁不足且无法洗澡）")
+                    append("，60 秒后复查")
+                }
+                return PlanResult(RankDecision.Blocked(BLOCKED_WAIT_MS, why), snap(Phase.BLOCKED, dayIdx, milestone, milestoneAt, why))
             }
-            return PlanResult(RankDecision.Blocked(BLOCKED_WAIT_MS, why), snap(Phase.BLOCKED, dayIdx, milestone, milestoneAt, why))
         }
         val phase = when {
             isCrossMidnight -> Phase.CROSS_MIDNIGHT
@@ -539,9 +541,9 @@ object RankPlanner {
         }
         val needStamina = course.staminaCost
         val needClean = course.cleanCost
-        if (!course.canDo) {
-            val lowStamina = needStamina > 0 && input.stamina < needStamina
-            val lowClean = needClean > 0 && input.clean < needClean
+        val lowStamina = needStamina > 0 && input.stamina < needStamina
+        val lowClean = needClean > 0 && input.clean < needClean
+        if (!course.canDo || course.ownerNeedCare || lowStamina || lowClean) {
             if ((lowStamina && input.canFeed) || (lowClean && input.canBath)) {
                 val reason = "冲榜开课「${course.name}」前先补给（需体力$needStamina/清洁$needClean）"
                 return PlanResult(
@@ -549,13 +551,15 @@ object RankPlanner {
                     snap(if (isCrossMidnight) Phase.CROSS_MIDNIGHT else Phase.RUSHING, dayIdx, milestone, milestoneAt, reason),
                 )
             }
-            val why = buildString {
-                append("课程「${course.name}」暂不可上")
-                if (lowStamina && !input.canFeed) append("（体力不足且无法喂食）")
-                else if (lowClean && !input.canBath) append("（清洁不足且无法洗澡）")
-                append("，60 秒后复查")
+            if (!course.canDo || lowStamina || lowClean) {
+                val why = buildString {
+                    append("课程「${course.name}」暂不可上")
+                    if (lowStamina && !input.canFeed) append("（体力不足且无法喂食）")
+                    else if (lowClean && !input.canBath) append("（清洁不足且无法洗澡）")
+                    append("，60 秒后复查")
+                }
+                return PlanResult(RankDecision.Blocked(BLOCKED_WAIT_MS, why), snap(Phase.BLOCKED, dayIdx, milestone, milestoneAt, why))
             }
-            return PlanResult(RankDecision.Blocked(BLOCKED_WAIT_MS, why), snap(Phase.BLOCKED, dayIdx, milestone, milestoneAt, why))
         }
         val phase = when {
             isCrossMidnight -> Phase.CROSS_MIDNIGHT
@@ -591,6 +595,17 @@ object RankPlanner {
     internal fun pickWork45(jobs: List<JobInfo>, preferredCareer: Long = 0L): JobInfo? {
         val pool = scopedJobs(jobs, preferredCareer).filter { it.durationMin > 0 }
         if (pool.isEmpty()) return null
+        // v2701 动态委托按品质波动：优先选工分/小时最高的委托，时薪并列时贴近 45m 档
+        if (pool.any { it.v2701EventId.isNotEmpty() }) {
+            return pool.sortedWith(
+                compareByDescending<JobInfo> { it.canDo }
+                    .thenByDescending { kotlin.math.round(it.pointsPerHour * 10.0) }
+                    .thenBy { abs(it.durationMin - 45) }
+                    .thenByDescending { maxOf(it.points, it.credit) }
+                    .thenByDescending { it.income }
+                    .thenBy { it.staminaCost + it.cleanCost },
+            ).first()
+        }
         val exact = pool.filter { it.durationMin == 45 }
         if (exact.isNotEmpty()) return exact.sortedWith(jobScoreComparator()).first()
         val near = pool.filter { it.durationMin in 40..50 }
@@ -633,13 +648,27 @@ object RankPlanner {
 
     private fun coursePrefComparator(targetAttr: Attr, balanced: Boolean): Comparator<CourseInfo> =
         compareByDescending<CourseInfo> { it.canDo }
+            .thenByDescending { kotlin.math.round(it.creditPerHour * 10.0) }
             .thenByDescending { if (!balanced && targetAttr != Attr.NONE && targetAttr != Attr.RANDOM) it.attr == targetAttr else false }
+            .thenByDescending { it.credit }
             .thenByDescending { it.attrGain }
             .thenBy { it.fee }
 
     internal fun pickStudy45(courses: List<CourseInfo>, targetAttr: Attr = Attr.STRENGTH, balanced: Boolean = false): CourseInfo? {
         val pool = courses.filter { it.durationMin > 0 }
         if (pool.isEmpty()) return null
+        // v2701 新版课程自带精确学分：按学分时薪最高优先，时薪并列时贴近 45m 档以兼顾节流与节奏
+        if (pool.any { it.v2701EventId.isNotEmpty() && it.credit > 0 }) {
+            return pool.sortedWith(
+                compareByDescending<CourseInfo> { it.canDo }
+                    .thenByDescending { kotlin.math.round(it.creditPerHour * 10.0) }
+                    .thenBy { abs(it.durationMin - 45) }
+                    .thenByDescending { if (!balanced && targetAttr != Attr.NONE && targetAttr != Attr.RANDOM) it.attr == targetAttr else false }
+                    .thenByDescending { it.credit }
+                    .thenByDescending { it.attrGain }
+                    .thenBy { it.fee },
+            ).first()
+        }
         val exact = pool.filter { it.durationMin == 45 }
         if (exact.isNotEmpty()) return exact.sortedWith(coursePrefComparator(targetAttr, balanced)).first()
         val near = pool.filter { it.durationMin in 40..50 }

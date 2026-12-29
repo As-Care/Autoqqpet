@@ -81,6 +81,10 @@ fun SpecialFeaturesScreen(
     val fixedMs = backend.int(SettingKeys.RED_PACKET_DELAY_FIXED_MS.key, 1500)
     val minMs = backend.int(SettingKeys.RED_PACKET_DELAY_MIN_MS.key, 1000)
     val maxMs = backend.int(SettingKeys.RED_PACKET_DELAY_MAX_MS.key, 2500)
+    val normalOn = backend.bool(SettingKeys.RED_PACKET_NORMAL_ON.key, true)
+    val passwordOn = backend.bool(SettingKeys.RED_PACKET_PASSWORD_ON.key, true)
+    val voiceOn = backend.bool(SettingKeys.RED_PACKET_VOICE_ON.key, false)
+    val notifyOn = backend.bool(SettingKeys.RED_PACKET_NOTIFY_ON.key, true)
     val thanksOn = backend.bool(SettingKeys.RED_PACKET_THANKS_ON.key, false)
 
     val delayDesc = if (delayMode == RedPacketPolicy.DelayMode.FIXED) {
@@ -88,10 +92,15 @@ fun SpecialFeaturesScreen(
     } else {
         "随机 ${minOf(minMs, maxMs)}~${maxOf(minMs, maxMs)}ms"
     }
+    val typeDesc = buildList {
+        if (normalOn) add("普通/拼手气")
+        if (passwordOn) add("口令")
+        if (voiceOn) add("语音")
+    }.ifEmpty { listOf("未选类型") }.joinToString("/")
     val summaryText = if (enabled) {
-        "${listMode.label}（${groupCount}群/${friendCount}友）· $delayDesc · 感谢${if (thanksOn) "开" else "关"} · 点击进入详细配置"
+        "${listMode.label}（${groupCount}群/${friendCount}友）· $typeDesc · $delayDesc · 通知${if (notifyOn) "开" else "关"} · 感谢${if (thanksOn) "开" else "关"}"
     } else {
-        "支持黑白名单（群聊与好友）、固定/随机延迟、口令与专属红包及自动感谢 · 点击进入配置"
+        "支持普通及拼手气、口令、语音红包，黑白名单、关键词过滤、系统通知定位与自动感谢 · 点击进入配置"
     }
 
     fun requestToggle(next: Boolean) {
