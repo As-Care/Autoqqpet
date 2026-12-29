@@ -47,8 +47,19 @@ object RedPacketPolicy {
     const val DEFAULT_FILTER_KEYWORDS: String = "挂,瓜,外挂,卦,外卦,外瓜,桂,开桂,测挂,钓鱼"
     /** 仅处理新鲜消息，防止断线重连拉取离线历史消息时误抢旧红包或误发感谢。 */
     const val FRESH_WINDOW_SEC = 90L
+    /** 通知栏厂商推送唤醒后的新鲜窗口（略放宽至 3 分钟以覆盖厂商推送延迟与解冻同步耗时）。 */
+    const val PUSH_WAKE_FRESH_WINDOW_SEC = 180L
+    /** 息屏长连接保活默认间隔与边界（分钟）。 */
+    const val KEEPALIVE_DEFAULT_INTERVAL_MIN = 3
+    const val KEEPALIVE_MIN_INTERVAL_MIN = 1
+    const val KEEPALIVE_MAX_INTERVAL_MIN = 15
     /** 手动补领历史未领红包窗口：QQ 红包有效期 24 小时。 */
     const val HISTORICAL_WINDOW_SEC = 24L * 3600L
+
+    /** QQ 自身结果/语音提醒通知渠道与 ID 段（推送监听器严格排除，防止自触发回环）。 */
+    const val SELF_RESULT_CHANNEL_ID = "autoqqpet_red_packet_result"
+    const val SELF_RESULT_NOTIF_ID_MIN = 24_000
+    const val SELF_RESULT_NOTIF_ID_MAX = 28_000
 
     /** DailyStore 每日计数器键（跨天自动清零）。 */
     const val KEY_GRAB_OK = "red_packet_grab_ok"
@@ -107,6 +118,9 @@ object RedPacketPolicy {
         val thanksOn: Boolean = false,
         val thanksDelaySec: Int = 3,
         val thanksText: String = DEFAULT_THANKS_TEXT,
+        val keepAliveOn: Boolean = false,
+        val keepAliveIntervalMin: Int = KEEPALIVE_DEFAULT_INTERVAL_MIN,
+        val pushWakeOn: Boolean = false,
     )
 
     data class IncomingPacket(
@@ -324,6 +338,7 @@ object RedPacketPolicy {
         pkt: IncomingPacket,
         nowSec: Long = System.currentTimeMillis() / 1000L,
         rng: Random = Random.Default,
+        freshWindowSec: Long = FRESH_WINDOW_SEC,
     ): Decision {
         if (!cfg.enabled) return Decision.Skip("自动抢红包未开启")
         if (pkt.billNo.isBlank() || pkt.authkey.isBlank()) return Decision.Skip("红包参数不完整")
@@ -331,8 +346,8 @@ object RedPacketPolicy {
             return Decision.Skip("仅处理群聊与好友私聊红包（chatType=${pkt.chatType}）")
         }
         if (pkt.grabState != 0) return Decision.Skip("红包已被标记为已处理（grabState=${pkt.grabState}）")
-        if (pkt.msgTimeSec > 0L && nowSec > pkt.msgTimeSec && (nowSec - pkt.msgTimeSec) > FRESH_WINDOW_SEC) {
-            return Decision.Skip("历史红包消息（超过 ${FRESH_WINDOW_SEC}s），跳过防误抢")
+        if (pkt.msgTimeSec > 0L && nowSec > pkt.msgTimeSec && (nowSec - pkt.msgTimeSec) > freshWindowSec) {
+            return Decision.Skip("历史红包消息（超过 ${freshWindowSec}s），跳过防误抢")
         }
         if (pkt.hbFrom >= HB_FROM_H5_MIN) {
             return Decision.Skip("跳过 H5 活动跳转红包（hb_from=${pkt.hbFrom}）")
@@ -625,6 +640,164 @@ object RedPacketPolicy {
     }
 
     private const val HEX_CHARS = "0123456789abcdef"
+
+    /** 系统通知栏厂商推送红包命中提示。 */
+    data class PushWakeHint(
+        val peerHint: String,
+        val bodyHint: String,
+        val isVoiceHint: Boolean,
+    )
+
+    /** 推送唤醒定位用的候选会话。 */
+    data class PushWakePeer(
+        val chatType: Int,
+        val peerUin: String,
+        val peerUid: String,
+        val peerName: String,
+        val msgTimeSec: Long = 0L,
+    )
+
+    private val PUSH_COUNT_SUFFIX_RE = Regex("""\s*[（(]\s*\d+\s*条(?:新)?消息?\s*[)）]\s*$""")
+    private val PUSH_LINE_PREFIX_RE = Regex("""^([^:：]{1,40})[:：]\s*(.+)$""")
+    private val GENERIC_QQ_TITLES = setOf("qq", "手机qq", "腾讯qq", "新消息", "qq消息")
+
+    /**
+     * 判定一条系统通知栏通知是否为 QQ / 厂商推送的红包通知（纯函数，零 Android 依赖）：
+     * - 仅匹配 QQ 包名（`com.tencent.mobileqq`），绝不读取其他应用；
+     * - 严格排除本模块自己发出的领取结果/语音提醒通知（渠道或 ID 段命中一律忽略防回环）；
+     * - 严格只匹配 QQ 红包占位符（`[QQ红包]` / `[红包]` / `[语音红包]` / `发来一个红包` / `发了一个红包` / `收到一个红包`），不误触发普通聊天；
+     * - 提取群名/好友名提示并去除末尾 `(N条新消息)` 合并后缀，供 QQ 侧精准拉取目标会话。
+     */
+    fun matchPushNotification(
+        packageName: String?,
+        channelId: String?,
+        notificationId: Int,
+        title: String?,
+        text: String?,
+        bigText: String? = null,
+        subText: String? = null,
+        tickerText: String? = null,
+    ): PushWakeHint? {
+        if (packageName?.trim() != "com.tencent.mobileqq") return null
+        if (channelId == SELF_RESULT_CHANNEL_ID) return null
+        if (notificationId in SELF_RESULT_NOTIF_ID_MIN until SELF_RESULT_NOTIF_ID_MAX) return null
+
+        val rawTitle = title.orEmpty().trim()
+        val bodies = listOfNotNull(
+            bigText?.trim()?.takeIf { it.isNotEmpty() },
+            text?.trim()?.takeIf { it.isNotEmpty() },
+            tickerText?.trim()?.takeIf { it.isNotEmpty() },
+            subText?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        if (bodies.isEmpty() && rawTitle.isEmpty()) return null
+
+        val matchedLine = bodies
+            .flatMap { it.lineSequence().map(String::trim).filter(String::isNotEmpty) }
+            .firstOrNull(::containsRedPacketPushMarker)
+            ?: rawTitle.takeIf(::containsRedPacketPushMarker)
+            ?: return null
+
+        val cleanedTitle = cleanPushTitle(rawTitle)
+        val peerHint = when {
+            cleanedTitle.isNotEmpty() && cleanedTitle.lowercase() !in GENERIC_QQ_TITLES -> cleanedTitle
+            else -> {
+                val fromLine = PUSH_LINE_PREFIX_RE.find(matchedLine)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                cleanPushTitle(fromLine).takeIf { it.lowercase() !in GENERIC_QQ_TITLES }.orEmpty()
+            }
+        }
+        val isVoiceHint = matchedLine.contains("[语音红包]") || matchedLine.contains("语音红包")
+        return PushWakeHint(
+            peerHint = peerHint.take(48),
+            bodyHint = matchedLine.take(96),
+            isVoiceHint = isVoiceHint,
+        )
+    }
+
+    private fun containsRedPacketPushMarker(s: String): Boolean =
+        s.contains("[QQ红包]", ignoreCase = true) ||
+            s.contains("[红包]") ||
+            s.contains("[语音红包]") ||
+            s.contains("发来一个红包") ||
+            s.contains("发了一个红包") ||
+            s.contains("收到一个红包")
+
+    private fun cleanPushTitle(raw: String): String =
+        raw.trim().replace(PUSH_COUNT_SUFFIX_RE, "").trim()
+
+    /**
+     * 根据推送通知里的会话名提示（[peerHint]）与用户黑白名单，精选最多 [maxTargets] 个待同步目标：
+     *  1. 先按名称精确匹配（忽略大小写），再按包含关系匹配（适配超长群名被系统省略）；
+     *  2. 若无名称提示或未命中（例如锁屏隐藏通知详情仅显示「QQ: [QQ红包]」），回落到最近活跃且符合黑白名单的会话前 [maxTargets] 个，
+     *     再回落到白名单前 [maxTargets] 个群/好友，硬上限防滥刷。
+     */
+    fun selectPushWakePeers(
+        peerHint: String,
+        cfg: Config,
+        groups: List<RedPacketTarget>,
+        recentChats: List<PushWakePeer>,
+        maxTargets: Int = 3,
+    ): List<PushWakePeer> {
+        val cap = maxTargets.coerceIn(1, 5)
+        val hint = cleanPushTitle(peerHint)
+        val hintLow = hint.lowercase()
+
+        // 汇总全部符合黑白名单的候选（近期会话优先保留 UID 与时间戳，再补入群聊名册）
+        val allowed = LinkedHashMap<String, PushWakePeer>()
+        fun keyOf(ct: Int, uin: String) = "$ct|$uin"
+        for (rc in recentChats.sortedByDescending { it.msgTimeSec }) {
+            val uin = normalizeId(rc.peerUin)
+            if (uin.isEmpty()) continue
+            if (!isTargetAllowed(cfg.listMode, rc.chatType, uin, cfg.selectedGroups, cfg.selectedFriends)) continue
+            allowed.putIfAbsent(keyOf(rc.chatType, uin), rc.copy(peerUin = uin))
+        }
+        for (g in groups) {
+            val gid = normalizeId(g.id)
+            if (gid.isEmpty()) continue
+            if (!isTargetAllowed(cfg.listMode, CHAT_TYPE_GROUP, gid, cfg.selectedGroups, cfg.selectedFriends)) continue
+            val k = keyOf(CHAT_TYPE_GROUP, gid)
+            val prev = allowed[k]
+            if (prev == null) {
+                allowed[k] = PushWakePeer(CHAT_TYPE_GROUP, gid, gid, g.name.ifBlank { gid }, 0L)
+            } else if ((prev.peerName.isBlank() || prev.peerName == gid) && g.name.isNotBlank()) {
+                allowed[k] = prev.copy(peerName = g.name)
+            }
+        }
+        if (allowed.isEmpty()) return emptyList()
+
+        val result = ArrayList<PushWakePeer>(cap)
+        val pickedKeys = HashSet<String>()
+        fun addIfRoom(p: PushWakePeer) {
+            if (result.size >= cap) return
+            val k = keyOf(p.chatType, p.peerUin)
+            if (pickedKeys.add(k)) result += p
+        }
+
+        if (hintLow.isNotEmpty()) {
+            // 1) 精确匹配（名称或 QQ/群号）
+            allowed.values
+                .filter { it.peerName.trim().lowercase() == hintLow || it.peerUin == hint }
+                .sortedByDescending { it.msgTimeSec }
+                .forEach(::addIfRoom)
+            // 2) 包含匹配（例如超长群名被系统截断或通知带备注后缀）
+            if (result.isEmpty() && hintLow.length >= 2) {
+                allowed.values
+                    .filter { p ->
+                        val n = p.peerName.trim().lowercase()
+                        n.isNotEmpty() && (n.contains(hintLow) || hintLow.contains(n))
+                    }
+                    .sortedByDescending { it.msgTimeSec }
+                    .forEach(::addIfRoom)
+            }
+        }
+
+        // 3) 未命中具体名称时，兜底取最近活跃的允许会话（或白名单优先群），最多 cap 个
+        if (result.isEmpty()) {
+            allowed.values
+                .sortedWith(compareByDescending<PushWakePeer> { it.msgTimeSec }.thenBy { it.chatType != CHAT_TYPE_GROUP })
+                .forEach(::addIfRoom)
+        }
+        return result
+    }
 }
 
 /** 供 UI 勾选的群聊/好友条目。 */

@@ -34,6 +34,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -55,6 +57,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import io.github.juwanhwang.autoqqpet.keepalive.RedPacketPushListenerService
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy
@@ -97,6 +103,7 @@ fun RedPacketScreen(
     onOpen: (Route) -> Unit = {},
 ) {
     val backend = live.backend
+    val context = LocalContext.current
     val c = Aevum.colors
     val haptics = rememberHaptics()
     val toast = rememberToast()
@@ -148,6 +155,23 @@ fun RedPacketScreen(
         RedPacketPolicy.parseKeywords(rawFilterKeywords)
     }
     val notifyOn = backend.bool(SettingKeys.RED_PACKET_NOTIFY_ON.key, true)
+    val keepAliveOn = backend.bool(SettingKeys.RED_PACKET_KEEPALIVE_ON.key, false)
+    val keepAliveIntervalMin = backend.int(
+        SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN.key,
+        RedPacketPolicy.KEEPALIVE_DEFAULT_INTERVAL_MIN,
+    ).coerceIn(RedPacketPolicy.KEEPALIVE_MIN_INTERVAL_MIN, RedPacketPolicy.KEEPALIVE_MAX_INTERVAL_MIN)
+    val pushWakeOn = backend.bool(SettingKeys.RED_PACKET_PUSH_WAKE_ON.key, false)
+    var pushPermGranted by remember { mutableStateOf(RedPacketPushListenerService.isPermissionGranted(context)) }
+    val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                pushPermGranted = RedPacketPushListenerService.isPermissionGranted(context)
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
     val delayMode = RedPacketPolicy.DelayMode.of(backend.string(SettingKeys.RED_PACKET_DELAY_MODE.key, "range"))
     val fixedMs = backend.int(SettingKeys.RED_PACKET_DELAY_FIXED_MS.key, 1500)
     val minMs = backend.int(SettingKeys.RED_PACKET_DELAY_MIN_MS.key, 1000)
@@ -595,6 +619,118 @@ fun RedPacketScreen(
                             backend.setToggle(SettingKeys.RED_PACKET_NOTIFY_ON.key, it, Backend.SETOPT)
                         },
                     )
+                }
+            }
+
+            // ── 3.9 息屏增强（长连接保活 + 通知栏厂商推送唤醒） ──
+            item(key = "screen_off_label") { SectionLabel("息屏增强（可选）") }
+            item(key = "screen_off_card") {
+                AevumCard(contentPadding = PaddingValues(0.dp)) {
+                    ToggleItemRow(
+                        title = "息屏长连接保活",
+                        subtitle = if (keepAliveOn) {
+                            "息屏期间每 ${keepAliveIntervalMin} 分钟静默唤醒 QQ 并维护消息监听与 MSF 绑定，降低系统休眠/墓碑导致的延迟（略增耗电）。"
+                        } else {
+                            "默认关闭。长时间息屏后部分系统会休眠 QQ 长连接，开启后可定期静默维护连接活跃。"
+                        },
+                        checked = keepAliveOn,
+                        onToggle = { on ->
+                            haptics.tick()
+                            backend.setToggle(SettingKeys.RED_PACKET_KEEPALIVE_ON.key, on, Backend.SETOPT)
+                            toast.show(if (on) "已开启息屏长连接保活（每 ${keepAliveIntervalMin} 分钟）" else "已关闭息屏长连接保活")
+                        },
+                    )
+                    if (keepAliveOn) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = Space.lg, end = Space.lg, bottom = Space.md),
+                        ) {
+                            Text(
+                                "息屏保活间隔",
+                                style = AevumType.caption,
+                                color = c.inkMuted,
+                            )
+                            Spacer(Modifier.height(Space.xs))
+                            Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                                listOf(1, 2, 3, 5).forEach { mins ->
+                                    PresetChip("${mins}分钟", selected = keepAliveIntervalMin == mins) {
+                                        haptics.tick()
+                                        backend.setInt(
+                                            SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN.key,
+                                            mins,
+                                            Backend.SETOPT,
+                                            null,
+                                        )
+                                        toast.show("息屏保活间隔已设为 ${mins} 分钟")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Hairline(inset = Space.lg)
+                    ToggleItemRow(
+                        title = "通知栏 [QQ红包] 推送唤醒同步",
+                        subtitle = if (pushWakeOn) {
+                            "息屏收到系统/厂商推送的 [QQ红包] 通知时，立即静默唤醒 QQ 并精准同步拉取对应会话未领红包（绝不读取其他应用）。"
+                        } else {
+                            "默认关闭。开启需授予系统「通知使用权」，作为深度息屏断连时的兜底唤醒。"
+                        },
+                        checked = pushWakeOn,
+                        onToggle = { on ->
+                            haptics.tick()
+                            backend.setToggle(SettingKeys.RED_PACKET_PUSH_WAKE_ON.key, on, Backend.SETOPT)
+                            val granted = RedPacketPushListenerService.isPermissionGranted(context)
+                            pushPermGranted = granted
+                            if (on && !granted) {
+                                toast.show("已开启，请点下方「系统通知使用权」授权后生效")
+                            }
+                        },
+                    )
+                    if (pushWakeOn) {
+                        Hairline(inset = Space.lg)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 60.dp)
+                                .clickable(onClickLabel = "打开系统通知使用权设置") {
+                                    haptics.tick()
+                                    if (!RedPacketPushListenerService.openPermissionSettings(context)) {
+                                        toast.show("请手动在系统设置中搜索「通知使用权」并开启 Autoqqpet")
+                                    }
+                                }
+                                .padding(horizontal = Space.lg, vertical = Space.md),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Glyphs.Bell,
+                                null,
+                                tint = if (pushPermGranted) c.accent else c.care,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(Space.md))
+                            Column(Modifier.weight(1f)) {
+                                Text("系统通知使用权", style = AevumType.bodyStrong, color = c.ink)
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    if (pushPermGranted) {
+                                        "已授权：收到 QQ 红包推送时将即时静默唤醒同步"
+                                    } else {
+                                        "未授权：点击前往系统设置勾选「Autoqqpet 红包推送唤醒」"
+                                    },
+                                    style = AevumType.caption,
+                                    color = if (pushPermGranted) c.inkMuted else c.care,
+                                )
+                            }
+                            Spacer(Modifier.width(Space.sm))
+                            Pill(
+                                text = if (pushPermGranted) "已授权" else "去授权",
+                                color = if (pushPermGranted) c.accent else c.care,
+                            )
+                            Spacer(Modifier.width(Space.xs))
+                            Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
+                        }
+                    }
                 }
             }
 

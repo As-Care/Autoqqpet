@@ -581,5 +581,194 @@ class RedPacketPolicyTest {
         assertEquals(true, SettingKeys.RED_PACKET_KEYWORD_FILTER_ON.default)
         assertEquals(RedPacketPolicy.DEFAULT_FILTER_KEYWORDS, SettingKeys.RED_PACKET_FILTER_KEYWORDS.default)
         assertEquals(true, SettingKeys.RED_PACKET_NOTIFY_ON.default)
+        assertEquals(false, SettingKeys.RED_PACKET_KEEPALIVE_ON.default)
+        assertEquals(3, SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN.default)
+        assertEquals(false, SettingKeys.RED_PACKET_PUSH_WAKE_ON.default)
+    }
+
+    @Test
+    fun pushNotificationMatchingFiltersSelfNonQqNormalChatAndExtractsPeerHint() {
+        // 1. 群聊标准推送 + 去除末尾 (N条新消息) 合并后缀
+        val grp = RedPacketPolicy.matchPushNotification(
+            packageName = "com.tencent.mobileqq",
+            channelId = "CHANNEL_ID_OTHER",
+            notificationId = 100,
+            title = "Care、M、学子 (3条新消息)",
+            text = "阿龙: [QQ红包]恭喜发财",
+        )
+        assertNotNull(grp)
+        assertEquals("Care、M、学子", grp!!.peerHint)
+        assertFalse(grp.isVoiceHint)
+
+        // 2. 私聊推送
+        val c2c = RedPacketPolicy.matchPushNotification(
+            packageName = "com.tencent.mobileqq",
+            channelId = "CHANNEL_ID_OTHER",
+            notificationId = 101,
+            title = "阿龙",
+            text = "[QQ红包]大吉大利",
+        )
+        assertEquals("阿龙", c2c?.peerHint)
+
+        // 3. 多联系人汇总通知（标题为通用「QQ」，从 bigText 行首提取发送方/群名）
+        val multi = RedPacketPolicy.matchPushNotification(
+            packageName = "com.tencent.mobileqq",
+            channelId = "CHANNEL_ID_OTHER",
+            notificationId = 102,
+            title = "QQ",
+            text = "2个联系人发来3条消息",
+            bigText = "张三: 晚上吃啥\n核心玩家群: [语音红包]床前明月光",
+        )
+        assertNotNull(multi)
+        assertEquals("核心玩家群", multi!!.peerHint)
+        assertTrue(multi.isVoiceHint)
+
+        // 4. 严格防回环：排除模块自己发的结果/语音通知渠道与 ID 段
+        assertNull(
+            RedPacketPolicy.matchPushNotification(
+                packageName = "com.tencent.mobileqq",
+                channelId = RedPacketPolicy.SELF_RESULT_CHANNEL_ID,
+                notificationId = 999,
+                title = "领到红包 +0.01 元",
+                text = "[QQ红包]恭喜发财",
+            ),
+        )
+        assertNull(
+            RedPacketPolicy.matchPushNotification(
+                packageName = "com.tencent.mobileqq",
+                channelId = "other",
+                notificationId = 24_123,
+                title = "领到红包 +0.01 元",
+                text = "[QQ红包]恭喜发财",
+            ),
+        )
+
+        // 5. 绝不处理非 QQ 应用与普通聊天消息
+        assertNull(
+            RedPacketPolicy.matchPushNotification(
+                packageName = "com.tencent.mm",
+                channelId = "msg",
+                notificationId = 1,
+                title = "家族群",
+                text = "[QQ红包]恭喜发财",
+            ),
+        )
+        assertNull(
+            RedPacketPolicy.matchPushNotification(
+                packageName = "com.tencent.mobileqq",
+                channelId = "msg",
+                notificationId = 2,
+                title = "阿龙",
+                text = "待会要不要发红包",
+            ),
+        )
+    }
+
+    @Test
+    fun selectPushWakePeersRespectsHintListsAndHardCap() {
+        val groups = listOf(
+            RedPacketTarget("1141616656", "Care、M、学子"),
+            RedPacketTarget("900002", "测试大群"),
+            RedPacketTarget("900003", "黑名单群"),
+        )
+        val recents = listOf(
+            RedPacketPolicy.PushWakePeer(RedPacketPolicy.CHAT_TYPE_C2C, "754142876", "u_along", "阿龙", 200L),
+            RedPacketPolicy.PushWakePeer(RedPacketPolicy.CHAT_TYPE_GROUP, "900002", "900002", "测试大群", 150L),
+            RedPacketPolicy.PushWakePeer(RedPacketPolicy.CHAT_TYPE_GROUP, "1141616656", "1141616656", "Care、M、学子", 100L),
+        )
+        val blCfg = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.BLACKLIST,
+            selectedGroups = setOf("900003"),
+        )
+
+        // 1. 精确命中群名 → 只查该群（零多余包）
+        val exact = RedPacketPolicy.selectPushWakePeers("Care、M、学子", blCfg, groups, recents, maxTargets = 3)
+        assertEquals(listOf("1141616656"), exact.map { it.peerUin })
+
+        // 2. 精确命中好友私聊 → 保留 NT UID
+        val c2cHit = RedPacketPolicy.selectPushWakePeers("阿龙", blCfg, groups, recents, maxTargets = 3)
+        assertEquals(1, c2cHit.size)
+        assertEquals("754142876", c2cHit[0].peerUin)
+        assertEquals("u_along", c2cHit[0].peerUid)
+
+        // 3. 黑名单群即使标题匹配也绝不返回；无命中且锁屏隐藏详情时兜底最多 maxTargets 个且排除黑名单
+        val blockedOrFallback = RedPacketPolicy.selectPushWakePeers("黑名单群", blCfg, groups, recents, maxTargets = 2)
+        assertEquals(2, blockedOrFallback.size)
+        assertTrue(blockedOrFallback.none { it.peerUin == "900003" })
+
+        // 4. 白名单只允许白名单内目标
+        val wlCfg = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.WHITELIST,
+            selectedGroups = setOf("1141616656"),
+        )
+        val wlHit = RedPacketPolicy.selectPushWakePeers("", wlCfg, groups, recents, maxTargets = 3)
+        assertEquals(listOf("1141616656"), wlHit.map { it.peerUin })
+    }
+
+    @Test
+    fun pushWakeFreshWindowKeepAliveNotificationAndSettingKeysBounds() {
+        val now = 1_798_100_000L
+        val cfg = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.BLACKLIST,
+        )
+        // 120s 前发出的红包：默认 90s 实时窗口跳过，但 180s 推送唤醒窗口放行；300s 前两者都跳过
+        val delayed120 = basePacket(msgTimeSec = now - 120L)
+        assertTrue(RedPacketPolicy.decide(cfg, delayed120, now) is RedPacketPolicy.Decision.Skip)
+        assertTrue(
+            RedPacketPolicy.decide(cfg, delayed120, now, freshWindowSec = RedPacketPolicy.PUSH_WAKE_FRESH_WINDOW_SEC)
+                is RedPacketPolicy.Decision.Grab,
+        )
+        val old300 = basePacket(msgTimeSec = now - 300L)
+        assertTrue(
+            RedPacketPolicy.decide(cfg, old300, now, freshWindowSec = RedPacketPolicy.PUSH_WAKE_FRESH_WINDOW_SEC)
+                is RedPacketPolicy.Decision.Skip,
+        )
+
+        // SettingKeys 间隔边界校验（1..15 分钟）
+        assertNull(SettingKeys.coerce(SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN, "0"))
+        assertEquals(1, SettingKeys.coerce(SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN, "1"))
+        assertEquals(15, SettingKeys.coerce(SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN, "15"))
+        assertNull(SettingKeys.coerce(SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN, "16"))
+
+        // 宠物托管暂停但自动抢红包息屏保活开启时，常驻通知展示清晰的息屏保活态
+        val copy = io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService.formatNotification(
+            autoOn = false,
+            offlineStopped = false,
+            state = "待命",
+            healthy = false,
+            hbSec = -1,
+            wakeSec = -1,
+            redPacketKeepAliveMin = 3,
+        )
+        assertEquals("Autoqqpet · 息屏保活中", copy.title)
+        assertTrue(copy.text.contains("3 分钟"))
+
+        // enabled_notification_listeners 匹配纯函数（完整类名与缩写类名均识别）
+        val pkg = "io.github.ascare.autoqqpet"
+        val cls = "io.github.juwanhwang.autoqqpet.keepalive.RedPacketPushListenerService"
+        assertTrue(
+            io.github.juwanhwang.autoqqpet.keepalive.RedPacketPushListenerService.isComponentEnabledInListenerString(
+                "com.foo/.Other:$pkg/$cls",
+                pkg,
+                cls,
+            ),
+        )
+        assertTrue(
+            io.github.juwanhwang.autoqqpet.keepalive.RedPacketPushListenerService.isComponentEnabledInListenerString(
+                "com.foo/.Other:io.github.ascare.autoqqpet/.keepalive.RedPacketPushListenerService",
+                pkg,
+                "io.github.ascare.autoqqpet.keepalive.RedPacketPushListenerService",
+            ),
+        )
+        assertFalse(
+            io.github.juwanhwang.autoqqpet.keepalive.RedPacketPushListenerService.isComponentEnabledInListenerString(
+                "com.foo/.Other",
+                pkg,
+                cls,
+            ),
+        )
     }
 }

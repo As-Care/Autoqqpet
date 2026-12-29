@@ -465,6 +465,30 @@ class RedPacketApi(
     /** 返回当前 QQNT `IKernelMsgService` 实例（供运行时检测重连/切号后的服务重建）。 */
     fun currentKernelMsgService(): Any? = kernelMsgService()
 
+    /**
+     * 轻量级零 Hook 连接保活探针（不发多余红包查询包）：
+     *  1. 校验登录态与 `IKernelMsgService` 可用性；
+     *  2. 尝试通过 `MsfServiceSdk.get().bindMsfService()` 确保 `com.tencent.mobileqq:MSF` 进程绑定活跃、解冻心跳；
+     *  3. 轻量触碰 `IKernelRecentContactService` 维持 QQNT C++ 内核消息管线唤醒。
+     */
+    fun keepAliveKernelAndMsf(): String {
+        if (!isLoggedIn()) return "not_logged_in"
+        val msgOk = kernelMsgService() != null
+        val msfBound = runCatching {
+            val sdkCls = loader.loadClass("com.tencent.mobileqq.msf.sdk.MsfServiceSdk")
+            val sdk = sdkCls.getMethod("get").invoke(null) ?: return@runCatching false
+            val bind = sdk.javaClass.methods.firstOrNull { it.name == "bindMsfService" && it.parameterTypes.isEmpty() }
+            if (bind != null) {
+                bind.invoke(sdk)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        val recentCount = runCatching { fetchRecentChats(withinSec = 3600L).size }.getOrDefault(-1)
+        return "msgOk=$msgOk msfBind=$msfBound recent=$recentCount"
+    }
+
     private fun kernelMsgService(): Any? {
         val rt = appRuntime() ?: return null
         val ks = runtimeService(rt, KERNEL_SERVICE_CLASS) ?: return null

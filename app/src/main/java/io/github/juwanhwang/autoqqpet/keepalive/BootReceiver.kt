@@ -17,7 +17,8 @@ class BootReceiver : BroadcastReceiver() {
         // 读 "autoqqpet_settings" 的话在 QQ 数据目录之外永远是 false（2026-10-09 复盘）。
         val sp = context.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
         val auto = sp.getBoolean(ModulePrefs.KEY_AUTO_ON, false)
-        PLog.i("Boot", "${intent.action} auto_on(镜像)=$auto")
-        if (auto) KeepAliveService.start(context)
+        val rpKeepAlive = KeepAliveService.shouldKeepAliveForRedPacket(context)
+        PLog.i("Boot", "${intent.action} auto_on(镜像)=$auto rp_keepalive=$rpKeepAlive")
+        if (auto || rpKeepAlive) KeepAliveService.start(context)
     }
 }

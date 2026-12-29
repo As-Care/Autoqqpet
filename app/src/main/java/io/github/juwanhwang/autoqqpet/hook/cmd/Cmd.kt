@@ -79,7 +79,11 @@ object CommandRouter {
         when (spec.lane) {
             Lane.IMMEDIATE -> {
                 job.run()
-                if (c.action != io.github.juwanhwang.autoqqpet.pet.AdSweepState.CMD_STATUS) Workers.cmd.execute(record)
+                if (c.action != io.github.juwanhwang.autoqqpet.pet.AdSweepState.CMD_STATUS &&
+                    c.action != "red_packet_keepalive"
+                ) {
+                    Workers.cmd.execute(record)
+                }
             }
             Lane.TICK -> Workers.tick.execute(job)
             Lane.CMD -> Workers.cmd.execute(job)

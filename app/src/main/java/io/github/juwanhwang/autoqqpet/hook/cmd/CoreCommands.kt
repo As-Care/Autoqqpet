@@ -346,6 +346,15 @@ object CoreCommands {
         CommandSpec("red_packet_records_clear", Lane.CMD, "清空 QQ 本地抢红包记录缓冲") { _ ->
             io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.clearLocalRecords()
         },
+        CommandSpec("red_packet_keepalive", Lane.IMMEDIATE, "息屏长连接保活探测（仅在开启息屏保活时维护 QQNT 监听与 MSF 绑定）") { _ ->
+            io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.onKeepAlivePing()
+        },
+        CommandSpec("red_packet_push_wake", Lane.IMMEDIATE, "通知栏收到 [QQ红包] 推送后静默唤醒 QQ 并精准同步未领红包") { c ->
+            io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.onPushWakeSync(
+                peerHint = c.str("peer_hint"),
+                bodyHint = c.str("body_hint"),
+            )
+        },
         CommandSpec("red_packet_sweep", Lane.CMD, "手动一键补领 24 小时内历史未领红包（op=start|cancel，通过 reply Messenger 回传进度）") { c ->
             @Suppress("DEPRECATION")
             val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")

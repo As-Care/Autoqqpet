@@ -1,0 +1,170 @@
+package io.github.juwanhwang.autoqqpet.keepalive
+
+import android.app.Notification
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import io.github.juwanhwang.autoqqpet.ModulePrefs
+import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy
+import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import java.util.Collections
+import java.util.concurrent.Executors
+
+/**
+ * 可选的 QQ 红包系统通知唤醒监听器（标准 Android [NotificationListenerService]，零 Hook、零新增危险权限）：
+ *  - 仅在用户主动打开「自动抢红包 → 通知栏 [QQ红包] 推送唤醒同步」并在系统设置授予「通知使用权」后生效；
+ *  - 严格只过滤包名 `com.tencent.mobileqq` 且含 `[QQ红包]`/`[红包]` 等标记的通知，绝不读取、保存或上传其他应用通知；
+ *  - 严格排除本模块发出的结果/语音提醒渠道，绝不自触发回环；
+ *  - 命中后持短期 `PARTIAL_WAKE_LOCK`，静默唤醒 QQ 进程（查 OpenApiProvider，不拉前台）并下发 `red_packet_push_wake` 指令，
+ *    让 QQ 侧立即拉取对应群/好友的未领红包并按现有规则拆包。
+ */
+class RedPacketPushListenerService : NotificationListenerService() {
+
+    companion object {
+        private const val TAG = "RedPacketPush"
+        private const val QQ_PKG = "com.tencent.mobileqq"
+        private const val ACTION_CMD = "io.github.juwanhwang.autoqqpet.CMD"
+        private const val WAKE_TAG = "autoqqpet:redpacket_push"
+        private const val WAKE_LOCK_MS = 18_000L
+        private const val GLOBAL_MIN_GAP_MS = 800L
+        private const val SAME_HINT_COOLDOWN_MS = 2_500L
+        private const val DEDUP_CAP = 64
+
+        private val worker = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "Autoqqpet-PushWake").apply { isDaemon = true }
+        }
+        private val seenEvents: MutableSet<String> = Collections.synchronizedSet(
+            Collections.newSetFromMap(object : LinkedHashMap<String, Boolean>(DEDUP_CAP, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > DEDUP_CAP
+            }),
+        )
+        @Volatile private var lastWakeAtMs = 0L
+        @Volatile private var lastHintKey = ""
+        @Volatile private var lastHintAtMs = 0L
+
+        /** 检查当前是否已在系统设置授予「通知使用权」。 */
+        fun isPermissionGranted(context: Context): Boolean = runCatching {
+            val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
+            isComponentEnabledInListenerString(
+                flat = flat,
+                pkg = context.packageName,
+                className = RedPacketPushListenerService::class.java.name,
+            )
+        }.getOrDefault(false)
+
+        /** 纯函数解析 `enabled_notification_listeners` 列表（支持完整类名与缩写 `.ClassName`，零 Android 依赖）。 */
+        internal fun isComponentEnabledInListenerString(flat: String?, pkg: String, className: String): Boolean {
+            if (flat.isNullOrBlank() || pkg.isBlank() || className.isBlank()) return false
+            val fullForm = "$pkg/$className"
+            val shortForm = if (className.startsWith("$pkg.")) "$pkg/${className.removePrefix(pkg)}" else fullForm
+            return flat.split(':').any { raw ->
+                val item = raw.trim()
+                if (item.isEmpty()) return@any false
+                if (item == fullForm || item == shortForm) return@any true
+                val slash = item.indexOf('/')
+                if (slash <= 0 || slash >= item.lastIndex) return@any false
+                val itemPkg = item.substring(0, slash)
+                val itemClsRaw = item.substring(slash + 1)
+                val itemCls = if (itemClsRaw.startsWith(".")) "$itemPkg$itemClsRaw" else itemClsRaw
+                itemPkg == pkg && itemCls == className
+            }
+        }
+
+        /** 跳转系统「通知使用权」授权页。 */
+        fun openPermissionSettings(context: Context): Boolean = runCatching {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        }.getOrElse {
+            runCatching {
+                val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(fallback)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn == null || sbn.packageName != QQ_PKG) return
+        val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        if (!sp.getBoolean(SettingKeys.RED_PACKET_ON.key, false)) return
+        if (!sp.getBoolean(SettingKeys.RED_PACKET_PUSH_WAKE_ON.key, false)) return
+
+        val n = sbn.notification ?: return
+        val extras = n.extras
+        val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) n.channelId else null
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        val bigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+        val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
+        val ticker = n.tickerText?.toString()
+
+        val hint = RedPacketPolicy.matchPushNotification(
+            packageName = sbn.packageName,
+            channelId = channelId,
+            notificationId = sbn.id,
+            title = title,
+            text = text,
+            bigText = bigText,
+            subText = subText,
+            tickerText = ticker,
+        ) ?: return
+
+        val eventKey = "${sbn.key}|${sbn.postTime}|${hint.bodyHint}"
+        if (!seenEvents.add(eventKey)) return
+
+        val now = System.currentTimeMillis()
+        val hintKey = "${hint.peerHint}|${hint.bodyHint}"
+        if (now - lastWakeAtMs < GLOBAL_MIN_GAP_MS) return
+        if (hintKey == lastHintKey && now - lastHintAtMs < SAME_HINT_COOLDOWN_MS) return
+        lastWakeAtMs = now
+        lastHintKey = hintKey
+        lastHintAtMs = now
+
+        val appCtx = applicationContext
+        val wl = runCatching {
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_TAG)?.apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_MS)
+            }
+        }.getOrNull()
+
+        PLog.i(TAG, "🔔 捕获通知栏 QQ 红包推送（会话提示=${hint.peerHint.ifBlank { "未命名" }}），立即静默唤醒 QQ 同步")
+        worker.execute {
+            try {
+                // 1) 静默查询 QQ OpenApiProvider 解除 ColorOS/MIUI 后台冻结（绝不拉前台）
+                runCatching {
+                    appCtx.contentResolver.query(
+                        Uri.parse("content://$QQ_PKG.openapi.provider"),
+                        null, null, null,
+                    )?.close()
+                }
+                // 2) 下发签名级命令广播，触发 QQ 侧立即拉取目标会话未领红包
+                appCtx.sendBroadcast(
+                    Intent(ACTION_CMD)
+                        .setPackage(QQ_PKG)
+                        .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                        .putExtra("action", "red_packet_push_wake")
+                        .putExtra("peer_hint", hint.peerHint)
+                        .putExtra("body_hint", hint.bodyHint),
+                )
+            } catch (t: Throwable) {
+                PLog.w(TAG, "推送唤醒 QQ 同步失败：${t.message}")
+            } finally {
+                runCatching { if (wl != null && wl.isHeld) wl.release() }
+            }
+        }
+    }
+}

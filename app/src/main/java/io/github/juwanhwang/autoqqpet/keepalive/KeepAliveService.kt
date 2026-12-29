@@ -60,6 +60,8 @@ class KeepAliveService : Service() {
         /** 排定的唤醒过期多久仍没跑就算“被 Doze 吞了”（旧版 180s；10-15 停摆 12–16 分钟，缩到 90s 尽早补）。 */
         private const val OVERDUE_SEC = 90
         const val ACTION_CHECK = "io.github.juwanhwang.autoqqpet.WATCHDOG_CHECK"
+        const val ACTION_RP_KEEPALIVE = "io.github.juwanhwang.autoqqpet.RP_KEEPALIVE"
+        private const val RP_KEEPALIVE_REQ_CODE = 32
         private const val REVIVE_COOLDOWN_MS = 90_000L   // 补发指令的节流，别每 15s 一次
         private const val SILENT_RETRY_MS = 45_000L      // 静默唤醒的起始间隔，也是“给它多久回应”的等待窗口
         private const val MAX_SILENT_RETRY_MS = 30 * 60_000L   // 退避封顶
@@ -75,6 +77,25 @@ class KeepAliveService : Service() {
             val bigText: String,
         )
 
+        /** 是否启用了自动抢红包的「息屏长连接保活」。 */
+        fun shouldKeepAliveForRedPacket(ctx: Context): Boolean {
+            val sp = ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+            return sp.getBoolean(SettingKeys.RED_PACKET_ON.key, false) &&
+                sp.getBoolean(SettingKeys.RED_PACKET_KEEPALIVE_ON.key, false)
+        }
+
+        /** 读取自动抢红包息屏保活间隔（分钟，1..15）。 */
+        fun redPacketKeepAliveIntervalMin(ctx: Context): Int {
+            val sp = ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+            return sp.getInt(
+                SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN.key,
+                io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy.KEEPALIVE_DEFAULT_INTERVAL_MIN,
+            ).coerceIn(
+                io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy.KEEPALIVE_MIN_INTERVAL_MIN,
+                io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy.KEEPALIVE_MAX_INTERVAL_MIN,
+            )
+        }
+
         /** 常驻通知文案拼装（纯函数，单测直接验证）：掉线停机时标题与正文同步切换，屏蔽内部 storyId/UUID 原始串。 */
         internal fun formatNotification(
             autoOn: Boolean,
@@ -86,6 +107,7 @@ class KeepAliveService : Service() {
             snapshotJson: String = "",
             nowMs: Long = System.currentTimeMillis(),
             isCloneSpace: Boolean = false,
+            redPacketKeepAliveMin: Int = 0,
         ): NotificationCopy {
             val brand = if (isCloneSpace) "QQ 宠物托管(分身)" else "QQ 宠物托管"
             if (offlineStopped) {
@@ -94,6 +116,15 @@ class KeepAliveService : Service() {
                     text = TickStatus.OFFLINE_STOP_TEXT,
                     statusLine = "已停止 · 请检查 QQ 在线状态",
                     bigText = TickStatus.OFFLINE_STOP_TEXT,
+                )
+            }
+            if (!autoOn && redPacketKeepAliveMin > 0) {
+                val line = "息屏每 ${redPacketKeepAliveMin} 分钟静默维护 QQ 长连接（宠物托管已暂停）"
+                return NotificationCopy(
+                    title = "Autoqqpet · 息屏保活中",
+                    text = line,
+                    statusLine = "自动抢红包息屏保活运行中",
+                    bigText = line,
                 )
             }
             val parsedSnap = snapshotJson.takeIf { it.isNotBlank() }?.let {
@@ -290,6 +321,8 @@ class KeepAliveService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastReviveAt = 0L
     private var lastSilentWakeAt = 0L
+    private var lastRpKeepAliveAt = 0L
+    private var lastRpKeepAliveArmedIntervalMin = 0
     private var reviveAttempts = 0
     /**
      * 本次“出事”是否已经发过红色提醒。**一次事故只发一次**：用户划掉就是看到了，不再重发；
@@ -338,7 +371,65 @@ class KeepAliveService : Service() {
         updateNotification()
         // 模块侧兜底闹钟到点：Doze 下 Handler 可能没走，这里补跑一次看门狗（只会补发 tick，不碰界面）
         if (intent?.action == ACTION_CHECK) runCatching { watchdog() }
+        if (intent?.action == ACTION_RP_KEEPALIVE) runCatching { runRedPacketKeepAliveTick(fromAlarm = true) }
         return START_STICKY
+    }
+
+    private fun isScreenInteractive(): Boolean = runCatching {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) pm.isInteractive
+        else @Suppress("DEPRECATION") pm.isScreenOn
+    }.getOrDefault(true)
+
+    private fun rpKeepAlivePendingIntent(): PendingIntent =
+        PendingIntent.getService(
+            this,
+            RP_KEEPALIVE_REQ_CODE,
+            Intent(this, KeepAliveService::class.java).setAction(ACTION_RP_KEEPALIVE),
+            PendingIntent.FLAG_UPDATE_CURRENT or pendingFlagImmutable(),
+        )
+
+    private fun syncRedPacketKeepAliveAlarm(forceRearm: Boolean = false) {
+        val am = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
+        if (!shouldKeepAliveForRedPacket(this)) {
+            if (lastRpKeepAliveArmedIntervalMin != 0) {
+                runCatching { am.cancel(rpKeepAlivePendingIntent()) }
+                lastRpKeepAliveArmedIntervalMin = 0
+            }
+            return
+        }
+        val intervalMin = redPacketKeepAliveIntervalMin(this)
+        if (!forceRearm && lastRpKeepAliveArmedIntervalMin == intervalMin) return
+        lastRpKeepAliveArmedIntervalMin = intervalMin
+        val triggerAt = System.currentTimeMillis() + intervalMin * 60_000L
+        runCatching {
+            am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, rpKeepAlivePendingIntent())
+        }.onFailure { PLog.w(TAG, "息屏长连接保活闹钟排程失败：${it.message}") }
+    }
+
+    private fun runRedPacketKeepAliveTick(fromAlarm: Boolean) {
+        if (!shouldKeepAliveForRedPacket(this)) {
+            syncRedPacketKeepAliveAlarm()
+            return
+        }
+        val intervalMin = redPacketKeepAliveIntervalMin(this)
+        val intervalMs = intervalMin * 60_000L
+        val now = System.currentTimeMillis()
+        if (fromAlarm) syncRedPacketKeepAliveAlarm(forceRearm = true)
+        else syncRedPacketKeepAliveAlarm(forceRearm = false)
+        // 仅在息屏期间执行静默唤醒与保活探测（亮屏时 QQ 不进快速 Doze，省电免打扰）
+        if (isScreenInteractive()) return
+        if (now - lastRpKeepAliveAt < (intervalMs - 10_000L).coerceAtLeast(30_000L)) return
+        lastRpKeepAliveAt = now
+        if (!wakeLock.isHeld) wakeLock.acquire(10 * 60 * 1000L)
+        wakeQqSilently()
+        sendBroadcast(
+            Intent(ACTION_CMD)
+                .setPackage(QQ)
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                .putExtra("action", "red_packet_keepalive"),
+        )
+        PLog.d(TAG, "🔋 息屏长连接保活：已静默唤醒 QQ 并发送连接维护探测（间隔 ${intervalMin} 分钟）")
     }
 
     /**
@@ -365,6 +456,11 @@ class KeepAliveService : Service() {
     override fun onDestroy() {
         if (active === this) active = null
         handler.removeCallbacks(ticker)
+        runCatching {
+            val am = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
+            am?.cancel(rpKeepAlivePendingIntent())
+        }
+        lastRpKeepAliveArmedIntervalMin = 0
         if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()
     }
@@ -374,6 +470,7 @@ class KeepAliveService : Service() {
     private fun updateNotification() {
         if (!wakeLock.isHeld) wakeLock.acquire(10 * 60 * 1000L)
         armOverdueCheck()
+        runRedPacketKeepAliveTick(fromAlarm = false)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ok = loopHealthy()
         nm.notify(NOTIF_ID, build(StatusStore.status, ok))
@@ -680,6 +777,7 @@ class KeepAliveService : Service() {
             wakeSec = StatusStore.untilWakeSec(),
             snapshotJson = StatusStore.snapshotJson,
             isCloneSpace = io.github.juwanhwang.autoqqpet.store.UserSpace.isCloneUser(),
+            redPacketKeepAliveMin = if (shouldKeepAliveForRedPacket(this)) redPacketKeepAliveIntervalMin(this) else 0,
         )
         val launch = tapLaunchIntent()
         val pi = if (launch != null)

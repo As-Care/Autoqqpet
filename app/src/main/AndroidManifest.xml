@@ -76,6 +76,18 @@
                 android:value="qq_pet_auto_scheduler" />
         </service>
 
+        <!-- 可选：仅当用户在「特殊功能 → 自动抢红包 → 息屏增强」开启并在系统设置授予「通知使用权」后才绑定运行；
+             仅匹配 QQ 通知中的 [QQ红包] 提示以静默唤醒 QQ 同步，不新增任何 <uses-permission>，不读取其他应用。 -->
+        <service
+            android:name=".keepalive.RedPacketPushListenerService"
+            android:exported="true"
+            android:label="@string/red_packet_push_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <!-- 接收 QQ 进程发来的心跳/状态，更新通知。
              保持 exported 且不挂权限：发送方是 QQ 进程（腾讯签名），它拿不到我们的签名级
              权限，挂了这条心跳就断了（2026-10-19 审计 F3 的逐条决定）。载荷只是状态文本与

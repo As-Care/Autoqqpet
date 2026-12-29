@@ -487,6 +487,19 @@ object SettingKeys {
         "red_packet_thanks_text", Type.STRING, "谢谢老板", "感谢文案内容",
         "抢到红包后自动发送的感谢文字（默认「谢谢老板」）",
     )
+    val RED_PACKET_KEEPALIVE_ON = b(
+        "red_packet_keepalive_on", false, "息屏长连接保活",
+        "息屏期间按设定间隔静默唤醒 QQ 并维护消息监听连接，降低系统休眠/墓碑导致的消息延迟（会略微增加后台耗电）",
+    )
+    val RED_PACKET_KEEPALIVE_INTERVAL_MIN = i(
+        "red_packet_keepalive_interval_min", 3, "息屏保活间隔",
+        "息屏状态下每隔多少分钟静默唤醒并探测一次 QQ 长连接（1..15 分钟，默认 3 分钟）",
+        1L..15L,
+    )
+    val RED_PACKET_PUSH_WAKE_ON = b(
+        "red_packet_push_wake_on", false, "通知栏红包推送唤醒同步",
+        "依赖系统「通知使用权」：息屏收到 QQ/厂商推送的 [QQ红包] 通知时，立即静默唤醒 QQ 并精准同步对应会话的未领红包",
+    )
 
     val ALL: List<Def> = listOf(
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
@@ -519,6 +532,7 @@ object SettingKeys {
         RED_PACKET_DELAY_MODE,
         RED_PACKET_DELAY_FIXED_MS, RED_PACKET_DELAY_MIN_MS, RED_PACKET_DELAY_MAX_MS,
         RED_PACKET_THANKS_ON, RED_PACKET_THANKS_DELAY_SEC, RED_PACKET_THANKS_TEXT,
+        RED_PACKET_KEEPALIVE_ON, RED_PACKET_KEEPALIVE_INTERVAL_MIN, RED_PACKET_PUSH_WAKE_ON,
     )
 
     private val BY_KEY = ALL.associateBy { it.key }

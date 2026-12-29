@@ -20,6 +20,7 @@
 -keep class io.github.juwanhwang.autoqqpet.AutoqqpetApplication { *; }
 -keep class io.github.juwanhwang.autoqqpet.keepalive.BootReceiver { *; }
 -keep class io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService { *; }
+-keep class io.github.juwanhwang.autoqqpet.keepalive.RedPacketPushListenerService { *; }
 -keep class io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver { *; }
 -keep class io.github.juwanhwang.autoqqpet.store.StoreReceiver { *; }
 -keep class io.github.juwanhwang.autoqqpet.ui.JobCatalogReceiver { *; }

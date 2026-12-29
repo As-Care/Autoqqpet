@@ -1090,6 +1090,10 @@ class Backend(context: Context) {
             SETOPT -> setOpt(key, value)
             else -> send(action) { putExtra("op", if (value) "on" else "off") }
         }
+        if (key == SettingKeys.RED_PACKET_ON.key || key == SettingKeys.RED_PACKET_KEEPALIVE_ON.key) {
+            if (KeepAliveService.shouldKeepAliveForRedPacket(ctx)) KeepAliveService.start(ctx)
+            KeepAliveService.refresh(ctx)
+        }
     }
 
     /** 通用单选：写 prefs + 发 `action op=<值>`；action 为 [SETOPT] 时走通用通道。 */
@@ -1118,6 +1122,10 @@ class Backend(context: Context) {
                 if (op != null) putExtra("op", op)
                 putExtra("n", value)
             }
+        }
+        if (key == SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN.key) {
+            if (KeepAliveService.shouldKeepAliveForRedPacket(ctx)) KeepAliveService.start(ctx)
+            KeepAliveService.refresh(ctx)
         }
     }
 
