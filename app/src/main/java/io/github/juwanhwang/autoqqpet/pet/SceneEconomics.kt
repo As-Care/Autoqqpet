@@ -21,6 +21,10 @@ data class CourseInfo(
     val credit: Int = 0,
     /** v2701 仅因自身需先补给导致暂不可直接开课。 */
     val ownerNeedCare: Boolean = false,
+    /** v2701 是否尚未结课（学完可领取结课额外属性奖励并解锁后续课程）。 */
+    val hasCompletionBonus: Boolean = false,
+    /** v2701 距离结课还差几节（0=已结课或旧版无结课轨道；正数越小越快结课解锁下一门）。 */
+    val remainingLessons: Int = 0,
 ) {
     /** 学分/小时（v2701 冲榜学分榜用）。 */
     val creditPerHour: Double

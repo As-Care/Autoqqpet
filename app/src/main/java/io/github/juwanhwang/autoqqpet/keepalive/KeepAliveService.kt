@@ -119,11 +119,11 @@ class KeepAliveService : Service() {
                 )
             }
             if (!autoOn && redPacketKeepAliveMin > 0) {
-                val line = "息屏每 ${redPacketKeepAliveMin} 分钟静默维护 QQ 长连接（宠物托管已暂停）"
+                val line = "后台/息屏每 ${redPacketKeepAliveMin} 分钟静默维护 QQ 长连接（宠物托管已暂停）"
                 return NotificationCopy(
-                    title = "Autoqqpet · 息屏保活中",
+                    title = "Autoqqpet · 红包保活中",
                     text = line,
-                    statusLine = "自动抢红包息屏保活运行中",
+                    statusLine = "自动抢红包后台与息屏保活运行中",
                     bigText = line,
                 )
             }
@@ -163,7 +163,7 @@ class KeepAliveService : Service() {
                 "auto" -> "最优调度"
                 "career" -> "开职业"
                 "rank" -> "冲榜"
-                "card" -> "纪念卡"
+                "card" -> "纪念册"
                 "only" -> "只冒险"
                 "custom" -> "排班"
                 "mix" -> "学习优先"
@@ -249,7 +249,7 @@ class KeepAliveService : Service() {
                 trimmed.startsWith("career-unlock") -> "开职业 · 正在处理解锁"
                 trimmed.startsWith("career-") -> "开职业运行中"
                 trimmed.startsWith("rank-") -> "冲榜模式运行中"
-                trimmed.startsWith("card-") -> "纪念卡收集中"
+                trimmed.startsWith("card-") -> "纪念册收集中"
                 else -> trimmed
             }
         }
@@ -274,8 +274,8 @@ class KeepAliveService : Service() {
         internal fun careerNotificationTitle(text: String): String = when {
             text.contains("定榜") && text.contains("自动切换") -> "冲榜已定榜 · 已自动切换模式"
             text.contains("定榜") -> "本周冲榜已定榜"
-            text.contains("纪念卡") && text.contains("自动切换") -> "纪念卡已集齐 · 已自动切换模式"
-            text.contains("纪念卡") -> "纪念卡图鉴已集齐"
+            (text.contains("纪念册") || text.contains("纪念卡")) && text.contains("自动切换") -> "纪念册已集齐 · 已自动切换模式"
+            text.contains("纪念册") || text.contains("纪念卡") -> "成长纪念册已集齐"
             text.contains("冲榜") && text.contains("金币不足") -> "冲榜金币不足，请补充"
             text.contains("自动切换") -> "开职业完成 · 已自动切换模式"
             text.contains("被拒") || text.contains("拒绝") -> "职业自动解锁受阻"
@@ -368,10 +368,11 @@ class KeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         wakeLock.let { if (!it.isHeld) it.acquire(10 * 60 * 1000L) }
-        updateNotification()
+        val fromRpAlarm = intent?.action == ACTION_RP_KEEPALIVE
+        updateNotification(skipRpKeepAlive = fromRpAlarm)
         // 模块侧兜底闹钟到点：Doze 下 Handler 可能没走，这里补跑一次看门狗（只会补发 tick，不碰界面）
         if (intent?.action == ACTION_CHECK) runCatching { watchdog() }
-        if (intent?.action == ACTION_RP_KEEPALIVE) runCatching { runRedPacketKeepAliveTick(fromAlarm = true) }
+        if (fromRpAlarm) runCatching { runRedPacketKeepAliveTick(fromAlarm = true) }
         return START_STICKY
     }
 
@@ -380,6 +381,8 @@ class KeepAliveService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) pm.isInteractive
         else @Suppress("DEPRECATION") pm.isScreenOn
     }.getOrDefault(true)
+
+    private var lastRpKeepAliveLogAt = 0L
 
     private fun rpKeepAlivePendingIntent(): PendingIntent =
         PendingIntent.getService(
@@ -402,9 +405,15 @@ class KeepAliveService : Service() {
         if (!forceRearm && lastRpKeepAliveArmedIntervalMin == intervalMin) return
         lastRpKeepAliveArmedIntervalMin = intervalMin
         val triggerAt = System.currentTimeMillis() + intervalMin * 60_000L
+        val pi = rpKeepAlivePendingIntent()
         runCatching {
-            am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, rpKeepAlivePendingIntent())
-        }.onFailure { PLog.w(TAG, "息屏长连接保活闹钟排程失败：${it.message}") }
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            }
+        }.onFailure { PLog.w(TAG, "后台/息屏长连接保活闹钟排程失败：${it.message}") }
     }
 
     private fun runRedPacketKeepAliveTick(fromAlarm: Boolean) {
@@ -417,8 +426,7 @@ class KeepAliveService : Service() {
         val now = System.currentTimeMillis()
         if (fromAlarm) syncRedPacketKeepAliveAlarm(forceRearm = true)
         else syncRedPacketKeepAliveAlarm(forceRearm = false)
-        // 仅在息屏期间执行静默唤醒与保活探测（亮屏时 QQ 不进快速 Doze，省电免打扰）
-        if (isScreenInteractive()) return
+        // 亮屏退后台（切到其他 App 时系统/墓碑同样会冻结 QQ）与息屏均按设定间隔静默维护连接活跃
         if (now - lastRpKeepAliveAt < (intervalMs - 10_000L).coerceAtLeast(30_000L)) return
         lastRpKeepAliveAt = now
         if (!wakeLock.isHeld) wakeLock.acquire(10 * 60 * 1000L)
@@ -429,7 +437,19 @@ class KeepAliveService : Service() {
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 .putExtra("action", "red_packet_keepalive"),
         )
-        PLog.d(TAG, "🔋 息屏长连接保活：已静默唤醒 QQ 并发送连接维护探测（间隔 ${intervalMin} 分钟）")
+        val screenTag = if (isScreenInteractive()) "亮屏" else "息屏"
+        if (now - lastRpKeepAliveLogAt >= 5L * 60_000L) {
+            lastRpKeepAliveLogAt = now
+            runCatching {
+                io.github.juwanhwang.autoqqpet.store.Store.appendRedPacketLog(
+                    applicationContext,
+                    io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.CAT_WAKE,
+                    "🔋 后台/息屏保活已发送静默探测（${screenTag}·每 ${intervalMin} 分钟）",
+                    io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.SRC_APP,
+                )
+            }
+        }
+        PLog.d(TAG, "🔋 后台/息屏长连接保活：已静默唤醒 QQ 并发送连接维护探测（${screenTag}·间隔 ${intervalMin} 分钟）")
     }
 
     /**
@@ -467,10 +487,10 @@ class KeepAliveService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun updateNotification() {
+    private fun updateNotification(skipRpKeepAlive: Boolean = false) {
         if (!wakeLock.isHeld) wakeLock.acquire(10 * 60 * 1000L)
         armOverdueCheck()
-        runRedPacketKeepAliveTick(fromAlarm = false)
+        if (!skipRpKeepAlive) runRedPacketKeepAliveTick(fromAlarm = false)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ok = loopHealthy()
         nm.notify(NOTIF_ID, build(StatusStore.status, ok))

@@ -406,7 +406,7 @@ class ScreenshotTest {
     }
 
     /** 主页最底部：应用名与版本（Autoqqpet · v<版本>）。 */
-    @Config(qualifiers = "w400dp-h3000dp-xxhdpi")
+    @Config(qualifiers = "w400dp-h3600dp-xxhdpi")
     @Test fun home_footer() {
         val now = System.currentTimeMillis()
         val l = live().apply { debugSet(runningSnapshot(now), now) }

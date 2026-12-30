@@ -199,12 +199,17 @@ data class RunnerConfig(
     val hourglassMinRemainMin: Int = 30,
     val hourglassReserve: Int = 0,
     val hourglassMaxPerTask: Int = 10,
-    // —— 疲劳后动作（优先级仅低于冲榜与手动纪念卡模式） ——
+    // —— 疲劳后动作（支持 8h 疲劳线与 12h 重度疲劳线双档接管，优先级仅低于冲榜与手动纪念册模式） ——
     val fatigueAction: String = FATIGUE_ACTION_NONE,
+    val heavyFatigueAction: String = FATIGUE_ACTION_NONE,
     val fatigueStudyAttr: String = FATIGUE_ATTR_AUTO,
-    // —— 纪念卡收集模式（v2701 打工委托纪念卡） ——
+    // —— 纪念册收集模式（打工职业纪念卡 / 学习成长纪念册 / 全部双轨） ——
     val cardMode: Boolean = false,
+    val cardTrack: String = CardCollectPolicy.Track.WORK.key,
     val cardCareer: Long = 0L,
+    val cardSchoolStage: Int = 0,
+    val cardStudyAttr: String = FATIGUE_ATTR_AUTO,
+    val cardStudyGraduateOn: Boolean = true,
     val cardStrategy: String = CardCollectPolicy.Strategy.SHORTEST.key,
     val cardFreeRefresh: Boolean = true,
     val cardTicketRefresh: Boolean = false,
@@ -326,10 +331,14 @@ data class RunnerConfig(
     val effectiveStudyItemOn: Boolean get() = studyItemOn || (rankMode && rankTrack == RankPlanner.Track.STUDY)
     val effectiveHiredPollOn: Boolean get() = hiredPollOn || rankMode
 
-    /** 聚合后的 v2701 纪念卡收集策略配置（手动纪念卡模式与疲劳后刷纪念卡共用）。 */
+    /** 聚合后的 v2701 纪念册收集策略配置（手动纪念册模式与疲劳后刷纪念册共用）。 */
     val cardCollectConfig: CardCollectPolicy.Config
         get() = CardCollectPolicy.Config(
+            track = CardCollectPolicy.Track.of(cardTrack),
             targetCareerType = cardCareer.coerceAtLeast(0L),
+            targetSchoolStage = cardSchoolStage.coerceAtLeast(0),
+            studyAttr = cardStudyAttr.ifBlank { FATIGUE_ATTR_AUTO },
+            studyGraduateOn = cardStudyGraduateOn,
             strategy = CardCollectPolicy.Strategy.of(cardStrategy),
             freeRefreshEnabled = cardFreeRefresh,
             ticketRefreshEnabled = cardTicketRefresh,
@@ -340,13 +349,25 @@ data class RunnerConfig(
             soapPrice = soapPrice,
         )
 
-    /** 疲劳后动作是否开启「补修未结课课程」（优先级仅低于冲榜与手动纪念卡模式）。 */
+    /** 疲劳后动作（8h 或 12h 任一档）是否开启「补修未结课课程」（优先级仅低于冲榜与手动纪念册模式）。 */
     val fatigueStudyUnfinishedOn: Boolean
-        get() = !rankMode && !cardMode && fatigueAction == FATIGUE_ACTION_STUDY_UNFINISHED
+        get() = !rankMode && !cardMode &&
+            (fatigueAction == FATIGUE_ACTION_STUDY_UNFINISHED || heavyFatigueAction == FATIGUE_ACTION_STUDY_UNFINISHED)
 
-    /** 疲劳后动作是否开启「刷纪念卡」（前 8 小时走原模式，满 8 小时疲劳后自动转刷纪念卡）。 */
+    /** 疲劳后动作（8h 或 12h 任一档）是否开启「刷纪念册」。 */
     val fatigueCollectCardsOn: Boolean
-        get() = !rankMode && !cardMode && fatigueAction == FATIGUE_ACTION_COLLECT_CARDS
+        get() = !rankMode && !cardMode &&
+            (fatigueAction == FATIGUE_ACTION_COLLECT_CARDS || heavyFatigueAction == FATIGUE_ACTION_COLLECT_CARDS)
+
+    /** 疲劳后动作（8h 或 12h 任一档）是否开启「去冒险」。 */
+    val fatigueAdventureOn: Boolean
+        get() = !rankMode && !cardMode &&
+            (fatigueAction == FATIGUE_ACTION_ADVENTURE || heavyFatigueAction == FATIGUE_ACTION_ADVENTURE)
+
+    /** 是否配置了任意一档（8h 或 12h）疲劳后接管动作。 */
+    val hasAnyFatiguePostAction: Boolean
+        get() = !rankMode && !cardMode &&
+            (fatigueAction != FATIGUE_ACTION_NONE || heavyFatigueAction != FATIGUE_ACTION_NONE)
 
     /** 是否应由结算后/定时杂事触发职业树自动解锁。 */
     fun shouldRunPeriodicJobUnlock(): Boolean =
@@ -361,6 +382,7 @@ data class RunnerConfig(
         const val FATIGUE_ACTION_NONE = "none"
         const val FATIGUE_ACTION_STUDY_UNFINISHED = "study_unfinished"
         const val FATIGUE_ACTION_COLLECT_CARDS = "collect_cards"
+        const val FATIGUE_ACTION_ADVENTURE = "adventure"
         const val FATIGUE_ATTR_AUTO = "auto"
 
         fun attrOf(name: String): Attr = when (name) { "智力" -> Attr.INTEL; "魅力" -> Attr.CHARM; else -> Attr.STRENGTH }
@@ -509,9 +531,14 @@ data class RunnerConfig(
                 hourglassReserve = K.int(sp, K.HOURGLASS_RESERVE),
                 hourglassMaxPerTask = K.int(sp, K.HOURGLASS_MAX_PER_TASK),
                 fatigueAction = K.string(sp, K.FATIGUE_ACTION),
+                heavyFatigueAction = K.string(sp, K.HEAVY_FATIGUE_ACTION),
                 fatigueStudyAttr = K.string(sp, K.FATIGUE_STUDY_ATTR),
                 cardMode = mode == "card",
+                cardTrack = K.string(sp, K.CARD_TRACK),
                 cardCareer = K.long(sp, K.CARD_CAREER),
+                cardSchoolStage = K.int(sp, K.CARD_SCHOOL_STAGE),
+                cardStudyAttr = K.string(sp, K.CARD_STUDY_ATTR),
+                cardStudyGraduateOn = K.bool(sp, K.CARD_STUDY_GRADUATE_ON),
                 cardStrategy = K.string(sp, K.CARD_STRATEGY),
                 cardFreeRefresh = K.bool(sp, K.CARD_FREE_REFRESH),
                 cardTicketRefresh = K.bool(sp, K.CARD_TICKET_REFRESH),
@@ -530,12 +557,12 @@ data class RunnerConfig(
             "雇佣喂食=${hireFeed.summary()} " +
             "开职业=${careerTarget.key}/${careerAfterDone}/${careerPrevMode}${if (careerHiddenPushTired) "/疲惫强推" else ""} " +
             "冲榜=${rankTrack.key}/${rankAfterDone}/${rankPrevMode}${if (rankPkOn) "/带PK" else ""}${if (rankTurboOn) "/极致" else ""}${if (rankTargetWeekMonday > 0) "/周=$rankTargetWeekMonday" else ""} " +
-            "纪念卡=${if (cardCareer > 0) "type=$cardCareer" else "自动"}/$cardStrategy/免费刷=$cardFreeRefresh/券刷=$cardTicketRefresh/$cardAfterDone " +
+            "纪念册=${cardTrack}/${if (cardCareer > 0) "职业=$cardCareer" else "职业自动"}/${if (cardSchoolStage > 0) "学园=$cardSchoolStage" else "学园自动"}/$cardStudyAttr/冲毕业=$cardStudyGraduateOn/$cardStrategy/免费刷=$cardFreeRefresh/券刷=$cardTicketRefresh/$cardAfterDone " +
             "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"} " +
             "大小号联动=${if (!linkOn) "关" else when (linkConfig.normalizedRole) {
                 AccountLinkPolicy.ROLE_MAIN -> "开(大号 伙伴=${linkConfig.partnerUinSet().size}/$linkPartnerRecallMode)"
                 AccountLinkPolicy.ROLE_ALT -> "开(小号 大号=${linkConfig.cleanMainUin.ifEmpty { "无" }} 保镖PK=${if (linkPkHireOn) "$linkPkHireTarget${if (linkPkCycleRehireOn) if (linkPkFillTenOn) "/刷金满10" else "/刷金" else ""}" else "0"} 强雇打工=${if (effectiveLinkWorkHireOn) "$linkWorkWaitPolicy${if (linkWorkCapFallback) "/上限放行" else ""}" else "关"} 送败=${if (linkPkLoseOn) "$linkPkLoseTarget/$linkPkLoseTiming" else "关"})"
                 else -> "开(大号=${linkConfig.cleanMainUin.ifEmpty { "无" }} 保镖PK=${if (linkPkHireOn) "$linkPkHireTarget${if (linkPkCycleRehireOn) if (linkPkFillTenOn) "/刷金满10" else "/刷金" else ""}" else "0"} 强雇打工=${if (effectiveLinkWorkHireOn) "$linkWorkWaitPolicy${if (linkWorkCapFallback) "/上限放行" else ""}" else "关"} 送败=${if (linkPkLoseOn) "$linkPkLoseTarget/$linkPkLoseTiming" else "关"} 伙伴=${linkConfig.partnerUinSet().size}/$linkPartnerRecallMode)"
             }} " +
-            "v2701=(刷单=${if (workRefreshOn) "$workOfferStrategy/$workRefreshMinQuality/券=${if (workRefreshTicketOn) "≤$workRefreshMaxTickets(留$workRefreshTicketReserve)" else "关"}" else "关"} 沙漏=${if (hourglassOn) "$hourglassScope/$hourglassStrategy/$hourglassFatigueMode(留$hourglassReserve/趟≤$hourglassMaxPerTask)" else "关"} 学广告=$effectiveAdStudyOn 疲劳动作=${when (fatigueAction) { FATIGUE_ACTION_STUDY_UNFINISHED -> "补修未结课/$fatigueStudyAttr"; FATIGUE_ACTION_COLLECT_CARDS -> "刷纪念卡/${if (cardCareer > 0) "type=$cardCareer" else "自动"}"; else -> "关" }})"
+            "v2701=(刷单=${if (workRefreshOn) "$workOfferStrategy/$workRefreshMinQuality/券=${if (workRefreshTicketOn) "≤$workRefreshMaxTickets(留$workRefreshTicketReserve)" else "关"}" else "关"} 沙漏=${if (hourglassOn) "$hourglassScope/$hourglassStrategy/$hourglassFatigueMode(留$hourglassReserve/${if (hourglassStrategy == HourglassPolicy.Strategy.FULL_45.key) "整批${HourglassPolicy.FULL_BATCH_TARGET}" else "趟≤$hourglassMaxPerTask"})" else "关"} 学广告=$effectiveAdStudyOn 疲劳动作=8h:${when (fatigueAction) { FATIGUE_ACTION_STUDY_UNFINISHED -> "补未结课/$fatigueStudyAttr"; FATIGUE_ACTION_COLLECT_CARDS -> "刷纪念册/$cardTrack"; FATIGUE_ACTION_ADVENTURE -> "去冒险"; else -> "关" }}/12h:${when (heavyFatigueAction) { FATIGUE_ACTION_STUDY_UNFINISHED -> "补未结课/$fatigueStudyAttr"; FATIGUE_ACTION_COLLECT_CARDS -> "刷纪念册/$cardTrack"; FATIGUE_ACTION_ADVENTURE -> "去冒险"; else -> "延续" }})"
 }

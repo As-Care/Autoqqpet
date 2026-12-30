@@ -53,6 +53,10 @@ object Store {
     const val EXTRACT_RED_PACKET_RECORDS = "red_packet_records_json"
     /** 用户清空抢红包历史的时间戳墓碑，防止 QQ 本地缓冲把旧记录回灌复活。 */
     const val EXTRACT_RED_PACKET_CLEARED_AT = "red_packet_cleared_at"
+    /** 模块主存持久化的独立抢红包滚动运行日志 JSON 数组（最新在前，上限 240 条）。 */
+    const val EXTRACT_RED_PACKET_LOGS = "red_packet_logs_json"
+    /** 用户清空抢红包运行日志的时间戳墓碑，防止旧缓冲回灌。 */
+    const val EXTRACT_RED_PACKET_LOGS_CLEARED_AT = "red_packet_logs_cleared_at"
     /** 打工目录（模块 App 存的 `work_catalog` Tier 串）随 ask 回信送回 QQ，灌 QQ 侧岗位缓存（R3）。 */
     const val EXTRACT_CATALOG = "work_catalog"
     /** QQ 进程刚起来、本地配置是空的时候用：向模块 App 要一次备份。 */
@@ -248,6 +252,78 @@ object Store {
             prefs(context).edit()
                 .putString(EXTRACT_RED_PACKET_RECORDS, "[]")
                 .putLong(EXTRACT_RED_PACKET_CLEARED_AT, nowMs)
+                .commit()
+        }
+    }
+
+    /** 读取主存中的独立抢红包运行日志（最新在前）。 */
+    fun readRedPacketLogs(context: Context): List<io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry> =
+        io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.parseList(
+            prefs(context).getString(EXTRACT_RED_PACKET_LOGS, null),
+        )
+
+    /** 追加一条模块侧或本机产生的独立抢红包运行日志（如通知栏推送唤醒、后台保活探针）。 */
+    fun appendRedPacketLog(
+        context: Context,
+        cat: String,
+        text: String,
+        source: String = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.SRC_APP,
+        atMs: Long = System.currentTimeMillis(),
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val entry = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry(
+            atMs = atMs,
+            cat = cat,
+            source = source,
+            text = clean,
+        )
+        synchronized(redPacketLock) {
+            val sp = prefs(context)
+            val clearedAt = sp.getLong(EXTRACT_RED_PACKET_LOGS_CLEARED_AT, 0L)
+            val existing = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.parseList(
+                sp.getString(EXTRACT_RED_PACKET_LOGS, null),
+            )
+            val merged = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.merge(
+                existing = existing,
+                incoming = listOf(entry),
+                clearedAtMs = clearedAt,
+            )
+            sp.edit().putString(
+                EXTRACT_RED_PACKET_LOGS,
+                io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.encodeList(merged),
+            ).commit()
+        }
+    }
+
+    /** 合并来自 QQ 侧滚动缓冲的抢红包运行日志（保留模块侧推送唤醒/保活日志与 QQ 侧跳过/拆包日志）。 */
+    fun mergeRedPacketLogs(context: Context, listJson: String) {
+        val incoming = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.parseList(listJson)
+        if (incoming.isEmpty()) return
+        synchronized(redPacketLock) {
+            val sp = prefs(context)
+            val clearedAt = sp.getLong(EXTRACT_RED_PACKET_LOGS_CLEARED_AT, 0L)
+            val existing = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.parseList(
+                sp.getString(EXTRACT_RED_PACKET_LOGS, null),
+            )
+            val merged = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.merge(
+                existing = existing,
+                incoming = incoming,
+                clearedAtMs = clearedAt,
+            )
+            val encoded = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.encodeList(merged)
+            if (encoded != sp.getString(EXTRACT_RED_PACKET_LOGS, null)) {
+                sp.edit().putString(EXTRACT_RED_PACKET_LOGS, encoded).commit()
+            }
+        }
+    }
+
+    /** 清空独立抢红包运行日志，并记下清空时间戳防止旧缓冲回灌。 */
+    fun clearRedPacketLogs(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        synchronized(redPacketLock) {
+            prefs(context).edit()
+                .putString(EXTRACT_RED_PACKET_LOGS, "[]")
+                .putLong(EXTRACT_RED_PACKET_LOGS_CLEARED_AT, nowMs)
                 .commit()
         }
     }

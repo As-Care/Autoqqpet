@@ -97,9 +97,23 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     @Volatile var rankSnapshot: RankPlanner.RankProgressSnapshot? = null
     /** 纪念卡实时进度快照（card 模式或疲劳后刷纪念卡决策/预览时刷新）。 */
     @Volatile var cardSnapshot: CardCollectPolicy.CardProgressSnapshot? = null
-    /** `0x9fbf_0` 职业成长图鉴总览缓存（切号清空；结算掉卡或手动刷新后重拉）。 */
+    /** 单册 `0x9fc0_0` 精确单卡明细缓存条目。 */
+    data class CachedAlbumDetail(
+        val detail: io.github.juwanhwang.autoqqpet.pet.V2701AlbumDetail,
+        val atMs: Long,
+        val summaryCollected: Int,
+    )
+
+    /** `0x9fbf_0(tab=2)` 职业成长图鉴总览缓存（切号清空；结算掉卡或手动刷新后重拉）。 */
     @Volatile var cardAlbumList: io.github.juwanhwang.autoqqpet.pet.V2701AlbumList? = null
     @Volatile var cardAlbumListAt: Long = 0L
+    /** `0x9fbf_0(tab=1)` 学习成长纪念册总览缓存（切号清空；课程结课/毕业/手动刷新后重拉）。 */
+    @Volatile var studyAlbumList: io.github.juwanhwang.autoqqpet.pet.V2701AlbumList? = null
+    @Volatile var studyAlbumListAt: Long = 0L
+    /** `0x9fc0_0` 单册精确单卡明细缓存（按 `albumId` 缓存 10 分钟；掉卡或总览数变化时局部失效重拉）。 */
+    val cardAlbumDetails: MutableMap<String, CachedAlbumDetail> = java.util.concurrent.ConcurrentHashMap()
+    /** `0x9fc0_0` 学习单册明细缓存（按需使用）。 */
+    val studyAlbumDetails: MutableMap<String, CachedAlbumDetail> = java.util.concurrent.ConcurrentHashMap()
     /** 已观测到的 `careerType -> albumId` 精确映射（来自 `0x9fc2_0` `WorkEventCollect.jumpUrl`）。 */
     val cardAlbumIds: MutableMap<Long, String> = java.util.concurrent.ConcurrentHashMap()
     /** 最近一次结算掉落的纪念卡展示文案（切号清空）。 */
@@ -141,8 +155,16 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
     fun noteCardDrop(card: io.github.juwanhwang.autoqqpet.pet.V2701DroppedCard, nowMs: Long = System.currentTimeMillis()) {
         lastCardDropText = card.displayText
         lastCardDropAt = nowMs
-        // 掉卡后令图鉴总览缓存立即失效，下一轮刷新拿到最新 collected/total
+        // 掉卡/获证后令图鉴总览及对应子册单卡详情缓存失效，下一轮刷新立即拉取最新张数
         cardAlbumListAt = 0L
+        studyAlbumListAt = 0L
+        if (card.albumId.isNotBlank()) {
+            cardAlbumDetails.remove(card.albumId)
+            studyAlbumDetails.remove(card.albumId)
+        } else {
+            cardAlbumDetails.clear()
+            studyAlbumDetails.clear()
+        }
     }
 
     fun noteValues(v: PetValues) { values = v; valuesAt = System.currentTimeMillis() }
@@ -206,6 +228,10 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         cardSnapshot = null
         cardAlbumList = null
         cardAlbumListAt = 0L
+        studyAlbumList = null
+        studyAlbumListAt = 0L
+        cardAlbumDetails.clear()
+        studyAlbumDetails.clear()
         cardAlbumIds.clear()
         lastCardDropText = ""
         lastCardDropAt = 0L
@@ -256,6 +282,10 @@ class RunnerView(private val onCareerOwnerChanged: () -> Unit = {}) {
         cardSnapshot = null
         cardAlbumList = null
         cardAlbumListAt = 0L
+        studyAlbumList = null
+        studyAlbumListAt = 0L
+        cardAlbumDetails.clear()
+        studyAlbumDetails.clear()
         cardAlbumIds.clear()
         lastCardDropText = ""
         lastCardDropAt = 0L

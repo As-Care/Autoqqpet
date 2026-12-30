@@ -142,7 +142,7 @@ object RunnerDiagnostics {
             appendLine(
                 "【v2701 委托与沙漏】协议=${if (v27Detected) "v2701" else "未检出"} " +
                     "刷单=${if (config.workRefreshOn) "开(${config.workOfferStrategy}/${config.workRefreshMinQuality},免费=${config.workRefreshFreeOn},券=${config.workRefreshTicketOn}≤${config.workRefreshMaxTickets}/留${config.workRefreshTicketReserve})" else "关"} " +
-                    "沙漏=${if (config.hourglassOn) "开(${config.hourglassScope}/${config.hourglassStrategy}/${config.hourglassFatigueMode},留${config.hourglassReserve},趟≤${config.hourglassMaxPerTask})" else "关"} " +
+                    "沙漏=${if (config.hourglassOn) "开(${config.hourglassScope}/${config.hourglassStrategy}/${config.hourglassFatigueMode},留${config.hourglassReserve},${if (config.hourglassStrategy == HourglassPolicy.Strategy.FULL_45.key) "整批${HourglassPolicy.FULL_BATCH_TARGET}" else "趟≤${config.hourglassMaxPerTask}"})" else "关"} " +
                     "学广告=${config.adStudyOn}",
             )
             appendLine(

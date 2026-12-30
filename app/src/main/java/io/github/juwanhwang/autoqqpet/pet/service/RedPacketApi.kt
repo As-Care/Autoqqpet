@@ -499,7 +499,13 @@ class RedPacketApi(
     /**
      * 通过 `IKernelMsgService.addKernelMsgListener` 注册动态代理监听，实时捕获红包消息（无需 Xposed Hook）。
      */
-    fun registerMsgListener(onPacket: (RedPacketPolicy.IncomingPacket) -> Unit): ListenerHandle? {
+    fun registerMsgListener(onPacket: (RedPacketPolicy.IncomingPacket) -> Unit): ListenerHandle? =
+        registerMsgListenerWithSource { pkt, _ -> onPacket(pkt) }
+
+    /** 带回调来源标签（`实时推送` / `消息更新` / `发送回调`）的零 Hook 消息监听注册，供独立运行日志精确定位触发通道。 */
+    fun registerMsgListenerWithSource(
+        onPacket: (RedPacketPolicy.IncomingPacket, String) -> Unit,
+    ): ListenerHandle? {
         return try {
             val svc = kernelMsgService() ?: run {
                 PLog.w(TAG, "注册红包消息监听失败：未获取到 IKernelMsgService")
@@ -519,7 +525,7 @@ class RedPacketApi(
                             val list = args?.firstOrNull() as? Iterable<*>
                             if (list != null) {
                                 for (record in list) {
-                                    if (record != null) extractPacketFromRecord(record)?.let(onPacket)
+                                    if (record != null) extractPacketFromRecord(record)?.let { onPacket(it, "实时推送") }
                                 }
                             }
                         }
@@ -527,7 +533,7 @@ class RedPacketApi(
                             val record = args?.firstOrNull()
                             if (record != null) {
                                 captureSelfSentText(record)
-                                extractPacketFromRecord(record)?.let(onPacket)
+                                extractPacketFromRecord(record)?.let { onPacket(it, "发送回调") }
                             }
                         }
                         "onMsgInfoListUpdate" -> {
@@ -537,7 +543,7 @@ class RedPacketApi(
                                     if (record != null) {
                                         captureSelfSentText(record)
                                         val pkt = extractPacketFromRecord(record)
-                                        if (pkt != null && pkt.grabState == 0) onPacket(pkt)
+                                        if (pkt != null && pkt.grabState == 0) onPacket(pkt, "消息更新")
                                     }
                                 }
                             }

@@ -147,10 +147,11 @@ object SideStore {
         val ctx = appCtx ?: return
         val obj = JSONObject()
         sp.all.forEach { (k, v) ->
-            // 只上交界面与恢复需要的部分：名单、自动拉黑记录、最近一次 PK 对手、好友名册
+            // 只上交界面与恢复需要的部分：名单、自动拉黑记录、最近一次 PK 对手、好友名册、福袋当日上限与冷却
             if (v != null && (k.startsWith("whitelist") || k.startsWith("blacklist") || k.startsWith("friend_list") ||
                     k.startsWith("pk_list") || k.startsWith("care_list") || k.startsWith("hire_list") ||
-                    k.startsWith("auto:") || k.startsWith("last.pk") || k.startsWith("roster") || k.startsWith("spark"))
+                    k.startsWith("auto:") || k.startsWith("last.pk") || k.startsWith("roster") || k.startsWith("spark") ||
+                    k.startsWith("coinbag_"))
             ) obj.put(k, v)
         }
         val liveSelfUin = runCatching {

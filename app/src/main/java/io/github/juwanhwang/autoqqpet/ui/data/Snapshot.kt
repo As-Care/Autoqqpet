@@ -116,9 +116,15 @@ data class TodayStats(
     /** 已完成任务的精确秒数（区分“0”与“不到 1 分钟”）；-1 = 旧版没给。 */
     val studyWorkSec: Int = -1,
     val adventureSec: Int = -1,
-    /** 规划口径的当日学工疲劳分钟（-1 = 旧版没给）。 */
+    /** 规划口径的当日自家学工疲劳分钟（不含被雇佣；-1 = 旧版没给）。 */
     val planningStudyWorkMinutes: Int = -1,
-)
+    /** 今日被雇佣打工完成次数、总秒数与被雇独立疲劳分钟（上限 4h，不计入自家学工疲劳）。 */
+    val hiredWork: Int = 0,
+    val hiredSec: Int = 0,
+    val hiredPlanningMinutes: Int = 0,
+) {
+    val hiredMinutes: Int get() = maxOf(hiredPlanningMinutes, hiredSec / 60)
+}
 
 /** 三隐藏职业单项进度（对齐 `CareerPlanner.HiddenProgress.toJson()`）。 */
 @Immutable
@@ -234,7 +240,25 @@ data class CardCareerSnap(
         }
 }
 
-/** 「纪念卡」收集实时进度快照（对齐 `StatusSnapshot.buildCardJson()`）。 */
+/** 单个学园的学习成长纪念册进度。 */
+@Immutable
+data class CardSchoolSnap(
+    val stage: Int,
+    val schoolName: String,
+    val collected: Int = 0,
+    val total: Int = 0,
+    val diplomaUnlocked: Boolean = false,
+    val hasDiploma: Boolean = false,
+    val unlocked: Boolean = false,
+) {
+    val isCoursesComplete: Boolean get() = total > 0 && collected >= total
+    val isComplete: Boolean get() = isCoursesComplete && (!hasDiploma || diplomaUnlocked)
+    val displayTitle: String
+        get() = schoolName.ifBlank { io.github.juwanhwang.autoqqpet.pet.JobCatalog.V2701Schools.nameOf(stage) }
+            .ifBlank { "学园$stage" }
+}
+
+/** 「纪念册」收集实时进度快照（对齐 `StatusSnapshot.buildCardJson()`，涵盖职业纪念卡与学习纪念册）。 */
 @Immutable
 data class CardSnap(
     val at: Long = 0L,
@@ -248,10 +272,24 @@ data class CardSnap(
     val albumTotal: Int = -1,
     val totalCollected: Int = -1,
     val totalCards: Int = -1,
+    val totalGroups: Int = 0,
     val todayDrops: Int = 0,
     val lastDropText: String = "",
     val offers: List<CardOfferSnap> = emptyList(),
     val careers: List<CardCareerSnap> = emptyList(),
+    val track: String = "work",
+    val targetSchool: Int = 0,
+    val activeSchool: Int = 0,
+    val activeSchoolName: String = "",
+    val activeGradeName: String = "",
+    val studyAlbumCollected: Int = -1,
+    val studyAlbumTotal: Int = -1,
+    val studyTotalCollected: Int = -1,
+    val studyTotalCards: Int = -1,
+    val studyDiplomasCollected: Int = 0,
+    val studyDiplomasTotal: Int = 0,
+    val studyOffers: List<CardOfferSnap> = emptyList(),
+    val studySchools: List<CardSchoolSnap> = emptyList(),
 )
 
 /**
@@ -327,23 +365,33 @@ data class PetSnapshot(
     val modeReturnTo: String = "",
     /** 定时切回绑定的当前模式。 */
     val modeReturnFrom: String = "",
-    /** 疲劳后动作（none=跟随原模式 / study_unfinished=补修未结课课程 / collect_cards=刷纪念卡）。 */
+    /** 8h 疲劳线后动作（none=跟随原模式 / study_unfinished=补修未结课 / collect_cards=刷纪念册 / adventure=去冒险）。 */
     val fatigueAction: String = "none",
+    /** 12h 重度疲劳线后动作（none=延续当前 / study_unfinished=补修未结课 / collect_cards=刷纪念册 / adventure=去冒险）。 */
+    val heavyFatigueAction: String = "none",
     /** 疲劳后补修未结课课程的属性范围（auto=全属性 / 力量 / 智力 / 魅力）。 */
     val fatigueStudyAttr: String = "auto",
-    /** 「纪念卡」实时进度快照（来自 `full?.card`）。 */
+    /** 「纪念册」实时进度快照（来自 `full?.card`）。 */
     val card: CardSnap? = null,
-    /** 纪念卡目标职业（0=不指定自动巡检；>0=指定职业）。 */
+    /** 纪念册收集类型（work=打工职业 / study=学习学园 / both=全部）。 */
+    val cardTrack: String = "work",
+    /** 纪念册目标职业（0=不指定自动巡检；>0=指定职业）。 */
     val cardCareer: Long = 0L,
-    /** 纪念卡选单偏好（shortest / most_missing / net_gold）。 */
+    /** 学习纪念册目标学园（0=不指定自动巡检；1..4=初级/中级/高级/进修）。 */
+    val cardSchoolStage: Int = 0,
+    /** 学习纪念册补修属性筛选（auto=全部 / 力量 / 智力 / 魅力）。 */
+    val cardStudyAttr: String = "auto",
+    /** 学习纪念册课程全结课但未毕业时是否继续修学分冲毕业证。 */
+    val cardStudyGraduateOn: Boolean = true,
+    /** 职业纪念卡选单偏好（shortest / most_missing / net_gold）。 */
     val cardStrategy: String = "shortest",
     /** 4 张委托均已集齐时自动消耗免费刷新。 */
     val cardFreeRefresh: Boolean = true,
     /** 4 张委托均已集齐时自动消耗刷新券（默认关）。 */
     val cardTicketRefresh: Boolean = false,
-    /** 纪念卡集齐后动作（prev / preset / auto / only / custom / notify）。 */
+    /** 纪念册集齐后动作（prev / preset / auto / only / custom / notify）。 */
     val cardAfterDone: String = "prev",
-    /** 进入「纪念卡」前的原模式。 */
+    /** 进入「纪念册」前的原模式。 */
     val cardPrevMode: String = "auto",
 ) {
     companion object {

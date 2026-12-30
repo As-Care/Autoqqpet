@@ -26,6 +26,15 @@ class FriendManager(
     /** 踩踩被服务端拒绝时的分类（纯函数，可单测）。 */
     enum class PokeRejectKind { REPEAT, TRANSIENT_RATE_LIMIT, PERMANENT_SKIP }
 
+    /**
+     * 拆福袋（`0x9d71_0`）被服务端拒绝时的精细分类（纯函数，可单测）：
+     *  - [DAILY_CAP]：账号级今日开袋次数达上限（如 `code=135098 今天开袋次数已达上限`），必须立即中止本轮并当日停扫；
+     *  - [RISK_CONTROL]：安全/风控/封控/频控/验证拦截，必须立即中止本轮并进入长冷却或当日熔断；
+     *  - [PERMANENT_BAG]：仅当前单个福袋终态（已领完/来晚一步/过期/已拆/不存在），标该袋已见后可继续；
+     *  - [TRANSIENT]：偶发网络/繁忙瞬态错误，不标已见，连续命中则停本轮短退避防止刷包。
+     */
+    enum class CoinBagRejectKind { DAILY_CAP, RISK_CONTROL, PERMANENT_BAG, TRANSIENT }
+
     companion object {
         /** 每轮代照顾/福袋最多看几个好友（一轮发包数有上限）。 */
         private const val ROUND_FRIENDS = 6
@@ -64,14 +73,57 @@ class FriendManager(
 
         private val POKE_REPEAT_HINTS = listOf("今天已", "今日已", "已踩过", "已经踩", "重复踩", "已赞过", "已经赞")
         private val POKE_PERMANENT_HINTS = listOf("上限", "非好友", "不是好友", "不存在", "未开通", "黑名单", "拉黑", "已删除", "无权限")
-        private val POKE_RATE_LIMIT_HINTS = listOf("频", "过快", "太快", "限流", "繁忙", "稍后再试", "稍后重试", "系统忙", "服务忙", "超时", "网络", "系统错误")
-        /** 福袋永久不可领业务码（反编译 `pet_home.apk` `c7/u.java`）：已领完/过期/已拆/上限等，命中才记 `markBag`。 */
-        private val COINBAG_PERMANENT_CODES = setOf(135079, 135091, 135092, 135093, 135094, 135095, 135096, 135098)
-        private val COINBAG_PERMANENT_HINTS = listOf("已领", "领完", "抢光", "已拆", "过期", "失效", "不存在", "上限")
+        private val POKE_RATE_LIMIT_HINTS = listOf(
+            "频", "过快", "太快", "限流", "繁忙", "稍后再试", "稍后重试", "系统忙", "服务忙", "超时", "网络", "系统错误",
+            "安全", "风控", "封控", "封禁", "冻结", "验证", "拦截", "异常",
+        )
+        /** 账号级「今日开袋次数已达上限」业务码（真机实证：`code=135098 今天开袋次数...`）。 */
+        const val CODE_COINBAG_DAILY_CAP = 135098
+        private val COINBAG_DAILY_CAP_CODES = setOf(CODE_COINBAG_DAILY_CAP)
+        private val COINBAG_DAILY_CAP_HINTS = listOf(
+            "今天开袋", "今日开袋", "开袋次数", "领取次数", "次数已达上限",
+            "今日上限", "今天上限", "每日上限", "已达上限", "达到上限", "上限", "明天再来", "明日再来",
+        )
+        private val COINBAG_SEVERE_RISK_HINTS = listOf(
+            "安全", "风控", "封控", "封禁", "冻结", "验证码", "验证", "风险", "拦截", "异常",
+        )
+        private val COINBAG_RISK_HINTS = COINBAG_SEVERE_RISK_HINTS + listOf(
+            "频繁", "操作过快", "太快", "限流", "请求过多", "限制", "禁止", "黑名单", "不可操作",
+        )
+        /** 仅针对单个福袋的永久不可领业务码（不含 135098 今日全局上限）：已领完/来晚一步/过期/已拆等，命中才记 `markBag`。 */
+        private val COINBAG_PERMANENT_BAG_CODES = setOf(135079, 135091, 135092, 135093, 135094, 135095, 135096)
+        private val COINBAG_PERMANENT_BAG_HINTS = listOf("已领", "领完", "抢光", "来晚", "已拆", "过期", "失效", "不存在", "已结束")
 
-        /** 判断福袋拆袋拒单是否属于永久终态（纯函数，可单测）；瞬态失败不标已见，留待下轮自动重试。 */
+        /**
+         * 对拆福袋服务端拒单分类（纯函数，可单测）：
+         * 优先级：`DAILY_CAP`（如 135098/上限） > `RISK_CONTROL`（安全/风控/频控） > `PERMANENT_BAG`（单袋领完/来晚/过期） > `TRANSIENT`。
+         */
+        internal fun classifyCoinBagRejection(code: Int, message: String): CoinBagRejectKind {
+            val m = message.trim()
+            if (code in COINBAG_DAILY_CAP_CODES || COINBAG_DAILY_CAP_HINTS.any { m.contains(it) }) {
+                return CoinBagRejectKind.DAILY_CAP
+            }
+            if (COINBAG_RISK_HINTS.any { m.contains(it) }) {
+                return CoinBagRejectKind.RISK_CONTROL
+            }
+            if (code in COINBAG_PERMANENT_BAG_CODES || COINBAG_PERMANENT_BAG_HINTS.any { m.contains(it) }) {
+                return CoinBagRejectKind.PERMANENT_BAG
+            }
+            return CoinBagRejectKind.TRANSIENT
+        }
+
+        /** 是否属于严重安全/封控/验证类风控拒单（首次直接冷却 2 小时，二次当日熔断）。 */
+        internal fun isCoinBagSevereRisk(code: Int, message: String): Boolean {
+            val m = message.trim()
+            return COINBAG_SEVERE_RISK_HINTS.any { m.contains(it) }
+        }
+
+        /** 兼容旧调用：判断拆袋拒单是否不再重试当前袋（含单袋终态与今日上限）。 */
         internal fun isCoinBagPermanentRejection(code: Int, message: String): Boolean =
-            code in COINBAG_PERMANENT_CODES || COINBAG_PERMANENT_HINTS.any { message.contains(it) }
+            when (classifyCoinBagRejection(code, message)) {
+                CoinBagRejectKind.PERMANENT_BAG, CoinBagRejectKind.DAILY_CAP -> true
+                CoinBagRejectKind.RISK_CONTROL, CoinBagRejectKind.TRANSIENT -> false
+            }
 
         /**
          * 区分踩踩拒单原因：
@@ -119,6 +171,8 @@ class FriendManager(
     @Volatile var protectedPkUins: Set<String> = emptySet()
     /** PK 8.5~10.5s 结算等待钩子（生产走 sleepRandom；单测可注入空实现加速）。 */
     @Volatile internal var pkSettleSleep: (Int, Int) -> Unit = ::sleepRandom
+    /** 连续拆多个福袋之间的防风控节流等待钩子（生产默认 1.2~2.5s 随机；单测可注入空实现加速）。 */
+    @Volatile internal var coinBagSleep: (Int, Int) -> Unit = ::sleepRandom
 
     /** 检测运行中是否切换了 QQ 账号；若已切号则清空内存级好友/战力缓存，防止拿上一账号缓存跨号操作。 */
     private fun ensureAccountCachesFresh(): String {
@@ -876,27 +930,84 @@ class FriendManager(
         return done
     }
 
+    /** 今日好友开福袋是否已达服务端上限（同时检查 DailyStore 与 FriendPolicy，按当前 QQ 账号隔离）。 */
+    fun isFriendCoinBagCappedToday(): Boolean {
+        val self = ensureAccountCachesFresh()
+        return daily?.isFriendCoinBagCappedToday() == true || policy.isFriendCoinBagCappedToday(self)
+    }
+
+    /** 今日自家福袋是否也已达服务端上限（同时检查 DailyStore 与 FriendPolicy，按当前 QQ 账号隔离）。 */
+    fun isOwnCoinBagCappedToday(): Boolean {
+        val self = ensureAccountCachesFresh()
+        return daily?.isOwnCoinBagCappedToday() == true || policy.isOwnCoinBagCappedToday(self)
+    }
+
+    /** 距离福袋风控/频控冷却结束还剩多少毫秒（0=未冷却或已跨天自动解封）。 */
+    fun coinBagBackoffWaitMs(now: Long = System.currentTimeMillis()): Long {
+        val self = ensureAccountCachesFresh()
+        val until = policy.coinBagBackoffUntil(self, now)
+        if (until == Long.MAX_VALUE) return Long.MAX_VALUE
+        return (until - now).coerceAtLeast(0L)
+    }
+
+    private fun todayCoinBagCount(): Int =
+        maxOf(daily?.count("coinbag") ?: 0, policy.dayCount("coinbag"))
+
+    private fun markFriendCoinBagCapped(self: String) {
+        daily?.markFriendCoinBagCappedToday()
+        policy.markFriendCoinBagCapped(self)
+    }
+
+    private fun markOwnCoinBagCapped(self: String) {
+        daily?.markOwnCoinBagCappedToday()
+        policy.markOwnCoinBagCapped(self)
+    }
+
     /**
      * 福袋一轮。反编译 `pet_home.apk` `c7/u.java` + `c7/c.java` + `j6/d.java` 实锤协议链：
      *  - **拆/领写命令**：`0x9d71_0` (`snatchCoinBag`)，回包 `f2.f4` 直接带本次到账金币（无需额外读余额差）；
      *  - **详情只读查询**：`0x9d70_0` (`openCoinBag`，`source=1` 自己家 / `2` 好友家)，仅在开启「福袋分享翻倍」时补拉 `shareButtonStatus` 与 `leftTimes`；
-     *  - **防漏领**：不在发包前提前 `markBag`，仅在确认拆成功或命中永久终态（已领完/过期/已拆）时标记，瞬态失败自动在下轮重试；
-     *  - **覆盖与速度**：实时直拉主页好友栏（`source=1`，不复用 60s 过期缓存，覆盖最多 500 好友），去除每袋 4~6 秒冗余等待。
+     *  - **防上限死循环与安全封控**：
+     *    1) 命中服务端今日上限（如 `code=135098 今天开袋次数已达上限`）立即中止本轮并落盘当日上限，彻底停止后续扫好友栏与拆袋，次日零点自动恢复；
+     *    2) 命中安全/风控/频控或连续瞬态失败立即中止本轮并进入指数退避/当日熔断，绝不顶风连发；
+     *    3) 单轮节流拆袋（1.2~2.5s 随机间隔，单轮默认上限 8 个），杜绝毫秒级连刷触发风控。
      */
     fun coinBagRound(
         cap: Int,
-        perRound: Int = 20,
+        perRound: Int = 8,
         shareDoubleOn: Boolean = false,
         shareTargetUin: String = "",
     ): Int {
+        if (!service.isLoggedIn()) return 0
+        val self = ensureAccountCachesFresh()
+        if (!Caps.allows(todayCoinBagCount(), cap)) return 0
+        val backoffWait = coinBagBackoffWaitMs()
+        if (backoffWait > 0L) {
+            val desc = if (backoffWait == Long.MAX_VALUE) "当日已熔断暂停" else "还剩 ${(backoffWait + 59_999L) / 60_000L} 分钟"
+            log("🛡️ 福袋处于安全/频控冷却期（$desc），跳过本轮扫描")
+            return 0
+        }
+        val friendCapped = isFriendCoinBagCappedToday()
+        val ownCapped = isOwnCoinBagCappedToday()
+        if (friendCapped && ownCapped) {
+            log("🧧 今日开福袋已达服务端上限，跳过本轮扫描（次日自动恢复）")
+            return 0
+        }
         service.ensurePetId()
-        val self = liveSelfUin()
-        // 实时拉好友栏（不复用 60s 过期短池缓存），覆盖更多好友并拿到最新 .21 福袋标记
-        val freshFriends = freshCoinBagPool()
-        val withBag = freshFriends.filter { it.bagId.isNotEmpty() && it.uin != self && !policy.bagBlocked(it.uin) }
+        // 好友开袋已达上限时绝不再拉 50 页 0x985d_0 好友栏，仅在自家未上限（例如手动命令触发）时轻量查自家福袋
+        val withBag = if (friendCapped) {
+            log("🧧 今日好友开袋已达服务端上限，已跳过扫好友栏（次日自动恢复）")
+            emptyList()
+        } else {
+            freshCoinBagPool().filter { it.bagId.isNotEmpty() && it.uin != self && !policy.bagBlocked(it.uin) }
+        }
         val friendBagIds = withBag.map { it.bagId }.toSet()
-        val ownIds = PetResult.read { service.friend.ownCoinBagIds() }.getOrNull().orEmpty()
-            .filter { it !in friendBagIds }
+        val ownIds = if (ownCapped) {
+            emptyList()
+        } else {
+            PetResult.read { service.friend.ownCoinBagIds() }.getOrNull().orEmpty()
+                .filter { it !in friendBagIds }
+        }
         val targets = ArrayList<Triple<String, String, Pair<String, Boolean>>>(ownIds.size + withBag.size)
         val selfPetId = service.ensurePetId()
         for (bag in ownIds) targets += Triple(selfPetId, "自己", bag to true)
@@ -904,7 +1015,7 @@ class FriendManager(
         return claimCoinBagTargets(
             targets = targets,
             cap = cap,
-            budget = maxOf(perRound, 20),
+            budget = perRound.coerceIn(1, 10),
             shareDoubleOn = shareDoubleOn,
             shareTargetUin = shareTargetUin,
         )
@@ -920,7 +1031,9 @@ class FriendManager(
         shareTargetUin: String = "",
     ): Int {
         if (!service.isLoggedIn()) return 0
-        if (!Caps.allows(policy.dayCount("coinbag"), cap)) return 0
+        if (!Caps.allows(todayCoinBagCount(), cap)) return 0
+        if (isOwnCoinBagCappedToday()) return 0
+        if (coinBagBackoffWaitMs() > 0L) return 0
         val selfPetId = runCatching { service.ensurePetId() }.getOrDefault("")
         if (selfPetId.isEmpty()) return 0
         val self = liveSelfUin()
@@ -935,7 +1048,7 @@ class FriendManager(
         return claimCoinBagTargets(
             targets = ownIds.map { Triple(selfPetId, "自己", it to true) },
             cap = cap,
-            budget = ownIds.size.coerceAtLeast(1),
+            budget = ownIds.size.coerceIn(1, 5),
             shareDoubleOn = shareDoubleOn,
             shareTargetUin = shareTargetUin,
         )
@@ -949,7 +1062,10 @@ class FriendManager(
         shareTargetUin: String,
     ): Int {
         if (targets.isEmpty()) return 0
+        val self = ensureAccountCachesFresh()
         var opened = 0
+        var attempted = 0
+        var consecutiveTransientFails = 0
         val cleanShareUin = shareTargetUin.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }.orEmpty()
         var cachedPetName: String? = null
 
@@ -1008,13 +1124,19 @@ class FriendManager(
                 log("⚠️ 领福袋中止：检测到 QQ 已离线")
                 break
             }
+            if (isOwn && isOwnCoinBagCappedToday()) break
+            if (!isOwn && isFriendCoinBagCappedToday()) break
             if (policy.bagSeen(bag)) continue
             if (opened >= budget) break
-            if (!Caps.allows(policy.dayCount("coinbag"), cap)) break
+            if (!Caps.allows(todayCoinBagCount(), cap)) break
+            if (attempted > 0) coinBagSleep(1_200, 2_500)
+            attempted++
 
             val r = PetResult.write { service.friend.snatchCoinBag(bag, isOwn = isOwn) }
             when (r) {
                 is PetResult.Ok -> {
+                    consecutiveTransientFails = 0
+                    policy.clearCoinBagBackoff(self)
                     policy.markBag(bag)
                     policy.tryAcquire("coinbag", cap)
                     val bagResp = r.value
@@ -1036,18 +1158,64 @@ class FriendManager(
                     }
                 }
                 is PetResult.Rejected -> {
-                    if (isCoinBagPermanentRejection(r.code, r.message)) {
-                        policy.markBag(bag)
-                        log("🧧 领 $label 的福袋 → ${r.describe()}（已跳过）")
-                    } else {
-                        log("🧧 领 $label 的福袋暂时被拒 → ${r.describe()}（下轮自动重试）")
+                    when (classifyCoinBagRejection(r.code, r.message)) {
+                        CoinBagRejectKind.DAILY_CAP -> {
+                            if (isOwn) markOwnCoinBagCapped(self) else markFriendCoinBagCapped(self)
+                            log("🧧 领 $label 的福袋 → ${r.describe()}（今日开袋次数已达服务端上限，立即停止本轮并暂停今日扫福袋，次日自动恢复）")
+                            break
+                        }
+                        CoinBagRejectKind.RISK_CONTROL -> {
+                            val severe = isCoinBagSevereRisk(r.code, r.message)
+                            val waitMs = policy.noteCoinBagBackoff(
+                                now = System.currentTimeMillis(),
+                                accountUin = self,
+                                severe = severe,
+                                transientOnly = false,
+                            )
+                            if (waitMs == Long.MAX_VALUE) {
+                                daily?.markOwnCoinBagCappedToday()
+                                log("🛡️ 领 $label 的福袋触发安全/频控限制 → ${r.describe()}，已触发当日熔断暂停扫福袋（次日自动恢复）")
+                            } else {
+                                log("🛡️ 领 $label 的福袋触发安全/频控限制 → ${r.describe()}，立即中止本轮并冷却 ${waitMs / 60_000L} 分钟")
+                            }
+                            break
+                        }
+                        CoinBagRejectKind.PERMANENT_BAG -> {
+                            consecutiveTransientFails = 0
+                            policy.markBag(bag)
+                            log("🧧 领 $label 的福袋 → ${r.describe()}（已跳过）")
+                        }
+                        CoinBagRejectKind.TRANSIENT -> {
+                            consecutiveTransientFails++
+                            if (consecutiveTransientFails >= 2) {
+                                val waitMs = policy.noteCoinBagBackoff(
+                                    now = System.currentTimeMillis(),
+                                    accountUin = self,
+                                    severe = false,
+                                    transientOnly = true,
+                                )
+                                log("🧧 领 $label 的福袋连续暂时被拒 → ${r.describe()}，立即中止本轮并冷却 ${waitMs / 60_000L} 分钟防刷包")
+                                break
+                            }
+                            log("🧧 领 $label 的福袋暂时被拒 → ${r.describe()}（稍后重试）")
+                        }
                     }
                 }
                 else -> {
-                    log("🧧 领 $label 的福袋未确认 → ${r.describe()}（下轮自动重试）")
+                    consecutiveTransientFails++
+                    if (consecutiveTransientFails >= 2) {
+                        val waitMs = policy.noteCoinBagBackoff(
+                            now = System.currentTimeMillis(),
+                            accountUin = self,
+                            severe = false,
+                            transientOnly = true,
+                        )
+                        log("🧧 领 $label 的福袋连续未确认 → ${r.describe()}，立即中止本轮并冷却 ${waitMs / 60_000L} 分钟防刷包")
+                        break
+                    }
+                    log("🧧 领 $label 的福袋未确认 → ${r.describe()}（稍后重试）")
                 }
             }
-            sleepRandom(250, 550)
         }
         return opened
     }

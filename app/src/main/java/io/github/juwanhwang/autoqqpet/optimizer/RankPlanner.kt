@@ -649,6 +649,8 @@ object RankPlanner {
     private fun coursePrefComparator(targetAttr: Attr, balanced: Boolean): Comparator<CourseInfo> =
         compareByDescending<CourseInfo> { it.canDo }
             .thenByDescending { kotlin.math.round(it.creditPerHour * 10.0) }
+            .thenByDescending { it.hasCompletionBonus }
+            .thenBy { if (it.hasCompletionBonus && it.remainingLessons > 0) it.remainingLessons else Int.MAX_VALUE }
             .thenByDescending { if (!balanced && targetAttr != Attr.NONE && targetAttr != Attr.RANDOM) it.attr == targetAttr else false }
             .thenByDescending { it.credit }
             .thenByDescending { it.attrGain }
@@ -657,11 +659,13 @@ object RankPlanner {
     internal fun pickStudy45(courses: List<CourseInfo>, targetAttr: Attr = Attr.STRENGTH, balanced: Boolean = false): CourseInfo? {
         val pool = courses.filter { it.durationMin > 0 }
         if (pool.isEmpty()) return null
-        // v2701 新版课程自带精确学分：按学分时薪最高优先，时薪并列时贴近 45m 档以兼顾节流与节奏
+        // v2701 新版课程自带精确学分：按学分时薪最高优先，同学分时薪下优先未结课课程（不降冲榜速度且顺手解锁后续课），再贴近 45m 档
         if (pool.any { it.v2701EventId.isNotEmpty() && it.credit > 0 }) {
             return pool.sortedWith(
                 compareByDescending<CourseInfo> { it.canDo }
                     .thenByDescending { kotlin.math.round(it.creditPerHour * 10.0) }
+                    .thenByDescending { it.hasCompletionBonus }
+                    .thenBy { if (it.hasCompletionBonus && it.remainingLessons > 0) it.remainingLessons else Int.MAX_VALUE }
                     .thenBy { abs(it.durationMin - 45) }
                     .thenByDescending { if (!balanced && targetAttr != Attr.NONE && targetAttr != Attr.RANDOM) it.attr == targetAttr else false }
                     .thenByDescending { it.credit }

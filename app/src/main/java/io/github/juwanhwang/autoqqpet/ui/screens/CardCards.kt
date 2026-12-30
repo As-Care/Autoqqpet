@@ -35,6 +35,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy
+import io.github.juwanhwang.autoqqpet.pet.JobCatalog
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
 import io.github.juwanhwang.autoqqpet.ui.components.AevumSwitch
@@ -47,6 +49,7 @@ import io.github.juwanhwang.autoqqpet.ui.components.SegmentOption
 import io.github.juwanhwang.autoqqpet.ui.components.SegmentedPicker
 import io.github.juwanhwang.autoqqpet.ui.data.Backend
 import io.github.juwanhwang.autoqqpet.ui.data.CardCareerSnap
+import io.github.juwanhwang.autoqqpet.ui.data.CardSchoolSnap
 import io.github.juwanhwang.autoqqpet.ui.data.CardSnap
 import io.github.juwanhwang.autoqqpet.ui.data.PetSnapshot
 import io.github.juwanhwang.autoqqpet.ui.settings.SettingsRegistry
@@ -57,9 +60,10 @@ import io.github.juwanhwang.autoqqpet.ui.theme.Space
 import io.github.juwanhwang.autoqqpet.ui.theme.rememberHaptics
 
 /**
- * 主页「纪念卡」独立模式展开面板：
- *  - 读取当前职业 4 张打工委托的纪念卡进度（非 3/3 即列为目标），结合 `0x9fbf_0` 图鉴总览自动跳过已集齐职业；
- *  - 支持指定职业或自动巡检全部职业、可选多未集齐委托排序策略、4 张全集齐换池开关与集齐后自动切回。
+ * 主页「纪念册」独立模式展开面板：
+ *  - 支持在「打工职业（职业纪念卡）」「学习学园（结课证书 + 毕业证书）」「全部（双轨）」之间一键切换；
+ *  - 打工轨道：结合 `0x9fbf_0(tab=2)` + `0x9fc0_0` 精确单卡数自动跳过已集齐职业，支持选单偏好与 4 单全齐换池；
+ *  - 学习轨道：结合 `0x9fbf_0(tab=1)` 与 `0x9fc1_0` 自动补修未结课课程拿结课证书，并可选未毕业继续修学分冲毕业证书。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -72,29 +76,93 @@ internal fun CardModePanel(
 ) {
     val c = Aevum.colors
     val haptics = rememberHaptics()
+    val track = CardCollectPolicy.Track.of(snap.cardTrack)
 
     Column {
-        // 1. 目标职业选择（0=不指定自动巡检，或指定具体职业线）
-        CardCareerPicker(
-            selectedCareer = snap.cardCareer,
-            card = snap.card,
-            backend = backend,
-            dataVersion = dataVersion,
-            onSelect = { ct ->
-                backend.setCardCareer(ct)
-                onRefresh()
-            },
-            onForcePreview = {
-                backend.requestCardPreview(force = true)
-                onRefresh()
+        // 0. 收集哪套纪念册（打工职业 / 学习学园 / 全部）
+        SectionLabel(
+            "收集哪套纪念册",
+            trailing = {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable {
+                            haptics.tick()
+                            backend.requestCardPreview(force = true)
+                            onRefresh()
+                        }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Glyphs.Refresh, null, tint = c.accent, modifier = Modifier.size(13.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("刷新图鉴", style = AevumType.label, color = c.accent)
+                }
             },
         )
+        SegmentedPicker(
+            options = Copy.cardTracks.map { SegmentOption(it.key, it.label) },
+            selectedKey = track.key,
+            onSelect = { next ->
+                backend.setCardTrack(next)
+                backend.requestCardPreview(force = false)
+                onRefresh()
+            },
+            contentDescription = "选择纪念册收集类型",
+        )
+        Spacer(Modifier.height(Space.xs))
+        FadingText(
+            Copy.cardTracks.firstOrNull { it.key == track.key }?.detail.orEmpty(),
+            AevumType.caption,
+            c.inkMuted,
+            modifier = Modifier.padding(horizontal = Space.xs),
+        )
 
-        // 2. 实时纪念卡图鉴进度卡
+        // 1. 总图鉴总览（明确区分「总图鉴」与下方单个职业/学园图鉴，避免把全职业总数误看成单职业总数）
+        if (snap.card != null) {
+            CardTotalOverviewCard(card = snap.card, track = track)
+        }
+
+        // 2. 目标选择（紧跟在类型切换与总图鉴下方、当前进度卡上方，选完立刻在下方进度卡看到对应结果）
+        if (track.includesStudy) {
+            Spacer(Modifier.height(Space.md))
+            CardSchoolPicker(
+                selectedStage = snap.cardSchoolStage,
+                card = snap.card,
+                onSelect = { st ->
+                    backend.setCardSchoolStage(st)
+                    backend.requestCardPreview(force = false)
+                    onRefresh()
+                },
+            )
+        }
+        if (track.includesWork) {
+            Spacer(Modifier.height(Space.md))
+            CardCareerPicker(
+                selectedCareer = snap.cardCareer,
+                card = snap.card,
+                backend = backend,
+                dataVersion = dataVersion,
+                showRefreshAction = false,
+                onSelect = { ct ->
+                    backend.setCardCareer(ct)
+                    backend.requestCardPreview(force = false)
+                    onRefresh()
+                },
+                onForcePreview = {
+                    backend.requestCardPreview(force = true)
+                    onRefresh()
+                },
+            )
+        }
+
+        // 3. 当前选中目标实时进度卡
         Spacer(Modifier.height(Space.md))
         CardProgressCard(
             card = snap.card,
+            track = track,
             targetCareer = snap.cardCareer,
+            targetSchoolStage = snap.cardSchoolStage,
             onForcePreview = {
                 haptics.tick()
                 backend.requestCardPreview(force = true)
@@ -102,100 +170,155 @@ internal fun CardModePanel(
             },
         )
 
-        // 3. 同一职业多张未集齐委托时的选单偏好
-        Spacer(Modifier.height(Space.md))
-        SectionLabel("多张未集齐委托优先")
-        SegmentedPicker(
-            options = Copy.cardStrategies.map { SegmentOption(it.key, it.label) },
-            selectedKey = snap.cardStrategy,
-            onSelect = { backend.setCardStrategy(it); onRefresh() },
-            contentDescription = "纪念卡多未集齐委托优先策略",
-        )
-        Spacer(Modifier.height(Space.xs))
-        FadingText(
-            Copy.cardStrategies.firstOrNull { it.key == snap.cardStrategy }?.detail.orEmpty(),
-            AevumType.caption,
-            c.inkMuted,
-            modifier = Modifier.padding(horizontal = Space.xs),
-        )
-
-        // 4. 当前 4 张委托均已集齐时的换池策略
-        Spacer(Modifier.height(Space.md))
-        SectionLabel("4 张全集齐时换池")
-        AevumCard(contentPadding = PaddingValues(0.dp)) {
-            val freeSrc = remember { MutableInteractionSource() }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 58.dp)
-                    .toggleable(
-                        value = snap.cardFreeRefresh,
-                        interactionSource = freeSrc,
-                        indication = LocalIndication.current,
-                        role = Role.Switch,
-                        onValueChange = { on ->
-                            if (on) haptics.toggleOn() else haptics.toggleOff()
-                            backend.setCardFreeRefresh(on)
-                            onRefresh()
-                        },
-                    )
-                    .padding(horizontal = Space.lg, vertical = Space.sm),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("自动消耗免费刷新", style = AevumType.bodyStrong, color = c.ink)
-                    Text(
-                        "当前职业 4 张委托均已集齐且图鉴未满时，优先用每日免费刷新换出新委托",
-                        style = AevumType.caption,
-                        color = c.inkMuted,
-                    )
+        // 3. 学习成长纪念册详细设置（study / both 时展示）
+        if (track.includesStudy) {
+            Spacer(Modifier.height(Space.md))
+            SectionLabel("学习纪念册属性筛选")
+            val attrOpts = listOf(
+                SegmentOption("auto", "全部"),
+                SegmentOption("力量", "力量"),
+                SegmentOption("智力", "智力"),
+                SegmentOption("魅力", "魅力"),
+            )
+            SegmentedPicker(
+                options = attrOpts,
+                selectedKey = snap.cardStudyAttr.ifBlank { "auto" },
+                onSelect = { attr ->
+                    backend.setCardStudyAttr(attr)
+                    onRefresh()
+                },
+                contentDescription = "学习纪念册补修课程属性",
+            )
+            Spacer(Modifier.height(Space.md))
+            AevumCard(contentPadding = PaddingValues(0.dp)) {
+                val gradSrc = remember { MutableInteractionSource() }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .toggleable(
+                            value = snap.cardStudyGraduateOn,
+                            interactionSource = gradSrc,
+                            indication = LocalIndication.current,
+                            role = Role.Switch,
+                            onValueChange = { on ->
+                                if (on) haptics.toggleOn() else haptics.toggleOff()
+                                backend.setCardStudyGraduateOn(on)
+                                onRefresh()
+                            },
+                        )
+                        .padding(horizontal = Space.lg, vertical = Space.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("未毕业继续修学分冲毕业证", style = AevumType.bodyStrong, color = c.ink)
+                        Text(
+                            "课程都已结课但学分未满时，自动选最高学分课冲毕业证书并解锁下一年级/学园；关闭则只补结课证书",
+                            style = AevumType.caption,
+                            color = c.inkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(Space.sm))
+                    AevumSwitch(snap.cardStudyGraduateOn)
                 }
-                Spacer(Modifier.width(Space.sm))
-                AevumSwitch(snap.cardFreeRefresh)
-            }
-            Hairline(inset = Space.lg)
-            val ticketSrc = remember { MutableInteractionSource() }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 58.dp)
-                    .toggleable(
-                        value = snap.cardTicketRefresh,
-                        interactionSource = ticketSrc,
-                        indication = LocalIndication.current,
-                        role = Role.Switch,
-                        onValueChange = { on ->
-                            if (on) haptics.toggleOn() else haptics.toggleOff()
-                            backend.setCardTicketRefresh(on)
-                            onRefresh()
-                        },
-                    )
-                    .padding(horizontal = Space.lg, vertical = Space.sm),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("自动消耗刷新券", style = AevumType.bodyStrong, color = c.ink)
-                    Text(
-                        "默认关闭；开启后免费次数用完时继续耗券换池（遵守设置中的刷新券留底与单轮上限）",
-                        style = AevumType.caption,
-                        color = c.inkMuted,
-                    )
-                }
-                Spacer(Modifier.width(Space.sm))
-                AevumSwitch(snap.cardTicketRefresh)
             }
         }
-        Spacer(Modifier.height(Space.xs))
-        Text(
-            "无刷新可用时：不指定职业会先切去其它未满图鉴职业；若全部职业当前 4 单都已集齐，则挑最短一趟（如 10 分钟）快速换池。",
-            style = AevumType.caption,
-            color = c.inkMuted,
-            modifier = Modifier.padding(horizontal = Space.xs),
-        )
 
-        // 5. 目标集齐后自动切换为
+        // 4. 打工职业纪念卡详细设置（work / both 时展示）
+        if (track.includesWork) {
+            Spacer(Modifier.height(Space.md))
+            SectionLabel("多张未集齐委托优先")
+            SegmentedPicker(
+                options = Copy.cardStrategies.map { SegmentOption(it.key, it.label) },
+                selectedKey = snap.cardStrategy,
+                onSelect = { backend.setCardStrategy(it); onRefresh() },
+                contentDescription = "职业纪念卡多未集齐委托优先策略",
+            )
+            Spacer(Modifier.height(Space.xs))
+            FadingText(
+                Copy.cardStrategies.firstOrNull { it.key == snap.cardStrategy }?.detail.orEmpty(),
+                AevumType.caption,
+                c.inkMuted,
+                modifier = Modifier.padding(horizontal = Space.xs),
+            )
+
+            Spacer(Modifier.height(Space.md))
+            SectionLabel("4 张全集齐时换池")
+            AevumCard(contentPadding = PaddingValues(0.dp)) {
+                val freeSrc = remember { MutableInteractionSource() }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .toggleable(
+                            value = snap.cardFreeRefresh,
+                            interactionSource = freeSrc,
+                            indication = LocalIndication.current,
+                            role = Role.Switch,
+                            onValueChange = { on ->
+                                if (on) haptics.toggleOn() else haptics.toggleOff()
+                                backend.setCardFreeRefresh(on)
+                                onRefresh()
+                            },
+                        )
+                        .padding(horizontal = Space.lg, vertical = Space.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("自动消耗免费刷新", style = AevumType.bodyStrong, color = c.ink)
+                        Text(
+                            "当前职业 4 张委托均已集齐且图鉴未满时，优先用每日免费刷新换出新委托",
+                            style = AevumType.caption,
+                            color = c.inkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(Space.sm))
+                    AevumSwitch(snap.cardFreeRefresh)
+                }
+                Hairline(inset = Space.lg)
+                val ticketSrc = remember { MutableInteractionSource() }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .toggleable(
+                            value = snap.cardTicketRefresh,
+                            interactionSource = ticketSrc,
+                            indication = LocalIndication.current,
+                            role = Role.Switch,
+                            onValueChange = { on ->
+                                if (on) haptics.toggleOn() else haptics.toggleOff()
+                                backend.setCardTicketRefresh(on)
+                                onRefresh()
+                            },
+                        )
+                        .padding(horizontal = Space.lg, vertical = Space.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("自动消耗刷新券", style = AevumType.bodyStrong, color = c.ink)
+                        Text(
+                            "默认关闭；开启后免费次数用完时继续耗券换池（遵守设置中的刷新券留底与单轮上限）",
+                            style = AevumType.caption,
+                            color = c.inkMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(Space.sm))
+                    AevumSwitch(snap.cardTicketRefresh)
+                }
+            }
+            Spacer(Modifier.height(Space.xs))
+            Text(
+                "无刷新可用时：不指定职业会先切去其它未满图鉴职业；若全部职业当前 4 单都已集齐，则挑最短一趟（如 10 分钟）快速换池。",
+                style = AevumType.caption,
+                color = c.inkMuted,
+                modifier = Modifier.padding(horizontal = Space.xs),
+            )
+        }
+
+        // 4. 目标集齐后自动切换为
         Spacer(Modifier.height(Space.md))
-        SectionLabel("纪念卡集齐后")
+        SectionLabel("纪念册集齐后")
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(Space.sm),
@@ -237,7 +360,7 @@ internal fun CardModePanel(
             }
         }
 
-        // 6. 到点定时自动切回（适合临时刷一阵纪念卡，到点自动回日常模式）
+        // 5. 到点定时自动切回（适合临时刷一阵纪念册，到点自动回日常模式）
         Spacer(Modifier.height(Space.md))
         ModeReturnCard(
             snap = snap,
@@ -250,7 +373,7 @@ internal fun CardModePanel(
     }
 }
 
-/** 疲劳后动作选择「刷纪念卡」时嵌入在「疲劳后动作」卡片内部的紧凑配置区。 */
+/** 疲劳后动作选择「刷纪念册」时嵌入在「疲劳后动作」卡片内部的紧凑配置区。 */
 @Composable
 internal fun FatigueCardQuickConfig(
     snap: PetSnapshot,
@@ -260,68 +383,147 @@ internal fun FatigueCardQuickConfig(
 ) {
     val c = Aevum.colors
     val haptics = rememberHaptics()
+    val track = CardCollectPolicy.Track.of(snap.cardTrack)
     Column {
         Spacer(Modifier.height(Space.md))
-        CardCareerPicker(
-            selectedCareer = snap.cardCareer,
-            card = snap.card,
-            backend = backend,
-            dataVersion = dataVersion,
-            compactTitle = true,
-            onSelect = { ct ->
-                backend.setCardCareer(ct)
-                onRefresh()
-            },
-            onForcePreview = {
-                backend.requestCardPreview(force = true)
-                onRefresh()
-            },
-        )
-        Spacer(Modifier.height(Space.md))
-        Text(
-            "多张未集齐委托优先",
-            style = AevumType.label,
-            color = c.inkMuted,
-            modifier = Modifier.padding(bottom = Space.xs),
-        )
-        SegmentedPicker(
-            options = Copy.cardStrategies.map { SegmentOption(it.key, it.label) },
-            selectedKey = snap.cardStrategy,
-            onSelect = { backend.setCardStrategy(it); onRefresh() },
-            contentDescription = "疲劳后刷纪念卡选单策略",
-        )
-        Spacer(Modifier.height(Space.sm))
         Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(Space.sm),
+            Modifier.fillMaxWidth().padding(bottom = Space.xs),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            CompactCardToggleChip(
-                label = "4单全齐免费刷新",
-                checked = snap.cardFreeRefresh,
-                onToggle = { on ->
-                    if (on) haptics.toggleOn() else haptics.toggleOff()
-                    backend.setCardFreeRefresh(on)
-                    onRefresh()
-                },
-                modifier = Modifier.weight(1f),
-            )
-            CompactCardToggleChip(
-                label = "4单全齐用刷新券",
-                checked = snap.cardTicketRefresh,
-                onToggle = { on ->
-                    if (on) haptics.toggleOn() else haptics.toggleOff()
-                    backend.setCardTicketRefresh(on)
-                    onRefresh()
-                },
-                modifier = Modifier.weight(1f),
+            Text("纪念册类型", style = AevumType.label, color = c.inkMuted, modifier = Modifier.weight(1f))
+            Text(
+                "刷新图鉴",
+                style = AevumType.label,
+                color = c.accent,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable {
+                        haptics.tick()
+                        backend.requestCardPreview(force = true)
+                        onRefresh()
+                    }
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
             )
         }
+        SegmentedPicker(
+            options = Copy.cardTracks.map { SegmentOption(it.key, it.label) },
+            selectedKey = track.key,
+            onSelect = { next ->
+                backend.setCardTrack(next)
+                backend.requestCardPreview(force = false)
+                onRefresh()
+            },
+            contentDescription = "疲劳后刷纪念册类型",
+        )
+
+        if (track.includesStudy) {
+            Spacer(Modifier.height(Space.md))
+            CardSchoolPicker(
+                selectedStage = snap.cardSchoolStage,
+                card = snap.card,
+                compactTitle = true,
+                onSelect = { st ->
+                    backend.setCardSchoolStage(st)
+                    backend.requestCardPreview(force = false)
+                    onRefresh()
+                },
+            )
+            Spacer(Modifier.height(Space.sm))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Space.sm),
+            ) {
+                CompactCardToggleChip(
+                    label = "未毕业修学分冲毕业证",
+                    checked = snap.cardStudyGraduateOn,
+                    onToggle = { on ->
+                        if (on) haptics.toggleOn() else haptics.toggleOff()
+                        backend.setCardStudyGraduateOn(on)
+                        onRefresh()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        if (track.includesWork) {
+            Spacer(Modifier.height(Space.md))
+            CardCareerPicker(
+                selectedCareer = snap.cardCareer,
+                card = snap.card,
+                backend = backend,
+                dataVersion = dataVersion,
+                compactTitle = true,
+                showRefreshAction = false,
+                onSelect = { ct ->
+                    backend.setCardCareer(ct)
+                    backend.requestCardPreview(force = false)
+                    onRefresh()
+                },
+                onForcePreview = {
+                    backend.requestCardPreview(force = true)
+                    onRefresh()
+                },
+            )
+            Spacer(Modifier.height(Space.md))
+            Text(
+                "多张未集齐委托优先",
+                style = AevumType.label,
+                color = c.inkMuted,
+                modifier = Modifier.padding(bottom = Space.xs),
+            )
+            SegmentedPicker(
+                options = Copy.cardStrategies.map { SegmentOption(it.key, it.label) },
+                selectedKey = snap.cardStrategy,
+                onSelect = { backend.setCardStrategy(it); onRefresh() },
+                contentDescription = "疲劳后刷纪念册选单策略",
+            )
+            Spacer(Modifier.height(Space.sm))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Space.sm),
+            ) {
+                CompactCardToggleChip(
+                    label = "4单全齐免费刷新",
+                    checked = snap.cardFreeRefresh,
+                    onToggle = { on ->
+                        if (on) haptics.toggleOn() else haptics.toggleOff()
+                        backend.setCardFreeRefresh(on)
+                        onRefresh()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                CompactCardToggleChip(
+                    label = "4单全齐用刷新券",
+                    checked = snap.cardTicketRefresh,
+                    onToggle = { on ->
+                        if (on) haptics.toggleOn() else haptics.toggleOff()
+                        backend.setCardTicketRefresh(on)
+                        onRefresh()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
         snap.card?.let { cs ->
+            val unlockedWorkTot = cs.careers.filter { it.total > 0 }.sumOf { it.total }
+            val unlockedWorkCol = cs.careers.filter { it.total > 0 }.sumOf { it.collected.coerceAtLeast(0) }
             val summary = buildString {
-                if (cs.totalCards > 0) append("职业总图鉴 ${cs.totalCollected}/${cs.totalCards}")
+                if (track.includesStudy && cs.studyTotalCards > 0) {
+                    append("全学园总图鉴 ${cs.studyTotalCollected}/${cs.studyTotalCards}")
+                    if (cs.studyDiplomasTotal > 0) append("（毕业证 ${cs.studyDiplomasCollected}/${cs.studyDiplomasTotal}）")
+                }
+                if (track.includesWork && cs.totalCards > 0) {
+                    if (isNotEmpty()) append(" · ")
+                    append("全职业总图鉴 ${cs.totalCollected}/${cs.totalCards}")
+                    if (unlockedWorkTot in 1 until cs.totalCards) {
+                        append("（已解锁 ${unlockedWorkCol}/${unlockedWorkTot}）")
+                    }
+                }
                 if (cs.todayDrops > 0) {
                     if (isNotEmpty()) append(" · ")
-                    append("今日已掉 ${cs.todayDrops} 张")
+                    append("今日已得 ${cs.todayDrops} 张")
                 }
                 if (cs.lastDropText.isNotBlank()) {
                     if (isNotEmpty()) append(" · ")
@@ -340,7 +542,7 @@ internal fun FatigueCardQuickConfig(
         }
         Spacer(Modifier.height(Space.xs))
         Text(
-            "前 8 小时照常走原模式赚满收益；满 8 小时疲劳后自动接管刷纪念卡，全部集齐后退回原模式。",
+            "达到上方所选疲劳线（8h 或 12h）后自动接管收集所选纪念册，全部集齐后退回原模式。",
             style = AevumType.caption,
             color = c.inkMuted,
             modifier = Modifier.padding(horizontal = Space.xs),
@@ -389,12 +591,135 @@ private fun CompactCardToggleChip(
 }
 
 @Composable
+private fun CardSchoolPicker(
+    selectedStage: Int,
+    card: CardSnap?,
+    compactTitle: Boolean = false,
+    onSelect: (Int) -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val schoolItems = remember(card?.studySchools, selectedStage) {
+        val merged = LinkedHashMap<Int, CardSchoolSnap>()
+        card?.studySchools?.forEach { if (it.stage > 0) merged[it.stage] = it }
+        JobCatalog.V2701Schools.ALL.forEach { spec ->
+            if (spec.stage !in merged) {
+                merged[spec.stage] = CardSchoolSnap(stage = spec.stage, schoolName = spec.name)
+            }
+        }
+        if (selectedStage > 0 && selectedStage !in merged) {
+            merged[selectedStage] = CardSchoolSnap(
+                stage = selectedStage,
+                schoolName = JobCatalog.V2701Schools.nameOf(selectedStage),
+            )
+        }
+        merged.values.sortedBy { it.stage }
+    }
+
+    Column {
+        if (compactTitle) {
+            Text(
+                "目标学园",
+                style = AevumType.label,
+                color = c.inkMuted,
+                modifier = Modifier.padding(bottom = Space.xs),
+            )
+        } else {
+            SectionLabel("收集哪个学园的学习纪念册")
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(Space.sm),
+        ) {
+            val allSelected = selectedStage <= 0
+            Box(
+                Modifier
+                    .heightIn(min = 38.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (allSelected) c.accentSoft else c.sunken)
+                    .border(
+                        BorderStroke(1.dp, if (allSelected) c.accent.copy(alpha = 0.45f) else c.line),
+                        RoundedCornerShape(50),
+                    )
+                    .selectable(
+                        selected = allSelected,
+                        role = Role.RadioButton,
+                        onClick = {
+                            if (!allSelected) {
+                                haptics.segment()
+                                onSelect(0)
+                            }
+                        },
+                    )
+                    .padding(horizontal = 13.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "不指定（自动巡检）",
+                    style = AevumType.label,
+                    color = if (allSelected) c.accent else c.ink,
+                    maxLines = 1,
+                )
+            }
+            schoolItems.forEach { item ->
+                val sel = selectedStage == item.stage
+                val suffix = buildString {
+                    when {
+                        item.total > 0 && item.isComplete -> append(" · 已齐")
+                        item.total > 0 -> append(" ${item.collected}/${item.total}")
+                    }
+                    if (item.hasDiploma && item.diplomaUnlocked && !item.isComplete) {
+                        append(" · 已毕业")
+                    }
+                }
+                Box(
+                    Modifier
+                        .heightIn(min = 38.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (sel) c.accentSoft else c.sunken)
+                        .border(
+                            BorderStroke(1.dp, if (sel) c.accent.copy(alpha = 0.45f) else c.line),
+                            RoundedCornerShape(50),
+                        )
+                        .selectable(
+                            selected = sel,
+                            role = Role.RadioButton,
+                            onClick = {
+                                if (!sel) {
+                                    haptics.segment()
+                                    onSelect(item.stage)
+                                }
+                            },
+                        )
+                        .padding(horizontal = 13.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        item.displayTitle + suffix,
+                        style = AevumType.label,
+                        color = when {
+                            sel -> c.accent
+                            item.isComplete -> c.inkMuted
+                            else -> c.ink
+                        },
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CardCareerPicker(
     selectedCareer: Long,
     card: CardSnap?,
     backend: Backend,
     dataVersion: Int,
     compactTitle: Boolean = false,
+    showRefreshAction: Boolean = true,
     onSelect: (Long) -> Unit,
     onForcePreview: () -> Unit,
 ) {
@@ -409,13 +734,17 @@ private fun CardCareerPicker(
         catalogOpts.forEach { opt ->
             val ct = opt.value.toLongOrNull() ?: return@forEach
             if (ct > 0L && ct !in merged) {
-                merged[ct] = CardCareerSnap(careerType = ct, careerName = opt.label)
+                val major = CardCollectPolicy.resolveMajorCareerName(
+                    careerType = ct,
+                    tierName = opt.label,
+                )
+                merged[ct] = CardCareerSnap(careerType = ct, careerName = major)
             }
         }
         if (selectedCareer > 0L && selectedCareer !in merged) {
             merged[selectedCareer] = CardCareerSnap(
                 careerType = selectedCareer,
-                careerName = io.github.juwanhwang.autoqqpet.pet.CareerNode.defaultCareerName(selectedCareer.toInt()),
+                careerName = io.github.juwanhwang.autoqqpet.pet.CareerNode.majorCareerName(selectedCareer.toInt()),
             )
         }
         merged.values.toList()
@@ -428,38 +757,42 @@ private fun CardCareerPicker(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("目标职业", style = AevumType.label, color = c.inkMuted, modifier = Modifier.weight(1f))
-                Text(
-                    "刷新图鉴",
-                    style = AevumType.label,
-                    color = c.accent,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable {
-                            haptics.tick()
-                            onForcePreview()
-                        }
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                )
-            }
-        } else {
-            SectionLabel(
-                "刷哪个职业的纪念卡",
-                trailing = {
-                    Row(
-                        Modifier
+                if (showRefreshAction) {
+                    Text(
+                        "刷新图鉴",
+                        style = AevumType.label,
+                        color = c.accent,
+                        modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .clickable {
                                 haptics.tick()
                                 onForcePreview()
                             }
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Glyphs.Refresh, null, tint = c.accent, modifier = Modifier.size(13.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("刷新图鉴", style = AevumType.label, color = c.accent)
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        } else {
+            SectionLabel(
+                "刷哪个职业的纪念卡",
+                trailing = if (showRefreshAction) {
+                    {
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    haptics.tick()
+                                    onForcePreview()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Glyphs.Refresh, null, tint = c.accent, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("刷新图鉴", style = AevumType.label, color = c.accent)
+                        }
                     }
-                },
+                } else null,
             )
         }
         Row(
@@ -543,11 +876,135 @@ private fun CardCareerPicker(
     }
 }
 
+@Composable
+private fun CardProgressBarRow(
+    label: String,
+    collected: Int,
+    total: Int,
+    extraRight: String = "",
+) {
+    val c = Aevum.colors
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label,
+            style = AevumType.caption,
+            color = c.inkMuted,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            "$collected / $total$extraRight",
+            style = AevumType.label,
+            color = if (collected >= total) c.success else c.accent,
+        )
+    }
+    Spacer(Modifier.height(4.dp))
+    val frac = (collected.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(6.dp)
+            .clip(RoundedCornerShape(50))
+            .background(c.sunken),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth(frac)
+                .height(6.dp)
+                .clip(RoundedCornerShape(50))
+                .background(if (collected >= total) c.success else c.accent),
+        )
+    }
+}
+
+@Composable
+private fun CardTotalOverviewCard(
+    card: CardSnap,
+    track: CardCollectPolicy.Track,
+) {
+    val c = Aevum.colors
+    val hasStudy = track.includesStudy && card.studyTotalCards > 0 && card.studyTotalCollected >= 0
+    val hasWork = track.includesWork && card.totalCards > 0 && card.totalCollected >= 0
+    if (!hasStudy && !hasWork) return
+
+    val unlockedWorkTotal = card.careers.filter { it.total > 0 }.sumOf { it.total }
+    val unlockedWorkCollected = card.careers.filter { it.total > 0 }.sumOf { it.collected.coerceAtLeast(0) }
+    val hasWorkLockedTiers = hasWork && unlockedWorkTotal in 1 until card.totalCards
+
+    val barLabel: String
+    val barCollected: Int
+    val barTotal: Int
+    val barExtraRight: String
+    when {
+        track == CardCollectPolicy.Track.BOTH && hasStudy && hasWork -> {
+            barLabel = "成长纪念册总图鉴"
+            barCollected = card.studyTotalCollected + card.totalCollected
+            barTotal = card.studyTotalCards + card.totalCards
+            barExtraRight = ""
+        }
+        hasStudy && !hasWork -> {
+            barLabel = "全学园总图鉴"
+            barCollected = card.studyTotalCollected
+            barTotal = card.studyTotalCards
+            barExtraRight = if (card.studyDiplomasTotal > 0) {
+                " · 毕业证 ${card.studyDiplomasCollected}/${card.studyDiplomasTotal}"
+            } else ""
+        }
+        else -> {
+            barLabel = if (hasWorkLockedTiers) "全职业总图鉴（含未解锁高阶）" else "全职业总图鉴"
+            barCollected = card.totalCollected
+            barTotal = card.totalCards
+            barExtraRight = ""
+        }
+    }
+
+    val subLine = buildString {
+        if (track == CardCollectPolicy.Track.BOTH && hasStudy && hasWork) {
+            append("学习 ${card.studyTotalCollected}/${card.studyTotalCards}")
+            if (card.studyDiplomasTotal > 0) {
+                append("（毕业证 ${card.studyDiplomasCollected}/${card.studyDiplomasTotal}）")
+            }
+            append(" · 职业 ${card.totalCollected}/${card.totalCards}")
+            if (hasWorkLockedTiers) {
+                append("（已解锁 ${unlockedWorkCollected}/${unlockedWorkTotal}）")
+            }
+        } else if (hasWorkLockedTiers) {
+            append("当前已解锁职业合计 ${unlockedWorkCollected}/${unlockedWorkTotal}")
+        } else if (hasStudy && card.studySchools.isNotEmpty()) {
+            val unlockedSchools = card.studySchools.count { it.unlocked || it.collected > 0 }
+            if (unlockedSchools > 0) {
+                append("已解锁 $unlockedSchools 所学园结课证书")
+            }
+        }
+        if (card.todayDrops > 0) {
+            if (isNotEmpty()) append(" · ")
+            append("今日已得 ${card.todayDrops} 张")
+        }
+    }
+
+    Spacer(Modifier.height(Space.sm))
+    AevumCard(contentPadding = PaddingValues(horizontal = Space.md, vertical = Space.sm)) {
+        CardProgressBarRow(
+            label = barLabel,
+            collected = barCollected,
+            total = barTotal,
+            extraRight = barExtraRight,
+        )
+        if (subLine.isNotEmpty()) {
+            Spacer(Modifier.height(Space.xs))
+            Text(subLine, style = AevumType.caption, color = c.inkMuted)
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CardProgressCard(
     card: CardSnap?,
+    track: CardCollectPolicy.Track,
     targetCareer: Long,
+    targetSchoolStage: Int,
     onForcePreview: () -> Unit,
 ) {
     val c = Aevum.colors
@@ -561,69 +1018,122 @@ private fun CardProgressCard(
     AevumCard(contentPadding = PaddingValues(Space.lg)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
+                val studyLoc = listOf(card?.activeSchoolName.orEmpty(), card?.activeGradeName.orEmpty())
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · ")
                 val title = when {
-                    card == null -> "等待读取纪念卡图鉴"
+                    card == null -> "等待读取成长纪念册"
+                    track == CardCollectPolicy.Track.STUDY -> when {
+                        studyLoc.isNotBlank() -> studyLoc
+                        targetSchoolStage > 0 -> JobCatalog.V2701Schools.nameOf(targetSchoolStage)
+                        else -> "全部已解锁学园纪念册"
+                    }
+                    track == CardCollectPolicy.Track.BOTH -> when {
+                        studyLoc.isNotBlank() && card.activeCareerName.isNotBlank() -> "$studyLoc / ${card.activeCareerName}"
+                        studyLoc.isNotBlank() -> studyLoc
+                        card.activeCareerName.isNotBlank() -> card.activeCareerName
+                        else -> "学习 + 职业双轨纪念册"
+                    }
                     card.activeCareerName.isNotBlank() && card.activeAlbumName.isNotBlank() &&
                         card.activeAlbumName != card.activeCareerName ->
                         "${card.activeCareerName}（${card.activeAlbumName}）"
                     card.activeCareerName.isNotBlank() -> card.activeCareerName
-                    targetCareer > 0L -> io.github.juwanhwang.autoqqpet.pet.CareerNode.defaultCareerName(targetCareer.toInt())
-                    else -> "全部已解锁职业图鉴"
+                    targetCareer > 0L -> io.github.juwanhwang.autoqqpet.pet.CareerNode.majorCareerName(targetCareer.toInt())
+                    else -> "全部已解锁职业纪念卡"
                 }
                 Text(title, style = AevumType.title, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (card != null && (card.totalCards > 0 || card.todayDrops > 0)) {
-                    Spacer(Modifier.height(2.dp))
-                    val meta = buildString {
-                        if (card.totalCards > 0) append("职业总图鉴 ${card.totalCollected}/${card.totalCards}")
-                        if (card.todayDrops > 0) {
-                            if (isNotEmpty()) append(" · ")
-                            append("今日已掉 ${card.todayDrops} 张")
+                if (card != null) {
+                    val scopeMeta = when (track) {
+                        CardCollectPolicy.Track.WORK -> when {
+                            targetCareer > 0L && card.albumTotal > 0 -> "当前指定职业 · 仅统计已解锁阶"
+                            targetCareer <= 0L && card.activeCareerName.isNotBlank() -> "自动巡检中 · 当前职业（仅计已解锁阶）"
+                            else -> ""
                         }
+                        CardCollectPolicy.Track.STUDY -> when {
+                            targetSchoolStage > 0 -> "当前指定学园 · 结课证书"
+                            card.activeSchoolName.isNotBlank() -> "自动巡检中 · 当前学园"
+                            else -> ""
+                        }
+                        CardCollectPolicy.Track.BOTH -> "双轨收集 · 优先学习学园，再刷打工职业"
                     }
-                    Text(meta, style = AevumType.caption, color = c.inkMuted)
+                    if (scopeMeta.isNotEmpty()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(scopeMeta, style = AevumType.caption, color = c.inkMuted)
+                    }
                 }
             }
             Spacer(Modifier.width(Space.sm))
             Pill(phaseBadge.first, phaseBadge.second)
         }
 
-        val showCol = card?.albumCollected?.takeIf { it >= 0 } ?: card?.totalCollected?.takeIf { it >= 0 } ?: -1
-        val showTot = card?.albumTotal?.takeIf { it > 0 } ?: card?.totalCards?.takeIf { it > 0 } ?: -1
-        if (showCol >= 0 && showTot > 0) {
+        // 学习纪念册进度条（仅展示当前聚焦学园的进度，全学园总览已在上方总图鉴卡呈现）
+        if (track.includesStudy && card != null && card.studyAlbumCollected >= 0 && card.studyAlbumTotal > 0) {
             Spacer(Modifier.height(Space.sm))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (card?.albumTotal ?: -1 > 0) "当前职业图鉴进度" else "全部职业图鉴进度",
-                    style = AevumType.caption,
-                    color = c.inkMuted,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    "$showCol / $showTot",
-                    style = AevumType.label,
-                    color = if (showCol >= showTot) c.success else c.accent,
-                )
+            val sLabel = if (card.activeSchoolName.isNotBlank()) {
+                "${card.activeSchoolName}结课证书"
+            } else {
+                "当前学园结课证书"
             }
-            Spacer(Modifier.height(4.dp))
-            val frac = (showCol.toFloat() / showTot.toFloat()).coerceIn(0f, 1f)
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(c.sunken),
+            CardProgressBarRow(label = sLabel, collected = card.studyAlbumCollected, total = card.studyAlbumTotal)
+        }
+
+        // 职业纪念卡进度条（仅展示当前聚焦职业的已解锁阶进度，全职业总览已在上方总图鉴卡呈现）
+        if (track.includesWork && card != null && card.albumCollected >= 0 && card.albumTotal > 0) {
+            Spacer(Modifier.height(Space.sm))
+            val wLabel = if (card.activeCareerName.isNotBlank()) {
+                "${card.activeCareerName}已解锁图鉴"
+            } else {
+                "当前职业已解锁图鉴"
+            }
+            CardProgressBarRow(label = wLabel, collected = card.albumCollected, total = card.albumTotal)
+        }
+
+        // 学习课程芯片列表（study，或 both 且当前正在清学习时展示）
+        if (track.includesStudy && card != null && card.studyOffers.isNotEmpty()) {
+            Spacer(Modifier.height(Space.md))
+            val gradeHead = listOf(card.activeSchoolName, card.activeGradeName).filter { it.isNotBlank() }.joinToString(" · ")
+            Text(
+                if (gradeHead.isNotBlank()) "当前学园课程（$gradeHead）" else "当前学园课程",
+                style = AevumType.caption,
+                color = c.inkMuted,
+            )
+            Spacer(Modifier.height(Space.xs))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                verticalArrangement = Arrangement.spacedBy(Space.xs),
             ) {
-                Box(
-                    Modifier
-                        .fillMaxWidth(frac)
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(if (showCol >= showTot) c.success else c.accent),
-                )
+                card.studyOffers.take(8).forEach { of ->
+                    val prog = when {
+                        of.done -> "已结课"
+                        of.maxCount > 0 -> "${of.collected}/${of.maxCount}"
+                        else -> "未结课"
+                    }
+                    val muted = of.done
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(Radius.sm))
+                            .background(if (muted) c.sunken else c.accentSoft)
+                            .border(
+                                1.dp,
+                                if (muted) c.line else c.accent.copy(alpha = 0.35f),
+                                RoundedCornerShape(Radius.sm),
+                            )
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            "${of.name} · ${of.durationMin}分 · $prog",
+                            style = AevumType.caption,
+                            color = if (muted) c.inkMuted else c.accent,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
 
-        if (card != null && card.offers.isNotEmpty()) {
+        // 打工 4 项工作委托芯片列表（work / both 时展示）
+        if (track.includesWork && card != null && card.offers.isNotEmpty()) {
             Spacer(Modifier.height(Space.md))
             Text("当前职业 4 项工作委托", style = AevumType.caption, color = c.inkMuted)
             Spacer(Modifier.height(Space.xs))
@@ -636,15 +1146,16 @@ private fun CardProgressCard(
                     val prog = when {
                         of.done -> "已齐"
                         of.maxCount > 0 -> "${of.collected}/${of.maxCount}"
-                        else -> "未齐"
+                        else -> "无卡"
                     }
+                    val muted = of.done || of.maxCount <= 0
                     Box(
                         Modifier
                             .clip(RoundedCornerShape(Radius.sm))
-                            .background(if (of.done) c.sunken else c.accentSoft)
+                            .background(if (muted) c.sunken else c.accentSoft)
                             .border(
                                 1.dp,
-                                if (of.done) c.line else c.accent.copy(alpha = 0.35f),
+                                if (muted) c.line else c.accent.copy(alpha = 0.35f),
                                 RoundedCornerShape(Radius.sm),
                             )
                             .padding(horizontal = 8.dp, vertical = 5.dp),
@@ -652,7 +1163,7 @@ private fun CardProgressCard(
                         Text(
                             "${of.name} · ${of.durationMin}分 · $prog",
                             style = AevumType.caption,
-                            color = if (of.done) c.inkMuted else c.accent,
+                            color = if (muted) c.inkMuted else c.accent,
                             maxLines = 1,
                         )
                     }
@@ -663,14 +1174,14 @@ private fun CardProgressCard(
         if (card != null && card.lastDropText.isNotBlank()) {
             Spacer(Modifier.height(Space.sm))
             Text(
-                "最近掉落：${card.lastDropText}",
+                "最近获得：${card.lastDropText}",
                 style = AevumType.caption,
                 color = c.accent,
             )
         }
 
         val reasonText = card?.reason?.ifBlank { null }
-            ?: "点右上角「刷新图鉴」可立即查看各职业纪念卡收集进度。"
+            ?: "点右上角「刷新图鉴」可立即查看成长纪念册收集进度。"
         Spacer(Modifier.height(Space.sm))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(reasonText, style = AevumType.caption, color = c.inkMuted, modifier = Modifier.weight(1f))

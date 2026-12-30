@@ -47,6 +47,8 @@ object Commands {
     val STORY_STATUS_V2 = op("OidbSvcTrpcTcp.0x975c_1")
     /** v2701 成长图鉴总览（QQ 9.3.95 `pet_outdoor.apk` `o5/g` + `o5/h` 实证，tab=1学习/2职业/3活动）。 */
     val COLLECTION_V2701_LIST = op("OidbSvcTrpcTcp.0x9fbf_0")
+    /** v2701 成长图鉴单册详情（QQ 9.3.95 `pet_outdoor.apk` `o5/e` + `o5/f` 实证，按 `albumId` 返回每组单卡解锁真值）。 */
+    val COLLECTION_V2701_DETAIL = op("OidbSvcTrpcTcp.0x9fc0_0")
     /** v2701 学习课程目录（QQ 9.3.95 `pet_outdoor.apk` `z5/z` + `z5/a0` 实证）。 */
     val STUDY_V2701_CATALOG = op("OidbSvcTrpcTcp.0x9fc1_0")
     /** v2701 打工委托目录与刷新（QQ 9.3.95 `pet_outdoor.apk` `z5/b0` + `z5/c0` 实证）。 */

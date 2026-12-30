@@ -183,6 +183,28 @@ class SchedulePlannerTest {
         assertEquals(Kind.ADVENTURE, r.decision.kind)
     }
 
+    @Test fun heavyTired12hRuleTriggersOnlyAt12hAndOverrides8hRule() {
+        val heavyOnlySch = Schedule(
+            steps = listOf(Step("s1", StepKind.STUDY, attr = "力量", goal = GoalType.FOREVER, n = 0)),
+            rules = listOf(Rule("r12", RuleWhen.HEAVY_TIRED, then = RuleThen.ADVENTURE)),
+        )
+        assertEquals("HEAVY_TIRED 编解码往返无损", heavyOnlySch, Schedule.parse(Schedule.encode(heavyOnlySch)))
+        val snap8h = snapFatigued().copy(fatigueMin = 500, studyWorkTired = true)
+        val snap12h = snapFatigued().copy(fatigueMin = 720, studyWorkTired = true)
+        assertEquals("8h 轻度疲劳不得触发 12h 重度疲劳规则", Kind.STUDY, planner.decide(heavyOnlySch, 0, { 0 to 0 }, snap8h).decision.kind)
+        assertEquals("12h 重度疲劳应触发 HEAVY_TIRED 改去冒险", Kind.ADVENTURE, planner.decide(heavyOnlySch, 0, { 0 to 0 }, snap12h).decision.kind)
+
+        val bothRulesSch = Schedule(
+            steps = listOf(Step("s1", StepKind.STUDY, attr = "力量", goal = GoalType.FOREVER)),
+            rules = listOf(
+                Rule("r8", RuleWhen.PAY_TIRED, then = RuleThen.WORK),
+                Rule("r12", RuleWhen.HEAVY_TIRED, then = RuleThen.ADVENTURE),
+            ),
+        )
+        assertEquals("8h 命中 PAY_TIRED → 去打工", Kind.WORK, planner.decide(bothRulesSch, 0, { 0 to 0 }, snap8h).decision.kind)
+        assertEquals("12h 优先命中 HEAVY_TIRED → 去冒险", Kind.ADVENTURE, planner.decide(bothRulesSch, 0, { 0 to 0 }, snap12h).decision.kind)
+    }
+
     // ---------- 钉选 = 组＋时长：学园升级整套换编号/名字也不能停摆（2026-10-27 真机） ----------
 
     @Test fun pinnedStudyFollowsAttrAndDurationAfterStageUpgrade() {

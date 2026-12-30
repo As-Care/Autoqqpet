@@ -22,7 +22,9 @@ import io.github.juwanhwang.autoqqpet.pet.service.ItemFamily
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeGateway
 import io.github.juwanhwang.autoqqpet.pet.StoryStatus
 import io.github.juwanhwang.autoqqpet.pet.TaskManager
+import io.github.juwanhwang.autoqqpet.pet.V2701AlbumDetail
 import io.github.juwanhwang.autoqqpet.pet.V2701AlbumList
+import io.github.juwanhwang.autoqqpet.pet.V2701AlbumSummary
 import io.github.juwanhwang.autoqqpet.pet.V2701Proto
 import io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog
 import io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer
@@ -554,10 +556,23 @@ class AutoRunner(
     private val fatigueStudyLockedOnlyGrades = HashSet<Pair<Int, Int>>()
     private var fatigueStudyLastTarget: Pair<Int, Int>? = null
     private var fatigueStudyAllClearUntilMs: Long = 0L
-    /** 纪念卡收集运行时状态：不指定职业时记住上次巡检命中的职业（粘性减少 0x9fc2_0 读包），以及疲劳刷卡全部集齐后的 30m 冷却。 */
+    /** 纪念册收集运行时状态：不指定职业/学园时记住上次命中目标（粘性减少读包），按账号隔离，以及疲劳刷纪念册全部集齐后的 30m 冷却。 */
+    private var cardStickyOwner: String = ""
     private var cardLastCareerType: Long = 0L
+    private var cardLastStudyTarget: Pair<Int, Int>? = null
     private var fatigueCardCacheScope: String = ""
     private var fatigueCardAllClearUntilMs: Long = 0L
+
+    private fun ensureCardStickyOwner() {
+        val owner = currentOwnerKey()
+        if (owner.isNotEmpty() && cardStickyOwner != owner) {
+            if (cardStickyOwner.isNotEmpty()) {
+                cardLastCareerType = 0L
+                cardLastStudyTarget = null
+            }
+            cardStickyOwner = owner
+        }
+    }
     private val catalogReader = CatalogReader(
         service = service,
         daily = daily,
@@ -835,8 +850,23 @@ class AutoRunner(
         // RECALL
         when (val o = recall.handle(story)) {
             is RecallGuard.Outcome.Recalled -> {
-                // 被雇召回 = 提前结束：按实际进行的时间记一次“完成的打工”
-                if (o.ok && story != null) daily.noteDone(story.storyId, "work", story.elapsedSeconds)
+                // 被雇召回 = 提前结束：若已确认被雇佣则标记独立「被雇」不计入自家学工与疲劳；否则按实际耗时记自家打工
+                if (o.ok && story != null) {
+                    val isHired = daily.isConfirmedHired(story.storyId) ||
+                        (externalInfo[story.storyId]?.first?.contains("被雇佣") == true)
+                    if (isHired) {
+                        val startMs = if (story.startedAt > 0L) story.startedAt * 1000L
+                        else System.currentTimeMillis() - story.elapsedSeconds * 1000L
+                        if (!daily.inLedger(story.storyId) && story.elapsedSeconds > 0L) {
+                            daily.noteSettledUncounted(story.storyId, "work", startMs, story.elapsedSeconds, hiredOut = true)
+                        } else {
+                            daily.noteDone(story.storyId, "work", story.elapsedSeconds)
+                            daily.markLedgerHired(story.storyId)
+                        }
+                    } else {
+                        daily.noteDone(story.storyId, "work", story.elapsedSeconds)
+                    }
+                }
                 // 与天气召回同一条展示写回路径：结案当场切走旧趟倒计时，别残留到下一轮
                 if (o.ok) view.noteRecalled("🔄 被雇的活已召回，重新出发")
                 arm(6_000, "after-recall"); return "recalled:${o.storyId}"
@@ -1328,18 +1358,35 @@ class AutoRunner(
             } else log("🧾 本次被拒的是 $target，登记中的 $pendingId 未到期，保留登记")
             return
         }
-        if (pre?.hiredSide == true) daily.increment("hired_settled")
+        // 种类：登记的 > 状态读到的 > storyId 前缀（6100/6400/6700）。以前三者都缺时“今天”会漏记（B3：今日学习只记到 1 次）
+        // 提前算：readSettlement 也要按真实种类记冒险金币累计（它单靠 pendingKind 认延迟结算会认错趟）。
+        val tag = (if (isPending && daily.pendingKind().isNotEmpty()) daily.pendingKind() else story?.takeIf { it.storyId == target }?.let { kindTag(it) }.orEmpty())
+            .ifEmpty { io.github.juwanhwang.autoqqpet.pet.OutingKind.ofStoryId(target).tag.takeIf { it != "pk" }.orEmpty() }
+        // 识别是否为「被好友雇佣出去打工」：被雇打工有独立的 4 小时不疲劳上限，金币照常计入收益，但不计入自家学工次数/时长与 8h/12h 疲劳。
+        var isHiredOut = (pre?.hiredSide == true) ||
+            daily.isConfirmedHired(target) ||
+            (externalInfo[target]?.first?.contains("被雇佣") == true)
+        // v2701 兜底：部分新版被雇打工 0x9760 名称不带「（被雇佣）」，但非本模块开启且结算只发金币、不发工分 → 补读 1 包 0x9874 核实标题
+        if (!isHiredOut && tag == "work" && !daily.isMine(target) && pre != null &&
+            pre.rewards.any { it.name.contains("金币") } && pre.rewards.none { it.name.contains("工分") }
+        ) {
+            val detail = PetResult.read { service.story.detail(target) }.getOrNull()
+            if (detail?.hiredSide == true) {
+                isHiredOut = true
+                daily.markConfirmedHired(target)
+            }
+        }
+        if (isHiredOut) {
+            daily.increment("hired_settled")
+            daily.markConfirmedHired(target)
+        }
         pre?.droppedCard?.let { card ->
-            log("🎴 结算掉落纪念卡：${card.displayText}")
+            log("🎴 结算获得${card.kindLabel}：${card.displayText}")
             daily.noteCardDrop(card.displayText)
             view.noteCardDrop(card)
             fatigueCardAllClearUntilMs = 0L
         }
         pre?.let { o -> io.github.juwanhwang.autoqqpet.pet.FatigueText.detect(o.notice, o.title)?.let { noteTiredText(if (isPending) daily.pendingSub() else 0L, it, "结算回包") } }
-        // 种类：登记的 > 状态读到的 > storyId 前缀（6100/6400/6700）。以前三者都缺时“今天”会漏记（B3：今日学习只记到 1 次）
-        // 提前算：readSettlement 也要按真实种类记冒险金币累计（它单靠 pendingKind 认延迟结算会认错趟）。
-        val tag = (if (isPending && daily.pendingKind().isNotEmpty()) daily.pendingKind() else story?.takeIf { it.storyId == target }?.let { kindTag(it) }.orEmpty())
-            .ifEmpty { io.github.juwanhwang.autoqqpet.pet.OutingKind.ofStoryId(target).tag.takeIf { it != "pk" }.orEmpty() }
         if (config.settleViewOn) readSettlement(target, pre, tag)
         // “今天”统计：到期结算按总时长；提前结束（如用户手动召回 4h 打工）按实际耗时改写，避免把未跑完的 4h 虚算进当日时长/疲劳
         val sec = dur.actualSec
@@ -1356,11 +1403,20 @@ class AutoRunner(
             stale -> log("🧾 $target 在今天开始前就已结束（旧任务），不计入今天完成数")
             dur.abortedEarly -> {
                 daily.markEarlyRecalled(target, sec, markAborted = true)
+                if (isHiredOut) daily.markLedgerHired(target)
                 log("↩️ 检测到任务提前结束（疑似手动召回）：$target 标称 ${nominalSec / 60}m → 实际 ${sec}s，不计入完成与完整时长")
             }
             else -> {
                 if (dur.earlyEnd) log("↩️ 检测到任务提前结束：$target 标称 ${nominalSec / 60}m → 按实际 ${sec}s 记账")
-                daily.noteDone(target, tag.ifEmpty { if (pre?.hiredSide == true) "work" else "" }, sec)   // 种类认不出就不记
+                daily.noteDone(target, tag.ifEmpty { if (isHiredOut) "work" else "" }, sec)   // 种类认不出就不记
+                if (isHiredOut) daily.markLedgerHired(target)
+                if (tag == "study") {
+                    // 正常完成一节课可能触发结课/毕业、解锁下门课或刷出隐藏职业鎏金卡：立即刷新学习纪念册与单册缓存
+                    view.studyAlbumListAt = 0L
+                    view.studyAlbumDetails.clear()
+                    fatigueStudyLockedOnlyGrades.clear()
+                    fatigueCardAllClearUntilMs = 0L
+                }
             }
         }
         // 从没进过账的一趟（开工未确认漏登记/外部开的）：趁结算当口用真实开始时间补进台账，
@@ -1371,18 +1427,19 @@ class AutoRunner(
                 if (st.startedAt > 0 && sec > 0) {
                     val intent = daily.unconfirmedIntent()
                     val stStartMs = st.startedAt * 1000
-                    val intentStep = if (intent != null && intent.tag == tag &&
+                    val intentStep = if (!isHiredOut && intent != null && intent.tag == tag &&
                         stStartMs >= intent.sentAtMs - 120_000 && stStartMs <= intent.sentAtMs + 15 * 60_000
                     ) intent.stepId else ""
                     if (!daily.inLedger(target)) {
-                        if (daily.noteSettledUncounted(target, tag, stStartMs, sec, intentStep)) {
-                            log("🧾 $target 此前未登记，已按真实开始时间补进台账（结算补记）")
+                        if (daily.noteSettledUncounted(target, tag, stStartMs, sec, intentStep, hiredOut = isHiredOut)) {
+                            val kindDesc = if (isHiredOut) "（被雇佣，独立计入 4h 被雇上限，不计自家学工疲劳）" else "（结算补记）"
+                            log("🧾 $target 此前未登记，已按真实开始时间补进台账$kindDesc")
                             if (intentStep.isNotEmpty()) log("🧾 $target 与此前未确认的开工对得上，排班归属已一并补记（结算补记）")
                         }
                     } else if (intentStep.isNotEmpty() && daily.retagLedgerStep(target, intentStep)) {
                         log("🧾 $target 与此前未确认的开工对得上，排班归属已补记（结算补记）")
                     }
-                    if (intent != null && intent.tag == tag) daily.clearUnconfirmedIntent()
+                    if (!isHiredOut && intent != null && intent.tag == tag) daily.clearUnconfirmedIntent()
                 }
             }
         }
@@ -1793,9 +1850,12 @@ class AutoRunner(
         val boundOwner = unlockOwner.ifBlank { daily.jobUnlockOwner() }
         fun stillCurrent() = currentOwnerKey() == treeOwner && daily.jobUnlockOwner() == boundOwner
         if (!stillCurrent()) return ownerChanged()
+        tree = tree?.let { enrichTreeWithHiddenGildedCourses(it, snap) }
+        if (!stillCurrent()) return ownerChanged()
         tree?.let {
             view.noteJobTree(it, owner = treeOwner)
             RunnerView.clearResolvedCareerAlert(alerts, it)
+            noteRequiredCareerCoursesLog(it)
         }
         var currentGold = snap.gold
 
@@ -1880,7 +1940,7 @@ class AutoRunner(
                 expectedOwner = boundOwner,
             )
             if (!stillCurrent()) return ownerChanged()
-            report.latestTree?.let { tree = it }
+            report.latestTree?.let { tree = enrichTreeWithHiddenGildedCourses(it, snap) }
             report.latestCoins?.let { currentGold = it.coerceAtMost(Int.MAX_VALUE.toLong()).toInt() }
             refreshUnlockView(report)
 
@@ -1949,7 +2009,7 @@ class AutoRunner(
         }
 
         if (!stillCurrent()) return ownerChanged()
-        return when (val dec = plan.decision) {
+        fun executeCareerDecision(dec: CareerPlanner.CareerDecision): String = when (dec) {
             is CareerPlanner.CareerDecision.Study -> {
                 alerts.clear(Alerts.CAREER_DONE)
                 val moodAdv = pickMoodRecoveryAdventure(snap)
@@ -1957,21 +2017,42 @@ class AutoRunner(
                     daily.noteDecision(moodAdv.kind.name, moodAdv.cause)
                     view.lastDecision = "${moodAdv.kind} ${moodAdv.detail}".trim()
                     log("🧮 决策[开职业]: ${moodAdv.kind} ${moodAdv.detail} —— ${moodAdv.reason}")
-                    return executeDecision(moodAdv, snap)
+                    executeDecision(moodAdv, snap)
+                } else {
+                    val d = Decision(
+                        kind = Kind.STUDY,
+                        detail = dec.course.name,
+                        reason = dec.reason,
+                        sub = dec.course.subEventType,
+                        cause = if (dec.stage == CareerPlanner.Stage.HIDDEN) "开职业·三隐藏" else "开职业·万象宗师",
+                        targetAttr = dec.targetAttr,
+                        v2701EventId = dec.course.v2701EventId,
+                    )
+                    daily.noteDecision(d.kind.name, d.cause)
+                    view.lastDecision = "${d.kind} ${d.detail}".trim()
+                    log("🧮 决策[开职业]: ${d.kind} ${d.detail} —— ${d.reason}")
+                    executeDecision(d, snap.copy(gold = currentGold))
                 }
-                val d = Decision(
-                    kind = Kind.STUDY,
-                    detail = dec.course.name,
-                    reason = dec.reason,
-                    sub = dec.course.subEventType,
-                    cause = if (dec.stage == CareerPlanner.Stage.HIDDEN) "开职业·三隐藏" else "开职业·万象宗师",
-                    targetAttr = dec.targetAttr,
-                    v2701EventId = dec.course.v2701EventId,
-                )
-                daily.noteDecision(d.kind.name, d.cause)
-                view.lastDecision = "${d.kind} ${d.detail}".trim()
-                log("🧮 决策[开职业]: ${d.kind} ${d.detail} —— ${d.reason}")
-                executeDecision(d, snap.copy(gold = currentGold))
+            }
+
+            is CareerPlanner.CareerDecision.StudyRequiredCourse -> {
+                alerts.clear(Alerts.CAREER_DONE)
+                val moodAdv = pickMoodRecoveryAdventure(snap)
+                if (moodAdv != null) {
+                    daily.noteDecision(moodAdv.kind.name, moodAdv.cause)
+                    view.lastDecision = "${moodAdv.kind} ${moodAdv.detail}".trim()
+                    log("🧮 决策[开职业·必修课]: ${moodAdv.kind} ${moodAdv.detail} —— ${moodAdv.reason}")
+                    executeDecision(moodAdv, snap)
+                } else {
+                    executeRequiredCareerStudy(
+                        dec = dec,
+                        snap = snap.copy(gold = currentGold),
+                        planSnapshot = plan.snapshot,
+                        minuteOfDayOverride = minuteOfDayOverride,
+                        executeDecision = executeDecision,
+                        onFallback = { fallback -> executeCareerDecision(fallback) },
+                    )
+                }
             }
 
             is CareerPlanner.CareerDecision.NeedPreCare -> {
@@ -2035,16 +2116,25 @@ class AutoRunner(
                             if (dec.work != null && result.startsWith("started:work:") && stillCurrent()) {
                                 view.lastBeggarWork = dec.work
                             }
-                            return result
+                            result
+                        } else {
+                            val reason = work.reason
+                            alerts.set(Alerts.CAREER_DONE, reason, Alerts.Level.INFO, incident = "manual_unlock_${dec.node.nodeKey}")
+                            log("🔔 $reason")
+                            view.noteActivity("idle", reason.take(40))
+                            onStatusChanged(reason)
+                            armCareerWait(CareerPlanner.WAITING_MANUAL_RECHECK_MS, "career-waiting-unlock")
+                            "career-waiting-manual:${dec.node.nodeKey}"
                         }
+                    } else {
+                        val reason = dec.reason
+                        alerts.set(Alerts.CAREER_DONE, reason, Alerts.Level.INFO, incident = "manual_unlock_${dec.node.nodeKey}")
+                        log("🔔 $reason")
+                        view.noteActivity("idle", reason.take(40))
+                        onStatusChanged(reason)
+                        armCareerWait(CareerPlanner.WAITING_MANUAL_RECHECK_MS, "career-waiting-unlock")
+                        "career-waiting-manual:${dec.node.nodeKey}"
                     }
-                    val reason = work?.reason ?: dec.reason
-                    alerts.set(Alerts.CAREER_DONE, reason, Alerts.Level.INFO, incident = "manual_unlock_${dec.node.nodeKey}")
-                    log("🔔 $reason")
-                    view.noteActivity("idle", reason.take(40))
-                    onStatusChanged(reason)
-                    armCareerWait(CareerPlanner.WAITING_MANUAL_RECHECK_MS, "career-waiting-unlock")
-                    "career-waiting-manual:${dec.node.nodeKey}"
                 }
             }
 
@@ -2081,6 +2171,352 @@ class AutoRunner(
                 }
             }
         }
+        return executeCareerDecision(plan.decision)
+    }
+
+    private var lastRequiredCourseLogSig: String = ""
+
+    /**
+     * 为尚未显现（`???`）且 `0x9b62_1` 未下发 `requiredCourses` 的三隐藏职业（武术家 / 梦境旅人 / 大明星）
+     * 补查学习纪念册（`0x9fbf_0(tab=1)` + `0x9fc0_0`）对应必修课是否已出鎏金：
+     * - 目标不是三隐藏/一条龙、非 v2701 或三隐藏均已拥有/已下发必修课时 0 发包直接返回；
+     * - 优先检查缓存与 `preferredStage`（初级学园）分册，全部目标课程命中即早停，单轮最多拉取 8 册控制包量。
+     */
+    private fun enrichTreeWithHiddenGildedCourses(tree: JobTree, snap: Snapshot): JobTree {
+        if (config.careerTarget == CareerPlanner.CareerTarget.MASTER) return tree
+        val isV27 = view.v2701Enabled || snap.v2701StudyCatalog != null || snap.v2701WorkCatalogs.isNotEmpty() || view.studyAlbumList != null
+        if (!isV27) return tree
+        val needSpecs = CareerNode.HIDDEN_GILDED_COURSE_SPECS.filter { spec ->
+            val node = tree.hiddenTier1(spec.careerType) ?: return@filter false
+            !node.isOwned && !node.isUnlockable && node.detail.requiredCourses.isEmpty()
+        }
+        if (needSpecs.isEmpty()) return tree
+
+        val nowMs = System.currentTimeMillis()
+        val studyAlbumList = loadStudyAlbums(force = false, nowMs = nowMs) ?: return tree
+        if (studyAlbumList.albums.isEmpty()) return tree
+
+        val preferredStages = needSpecs.mapTo(HashSet()) { it.preferredStage }
+        val albumStageMap = LinkedHashMap<String, Int>()
+        studyAlbumList.sections.forEachIndexed { idx, sec ->
+            val st = sec.resolveSchoolStage(fallbackIndex = idx + 1)
+            sec.albums.forEach { alb -> if (alb.albumId.isNotBlank()) albumStageMap[alb.albumId] = st }
+        }
+        val orderedAlbums = studyAlbumList.albums
+            .filter { it.albumId.isNotBlank() }
+            .sortedWith(
+                compareBy<V2701AlbumSummary> {
+                    val st = albumStageMap[it.albumId] ?: io.github.juwanhwang.autoqqpet.pet.V2701AlbumSection.resolveSchoolStage(it.sectionName, it.sectionId)
+                    when {
+                        st in preferredStages -> 0
+                        it.unlocked || it.collectedCount > 0 -> 1
+                        else -> 2
+                    }
+                }.thenByDescending { it.unlocked || it.collectedCount > 0 },
+            )
+
+        val details = LinkedHashMap<String, V2701AlbumDetail>()
+        fun allFound(): Boolean = needSpecs.all { spec ->
+            CareerNode.findStudyCourseGildedStatus(spec.courseName, studyAlbumList, details).found
+        }
+
+        // 先复用 10 分钟内有效缓存（零发包）
+        for (alb in orderedAlbums) {
+            val cached = view.studyAlbumDetails[alb.albumId] ?: continue
+            val fresh = (nowMs - cached.atMs) in 0L until 10 * 60_000L && cached.summaryCollected == alb.collectedCount
+            if (fresh) details[alb.albumId] = cached.detail
+        }
+        if (!allFound()) {
+            var fetched = 0
+            for (alb in orderedAlbums) {
+                if (alb.albumId in details) continue
+                val st = albumStageMap[alb.albumId] ?: io.github.juwanhwang.autoqqpet.pet.V2701AlbumSection.resolveSchoolStage(alb.sectionName, alb.sectionId)
+                if (st !in preferredStages && !alb.unlocked && alb.collectedCount <= 0) continue
+                if (fetched >= 8) break
+                fetched++
+                val detail = PetResult.read { service.outdoorV2701.collectionDetail(alb.albumId) }.getOrNull()
+                if (detail != null) {
+                    view.studyAlbumDetails[alb.albumId] = RunnerView.CachedAlbumDetail(detail, nowMs, alb.collectedCount)
+                    details[alb.albumId] = detail
+                    if (allFound()) break
+                } else {
+                    view.studyAlbumDetails[alb.albumId]?.let { details[alb.albumId] = it.detail }
+                }
+            }
+        }
+        if (details.isEmpty()) return tree
+        return tree.withHiddenGildedFallbacksFromAlbums(studyAlbumList, details)
+    }
+
+    private fun noteRequiredCareerCoursesLog(tree: JobTree) {
+        val summary = tree.validNodes
+            .filter { !it.isOwned && it.detail.hasUnfinishedRequiredCourse }
+            .joinToString("；") { n ->
+                val cs = n.detail.unfinishedRequiredCourses.joinToString("+") { it.displayLabel }
+                "${n.displayName}←$cs"
+            }
+        if (summary.isNotEmpty() && summary != lastRequiredCourseLogSig) {
+            lastRequiredCourseLogSig = summary
+            log("📚 职业树(v2701)检测到未完成前置必修课：$summary")
+        }
+    }
+
+    /**
+     * 解析并执行 v2701 开职业前置必修课（如武术家所需的初三《站桩》刷至鎏金）：
+     * 1. 优先在当前快照中匹配，否则按 `schoolStage/schoolGrade` 跨年级现查 `0x9fc1_0`；
+     * 2. 若目标课被前置课锁住，沿 `prereq` 链自动回溯找到最早的未解锁前置课（最多 5 层，防环）；
+     * 3. 找到可学课程后（**即便已结课进入「进阶学习」也照常开课**，直至服务端将 `finished` 置 `true`），检查停课线/跨零点/学费/课前补给后精确钉课开跑；
+     * 4. 若目标年级尚未解锁或目录读不到，记录原因并无缝回退执行 [onFallback]（继续常规刷属性和学分，解锁年级后自动切入必修课）。
+     */
+    private fun executeRequiredCareerStudy(
+        dec: CareerPlanner.CareerDecision.StudyRequiredCourse,
+        snap: Snapshot,
+        planSnapshot: CareerPlanner.CareerProgressSnapshot,
+        minuteOfDayOverride: Int,
+        executeDecision: (Decision, Snapshot) -> String,
+        onFallback: (CareerPlanner.CareerDecision) -> String,
+    ): String {
+        val rc = dec.course
+
+        fun matchOffer(offers: Collection<V2701StudyOffer>): V2701StudyOffer? {
+            if (rc.eventId.isNotBlank()) {
+                offers.firstOrNull { it.eventId == rc.eventId }?.let { return it }
+            }
+            if (rc.courseId.isNotBlank()) {
+                offers.firstOrNull { it.eventId == rc.courseId }?.let { return it }
+            }
+            if (rc.name.isNotBlank()) {
+                offers.firstOrNull { it.name == rc.name }?.let { return it }
+            }
+            return null
+        }
+
+        var foundOffer: V2701StudyOffer? = null
+        var foundStage = rc.schoolStage
+        var foundGrade = rc.schoolGrade
+        var failWhy = ""
+
+        // 1) 先查本轮快照（0 额外读包）
+        val snapCat = snap.v2701StudyCatalog
+        val snapHit = matchOffer(snap.v2701StudyOffers.values)
+        if (snapHit != null) {
+            foundOffer = snapHit
+            if (foundStage <= 0 && snapCat != null && snapCat.offers.any { it.eventId == snapHit.eventId }) {
+                foundStage = snapCat.stage
+                foundGrade = snapCat.currentGrade?.grade ?: 0
+            }
+        }
+
+        // 2) 快照未命中 → 跨年级精准定位 `0x9fc1_0`
+        if (foundOffer == null) {
+            if (rc.schoolStage > 0) {
+                val cat = fetchV2701StudyStageGrade(rc.schoolStage, rc.schoolGrade)
+                if (cat == null) {
+                    failWhy = "读取学园目录失败"
+                } else {
+                    val requestedGradeLocked = rc.schoolGrade > 0 &&
+                        cat.grades.firstOrNull { it.grade == rc.schoolGrade }?.locked == true
+                    val hit = matchOffer(cat.offers)
+                    if (hit != null) {
+                        foundOffer = hit
+                        foundStage = cat.stage.takeIf { it > 0 } ?: rc.schoolStage
+                        foundGrade = cat.currentGrade?.grade?.takeIf { it > 0 } ?: rc.schoolGrade
+                    } else if (requestedGradeLocked) {
+                        failWhy = "${rc.sourceTag.ifBlank { "目标年级" }}尚未解锁"
+                    } else if (rc.schoolGrade <= 0) {
+                        // 有阶段无年级：最多扫描该学园已解锁年级 6 次
+                        val probes = cat.grades
+                            .filter { !it.locked && it.grade > 0 && it.grade != (cat.currentGrade?.grade ?: 0) }
+                            .sortedByDescending { it.grade }
+                            .take(6)
+                        for (g in probes) {
+                            val gCat = fetchV2701StudyStageGrade(rc.schoolStage, g.grade) ?: continue
+                            val gHit = matchOffer(gCat.offers)
+                            if (gHit != null) {
+                                foundOffer = gHit
+                                foundStage = gCat.stage.takeIf { it > 0 } ?: rc.schoolStage
+                                foundGrade = gCat.currentGrade?.grade?.takeIf { it > 0 } ?: g.grade
+                                break
+                            }
+                        }
+                        if (foundOffer == null) failWhy = "目标学园已解锁年级中未找到《${rc.name.ifBlank { rc.eventId }}》"
+                    } else {
+                        failWhy = "${rc.sourceTag.ifBlank { "目标年级" }}中未找到《${rc.name.ifBlank { rc.eventId }}》"
+                    }
+                }
+            } else {
+                // 未携带 stage（极少数情况）：逐阶段浅扫已解锁年级（最多 6 次只读查询）
+                var reads = 0
+                outer@ for (spec in JobCatalog.V2701Schools.ALL) {
+                    if (reads >= 6) break
+                    if (snapCat != null && snapCat.stage == spec.stage && snapCat.offers.isNotEmpty()) continue
+                    reads++
+                    val cat = fetchV2701StudyStageGrade(spec.stage, 0) ?: continue
+                    val hit = matchOffer(cat.offers)
+                    if (hit != null) {
+                        foundOffer = hit
+                        foundStage = cat.stage.takeIf { it > 0 } ?: spec.stage
+                        foundGrade = cat.currentGrade?.grade ?: 0
+                        break@outer
+                    }
+                    val unlockedGrades = cat.grades
+                        .filter { !it.locked && it.grade > 0 && it.grade != (cat.currentGrade?.grade ?: 0) }
+                        .sortedByDescending { it.grade }
+                    for (g in unlockedGrades) {
+                        if (reads >= 6) break@outer
+                        reads++
+                        val gCat = fetchV2701StudyStageGrade(spec.stage, g.grade) ?: continue
+                        val gHit = matchOffer(gCat.offers)
+                        if (gHit != null) {
+                            foundOffer = gHit
+                            foundStage = gCat.stage.takeIf { it > 0 } ?: spec.stage
+                            foundGrade = gCat.currentGrade?.grade?.takeIf { it > 0 } ?: g.grade
+                            break@outer
+                        }
+                    }
+                }
+                if (foundOffer == null) failWhy = "已解锁学园中未找到必修课《${rc.name.ifBlank { rc.eventId }}》"
+            }
+        }
+
+        // 3) 若目标课本身被前置课锁定，沿 prereq 链自动找到最早可学前置课（最多 5 层，防环）
+        var curOffer = foundOffer
+        var curStage = foundStage
+        var curGrade = foundGrade
+        if (curOffer != null && (curOffer.locked || curOffer.buttonText == "未解锁")) {
+            val visited = HashSet<String>().apply { add(curOffer.eventId.ifBlank { curOffer.name }) }
+            var depth = 0
+            while (depth < 5) {
+                val cur = curOffer ?: break
+                if (!cur.locked && cur.buttonText != "未解锁") break
+                val pre = cur.prereq
+                if (pre == null) {
+                    failWhy = "必修课「${cur.name}」尚未解锁（${cur.toastMsg.ifBlank { "无前置课信息" }}）"
+                    curOffer = null
+                    break
+                }
+                val preKey = pre.eventId.ifBlank { pre.name }
+                if (preKey.isBlank() || !visited.add(preKey)) {
+                    failWhy = "必修课「${cur.name}」前置链存在循环或缺失"
+                    curOffer = null
+                    break
+                }
+                depth++
+                val preCat = if (pre.stage > 0 && pre.grade > 0) {
+                    fetchV2701StudyStageGrade(pre.stage, pre.grade)
+                } else null
+                val preOffer = preCat?.offers?.firstOrNull {
+                    (pre.eventId.isNotBlank() && it.eventId == pre.eventId) ||
+                        (pre.name.isNotBlank() && it.name == pre.name)
+                }
+                if (preOffer == null) {
+                    failWhy = "前置课「${pre.name.ifBlank { pre.eventId }}」所在年级尚未解锁"
+                    curOffer = null
+                    break
+                }
+                curOffer = preOffer
+                curStage = preCat.stage.takeIf { it > 0 } ?: pre.stage
+                curGrade = preCat.currentGrade?.grade?.takeIf { it > 0 } ?: pre.grade
+            }
+            if (curOffer != null && (curOffer.locked || curOffer.buttonText == "未解锁")) {
+                failWhy = "前置课「${curOffer.name}」仍未解锁"
+                curOffer = null
+            }
+        }
+
+        val target = curOffer
+        if (target == null || target.eventId.isBlank()) {
+            log("ℹ️ 开职业必修课「${rc.displayLabel}」暂无法直接开课（${failWhy.ifBlank { "目标年级未解锁" }}），先回退常规推进")
+            return onFallback(dec.fallbackDecision)
+        }
+
+        // 4) 核对实际课程耗时下的停课线、跨零点窗口、学费预算与体力/清洁补给
+        val minFactor = CareerPlanner.studyMinFactor(config.studyBrake)
+        if (!dec.pushedThroughTired && minFactor > 0.0 && target.durationMin > 0 &&
+            OptimalPlanner.tierFactor(snap.fatigueMin, target.durationMin) < minFactor - 1e-9
+        ) {
+            val brakeReason = "已达到学习停课线（必修课「${target.name}」需 ${target.durationMin} 分钟），先赚钱"
+            return earnGoldForCareer(snap, brakeReason, executeDecision, minuteOfDayOverride)
+        }
+
+        val nowMin = minuteOfDayOverride.takeIf { it >= 0 } ?: java.time.LocalTime.now().let { it.hour * 60 + it.minute }
+        val remMin = remainingMinutesToMidnight(nowMin)
+        if (remMin <= 0 || (target.durationMin > 0 && target.durationMin > remMin)) {
+            val why = "临近零点，剩余时间不足以完成必修课「${target.name}」（需 ${target.durationMin} 分钟），先回退处理"
+            log("ℹ️ $why")
+            return onFallback(dec.fallbackDecision)
+        }
+
+        val goldBudget = (snap.gold - config.goldReserve).coerceAtLeast(0).toLong()
+        if (target.goldCost > goldBudget) {
+            val deficit = (target.goldCost - goldBudget).coerceAtLeast(1L)
+            val earnReason = "必修课「${target.name}」学费不足（还差 $deficit 金币），先赚钱"
+            updateCareerSnapshot(planSnapshot.copy(reason = earnReason))
+            return earnGoldForCareer(snap, earnReason, executeDecision, minuteOfDayOverride)
+        }
+
+        val needStamina = target.staminaCost.toInt()
+        val needClean = target.cleanCost.toInt()
+        if (target.ownerNeedCare || snap.stamina < needStamina || snap.clean < needClean) {
+            val careDec = when {
+                snap.stamina < needStamina && canFeedNow(snap) ->
+                    Decision(
+                        Kind.FEED,
+                        "biscuit",
+                        "必修课「${target.name}」需体力 $needStamina（当前 ${snap.stamina}），先喂食补给",
+                        cause = "开职业·必修课补给",
+                    )
+                snap.clean < needClean && canBathNow(snap) ->
+                    Decision(
+                        Kind.BATH,
+                        "soap",
+                        "必修课「${target.name}」需清洁 $needClean（当前 ${snap.clean}），先洗澡补给",
+                        cause = "开职业·必修课补给",
+                    )
+                else -> null
+            }
+            if (careDec != null) {
+                daily.noteDecision(careDec.kind.name, careDec.cause)
+                view.lastDecision = "${careDec.kind} ${careDec.detail}".trim()
+                log("🧮 决策[开职业·必修课补给]: ${careDec.kind} ${careDec.detail} —— ${careDec.reason}")
+                return executeDecision(careDec, snap)
+            }
+            if (!target.canDo) {
+                log("ℹ️ 开职业必修课「${target.name}」补给受限且暂不可开课，回退常规推进")
+                return onFallback(dec.fallbackDecision)
+            }
+        }
+        if (!target.canDo) {
+            log("ℹ️ 开职业必修课「${target.name}」暂不可开课（${target.toastMsg.ifBlank { "条件未就绪" }}），回退常规推进")
+            return onFallback(dec.fallbackDecision)
+        }
+
+        val isPrereq = (rc.eventId.isNotBlank() && target.eventId != rc.eventId) ||
+            (rc.eventId.isBlank() && rc.name.isNotBlank() && target.name != rc.name)
+        val locTag = if (curStage > 0) JobCatalog.V2701Schools.formatStageGrade(curStage, curGrade) else rc.sourceTag
+        val finalReason = buildString {
+            append(dec.reason)
+            if (isPrereq) append(" → 先修前置课「${target.name}」")
+            else if (target.effectiveIsCompleted) append("（已结课，继续进阶学习直至达成条件）")
+            if (locTag.isNotEmpty()) append(" [$locTag]")
+        }
+        updateCareerSnapshot(planSnapshot.copy(reason = finalReason))
+        val d = Decision(
+            kind = Kind.STUDY,
+            detail = target.name,
+            reason = finalReason,
+            sub = target.toCourseInfo().subEventType,
+            cause = "开职业·前置必修课",
+            targetAttr = dec.targetAttr.takeIf { it != Attr.NONE },
+            v2701EventId = target.eventId,
+            schoolStage = curStage,
+            schoolGrade = curGrade,
+            pinExactEvent = true,
+        )
+        daily.noteDecision(d.kind.name, d.cause)
+        view.lastDecision = "${d.kind} ${d.detail}".trim()
+        log("🧮 决策[开职业·必修课]: ${d.kind} ${d.detail} —— ${d.reason}")
+        return executeDecision(d, snap)
     }
 
     // ———————————————— 【一键冲榜】主循环调度 ————————————————
@@ -2390,7 +2826,9 @@ class AutoRunner(
         log("🧾 实收：" + s.rewards.joinToString(" ") { "${it.name}+${it.amount}" })
         val pendingDur = daily.pendingDuration()
         val pendingCareer = daily.pendingCareer()
-        if (kind == "work" && (sub > 0 || (pendingDur > 0 && pendingCareer > 0))) {
+        if (kind == "work" && pre?.hiredSide != true && !daily.isConfirmedHired(storyId) &&
+            (sub > 0 || (pendingDur > 0 && pendingCareer > 0))
+        ) {
             // 另按「职业+时长」记一份（w2c/hc 键）：岗位编号会随职业升级漂移、v2701 动态委托也不绑定旧 sub，
             // 职业与时长是固定结构——定价以这份账为准（见 CatalogReader.withLearned），旧编号账仅在非合成旧 sub 时写。
             val dur = pendingDur
@@ -2585,6 +3023,8 @@ class AutoRunner(
                     c.name, c.subEventType,
                     targetGain = if (alreadyFullV27Study) rawGain else OptimalPlanner.fullTierValue(rawGain, snap.fatigueMin, c.durationMin),
                     fee = c.fee, staminaCost = c.staminaCost, cleanCost = c.cleanCost, durationMin = c.durationMin,
+                    hasCompletionBonus = c.hasCompletionBonus,
+                    remainingLessons = c.remainingLessons,
                 )
             },
             jobs = snap.jobs.filter { it.canDo }.map { j ->
@@ -2689,7 +3129,16 @@ class AutoRunner(
                     } else {
                         { st -> daily.stepProgress(st.id, expectedTag = st.kind.ledgerTag) }
                     }
-                    r = SchedulePlanner(planner).decide(schNow, before, progressFn, snap, maxDurationMin = maxDurMin)
+                    r = SchedulePlanner(planner).decide(
+                        schNow,
+                        before,
+                        progressFn,
+                        snap,
+                        maxDurationMin = maxDurMin,
+                        resolveUnfinishedStudy = { st, stepMaxDurMin ->
+                            resolveScheduleUnfinishedStudy(st, snap, stepMaxDurMin, minuteOfDayOverride)
+                        },
+                    )
                     if (!config.presetMode && lib != null && curPlan != null && r.chainNext) {
                         visitedPlans += curPlan.id
                         val nextId = curPlan.schedule.nextScheduleId.trim()
@@ -2819,7 +3268,7 @@ class AutoRunner(
     }
 
     private fun execute(d: Decision, snap: Snapshot): String = when (d.kind) {
-        Kind.STUDY, Kind.ADVENTURE -> startMain(d, snap)
+        Kind.STUDY, Kind.ADVENTURE -> startMain(d, snap, preResolvedV2701Study = d.preResolvedV2701Study)
         Kind.WORK -> executeWorkWithLinkPolicy(d, snap)
         Kind.FEED -> when {
             !canFeedNow(snap) || care.feedBlocked() -> retryCare("喂食补给受限")
@@ -3706,7 +4155,11 @@ class AutoRunner(
             val tag = rec.kind.tag.takeIf { it == "study" || it == "work" || it == "adventure" } ?: continue
             // 还在跑 / 还在等结算的不补（进行中不算「今天」；结算阶段自己处理）；本模块开的已在台账里
             if (rec.storyId == daily.pendingId() || rec.storyId == running || daily.isMine(rec.storyId)) continue
-            if (daily.inLedger(rec.storyId)) continue
+            if (daily.inLedger(rec.storyId)) {
+                // 事后兜底纠偏：结算当口若未识别出被雇佣、出门记录标题带「（被雇佣）」，立即补打「被雇」标从自家学工与疲劳中剥离
+                if (tag == "work" && rec.hiredSide) daily.markLedgerHired(rec.storyId)
+                continue
+            }
             // v2.1.1：补进**台账**（与时间线、「今天」同源），开始时间与时长取单条详情；读不到开始时间就不补（宁可少记不乱记）
             if (reads++ >= 6) break
             val d = PetResult.read { service.story.detail(rec.storyId) }.getOrNull() ?: continue
@@ -3722,10 +4175,12 @@ class AutoRunner(
             val sec = maxOf(d.courseMinutes * 60, d.beats.maxOfOrNull { it.second } ?: 0L)
             val startMs = d.startSec * 1000
             if (startMs + sec * 1000 > System.currentTimeMillis()) continue   // 还没结束
-            if (daily.appendReconciled(rec.storyId, tag, startMs, sec)) {
+            val hiredOut = tag == "work" && (rec.hiredSide || d.hiredSide || daily.isConfirmedHired(rec.storyId))
+            if (hiredOut) daily.markConfirmedHired(rec.storyId)
+            if (daily.appendReconciled(rec.storyId, tag, startMs, sec, hiredOut = hiredOut)) {
                 added++
                 // 补记必须留明细（2026-10-16 排查“今天多出一条学习”时，旧日志只有条数、无从对账）
-                addedDesc += "${rec.kind.cn}「${rec.title.ifEmpty { d.title }}」${rec.storyId}"
+                addedDesc += "${rec.kind.cn}${if (hiredOut) "(被雇)" else ""}「${rec.title.ifEmpty { d.title }}」${rec.storyId}"
             }
         }
         if (added > 0) log("📒 出门记录对账：补记今天已结束的 $added 条（含不是本模块开的）：${addedDesc.joinToString("；")}")
@@ -3893,6 +4348,7 @@ class AutoRunner(
         val pinnedStage = step?.schoolStage?.takeIf { it > 0 } ?: d.schoolStage.takeIf { it > 0 } ?: 0
         val pinnedGrade = step?.schoolGrade?.takeIf { it > 0 } ?: d.schoolGrade.takeIf { it > 0 } ?: 0
         val pinnedEventId = step?.eventId?.trim().orEmpty()
+            .ifBlank { if (d.pinExactEvent) d.v2701EventId.trim() else "" }
         val goldNow = view.values?.gold?.toInt() ?: snap.gold
         val goldBudget = if (config.rankMode) goldNow else (goldNow - config.goldReserve).coerceAtLeast(0)
 
@@ -3918,17 +4374,20 @@ class AutoRunner(
             } else {
                 val fetched = fetchV2701StudyStageGrade(pinnedStage, pinnedGrade)
                 if (fetched == null || fetched.offers.isEmpty()) {
-                    val loc = step?.schoolDisplayLabel().orEmpty().ifBlank { "学园$pinnedStage" }
+                    val loc = step?.schoolDisplayLabel().orEmpty()
+                        .ifBlank { if (pinnedStage > 0) JobCatalog.V2701Schools.formatStageGrade(pinnedStage, pinnedGrade) else "学园$pinnedStage" }
                     return V2701ResolveResult.Blocked("读取指定学园「$loc」课程目录失败，稍后重试")
                 }
                 catalog = fetched
                 offers = fetched.offers
             }
 
-            // 场景 A1：排班明确钉死了具体课程 eventId —— 严格只开该门课，绝不静默替换成其他课
+            // 场景 A1：排班或开职业必修课明确钉死了具体课程 eventId —— 严格只开该门课，绝不静默替换成其他课
             if (pinnedEventId.isNotEmpty()) {
+                val targetNameFallback = step?.itemName?.ifBlank { d.detail }?.ifBlank { pinnedEventId }
+                    ?: d.detail.ifBlank { pinnedEventId }
                 var target = offers.firstOrNull { it.eventId == pinnedEventId }
-                    ?: return V2701ResolveResult.Blocked("指定课程「${step?.itemName?.ifBlank { pinnedEventId } ?: pinnedEventId}」不在当前学园目录中")
+                    ?: return V2701ResolveResult.Blocked("指定课程「$targetNameFallback」不在当前学园目录中")
                 if (target.locked || target.buttonText == "未解锁") {
                     val prereqTip = target.prereq?.name?.takeIf { it.isNotBlank() }?.let { "，需先结课《$it》" }.orEmpty()
                     return V2701ResolveResult.Blocked("指定课程「${target.name}」当前未解锁$prereqTip")
@@ -3942,7 +4401,7 @@ class AutoRunner(
                 if (target.ownerNeedCare || !target.canDo) {
                     if (target.ownerNeedCare) {
                         ensurePreTaskCare(
-                            taskName = "排班钉课「${target.name}」",
+                            taskName = "定向学习「${target.name}」",
                             snap = snap,
                             estStaminaCost = target.staminaCost.toInt(),
                             estCleanCost = target.cleanCost.toInt(),
@@ -3959,9 +4418,13 @@ class AutoRunner(
                 }
                 val gradeTag = catalog?.let { c ->
                     listOf(c.schoolName, c.currentGrade?.name.orEmpty()).filter { it.isNotBlank() }.joinToString(" ")
-                }.orEmpty().ifBlank { step?.schoolDisplayLabel().orEmpty() }
+                }.orEmpty().ifBlank {
+                    step?.schoolDisplayLabel().orEmpty()
+                        .ifBlank { if (pinnedStage > 0) JobCatalog.V2701Schools.formatStageGrade(pinnedStage, pinnedGrade) else "" }
+                }
+                val pinLabel = if (step != null) "排班钉课" else "定向开课"
                 log(
-                    "📌 v2701 排班钉课${if (gradeTag.isNotEmpty()) "[$gradeTag]" else ""}：精确命中「${target.name}」" +
+                    "📌 v2701 $pinLabel${if (gradeTag.isNotEmpty()) "[$gradeTag]" else ""}：精确命中「${target.name}」" +
                         "（${target.durationMin}分/学分${target.studyCredit}/学费${target.goldCost}，eventId=${target.eventId}）",
                 )
                 return V2701ResolveResult.Selected(target)
@@ -4137,41 +4600,191 @@ class AutoRunner(
         return false
     }
 
+    /** 当前激活的自定义排班中是否已显式编排了「补修未结课」步骤（用于避免 8 小时疲劳后动作抢跑打断前置步骤）。 */
+    private fun activeCustomScheduleHasUnfinishedStep(): Boolean {
+        if (!scheduleActive || config.presetMode) return false
+        val plan = scheduleLibrary().resolveActivePlan(daily.schedulePlanId())
+        return plan.schedule.steps.any { it.enabled && it.kind == StepKind.STUDY_UNFINISHED }
+    }
+
+    /** 当前激活的自定义排班是否已显式编写对应疲劳线的例外规则（有规则时礼让排班自身处理，不被全局疲劳后动作抢占）。 */
+    private fun activeCustomScheduleHandlesFatigue(isHeavy12h: Boolean): Boolean {
+        if (!scheduleActive || config.presetMode) return false
+        val plan = scheduleLibrary().resolveActivePlan(daily.schedulePlanId())
+        val targetCond = if (isHeavy12h) io.github.juwanhwang.autoqqpet.pet.RuleWhen.HEAVY_TIRED
+        else io.github.juwanhwang.autoqqpet.pet.RuleWhen.PAY_TIRED
+        return plan.schedule.rules.any { it.cond == targetCond }
+    }
+
     /**
-     * 疲劳后动作入口（优先级仅低于冲榜与手动【纪念卡】模式以及基础安全护栏）：
-     * 满 8 小时疲劳后（或服务端确认整体疲劳）：
-     * - `study_unfinished`：自动扫描 v2701 各学园已解锁年级的未结课课程，收割高额结课额外属性奖励；
-     * - `collect_cards`：自动接管刷职业纪念卡（复用独立【纪念卡】核心逻辑）；
-     * 若未触发、全部清完、金币触底或距 00:00 不足，返回 null 平滑退回原模式。
+     * 疲劳后动作入口（支持 8h 疲劳线与 12h 重度疲劳线双档接管，优先级仅低于冲榜与手动【纪念册】模式以及基础安全护栏）：
+     * - 到达 12h 重度疲劳线（累计学工 ≥ 720 分钟）且配置了 12h 动作时优先走 12h 动作；
+     * - 到达 12h 但 12h 设为 `none`（延续）时，若 8h 有配置则继续沿用 8h 动作；
+     * - 仅到达 8h 疲劳线（≥ 480 分钟或服务端确认整体疲劳）时走 8h 动作；
+     * - 支持 `study_unfinished`（补修未结课）、`collect_cards`（刷纪念册）、`adventure`（去冒险）；
+     * - 若未触发、全部清完、金币触底、距 00:00 不足或自定义排班已显式编排同档疲劳规则，返回 null 平滑退回原模式。
      */
     internal fun tryRunFatiguePostAction(snap: Snapshot, minuteOfDayOverride: Int = -1): String? {
-        if (config.rankMode || config.cardMode) return null
-        val wantStudy = config.fatigueStudyUnfinishedOn
-        val wantCards = config.fatigueCollectCardsOn
-        if (!wantStudy && !wantCards) return null
+        if (!config.hasAnyFatiguePostAction) return null
         val isV27 = view.v2701Enabled || snap.v2701StudyCatalog != null || snap.v2701WorkCatalogs.isNotEmpty()
-        if (!isV27) return null
         val serverFatigued = isServerAllFatigued(
             studyOffers = snap.v2701StudyOffers.values,
             jobs = snap.jobs,
             fatigueMin = snap.fatigueMin,
             payTiredNow = view.payTired || snap.studyWorkTired,
         )
-        if (!StudyOfferPolicy.isFatiguedForPostAction(snap.fatigueMin, view.payTired || snap.studyWorkTired || serverFatigued)) return null
-        if (wantCards) {
-            return tryRunFatigueCardCollect(snap, minuteOfDayOverride)
+        val (activeAction, isHeavy12h) = StudyOfferPolicy.resolveActiveFatigueAction(
+            fatigueAction8h = config.fatigueAction,
+            heavyFatigueAction12h = config.heavyFatigueAction,
+            fatigueMinutesToday = snap.fatigueMin,
+            payTired = view.payTired || snap.studyWorkTired || serverFatigued,
+        )
+        if (activeAction == RunnerConfig.FATIGUE_ACTION_NONE) return null
+        if (activeCustomScheduleHandlesFatigue(isHeavy12h)) return null
+
+        val tierLabel = if (isHeavy12h) "12h重度疲劳" else "8h疲劳"
+        when (activeAction) {
+            RunnerConfig.FATIGUE_ACTION_ADVENTURE -> {
+                if (config.adventureOnly) return null
+                return tryRunFatigueAdventure(snap, tierLabel = tierLabel, minuteOfDayOverride = minuteOfDayOverride)
+            }
+            RunnerConfig.FATIGUE_ACTION_COLLECT_CARDS -> {
+                if (!isV27) return null
+                return tryRunFatigueCardCollect(snap, minuteOfDayOverride)
+            }
+            RunnerConfig.FATIGUE_ACTION_STUDY_UNFINISHED -> {
+                if (!isV27) return null
+                if (activeCustomScheduleHasUnfinishedStep()) return null
+                val picked = scanUnfinishedV2701StudyOffer(snap, minuteOfDayOverride) ?: return null
+
+                val moodAdv = pickMoodRecoveryAdventure(snap)
+                if (moodAdv != null) {
+                    daily.noteDecision(moodAdv.kind.name, moodAdv.cause)
+                    view.lastDecision = "${moodAdv.kind} ${moodAdv.detail}".trim()
+                    log("🧮 决策[${tierLabel}补修·低心情恢复]: ${moodAdv.kind} ${moodAdv.detail} —— ${moodAdv.reason}")
+                    return execute(moodAdv, snap)
+                }
+
+                val offer = picked.offer
+                val targetAttr = when (StudyOfferPolicy.primaryAttrOf(offer)) {
+                    "力量" -> Attr.STRENGTH
+                    "智力" -> Attr.INTEL
+                    "魅力" -> Attr.CHARM
+                    else -> null
+                }
+                val prog = "${offer.effectiveCompletedLessons}/${offer.effectiveTotalLessons}"
+                val loc = picked.locationLabel.ifBlank { "学园${picked.stage}·${picked.grade}年级" }
+                val reason = "${tierLabel}补修未结课[$loc]：进度 $prog（差${offer.remainingLessons}节拿结课奖励，${offer.durationMin}分/学费${offer.goldCost}）"
+                val d = Decision(
+                    kind = Kind.STUDY,
+                    detail = offer.name,
+                    reason = reason,
+                    sub = 0L,
+                    cause = "${tierLabel}补修·结课奖励",
+                    targetAttr = targetAttr,
+                    v2701EventId = offer.eventId,
+                    schoolStage = picked.stage,
+                    schoolGrade = picked.grade,
+                )
+                // 这节上完即结课（remainingLessons <= 1）：清掉「仅剩前置未解锁课程」的年级缓存，下轮立刻发现新解锁高年级课
+                if (offer.remainingLessons <= 1) {
+                    fatigueStudyLockedOnlyGrades.clear()
+                    fatigueStudyAllClearUntilMs = 0L
+                }
+                activeStep = null
+                daily.noteDecision(d.kind.name, d.cause)
+                view.lastDecision = "${d.kind} ${d.detail}".trim()
+                log("🎓 ${tierLabel}动作接管：$reason → 开学「${offer.name}」（eventId=${offer.eventId}）")
+                return startMain(d, snap, preResolvedV2701Study = offer.copy(isFatigue = true))
+            }
+            else -> return null
         }
-        val picked = scanUnfinishedV2701StudyOffer(snap, minuteOfDayOverride) ?: return null
+    }
+
+    /** 疲劳后动作【去冒险】：到达 8h/12h 疲劳线后改刷冒险（不受疲劳打折），遵守每日次数上限与午夜不跨 0 点保护。 */
+    private fun tryRunFatigueAdventure(
+        snap: Snapshot,
+        tierLabel: String,
+        minuteOfDayOverride: Int = -1,
+    ): String? {
+        if (snap.adventureLeft <= 0) return null
+        val usable = snap.adventures.filter { it.canDo }
+        if (usable.isEmpty()) return null
+        val nowMin = if (minuteOfDayOverride >= 0) minuteOfDayOverride else {
+            val lt = java.time.LocalTime.now()
+            lt.hour * 60 + lt.minute
+        }
+        val remMin = remainingMinutesToMidnight(nowMin)
+        if (remMin <= 0) return null
+        val maxSec = remMin * 60L
 
         val moodAdv = pickMoodRecoveryAdventure(snap)
         if (moodAdv != null) {
             daily.noteDecision(moodAdv.kind.name, moodAdv.cause)
             view.lastDecision = "${moodAdv.kind} ${moodAdv.detail}".trim()
-            log("🧮 决策[疲劳补修·低心情恢复]: ${moodAdv.kind} ${moodAdv.detail} —— ${moodAdv.reason}")
+            log("🧮 决策[${tierLabel}·低心情恢复]: ${moodAdv.kind} ${moodAdv.detail} —— ${moodAdv.reason}")
             return execute(moodAdv, snap)
         }
 
+        val prefName = config.autoAdvName.ifBlank { config.adventureOnlyName }
+        val fitAll = usable.filter { a ->
+            val durSec = if (a.durationSec > 0L) a.durationSec else a.durationMin * 60L
+            durSec in 1L..maxSec
+        }
+        if (fitAll.isEmpty()) return null
+        val scoped = adventureNameScope(fitAll, prefName).ifEmpty { fitAll }
+        val best = scoped.maxByOrNull { planner.adventureRate(it) } ?: return null
+        val durDesc = if (best.durationSec in 1L..299L) "${best.durationSec}秒" else "${best.durationMin}分钟"
+        val reason = "${tierLabel}转冒险：选「${best.name}」（$durDesc · rate=${"%.1f".format(planner.adventureRate(best))}）"
+        val d = Decision(
+            kind = Kind.ADVENTURE,
+            detail = best.name,
+            reason = reason,
+            sub = best.subEventType,
+            cause = "${tierLabel}·去冒险",
+        )
+        activeStep = null
+        daily.noteDecision(d.kind.name, d.cause)
+        view.lastDecision = "${d.kind} ${d.detail}".trim()
+        log("🧭 ${tierLabel}动作接管：$reason")
+        return startMain(d, snap)
+    }
+
+    internal data class UnfinishedScanOutcome(
+        val target: StudyOfferPolicy.ScopedStudyOffer? = null,
+        val blockedReason: BlockReason = BlockReason.NONE,
+        val detail: String = "",
+    )
+
+    /** 排班 `StepKind.STUDY_UNFINISHED` 步骤专用的跨学园补修解析器（懒触发：排班走到该步才扫，前置步零额外发包）。 */
+    private fun resolveScheduleUnfinishedStudy(
+        st: Step,
+        snap: Snapshot,
+        stepMaxDurMin: Int,
+        minuteOfDayOverride: Int,
+    ): SchedulePlanner.UnfinishedResolve {
+        val isV27 = view.v2701Enabled || snap.v2701StudyCatalog != null || snap.v2701WorkCatalogs.isNotEmpty()
+        if (!isV27) {
+            return SchedulePlanner.UnfinishedResolve.Blocked(BlockReason.NOT_DOABLE, "当前账号尚未启用新版学园目录")
+        }
+        val stepAttr = st.attr.trim().ifBlank { RunnerConfig.FATIGUE_ATTR_AUTO }
+        val outcome = scanUnfinishedV2701StudyOfferDetailed(
+            snap = snap,
+            minuteOfDayOverride = minuteOfDayOverride,
+            attrFilterOverride = stepAttr,
+            maxDurationMinOverride = stepMaxDurMin,
+            enforceMidnightCutoff = config.presetMode,
+            logTag = "排班·补修未结课",
+        )
+        val picked = outcome.target ?: return SchedulePlanner.UnfinishedResolve.Blocked(
+            reason = if (outcome.blockedReason == BlockReason.NONE) BlockReason.NOT_DOABLE else outcome.blockedReason,
+            detail = outcome.detail,
+        )
         val offer = picked.offer
+        if (offer.remainingLessons <= 1) {
+            fatigueStudyLockedOnlyGrades.clear()
+            fatigueStudyAllClearUntilMs = 0L
+        }
         val targetAttr = when (StudyOfferPolicy.primaryAttrOf(offer)) {
             "力量" -> Attr.STRENGTH
             "智力" -> Attr.INTEL
@@ -4180,25 +4793,21 @@ class AutoRunner(
         }
         val prog = "${offer.effectiveCompletedLessons}/${offer.effectiveTotalLessons}"
         val loc = picked.locationLabel.ifBlank { "学园${picked.stage}·${picked.grade}年级" }
-        val reason = "疲劳后补修未结课[$loc]：进度 $prog（差${offer.remainingLessons}节拿结课奖励，${offer.durationMin}分/学费${offer.goldCost}）"
-        val d = Decision(
-            kind = Kind.STUDY,
-            detail = offer.name,
-            reason = reason,
-            sub = 0L,
-            cause = "疲劳补修·结课奖励",
-            targetAttr = targetAttr,
+        val reason = "排班补修未结课[$loc]：进度 $prog（差${offer.remainingLessons}节拿结课奖励，${offer.durationMin}分/学费${offer.goldCost}）"
+        return SchedulePlanner.UnfinishedResolve.Picked(
+            Decision(
+                kind = Kind.STUDY,
+                detail = offer.name,
+                reason = reason,
+                sub = 0L,
+                cause = "排班·补修未结课",
+                targetAttr = targetAttr,
+                v2701EventId = offer.eventId,
+                schoolStage = picked.stage,
+                schoolGrade = picked.grade,
+                preResolvedV2701Study = offer,
+            ),
         )
-        // 这节上完即结课（remainingLessons <= 1）：清掉「仅剩前置未解锁课程」的年级缓存，下轮立刻发现新解锁高年级课
-        if (offer.remainingLessons <= 1) {
-            fatigueStudyLockedOnlyGrades.clear()
-            fatigueStudyAllClearUntilMs = 0L
-        }
-        activeStep = null
-        daily.noteDecision(d.kind.name, d.cause)
-        view.lastDecision = "${d.kind} ${d.detail}".trim()
-        log("🎓 疲劳后动作接管：$reason → 开学「${offer.name}」（eventId=${offer.eventId}）")
-        return startMain(d, snap, preResolvedV2701Study = offer.copy(isFatigue = true))
     }
 
     /**
@@ -4213,17 +4822,41 @@ class AutoRunner(
         snap: Snapshot,
         minuteOfDayOverride: Int = -1,
         nowMs: Long = System.currentTimeMillis(),
-    ): StudyOfferPolicy.ScopedStudyOffer? {
-        val minuteOfDay = if (minuteOfDayOverride >= 0) minuteOfDayOverride else {
-            val lt = java.time.LocalTime.now()
-            lt.hour * 60 + lt.minute
-        }
-        val remainMin = remainingMinutesToMidnight(minuteOfDay)
-        if (remainMin <= 0) return null
-        val maxDurSec = remainMin * 60L
+    ): StudyOfferPolicy.ScopedStudyOffer? = scanUnfinishedV2701StudyOfferDetailed(
+        snap = snap,
+        minuteOfDayOverride = minuteOfDayOverride,
+        nowMs = nowMs,
+    ).target
 
-        val attrFilter = config.fatigueStudyAttr.trim().ifBlank { RunnerConfig.FATIGUE_ATTR_AUTO }
-        val scopeKey = "${currentOwnerKey()}|${java.time.LocalDate.now()}|$attrFilter"
+    internal fun scanUnfinishedV2701StudyOfferDetailed(
+        snap: Snapshot,
+        minuteOfDayOverride: Int = -1,
+        nowMs: Long = System.currentTimeMillis(),
+        attrFilterOverride: String? = null,
+        maxDurationMinOverride: Int = Int.MAX_VALUE,
+        enforceMidnightCutoff: Boolean = true,
+        logTag: String = "疲劳后补修",
+    ): UnfinishedScanOutcome {
+        val maxDurSec = if (enforceMidnightCutoff) {
+            val minuteOfDay = if (minuteOfDayOverride >= 0) minuteOfDayOverride else {
+                val lt = java.time.LocalTime.now()
+                lt.hour * 60 + lt.minute
+            }
+            val remainMin = remainingMinutesToMidnight(minuteOfDay)
+            if (remainMin <= 0) {
+                return UnfinishedScanOutcome(blockedReason = BlockReason.NOT_DOABLE, detail = "距 00:00 剩余时间不足")
+            }
+            val cappedMin = if (maxDurationMinOverride in 1 until Int.MAX_VALUE) minOf(remainMin, maxDurationMinOverride) else remainMin
+            cappedMin * 60L
+        } else if (maxDurationMinOverride in 1 until Int.MAX_VALUE) {
+            maxDurationMinOverride * 60L
+        } else {
+            0L
+        }
+
+        val attrFilter = (attrFilterOverride ?: config.fatigueStudyAttr).trim().ifBlank { RunnerConfig.FATIGUE_ATTR_AUTO }
+        val topKey = "${snap.v2701StudyCatalog?.stage ?: 0}x${snap.v2701StudyCatalog?.currentGrade?.grade ?: 0}"
+        val scopeKey = "${currentOwnerKey()}|${java.time.LocalDate.now()}|$attrFilter|$topKey"
         if (fatigueStudyCacheScope != scopeKey) {
             fatigueStudyCacheScope = scopeKey
             fatigueStudyDoneGrades.clear()
@@ -4231,7 +4864,9 @@ class AutoRunner(
             fatigueStudyLastTarget = null
             fatigueStudyAllClearUntilMs = 0L
         }
-        if (fatigueStudyAllClearUntilMs > nowMs) return null
+        if (fatigueStudyAllClearUntilMs > nowMs) {
+            return UnfinishedScanOutcome(blockedReason = BlockReason.NOT_DOABLE, detail = "当前范围内无未结课课程")
+        }
 
         val goldNow = view.values?.gold?.toInt() ?: snap.gold
         val goldBudget = (goldNow - config.goldReserve).coerceAtLeast(0)
@@ -4289,7 +4924,7 @@ class AutoRunner(
             var sel = StudyOfferPolicy.selectUnfinishedBonus(scoped, ctx)
             if (sel.target == null && sel.ownerNeedCare && (sel.needStamina > 0 || sel.needClean > 0)) {
                 ensurePreTaskCare(
-                    taskName = "疲劳补修未结课课程",
+                    taskName = "${logTag}课程",
                     snap = snap,
                     estStaminaCost = sel.needStamina,
                     estCleanCost = sel.needClean,
@@ -4329,14 +4964,14 @@ class AutoRunner(
             PetResult.read {
                 service.outdoorV2701.studyCatalog(stage = last.first, grade = last.second, forceHighest = false)
             }.getOrNull()?.let { cat ->
-                checkCatalog(cat, last.first, last.second)?.let { return it }
+                checkCatalog(cat, last.first, last.second)?.let { return UnfinishedScanOutcome(target = it) }
             }
         }
 
         // 2) 从最高学园逐级向低学园、高年级向低年级扫描已解锁年级，命中即早停
         val top = snap.v2701StudyCatalog?.takeIf { it.offers.isNotEmpty() && it.stage > 0 }
             ?: PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
-            ?: return null
+            ?: return UnfinishedScanOutcome(blockedReason = BlockReason.NOT_DOABLE, detail = "未读到学园课程目录")
         val maxStage = top.stage.takeIf { it > 0 } ?: 1
         for (stage in maxStage downTo 1) {
             val stageRoot = if (stage == top.stage) {
@@ -4358,7 +4993,7 @@ class AutoRunner(
             val rootGrade = stageRoot.currentGrade?.grade ?: 0
             val rootKey = stage to rootGrade
             if (rootKey !in visited && rootKey !in fatigueStudyDoneGrades && rootKey !in fatigueStudyLockedOnlyGrades) {
-                checkCatalog(stageRoot, stage, rootGrade)?.let { return it }
+                checkCatalog(stageRoot, stage, rootGrade)?.let { return UnfinishedScanOutcome(target = it) }
             }
             val unlockedGrades = stageRoot.grades
                 .filter { !it.locked && it.grade > 0 }
@@ -4373,24 +5008,55 @@ class AutoRunner(
                     service.outdoorV2701.studyCatalog(stage = stage, grade = g, forceHighest = false)
                 }.getOrNull() ?: continue
                 if (gCat.stage > 0 && gCat.stage != stage) continue
-                checkCatalog(gCat, stage, g)?.let { return it }
+                checkCatalog(gCat, stage, g)?.let { return UnfinishedScanOutcome(target = it) }
             }
         }
 
         val attrDesc = if (attrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true)) "全属性" else attrFilter
         if (!sawUnfinishedBlocked) {
             fatigueStudyAllClearUntilMs = nowMs + 30 * 60_000L
-            log("🎓 疲劳后补修：当前所有已解锁学园均无未结课的${attrDesc}课程，30 分钟内退回原模式继续")
-        } else if (blockedReason.isNotEmpty()) {
-            log("🎓 疲劳后补修暂退回原模式：$blockedReason")
+            log("🎓 $logTag：当前所有已解锁学园均无未结课的${attrDesc}课程，30 分钟内不再重复扫描")
+            return UnfinishedScanOutcome(blockedReason = BlockReason.NOT_DOABLE, detail = "所有已解锁学园均无未结课的${attrDesc}课程")
         }
-        return null
+        if (blockedReason.isNotEmpty()) {
+            log("🎓 $logTag 暂受阻：$blockedReason")
+        }
+        val block = if (blockedReason.contains("金币")) BlockReason.NO_MONEY else BlockReason.NOT_DOABLE
+        return UnfinishedScanOutcome(blockedReason = block, detail = blockedReason)
     }
 
-    // ———————————————— 纪念卡收集模式 & 疲劳后刷纪念卡 ————————————————
+    // ———————————————— 纪念册收集模式（打工职业纪念卡 / 学习成长纪念册 / 双轨全部） & 疲劳后刷纪念册 ————————————————
+
+    private data class CardCareerMeta(
+        val careerType: Long,
+        val majorName: String,
+        val treeColumnName: String = "",
+        val tierName: String = "",
+        val careerLevel: Int = 0,
+        val extraTierNames: Set<String> = emptySet(),
+    )
+
+    private sealed interface StudyCardStepOutcome {
+        data class Started(val state: String) : StudyCardStepOutcome
+        data class AllComplete(
+            val stage: Int,
+            val schoolName: String,
+            val gradeName: String,
+            val catalog: V2701StudyCatalog?,
+            val reason: String,
+        ) : StudyCardStepOutcome
+        data class Blocked(
+            val stage: Int,
+            val schoolName: String,
+            val gradeName: String,
+            val catalog: V2701StudyCatalog?,
+            val reason: String,
+            val goldShortage: Boolean = false,
+        ) : StudyCardStepOutcome
+    }
 
     /**
-     * 拉取或复用 `0x9fbf_0` 职业成长图鉴总览（10 分钟内复用内存缓存；结算掉卡或强刷时立即失效重拉）。
+     * 拉取或复用 `0x9fbf_0(tab=2)` 职业成长图鉴总览（10 分钟内复用内存缓存；结算掉卡或强刷时立即失效重拉）。
      */
     private fun loadCardAlbums(force: Boolean = false, nowMs: Long = System.currentTimeMillis()): V2701AlbumList? {
         val cached = view.cardAlbumList
@@ -4407,48 +5073,194 @@ class AutoRunner(
         return cached
     }
 
-    /** 汇总当前账号所有已解锁职业 `(careerType -> name)`（优先复用缓存与职业树，稀疏时补发 1 包 `service.story.careers()`）。 */
-    private fun resolveCardCareers(snap: Snapshot?, fetchIfSparse: Boolean): LinkedHashMap<Long, String> {
-        val map = LinkedHashMap<Long, String>()
-        snap?.jobs?.forEach { j ->
-            if (j.careerType > 0L && j.careerType !in map) {
-                map[j.careerType] = CareerNode.defaultCareerName(j.careerType.toInt())
+    /**
+     * 拉取或复用 `0x9fbf_0(tab=1)` 学习成长纪念册总览（10 分钟内复用内存缓存；学习结算、获证或强刷时立即失效重拉）。
+     */
+    private fun loadStudyAlbums(force: Boolean = false, nowMs: Long = System.currentTimeMillis()): V2701AlbumList? {
+        val cached = view.studyAlbumList
+        if (!force && cached != null && view.studyAlbumListAt > 0L && (nowMs - view.studyAlbumListAt) in 0L until 10 * 60_000L) {
+            return cached
+        }
+        val fetched = PetResult.read { service.outdoorV2701.collectionList(V2701Proto.COLLECTION_TAB_STUDY) }.getOrNull()
+        if (fetched != null) {
+            view.v2701Enabled = true
+            view.studyAlbumList = fetched
+            view.studyAlbumListAt = nowMs
+            return fetched
+        }
+        return cached
+    }
+
+    /**
+     * 按需拉取 `0x9fc0_0` 单册精确单卡明细（10 分钟内且总览收集数未变时直接复用缓存；`collectedCount == 0` 跳过零发包）。
+     * 优先拉取 [priorityAlbumIds] 对应的当前/目标职业线各阶，单轮最多拉取 32 册以控制包量。
+     */
+    private fun loadCardAlbumDetails(
+        albumList: V2701AlbumList?,
+        priorityAlbumIds: Collection<String> = emptyList(),
+        force: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Map<String, V2701AlbumDetail> {
+        if (albumList == null || albumList.albums.isEmpty()) return emptyMap()
+        val prioritySet = priorityAlbumIds.filter { it.isNotBlank() }.toSet()
+        val candidates = albumList.albums
+            .filter { it.albumId.isNotBlank() && it.collectedCount > 0 }
+            .sortedBy { if (it.albumId in prioritySet) 0 else 1 }
+        val result = LinkedHashMap<String, V2701AlbumDetail>()
+        var fetched = 0
+        for (alb in candidates) {
+            val cached = view.cardAlbumDetails[alb.albumId]
+            val fresh = !force && cached != null &&
+                (nowMs - cached.atMs) in 0L until 10 * 60_000L &&
+                cached.summaryCollected == alb.collectedCount
+            if (fresh) {
+                result[alb.albumId] = cached.detail
+                continue
             }
+            if (fetched < 32) {
+                fetched++
+                val detail = PetResult.read { service.outdoorV2701.collectionDetail(alb.albumId) }.getOrNull()
+                if (detail != null) {
+                    view.cardAlbumDetails[alb.albumId] = RunnerView.CachedAlbumDetail(detail, nowMs, alb.collectedCount)
+                    result[alb.albumId] = detail
+                    continue
+                }
+            }
+            if (cached != null) {
+                result[alb.albumId] = cached.detail
+            }
+        }
+        return result
+    }
+
+    /** 记录某职业观测到的图鉴 ID：同职业线优先保留更高阶数，避免高阶板面混出低阶委托时倒退覆盖。 */
+    private fun noteCardAlbumId(ct: Long, albumId: String) {
+        val id = albumId.trim()
+        if (ct <= 0L || id.isEmpty()) return
+        val existing = view.cardAlbumIds[ct].orEmpty()
+        if (existing.isNotEmpty() && existing != id) {
+            val curPrefix = V2701AlbumSummary.parseAlbumPrefix(existing)
+            val newPrefix = V2701AlbumSummary.parseAlbumPrefix(id)
+            val curTier = V2701AlbumSummary.parseTierLevel(existing)
+            val newTier = V2701AlbumSummary.parseTierLevel(id)
+            if (curPrefix.isNotEmpty() && curPrefix == newPrefix && curTier > newTier) return
+        }
+        view.cardAlbumIds[ct] = id
+    }
+
+    /** 汇总当前账号所有已解锁职业大类元信息（保留职业树列标题、最高已解锁阶数与各阶别名，避免用子阶名覆盖大类职业名）。 */
+    private fun resolveCardCareers(
+        snap: Snapshot?,
+        albumList: V2701AlbumList?,
+        fetchIfSparse: Boolean,
+    ): LinkedHashMap<Long, CardCareerMeta> {
+        class Builder(val ct: Long) {
+            var treeColName: String = ""
+            var tierName: String = ""
+            var careerLevel: Int = 0
+            val extraNames = LinkedHashSet<String>()
+        }
+
+        val builders = LinkedHashMap<Long, Builder>()
+        fun get(ct: Long): Builder = builders.getOrPut(ct) { Builder(ct) }
+
+        snap?.jobs?.forEach { j ->
+            if (j.careerType > 0L) get(j.careerType)
         }
         catalogReader.cachedTiers(currentOwnerKey()).forEach { t ->
             if (t.careerType > 0L) {
-                val nm = t.careerName.ifBlank { CareerNode.defaultCareerName(t.careerType.toInt()) }
-                if (t.careerType !in map || map[t.careerType].isNullOrBlank()) map[t.careerType] = nm
-            }
-        }
-        view.jobTree?.allNodes
-            ?.filter { it.isOwned && it.careerType > 0 }
-            ?.groupBy { it.careerType }
-            ?.forEach { (ct, nodes) ->
-                val top = nodes.maxByOrNull { it.level }
-                val nm = top?.name?.ifBlank { top.careerName }?.ifBlank { CareerNode.defaultCareerName(ct) }
-                    ?: CareerNode.defaultCareerName(ct)
-                map[ct.toLong()] = nm
-            }
-        snap?.v2701WorkCatalogs?.forEach { (ct, cat) ->
-            if (ct > 0L) {
-                if (cat.albumId.isNotEmpty()) view.cardAlbumIds[ct] = cat.albumId
-                val nm = cat.careerName.ifBlank { map[ct] ?: CareerNode.defaultCareerName(ct.toInt()) }
-                map[ct] = nm
-            }
-        }
-        if (fetchIfSparse && (map.isEmpty() || (config.cardCareer == 0L && map.size <= 1))) {
-            PetResult.read { service.story.careers() }.getOrNull()?.forEach { c ->
-                if (c.careerType > 0L) {
-                    val nm = c.name.ifBlank { map[c.careerType] ?: CareerNode.defaultCareerName(c.careerType.toInt()) }
-                    map[c.careerType] = nm
+                val b = get(t.careerType)
+                if (t.careerName.isNotBlank()) {
+                    b.extraNames += t.careerName
+                    if (b.tierName.isBlank()) b.tierName = t.careerName
                 }
             }
         }
-        if (config.cardCareer > 0L && config.cardCareer !in map) {
-            map[config.cardCareer] = CareerNode.defaultCareerName(config.cardCareer.toInt())
+        view.jobTree?.columns?.forEach { col ->
+            val owned = col.nodes.filter { it.isOwned && it.careerType > 0 }
+            if (owned.isEmpty()) return@forEach
+            val b = get(col.careerType.toLong())
+            if (col.careerName.isNotBlank()) b.treeColName = col.careerName
+            val top = owned.maxByOrNull { it.level }
+            if (top != null) {
+                b.careerLevel = maxOf(b.careerLevel, top.level)
+                if (top.name.isNotBlank()) b.tierName = top.name
+            }
+            owned.forEach { n ->
+                if (n.name.isNotBlank()) b.extraNames += n.name
+                if (n.careerName.isNotBlank() && b.treeColName.isBlank()) b.treeColName = n.careerName
+            }
         }
-        return map
+        snap?.v2701WorkCatalogs?.forEach { (ct, cat) ->
+            if (ct > 0L) {
+                val b = get(ct)
+                if (cat.albumId.isNotEmpty()) noteCardAlbumId(ct, cat.albumId)
+                if (cat.careerLevel > 0) b.careerLevel = maxOf(b.careerLevel, cat.careerLevel)
+                if (cat.careerName.isNotBlank()) {
+                    b.extraNames += cat.careerName
+                    b.tierName = cat.careerName
+                }
+            }
+        }
+        if (fetchIfSparse && (builders.isEmpty() || (config.cardCareer == 0L && builders.size <= 1))) {
+            PetResult.read { service.story.careers() }.getOrNull()?.forEach { c ->
+                if (c.careerType > 0L) {
+                    val b = get(c.careerType)
+                    if (c.name.isNotBlank()) {
+                        b.extraNames += c.name
+                        if (b.tierName.isBlank()) b.tierName = c.name
+                    }
+                }
+            }
+        }
+        if (config.cardCareer > 0L) {
+            get(config.cardCareer)
+        }
+
+        val out = LinkedHashMap<Long, CardCareerMeta>()
+        for ((ct, b) in builders) {
+            val knownAlb = view.cardAlbumIds[ct]?.let { albumList?.findById(it) }
+                ?: b.extraNames.firstNotNullOfOrNull { albumList?.findByName(it) }
+            // 仅采用职业树/目录的权威 careerLevel，绝不用模糊名匹配到的子册 tierLevel（例如「侦探」误命中「见习侦探(100)」）截断高阶职业！
+            val sectionName = knownAlb?.sectionName.orEmpty()
+            val majorName = CardCollectPolicy.resolveMajorCareerName(
+                careerType = ct,
+                sectionName = sectionName,
+                treeColumnName = b.treeColName,
+                tierName = b.tierName,
+                careerLevel = b.careerLevel,
+            )
+            out[ct] = CardCareerMeta(
+                careerType = ct,
+                majorName = majorName,
+                treeColumnName = b.treeColName,
+                tierName = b.tierName,
+                careerLevel = b.careerLevel,
+                extraTierNames = b.extraNames,
+            )
+        }
+        return out
+    }
+
+    private fun aggregateCareer(
+        albumList: V2701AlbumList?,
+        meta: CardCareerMeta?,
+        careerType: Long,
+        catalog: V2701WorkCatalog?,
+        albumDetails: Map<String, V2701AlbumDetail>,
+    ): CardCollectPolicy.AggregatedCardProgress {
+        val majorName = meta?.majorName?.ifBlank { null } ?: CareerNode.majorCareerName(careerType.toInt())
+        val level = maxOf(meta?.careerLevel ?: 0, catalog?.careerLevel ?: 0)
+        return CardCollectPolicy.aggregateCareerProgress(
+            albumList = albumList,
+            careerType = careerType,
+            majorCareerName = majorName,
+            careerLevel = level,
+            catalog = catalog,
+            knownAlbumIds = view.cardAlbumIds,
+            albumDetails = albumDetails,
+            extraTierNames = meta?.extraTierNames.orEmpty(),
+        )
     }
 
     private fun buildCardProgressSnapshot(
@@ -4459,22 +5271,50 @@ class AutoRunner(
         activeCareerName: String,
         activeCatalog: V2701WorkCatalog?,
         albumList: V2701AlbumList?,
-        careers: Map<Long, String>,
+        careers: Map<Long, CardCareerMeta>,
+        albumDetails: Map<String, V2701AlbumDetail> = emptyMap(),
         observedCatalogs: Map<Long, V2701WorkCatalog> = emptyMap(),
+        studyAlbumList: V2701AlbumList? = view.studyAlbumList,
+        activeSchoolStage: Int = 0,
+        activeSchoolName: String = "",
+        activeGradeName: String = "",
+        activeStudyCatalog: V2701StudyCatalog? = null,
     ): CardCollectPolicy.CardProgressSnapshot {
-        val activeAlbum = if (activeCareerType > 0L) {
-            CardCollectPolicy.matchAlbum(albumList, activeCareerType, activeCareerName, activeCatalog, view.cardAlbumIds)
-        } else null
-        val careerRows = careers.entries.map { (ct, name) ->
+        val activeMeta = careers[activeCareerType]
+        val activeAgg = if (activeCareerType > 0L) {
+            aggregateCareer(albumList, activeMeta, activeCareerType, activeCatalog, albumDetails)
+        } else {
+            CardCollectPolicy.AggregatedCardProgress(-1, -1)
+        }
+        val resolvedActiveName = if (activeCareerType > 0L) {
+            CardCollectPolicy.resolveMajorCareerName(
+                careerType = activeCareerType,
+                sectionName = activeAgg.sectionName,
+                treeColumnName = activeMeta?.treeColumnName.orEmpty(),
+                tierName = activeCatalog?.careerName?.ifBlank { activeMeta?.tierName.orEmpty() } ?: activeMeta?.tierName.orEmpty(),
+                careerLevel = maxOf(activeMeta?.careerLevel ?: 0, activeCatalog?.careerLevel ?: 0),
+            )
+        } else {
+            activeCareerName
+        }
+
+        val careerRows = careers.entries.map { (ct, meta) ->
             val cat = observedCatalogs[ct] ?: if (ct == activeCareerType) activeCatalog else null
-            val alb = CardCollectPolicy.matchAlbum(albumList, ct, name, cat, view.cardAlbumIds)
+            val agg = aggregateCareer(albumList, meta, ct, cat, albumDetails)
+            val rowName = CardCollectPolicy.resolveMajorCareerName(
+                careerType = ct,
+                sectionName = agg.sectionName,
+                treeColumnName = meta.treeColumnName,
+                tierName = cat?.careerName?.ifBlank { meta.tierName } ?: meta.tierName,
+                careerLevel = maxOf(meta.careerLevel, cat?.careerLevel ?: 0),
+            )
             CardCollectPolicy.CareerCardProgress(
                 careerType = ct,
-                careerName = cat?.careerName?.ifBlank { name } ?: name,
-                albumId = alb?.albumId?.ifBlank { cat?.albumId.orEmpty() } ?: view.cardAlbumIds[ct].orEmpty(),
-                albumName = alb?.name.orEmpty(),
-                collected = alb?.collectedCount ?: -1,
-                total = alb?.totalCount ?: -1,
+                careerName = rowName,
+                albumId = agg.primaryAlbumId.ifBlank { cat?.albumId.orEmpty() }.ifBlank { view.cardAlbumIds[ct].orEmpty() },
+                albumName = "",
+                collected = agg.collected,
+                total = agg.total,
                 offerUncollected = cat?.uncollectedOfferCount ?: -1,
                 offerTotal = cat?.offers?.size ?: 0,
             )
@@ -4488,71 +5328,312 @@ class AutoRunner(
                 isCollected = o.cardCollected,
             )
         }.orEmpty()
+        val allAgg = CardCollectPolicy.aggregateAllCareers(albumList, albumDetails)
+
+        val studySchools = CardCollectPolicy.aggregateStudySchools(
+            albumList = studyAlbumList,
+            albumDetails = view.studyAlbumDetails.mapValues { it.value.detail },
+        )
+        val studyAll = CardCollectPolicy.aggregateStudyAll(studySchools)
+        val resolvedSchoolStage = activeSchoolStage.takeIf { it > 0 }
+            ?: activeStudyCatalog?.stage?.takeIf { it > 0 }
+            ?: config.cardSchoolStage
+        val focusSchoolRow = if (resolvedSchoolStage > 0) {
+            studySchools.firstOrNull { it.stage == resolvedSchoolStage }
+        } else null
+        val resolvedSchoolName = activeSchoolName.ifBlank {
+            activeStudyCatalog?.schoolName?.ifBlank { focusSchoolRow?.displayTitle.orEmpty() }.orEmpty()
+        }.ifBlank {
+            if (resolvedSchoolStage > 0) JobCatalog.V2701Schools.nameOf(resolvedSchoolStage) else ""
+        }
+        val resolvedGradeName = activeGradeName.ifBlank {
+            activeStudyCatalog?.currentGrade?.name.orEmpty()
+        }
+        val studyOffersBrief = activeStudyCatalog?.offers
+            ?.filter { it.eventId.isNotBlank() }
+            ?.sortedWith(
+                compareBy<V2701StudyOffer> { it.effectiveIsCompleted }
+                    .thenBy { it.locked || it.buttonText == "未解锁" }
+                    .thenBy { it.remainingLessons.takeIf { r -> r > 0 } ?: Int.MAX_VALUE }
+                    .thenBy { it.durationSec.takeIf { d -> d > 0L } ?: Long.MAX_VALUE },
+            )
+            ?.map { o ->
+                CardCollectPolicy.OfferCardBrief(
+                    name = o.name,
+                    durationMin = o.durationMin,
+                    collected = o.effectiveCompletedLessons,
+                    maxCount = o.effectiveTotalLessons,
+                    isCollected = o.effectiveIsCompleted,
+                )
+            }.orEmpty()
+
         return CardCollectPolicy.CardProgressSnapshot(
             at = nowMs,
             targetCareerType = config.cardCareer,
             activeCareerType = activeCareerType,
-            activeCareerName = activeCatalog?.careerName?.ifBlank { activeCareerName } ?: activeCareerName,
-            activeAlbumName = activeAlbum?.name.orEmpty(),
+            activeCareerName = resolvedActiveName,
+            activeAlbumName = "",
             phase = phase,
             reason = reason,
-            albumCollected = activeAlbum?.collectedCount ?: -1,
-            albumTotal = activeAlbum?.totalCount ?: -1,
-            totalCollected = albumList?.totalCollected ?: -1,
-            totalCards = albumList?.totalCards ?: -1,
+            albumCollected = activeAgg.collected,
+            albumTotal = activeAgg.total,
+            totalCollected = allAgg.collected,
+            totalCards = allAgg.total,
             todayDrops = daily.count(DailyStore.COUNT_CARD_DROP),
             lastDropText = view.lastCardDropText.ifBlank { daily.lastCardDropText() },
             offers = offersBrief,
             careers = careerRows,
+            totalGroups = allAgg.totalGroups,
+            track = CardCollectPolicy.Track.of(config.cardTrack).key,
+            targetSchoolStage = config.cardSchoolStage,
+            activeSchoolStage = resolvedSchoolStage,
+            activeSchoolName = resolvedSchoolName,
+            activeGradeName = resolvedGradeName,
+            studyAlbumCollected = focusSchoolRow?.collected ?: -1,
+            studyAlbumTotal = focusSchoolRow?.total ?: -1,
+            studyTotalCollected = studyAll.collected,
+            studyTotalCards = studyAll.total,
+            studyDiplomasCollected = studyAll.diplomasCollected,
+            studyDiplomasTotal = studyAll.diplomasTotal,
+            studyOffers = studyOffersBrief,
+            studySchools = studySchools,
         )
     }
 
-    /** 只读刷新纪念卡进度预览（零写包，供切换到【纪念卡】或点「刷新图鉴进度」时展示）。 */
-    internal fun refreshCardPreviewNow(forceFetch: Boolean = false): Boolean {
-        val nowMs = System.currentTimeMillis()
-        val albumList = loadCardAlbums(force = forceFetch, nowMs = nowMs)
-        val careers = resolveCardCareers(snap = null, fetchIfSparse = true)
-        val focusCt = when {
-            config.cardCareer > 0L -> config.cardCareer
-            cardLastCareerType > 0L && cardLastCareerType in careers -> cardLastCareerType
-            else -> careers.keys.firstOrNull() ?: 0L
+    /** 只读拉取目标学园的 `0x9fc1_0` 目录（优先复用指定 stage/grade，兼容省略 grade 时服务端忽略 stage 的兜底）。 */
+    private fun fetchStudyCatalogForStage(stage: Int, grade: Int = 0): V2701StudyCatalog? {
+        if (stage <= 0) {
+            return PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
         }
-        val focusName = careers[focusCt].orEmpty()
+        val first = PetResult.read {
+            service.outdoorV2701.studyCatalog(stage = stage, grade = grade, forceHighest = false)
+        }.getOrNull()
+        if (first != null && first.offers.isNotEmpty() && (first.stage == stage || first.stage <= 0)) {
+            return first
+        }
+        if (grade != 1) {
+            return PetResult.read {
+                service.outdoorV2701.studyCatalog(stage = stage, grade = 1, forceHighest = false)
+            }.getOrNull()?.takeIf { it.offers.isNotEmpty() && (it.stage == stage || it.stage <= 0) }
+        }
+        return null
+    }
+
+    /** 只读刷新纪念册进度预览（零写包，支持打工职业 / 学习学园 / 双轨全部切换）。 */
+    internal fun refreshCardPreviewNow(forceFetch: Boolean = false): Boolean {
+        ensureCardStickyOwner()
+        val nowMs = System.currentTimeMillis()
+        val track = CardCollectPolicy.Track.of(config.cardTrack)
+        val studyAlbumList = if (track.includesStudy) loadStudyAlbums(force = forceFetch, nowMs = nowMs) else view.studyAlbumList
+        val workAlbumList = if (track.includesWork) loadCardAlbums(force = forceFetch, nowMs = nowMs) else view.cardAlbumList
+
+        // —— 1) 学习纪念册预览（仅在 track 含学习时拉 1 包目录） ——
+        var focusStudyCat: V2701StudyCatalog? = null
+        var focusSchoolStage = config.cardSchoolStage
+        var focusSchoolName = if (focusSchoolStage > 0) JobCatalog.V2701Schools.nameOf(focusSchoolStage) else ""
+        var focusGradeName = ""
+        var studyDone = false
+        var studyLockedBlocked = false
+        val studyAttrFilter = config.cardStudyAttr.trim().ifBlank { RunnerConfig.FATIGUE_ATTR_AUTO }
+        if (track.includesStudy) {
+            val rawStudyCat = when {
+                config.cardSchoolStage > 0 -> fetchStudyCatalogForStage(config.cardSchoolStage, grade = 0)
+                cardLastStudyTarget != null -> {
+                    val (st, gr) = cardLastStudyTarget!!
+                    fetchStudyCatalogForStage(st, gr) ?: fetchStudyCatalogForStage(0)
+                }
+                else -> fetchStudyCatalogForStage(0)
+            }
+            val schools = CardCollectPolicy.aggregateStudySchools(studyAlbumList)
+            if (config.cardSchoolStage > 0 && rawStudyCat != null && rawStudyCat.stage > 0 && rawStudyCat.stage != config.cardSchoolStage) {
+                // 指定了尚未解锁的学园，服务端回退返回了其他学园：绝不张冠李戴，直接标暂缓提示尚未解锁
+                studyLockedBlocked = true
+                focusStudyCat = null
+            } else if (config.cardSchoolStage > 0 && rawStudyCat == null && schools.isNotEmpty() &&
+                schools.firstOrNull { it.stage == config.cardSchoolStage }?.let { it.unlocked || it.collected > 0 } != true
+            ) {
+                studyLockedBlocked = true
+                focusStudyCat = null
+            } else {
+                focusStudyCat = rawStudyCat
+            }
+            if (focusStudyCat != null) {
+                view.v2701Enabled = true
+                if (focusStudyCat.stage > 0) focusSchoolStage = focusStudyCat.stage
+                if (focusStudyCat.schoolName.isNotBlank()) focusSchoolName = focusStudyCat.schoolName
+                focusGradeName = focusStudyCat.currentGrade?.name.orEmpty()
+            }
+            val catHasUnfinished = focusStudyCat?.offers?.any { o ->
+                o.eventId.isNotBlank() && !o.locked && o.buttonText != "未解锁" && o.hasCompletionBonusRemaining &&
+                    (studyAttrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true) || StudyOfferPolicy.matchesAttr(o, studyAttrFilter))
+            } == true
+            val catNeedGrad = config.cardStudyGraduateOn && focusStudyCat?.currentGrade?.let { g ->
+                !g.locked && !g.graduated && g.targetCredit > 0L && g.currentCredit < g.targetCredit
+            } == true
+            studyDone = when {
+                studyLockedBlocked || catHasUnfinished || catNeedGrad -> false
+                config.cardSchoolStage > 0 -> schools.firstOrNull { it.stage == config.cardSchoolStage }?.let { row ->
+                    if (config.cardStudyGraduateOn) row.isComplete else row.isCoursesComplete
+                } == true
+                schools.isNotEmpty() -> {
+                    val unlockedRows = schools.filter { it.unlocked || it.collected > 0 }
+                    val checkRows = if (config.cardStudyGraduateOn) schools else unlockedRows.ifEmpty { schools }
+                    checkRows.all { if (config.cardStudyGraduateOn) it.isComplete else it.isCoursesComplete }
+                }
+                else -> false
+            }
+        }
+
+        // —— 2) 职业纪念卡预览（仅在 track 含打工时拉取职业与 1 包委托） ——
+        var careers: Map<Long, CardCareerMeta> = emptyMap()
+        var focusCt = 0L
+        var focusName = ""
+        var focusCat: V2701WorkCatalog? = null
+        var albumDetails: Map<String, V2701AlbumDetail> = emptyMap()
         val observed = LinkedHashMap<Long, V2701WorkCatalog>()
-        val focusCat = if (focusCt > 0L) {
-            PetResult.read { service.outdoorV2701.workCatalog(focusCt) }.getOrNull()?.also { cat ->
-                if (cat.offers.isNotEmpty()) {
-                    view.v2701Enabled = true
-                    view.noteV2701Catalog(cat.freeRefreshLeft, cat.refreshTicketCount)
-                    if (cat.albumId.isNotEmpty()) view.cardAlbumIds[focusCt] = cat.albumId
-                    observed[focusCt] = cat
+        var workDone = false
+        if (track.includesWork) {
+            careers = resolveCardCareers(snap = null, albumList = workAlbumList, fetchIfSparse = true)
+            focusCt = when {
+                config.cardCareer > 0L -> config.cardCareer
+                cardLastCareerType > 0L && cardLastCareerType in careers -> cardLastCareerType
+                else -> careers.keys.firstOrNull() ?: 0L
+            }
+            val focusMeta = careers[focusCt]
+            focusCat = if (focusCt > 0L) {
+                PetResult.read { service.outdoorV2701.workCatalog(focusCt) }.getOrNull()?.also { cat ->
+                    if (cat.offers.isNotEmpty()) {
+                        view.v2701Enabled = true
+                        view.noteV2701Catalog(cat.freeRefreshLeft, cat.refreshTicketCount)
+                        if (cat.albumId.isNotEmpty()) noteCardAlbumId(focusCt, cat.albumId)
+                        observed[focusCt] = cat
+                    }
+                }
+            } else null
+            val focusPriorityAlbums = if (focusCt > 0L) {
+                CardCollectPolicy.matchCareerAlbums(
+                    albumList = workAlbumList,
+                    careerType = focusCt,
+                    majorCareerName = focusMeta?.majorName ?: CareerNode.majorCareerName(focusCt.toInt()),
+                    careerLevel = maxOf(focusMeta?.careerLevel ?: 0, focusCat?.careerLevel ?: 0),
+                    catalog = focusCat,
+                    knownAlbumIds = view.cardAlbumIds,
+                    extraTierNames = focusMeta?.extraTierNames.orEmpty(),
+                ).map { it.albumId }
+            } else emptyList()
+            albumDetails = loadCardAlbumDetails(
+                albumList = workAlbumList,
+                priorityAlbumIds = focusPriorityAlbums,
+                force = forceFetch,
+                nowMs = nowMs,
+            )
+            val focusAgg = if (focusCt > 0L) {
+                aggregateCareer(workAlbumList, focusMeta, focusCt, focusCat, albumDetails)
+            } else {
+                CardCollectPolicy.AggregatedCardProgress(-1, -1)
+            }
+            focusName = if (focusCt > 0L) {
+                CardCollectPolicy.resolveMajorCareerName(
+                    careerType = focusCt,
+                    sectionName = focusAgg.sectionName,
+                    treeColumnName = focusMeta?.treeColumnName.orEmpty(),
+                    tierName = focusCat?.careerName?.ifBlank { focusMeta?.tierName.orEmpty() } ?: focusMeta?.tierName.orEmpty(),
+                    careerLevel = maxOf(focusMeta?.careerLevel ?: 0, focusCat?.careerLevel ?: 0),
+                )
+            } else ""
+            workDone = when {
+                config.cardCareer > 0L -> focusAgg.isComplete
+                workAlbumList != null && workAlbumList.albums.isNotEmpty() && careers.isNotEmpty() ->
+                    careers.all { (ct, meta) -> aggregateCareer(workAlbumList, meta, ct, observed[ct], albumDetails).isComplete }
+                else -> false
+            }
+        }
+
+        val studyUnfinishedCount = focusStudyCat?.offers?.count { o ->
+            o.eventId.isNotBlank() && !o.locked && o.buttonText != "未解锁" && o.hasCompletionBonusRemaining &&
+                (studyAttrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true) || StudyOfferPolicy.matchesAttr(o, studyAttrFilter))
+        } ?: 0
+
+        val phase: String
+        val reason: String
+        when (track) {
+            CardCollectPolicy.Track.STUDY -> {
+                phase = when {
+                    studyLockedBlocked -> "blocked"
+                    studyAlbumList == null && focusStudyCat == null -> "blocked"
+                    studyDone -> "done"
+                    else -> "collecting"
+                }
+                reason = when {
+                    studyLockedBlocked ->
+                        "尚未解锁「${focusSchoolName.ifBlank { JobCatalog.V2701Schools.nameOf(config.cardSchoolStage) }}」，请先完成前置学园毕业或改为「不指定学园」"
+                    phase == "done" -> if (config.cardSchoolStage > 0) {
+                        "「${focusSchoolName.ifBlank { JobCatalog.V2701Schools.nameOf(config.cardSchoolStage) }}」学习纪念册已全部集齐"
+                    } else {
+                        "已解锁学园学习纪念册已全部集齐"
+                    }
+                    phase == "blocked" -> "暂未读取到学习纪念册，请确认 QQ 已登录后重试"
+                    else -> {
+                        val loc = listOf(focusSchoolName, focusGradeName).filter { it.isNotBlank() }.joinToString(" · ")
+                        val attrTag = if (studyAttrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true)) "" else studyAttrFilter
+                        when {
+                            focusStudyCat != null && studyUnfinishedCount > 0 ->
+                                "「${loc.ifBlank { "当前学园" }}」还有 $studyUnfinishedCount 门未结课${attrTag}课程可拿结课证书"
+                            focusStudyCat?.currentGrade?.let { !it.graduated && it.targetCredit > 0L && it.currentCredit < it.targetCredit } == true && config.cardStudyGraduateOn ->
+                                "「${loc.ifBlank { "当前学园" }}」课程已结课，待修学分冲毕业证书"
+                            else -> "学习纪念册已同步，待下次调度自动巡检未结课课程与毕业证书"
+                        }
+                    }
                 }
             }
-        } else null
-        val album = if (focusCt > 0L) {
-            CardCollectPolicy.matchAlbum(albumList, focusCt, focusName, focusCat, view.cardAlbumIds)
-        } else null
-        val phase = when {
-            albumList == null && focusCat == null -> "blocked"
-            config.cardCareer > 0L && album?.isComplete == true -> "done"
-            config.cardCareer == 0L && albumList != null && albumList.albums.isNotEmpty() &&
-                careers.isNotEmpty() && careers.all { (ct, nm) ->
-                    CardCollectPolicy.matchAlbum(albumList, ct, nm, observed[ct], view.cardAlbumIds)?.isComplete == true
-                } -> "done"
-            focusCat != null && focusCat.uncollectedOfferCount > 0 -> "collecting"
-            focusCat != null && focusCat.offers.isNotEmpty() -> "rotating"
-            else -> "collecting"
-        }
-        val reason = when (phase) {
-            "done" -> if (config.cardCareer > 0L) "目标职业纪念卡已全部集齐" else "已解锁职业纪念卡已全部集齐"
-            "blocked" -> "暂未读取到纪念卡图鉴，请确认 QQ 已登录后重试"
-            "rotating" -> "当前职业 4 张委托均已集齐，开工时将按设置自动换池"
-            else -> if (focusCat != null) {
-                "当前「${focusCat.careerName.ifBlank { focusName }}」板面有 ${focusCat.uncollectedOfferCount}/${focusCat.offers.size} 张未集齐委托"
-            } else {
-                "图鉴已同步，待下次调度自动刷纪念卡"
+            CardCollectPolicy.Track.WORK -> {
+                phase = when {
+                    workAlbumList == null && focusCat == null -> "blocked"
+                    workDone -> "done"
+                    focusCat != null && focusCat.uncollectedOfferCount > 0 -> "collecting"
+                    focusCat != null && focusCat.offers.isNotEmpty() -> "rotating"
+                    else -> "collecting"
+                }
+                reason = when (phase) {
+                    "done" -> if (config.cardCareer > 0L) "目标职业纪念卡已全部集齐" else "已解锁职业纪念卡已全部集齐"
+                    "blocked" -> "暂未读取到纪念册图鉴，请确认 QQ 已登录后重试"
+                    "rotating" -> "当前职业 4 张委托均已集齐，开工时将按设置自动换池"
+                    else -> if (focusCat != null) {
+                        "当前「${focusName.ifBlank { focusCat.careerName }}」板面有 ${focusCat.uncollectedOfferCount}/${focusCat.offers.size} 张未集齐委托"
+                    } else {
+                        "图鉴已同步，待下次调度自动收集职业纪念卡"
+                    }
+                }
+            }
+            CardCollectPolicy.Track.BOTH -> {
+                phase = when {
+                    studyAlbumList == null && workAlbumList == null && focusStudyCat == null && focusCat == null -> "blocked"
+                    studyDone && workDone -> "done"
+                    !studyDone -> "collecting"
+                    focusCat != null && focusCat.uncollectedOfferCount > 0 -> "collecting"
+                    focusCat != null && focusCat.offers.isNotEmpty() -> "rotating"
+                    else -> "collecting"
+                }
+                reason = when (phase) {
+                    "done" -> "学习纪念册与职业纪念卡已全部集齐"
+                    "blocked" -> "暂未读取到成长纪念册，请确认 QQ 已登录后重试"
+                    "rotating" -> "学习纪念册已集齐；当前职业 4 单全齐，开工时将自动换池"
+                    else -> if (!studyDone) {
+                        val loc = listOf(focusSchoolName, focusGradeName).filter { it.isNotBlank() }.joinToString(" · ")
+                        if (studyUnfinishedCount > 0) {
+                            "优先清学习纪念册：「${loc.ifBlank { "当前学园" }}」还有 $studyUnfinishedCount 门未结课"
+                        } else {
+                            "双轨收集已同步：先清学习纪念册，再刷职业纪念卡"
+                        }
+                    } else if (focusCat != null) {
+                        "学习已集齐，转刷「${focusName.ifBlank { focusCat.careerName }}」（${focusCat.uncollectedOfferCount}/${focusCat.offers.size} 未集齐）"
+                    } else {
+                        "双轨纪念册已同步，待下次调度自动收集"
+                    }
+                }
             }
         }
+
         view.cardSnapshot = buildCardProgressSnapshot(
             nowMs = nowMs,
             phase = phase,
@@ -4560,14 +5641,20 @@ class AutoRunner(
             activeCareerType = focusCt,
             activeCareerName = focusName,
             activeCatalog = focusCat,
-            albumList = albumList,
+            albumList = workAlbumList,
             careers = careers,
+            albumDetails = albumDetails,
             observedCatalogs = observed,
+            studyAlbumList = studyAlbumList,
+            activeSchoolStage = focusSchoolStage,
+            activeSchoolName = focusSchoolName,
+            activeGradeName = focusGradeName,
+            activeStudyCatalog = focusStudyCat,
         )
-        return albumList != null || focusCat != null
+        return workAlbumList != null || studyAlbumList != null || focusCat != null || focusStudyCat != null
     }
 
-    /** 独立【纪念卡】模式主入口（不受「疲劳后补修未结课」抢占）。 */
+    /** 独立【纪念册】模式主入口（不受「疲劳后补修未结课」抢占）。 */
     internal fun runCardCollectTick(snap: Snapshot, minuteOfDayOverride: Int = -1): String {
         return runCardCollectCore(snap, fromFatigue = false, minuteOfDayOverride = minuteOfDayOverride)
             ?: run {
@@ -4576,13 +5663,13 @@ class AutoRunner(
             }
     }
 
-    /** 疲劳后动作【刷纪念卡】入口：满 8 小时后接管，全部集齐或受阻时返回 null 无缝退回原模式。 */
+    /** 疲劳后动作【刷纪念册】入口：满 8 小时后接管，全部集齐或受阻时返回 null 无缝退回原模式。 */
     internal fun tryRunFatigueCardCollect(
         snap: Snapshot,
         minuteOfDayOverride: Int = -1,
         nowMs: Long = System.currentTimeMillis(),
     ): String? {
-        val scopeKey = "${currentOwnerKey()}|${java.time.LocalDate.now()}|${config.cardCareer}"
+        val scopeKey = "${currentOwnerKey()}|${java.time.LocalDate.now()}|${config.fatigueAction}|${config.heavyFatigueAction}|${config.cardTrack}|${config.cardCareer}|${config.cardSchoolStage}|${config.cardStudyAttr}|${config.cardStudyGraduateOn}"
         if (fatigueCardCacheScope != scopeKey) {
             fatigueCardCacheScope = scopeKey
             fatigueCardAllClearUntilMs = 0L
@@ -4592,10 +5679,339 @@ class AutoRunner(
     }
 
     /**
-     * 纪念卡收集核心执行器（独立模式与疲劳后动作共用）：
-     * - 指定职业（`cardCareer > 0`）：核对图鉴是否 100% 满，未满则在该职业上跑「择优未集齐 → 免费刷新 → 刷新券 → 最短换池」；
-     * - 不指定职业（`cardCareer == 0`）：结合 `0x9fbf_0` 跳过已 100% 集齐的职业，按序扫描已解锁职业，找到首张未集齐委托立即早停开工（0 浪费刷新）；仅当全部候选职业当前板面都已集齐时才对首个未满图鉴职业执行换池；
-     * - 强约束雇大号开启时先过雇佣闸门再刷新，绝不在大号不可雇时烧券。
+     * 学习成长纪念册收集单步执行器（结课证书 + 可选毕业证书冲学分）：
+     * - 优先在目标学园/全已解锁学园中找「未结课课程」（拿结课证书，同时自然涨学分）；
+     * - 若目标范围内所有已解锁课程均已结课，且开启了「未毕业继续修学分冲毕业证」，
+     *   自动挑未毕业年级学分时薪最高的课程继续冲学分拿毕业证书并解锁下一年级/学园；
+     * - 自动遵守金币预留底线、午夜不跨 0 点与开课前自动照顾补给。
+     */
+    private fun runStudyCardCollectStep(
+        snap: Snapshot,
+        fromFatigue: Boolean,
+        maxDurSec: Long,
+        nowMs: Long,
+        studyAlbumList: V2701AlbumList?,
+        workAlbumList: V2701AlbumList?,
+        careers: Map<Long, CardCareerMeta>,
+        albumDetails: Map<String, V2701AlbumDetail>,
+    ): StudyCardStepOutcome {
+        val top = snap.v2701StudyCatalog?.takeIf { it.offers.isNotEmpty() && it.stage > 0 }
+            ?: PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
+        if (top == null || top.offers.isEmpty()) {
+            return StudyCardStepOutcome.Blocked(
+                stage = config.cardSchoolStage,
+                schoolName = if (config.cardSchoolStage > 0) JobCatalog.V2701Schools.nameOf(config.cardSchoolStage) else "",
+                gradeName = "",
+                catalog = null,
+                reason = "未读到新版学园课程目录（v2701），稍后重试",
+            )
+        }
+        view.v2701Enabled = true
+        val maxStage = top.stage.takeIf { it > 0 } ?: 1
+        if (config.cardSchoolStage > 0 && config.cardSchoolStage > maxStage) {
+            val wantedName = JobCatalog.V2701Schools.nameOf(config.cardSchoolStage)
+            return StudyCardStepOutcome.Blocked(
+                stage = config.cardSchoolStage,
+                schoolName = wantedName,
+                gradeName = "",
+                catalog = top,
+                reason = "尚未解锁「$wantedName」，请先完成前置学园毕业或改为「不指定学园」",
+            )
+        }
+
+        val stagesToScan = if (config.cardSchoolStage > 0) listOf(config.cardSchoolStage) else (maxStage downTo 1).toList()
+        val studySchools = CardCollectPolicy.aggregateStudySchools(studyAlbumList)
+        val schoolRowByStage = studySchools.associateBy { it.stage }
+        val attrFilter = config.cardStudyAttr.trim().ifBlank { RunnerConfig.FATIGUE_ATTR_AUTO }
+        val goldNow = view.values?.gold?.toInt() ?: snap.gold
+        val goldBudget = (goldNow - config.goldReserve).coerceAtLeast(0)
+        val unfinishedCtx = StudyOfferPolicy.UnfinishedBonusContext(
+            attrFilter = attrFilter,
+            goldAvailable = goldBudget,
+            maxDurationSec = maxDurSec,
+        )
+
+        val visited = HashSet<Pair<Int, Int>>()
+        var pickedUnfinished: Pair<V2701StudyCatalog, StudyOfferPolicy.ScopedStudyOffer>? = null
+        var gradCandidate: Pair<V2701StudyCatalog, StudyOfferPolicy.ScopedStudyOffer>? = null
+        var lastSeenCat: V2701StudyCatalog? = null
+        var firstBlockedCat: V2701StudyCatalog? = null
+        var sawUnfinished = false
+        var sawUngraduated = false
+        var unfinishedBlockedReason = ""
+        var unfinishedGoldShortage = false
+        var gradBlockedReason = ""
+        var gradGoldShortage = false
+
+        fun inspectGrade(cat: V2701StudyCatalog, reqStage: Int, reqGrade: Int): Boolean {
+            if (cat.offers.isEmpty()) return false
+            val st = if (cat.stage > 0) cat.stage else reqStage
+            val gr = cat.currentGrade?.grade?.takeIf { it > 0 } ?: reqGrade
+            val key = st to gr
+            visited += key
+            lastSeenCat = cat
+            var curCat = cat
+
+            // Phase 1: 结课证书（未结课课程）
+            val hasUnlockedUnfinished = curCat.offers.any { o ->
+                o.eventId.isNotBlank() && !o.locked && o.buttonText != "未解锁" && o.hasCompletionBonusRemaining &&
+                    (attrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true) || StudyOfferPolicy.matchesAttr(o, attrFilter))
+            }
+            if (hasUnlockedUnfinished) {
+                sawUnfinished = true
+                fun toScoped(c: V2701StudyCatalog) = c.offers.map { o ->
+                    StudyOfferPolicy.ScopedStudyOffer(
+                        stage = st,
+                        grade = gr,
+                        schoolName = c.schoolName.ifBlank { JobCatalog.V2701Schools.nameOf(st) },
+                        gradeName = c.currentGrade?.name.orEmpty(),
+                        offer = o,
+                    )
+                }
+                var sel = StudyOfferPolicy.selectUnfinishedBonus(toScoped(curCat), unfinishedCtx)
+                if (sel.target == null && sel.ownerNeedCare && (sel.needStamina > 0 || sel.needClean > 0)) {
+                    ensurePreTaskCare(
+                        taskName = "学习纪念册课程",
+                        snap = snap,
+                        estStaminaCost = sel.needStamina,
+                        estCleanCost = sel.needClean,
+                        currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                        currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                    )
+                    fetchStudyCatalogForStage(st, gr)?.let { reread ->
+                        curCat = reread
+                        lastSeenCat = reread
+                        sel = StudyOfferPolicy.selectUnfinishedBonus(toScoped(curCat), unfinishedCtx)
+                    }
+                }
+                sel.target?.let { target ->
+                    pickedUnfinished = curCat to target
+                    return true
+                }
+                if (unfinishedBlockedReason.isEmpty()) {
+                    unfinishedBlockedReason = sel.reason
+                    unfinishedGoldShortage = sel.reason.contains("金币")
+                    if (firstBlockedCat == null) firstBlockedCat = curCat
+                }
+            }
+
+            // Phase 2: 毕业证书 / 解锁下一年级（本年级未毕业且有学分缺口）
+            if (config.cardStudyGraduateOn) {
+                val gradeInfo = curCat.currentGrade?.takeIf { it.grade == gr }
+                    ?: curCat.grades.firstOrNull { it.grade == gr }
+                val needsGrad = gradeInfo != null && !gradeInfo.locked && !gradeInfo.graduated &&
+                    gradeInfo.targetCredit > 0L && gradeInfo.currentCredit < gradeInfo.targetCredit
+                if (needsGrad) {
+                    sawUngraduated = true
+                    if (gradCandidate == null) {
+                        val sName = curCat.schoolName.ifBlank { JobCatalog.V2701Schools.nameOf(st) }
+                        val gName = gradeInfo.name
+                        var gsel = CardCollectPolicy.selectStudyGraduationCourse(
+                            offers = curCat.offers,
+                            stage = st,
+                            grade = gr,
+                            schoolName = sName,
+                            gradeName = gName,
+                            attrFilter = attrFilter,
+                            goldAvailable = goldBudget,
+                            maxDurationSec = maxDurSec,
+                        )
+                        if (gsel.target == null && gsel.ownerNeedCare && (gsel.needStamina > 0 || gsel.needClean > 0)) {
+                            ensurePreTaskCare(
+                                taskName = "冲毕业证书课程",
+                                snap = snap,
+                                estStaminaCost = gsel.needStamina,
+                                estCleanCost = gsel.needClean,
+                                currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                                currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                            )
+                            fetchStudyCatalogForStage(st, gr)?.let { reread ->
+                                curCat = reread
+                                lastSeenCat = reread
+                                gsel = CardCollectPolicy.selectStudyGraduationCourse(
+                                    offers = curCat.offers,
+                                    stage = st,
+                                    grade = gr,
+                                    schoolName = sName,
+                                    gradeName = gName,
+                                    attrFilter = attrFilter,
+                                    goldAvailable = goldBudget,
+                                    maxDurationSec = maxDurSec,
+                                )
+                            }
+                        }
+                        gsel.target?.let { target ->
+                            gradCandidate = curCat to target
+                        } ?: run {
+                            if (gradBlockedReason.isEmpty()) {
+                                gradBlockedReason = gsel.reason
+                                gradGoldShortage = gsel.reason.contains("金币")
+                                if (firstBlockedCat == null) firstBlockedCat = curCat
+                            }
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
+        // 1) 粘性优先复查上次正在清的 (stage, grade)，连贯完成 0/2 → 1/2 → 2/2 拿结课证
+        //    注意：服务端常省略 o5/b.f6 毕业证字段（hasDiploma=false），最高已解锁学园（stage == maxStage）开启冲毕业证时不可仅凭结课满就跳过。
+        fun isSchoolConfirmedFull(stage: Int, row: CardCollectPolicy.StudySchoolProgress?): Boolean {
+            if (row == null || row.total <= 0) return false
+            if (!config.cardStudyGraduateOn) return row.isCoursesComplete
+            return row.isComplete && (row.hasDiploma || stage < maxStage)
+        }
+        val sticky = cardLastStudyTarget
+        if (sticky != null && sticky.first in stagesToScan && sticky.second > 0) {
+            val stickyRow = schoolRowByStage[sticky.first]
+            if (!isSchoolConfirmedFull(sticky.first, stickyRow)) {
+                fetchStudyCatalogForStage(sticky.first, sticky.second)?.let { cat ->
+                    inspectGrade(cat, sticky.first, sticky.second)
+                }
+            }
+        }
+
+        // 2) 按目标学园由高到低、年级由高到低巡检；已由 0x9fbf_0(tab=1) 确认 100% 满且毕业的学园直接跳过零读包
+        if (pickedUnfinished == null) {
+            outer@ for (stage in stagesToScan) {
+                val row = schoolRowByStage[stage]
+                val albumConfirmedDone = config.cardSchoolStage == 0 && isSchoolConfirmedFull(stage, row)
+                if (albumConfirmedDone) continue
+
+                val stageRoot = if (stage == top.stage) top else fetchStudyCatalogForStage(stage, grade = 0) ?: continue
+                val rootGrade = stageRoot.currentGrade?.grade ?: 0
+                if ((stage to rootGrade) !in visited) {
+                    if (inspectGrade(stageRoot, stage, rootGrade)) break@outer
+                }
+                val unlockedGrades = stageRoot.grades
+                    .filter { !it.locked && it.grade > 0 }
+                    .map { it.grade }
+                    .distinct()
+                    .sortedDescending()
+                    .ifEmpty { if (rootGrade > 1) ((rootGrade - 1) downTo 1).toList() else emptyList() }
+                for (g in unlockedGrades) {
+                    if ((stage to g) in visited) continue
+                    val gCat = fetchStudyCatalogForStage(stage, g) ?: continue
+                    if (inspectGrade(gCat, stage, g)) break@outer
+                }
+            }
+        }
+
+        val chosenPair = pickedUnfinished ?: gradCandidate
+        val isGraduationPush = pickedUnfinished == null && gradCandidate != null
+        if (chosenPair != null) {
+            val (chosenCat, scoped) = chosenPair
+            val offer = scoped.offer
+            cardLastStudyTarget = scoped.stage to scoped.grade
+            if (offer.remainingLessons <= 1) {
+                fatigueStudyLockedOnlyGrades.clear()
+                fatigueStudyAllClearUntilMs = 0L
+            }
+            val schoolLabel = scoped.schoolName.ifBlank { JobCatalog.V2701Schools.nameOf(scoped.stage) }
+            val gradeLabel = scoped.gradeName.ifBlank { JobCatalog.V2701Schools.defaultGradeName(scoped.stage, scoped.grade) }
+            val loc = listOf(schoolLabel, gradeLabel).filter { it.isNotBlank() }.joinToString(" · ")
+            val prefix = if (fromFatigue) "疲劳后刷纪念册" else "纪念册模式"
+            val reason = if (isGraduationPush) {
+                val gradeInfo = chosenCat.currentGrade?.takeIf { it.grade == scoped.grade }
+                    ?: chosenCat.grades.firstOrNull { it.grade == scoped.grade }
+                val creditProg = gradeInfo?.let { "${it.currentCredit}/${it.targetCredit}学分" }.orEmpty()
+                "$prefix[$loc]：课程已结课，选「${offer.name}」（+${offer.studyCredit}学分 · ${offer.durationMin}分 · 冲毕业 $creditProg）"
+            } else {
+                val prog = "${offer.effectiveCompletedLessons}/${offer.effectiveTotalLessons}"
+                "$prefix[$loc]：补修未结课「${offer.name}」（$prog · 差${offer.remainingLessons}节拿结课证书 · ${offer.durationMin}分/学费${offer.goldCost}）"
+            }
+            view.cardSnapshot = buildCardProgressSnapshot(
+                nowMs = nowMs,
+                phase = "collecting",
+                reason = reason,
+                activeCareerType = config.cardCareer,
+                activeCareerName = "",
+                activeCatalog = null,
+                albumList = workAlbumList,
+                careers = careers,
+                albumDetails = albumDetails,
+                studyAlbumList = studyAlbumList,
+                activeSchoolStage = scoped.stage,
+                activeSchoolName = schoolLabel,
+                activeGradeName = gradeLabel,
+                activeStudyCatalog = chosenCat,
+            )
+            val targetAttr = when (StudyOfferPolicy.primaryAttrOf(offer)) {
+                "力量" -> Attr.STRENGTH
+                "智力" -> Attr.INTEL
+                "魅力" -> Attr.CHARM
+                else -> null
+            }
+            val d = Decision(
+                kind = Kind.STUDY,
+                detail = offer.name,
+                reason = reason,
+                sub = 0L,
+                cause = if (fromFatigue) "疲劳纪念册·学习" else "纪念册·学习",
+                targetAttr = targetAttr,
+                v2701EventId = offer.eventId,
+                schoolStage = scoped.stage,
+                schoolGrade = scoped.grade,
+                preResolvedV2701Study = offer,
+            )
+            activeStep = null
+            daily.noteDecision(d.kind.name, d.cause)
+            view.lastDecision = "${d.kind} ${d.detail}".trim()
+            log("🎓 $reason → 开课「${offer.name}」（eventId=${offer.eventId}）")
+            val state = startMain(
+                d = d,
+                snap = snap,
+                preResolvedV2701Study = if (fromFatigue) offer.copy(isFatigue = true) else offer,
+            )
+            return StudyCardStepOutcome.Started(state)
+        }
+
+        val reportCat = if (sawUnfinished || sawUngraduated) (firstBlockedCat ?: lastSeenCat) else lastSeenCat
+        val lastStage = reportCat?.stage?.takeIf { it > 0 } ?: config.cardSchoolStage
+        val lastSchool = reportCat?.schoolName?.ifBlank {
+            if (lastStage > 0) JobCatalog.V2701Schools.nameOf(lastStage) else ""
+        }.orEmpty()
+        val lastGrade = reportCat?.currentGrade?.name.orEmpty()
+
+        if (sawUnfinished || sawUngraduated) {
+            val why = unfinishedBlockedReason.ifBlank { gradBlockedReason }.ifBlank { "当前暂无满足条件的学习纪念册课程" }
+            val goldShort = if (unfinishedBlockedReason.isNotEmpty()) unfinishedGoldShortage else gradGoldShortage
+            return StudyCardStepOutcome.Blocked(
+                stage = lastStage,
+                schoolName = lastSchool,
+                gradeName = lastGrade,
+                catalog = reportCat,
+                reason = why,
+                goldShortage = goldShort,
+            )
+        }
+
+        val attrDesc = if (attrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true)) "" else "（${attrFilter}属性）"
+        val totals = CardCollectPolicy.aggregateStudyAll(studySchools)
+        val statNote = if (totals.total > 0) {
+            val dip = if (totals.diplomasTotal > 0) "、毕业证 ${totals.diplomasCollected}/${totals.diplomasTotal}" else ""
+            "（结课证 ${totals.collected}/${totals.total}$dip）"
+        } else ""
+        val doneMsg = if (config.cardSchoolStage > 0) {
+            "「${JobCatalog.V2701Schools.nameOf(config.cardSchoolStage)}」学习纪念册${attrDesc}已全部集齐$statNote"
+        } else {
+            "全部已解锁学园学习纪念册${attrDesc}已全部集齐$statNote"
+        }
+        return StudyCardStepOutcome.AllComplete(
+            stage = lastStage,
+            schoolName = lastSchool,
+            gradeName = lastGrade,
+            catalog = lastSeenCat,
+            reason = doneMsg,
+        )
+    }
+
+    /**
+     * 纪念册收集核心执行器（独立模式与疲劳后动作共用，支持 `work` 打工职业 / `study` 学习学园 / `both` 双轨全部）：
+     * - `study`：按目标学园/全已解锁学园收集结课证书（未结课课程）与毕业证书（可选修学分冲毕业）；
+     * - `work`：按职业纪念卡策略跑「择优未集齐 → 免费刷新 → 刷新券 → 最短换池」；
+     * - `both`：先清确定性的学习纪念册，学习集齐或金币不足交学费时自动转刷职业纪念卡（顺便赚回学费），双轨全齐才算完成。
      */
     private fun runCardCollectCore(
         snap: Snapshot,
@@ -4603,6 +6019,7 @@ class AutoRunner(
         minuteOfDayOverride: Int = -1,
         nowMs: Long = System.currentTimeMillis(),
     ): String? {
+        ensureCardStickyOwner()
         val minuteOfDay = if (minuteOfDayOverride >= 0) minuteOfDayOverride else {
             val lt = java.time.LocalTime.now()
             lt.hour * 60 + lt.minute
@@ -4610,31 +6027,170 @@ class AutoRunner(
         val remainMin = remainingMinutesToMidnight(minuteOfDay)
         if (remainMin <= 0) {
             if (fromFatigue) return null
-            val reason = "临近零点（剩余不足完成最短委托），等待过 00:00 后继续收集纪念卡"
+            val reason = "临近零点（剩余不足完成最短任务），等待过 00:00 后继续收集纪念册"
             view.noteActivity("waiting", reason)
             arm(60_000L, "card-midnight")
             return "card-midnight"
         }
         val maxDurSec = remainMin * 60L
 
-        val albumList = loadCardAlbums(force = false, nowMs = nowMs)
-        val careers = resolveCardCareers(snap = snap, fetchIfSparse = true)
-        if (careers.isEmpty()) {
-            if (fromFatigue) return null
-            val reason = "未检测到已解锁职业，无法收集纪念卡"
-            view.cardSnapshot = buildCardProgressSnapshot(nowMs, "blocked", reason, 0L, "", null, albumList, careers)
-            view.noteActivity("waiting", reason)
-            arm(5 * 60_000L, "card-no-career")
-            return "card-blocked:$reason"
-        }
-
-        // 低心情先走统一冒险恢复护栏，避免顶着超低心情连续打工降收益
+        // 低心情先走统一冒险恢复护栏，避免顶着超低心情连续学工降收益
         val moodAdv = pickMoodRecoveryAdventure(snap)
         if (moodAdv != null) {
             daily.noteDecision(moodAdv.kind.name, moodAdv.cause)
             view.lastDecision = "${moodAdv.kind} ${moodAdv.detail}".trim()
-            log("🧮 决策[${if (fromFatigue) "疲劳刷卡" else "纪念卡"}·低心情恢复]: ${moodAdv.kind} ${moodAdv.detail} —— ${moodAdv.reason}")
+            log("🧮 决策[${if (fromFatigue) "疲劳纪念册" else "纪念册"}·低心情恢复]: ${moodAdv.kind} ${moodAdv.detail} —— ${moodAdv.reason}")
             return execute(moodAdv, snap)
+        }
+
+        val track = CardCollectPolicy.Track.of(config.cardTrack)
+        val studyAlbumList = if (track.includesStudy) loadStudyAlbums(force = false, nowMs = nowMs) else view.studyAlbumList
+        val albumList = if (track.includesWork) loadCardAlbums(force = false, nowMs = nowMs) else view.cardAlbumList
+        val careers = if (track.includesWork) {
+            resolveCardCareers(snap = snap, albumList = albumList, fetchIfSparse = true)
+        } else {
+            emptyMap()
+        }
+        val priorityAlbums = if (track.includesWork && config.cardCareer > 0L) {
+            val m = careers[config.cardCareer]
+            CardCollectPolicy.matchCareerAlbums(
+                albumList = albumList,
+                careerType = config.cardCareer,
+                majorCareerName = m?.majorName ?: CareerNode.majorCareerName(config.cardCareer.toInt()),
+                careerLevel = m?.careerLevel ?: 0,
+                catalog = snap.v2701WorkCatalogs[config.cardCareer],
+                knownAlbumIds = view.cardAlbumIds,
+                extraTierNames = m?.extraTierNames.orEmpty(),
+            ).map { it.albumId }
+        } else emptyList()
+        val albumDetails = if (track.includesWork) {
+            loadCardAlbumDetails(
+                albumList = albumList,
+                priorityAlbumIds = priorityAlbums,
+                force = false,
+                nowMs = nowMs,
+            )
+        } else {
+            emptyMap()
+        }
+
+        fun handleAllComplete(
+            activeCt: Long,
+            activeName: String,
+            activeCat: V2701WorkCatalog?,
+            reason: String,
+            observed: Map<Long, V2701WorkCatalog> = emptyMap(),
+            activeSchoolStage: Int = 0,
+            activeSchoolName: String = "",
+            activeGradeName: String = "",
+            activeStudyCat: V2701StudyCatalog? = null,
+        ): String? {
+            view.cardSnapshot = buildCardProgressSnapshot(
+                nowMs = nowMs,
+                phase = "done",
+                reason = reason,
+                activeCareerType = activeCt,
+                activeCareerName = activeName,
+                activeCatalog = activeCat,
+                albumList = albumList,
+                careers = careers,
+                albumDetails = albumDetails,
+                observedCatalogs = observed,
+                studyAlbumList = studyAlbumList,
+                activeSchoolStage = activeSchoolStage,
+                activeSchoolName = activeSchoolName,
+                activeGradeName = activeGradeName,
+                activeStudyCatalog = activeStudyCat,
+            )
+            if (fromFatigue) {
+                fatigueCardAllClearUntilMs = nowMs + 30 * 60_000L
+                log("🎴 疲劳后刷纪念册：$reason，30 分钟内退回原模式继续")
+                return null
+            }
+            val targetMode = CardCollectPolicy.resolveAfterDoneMode(config.cardAfterDone, config.cardPrevMode)
+            if (targetMode != "notify") {
+                if (onCardDone(targetMode, modeEpoch, reason)) return "card-switched:$targetMode"
+            }
+            val incident = "done_${track.key}_${config.cardCareer}_${config.cardSchoolStage}"
+            alerts.set(Alerts.CARD_DONE, "$reason（已保持当前状态，可切回日常模式或更换目标继续收集）", Alerts.Level.INFO, incident = incident)
+            log("🎉 纪念册模式：$reason")
+            view.noteActivity("idle", reason)
+            onStatusChanged("纪念册已集齐")
+            arm(30 * 60_000L, "card-done")
+            return "card-done"
+        }
+
+        // —— A. 学习成长纪念册轨道（`study` 独占，或 `both` 优先执行） ——
+        var studyOutcome: StudyCardStepOutcome? = null
+        if (track.includesStudy) {
+            val out = runStudyCardCollectStep(
+                snap = snap,
+                fromFatigue = fromFatigue,
+                maxDurSec = maxDurSec,
+                nowMs = nowMs,
+                studyAlbumList = studyAlbumList,
+                workAlbumList = albumList,
+                careers = careers,
+                albumDetails = albumDetails,
+            )
+            studyOutcome = out
+            when (out) {
+                is StudyCardStepOutcome.Started -> return out.state
+                is StudyCardStepOutcome.AllComplete -> {
+                    if (track == CardCollectPolicy.Track.STUDY) {
+                        return handleAllComplete(
+                            activeCt = 0L,
+                            activeName = "",
+                            activeCat = null,
+                            reason = out.reason,
+                            activeSchoolStage = out.stage,
+                            activeSchoolName = out.schoolName,
+                            activeGradeName = out.gradeName,
+                            activeStudyCat = out.catalog,
+                        )
+                    }
+                    log("🎓 双轨纪念册：${out.reason}，无缝转刷职业纪念卡")
+                }
+                is StudyCardStepOutcome.Blocked -> {
+                    if (track == CardCollectPolicy.Track.STUDY) {
+                        view.cardSnapshot = buildCardProgressSnapshot(
+                            nowMs = nowMs,
+                            phase = "blocked",
+                            reason = out.reason,
+                            activeCareerType = 0L,
+                            activeCareerName = "",
+                            activeCatalog = null,
+                            albumList = albumList,
+                            careers = careers,
+                            albumDetails = albumDetails,
+                            studyAlbumList = studyAlbumList,
+                            activeSchoolStage = out.stage,
+                            activeSchoolName = out.schoolName,
+                            activeGradeName = out.gradeName,
+                            activeStudyCatalog = out.catalog,
+                        )
+                        if (fromFatigue) {
+                            log("🎓 疲劳后刷学习纪念册暂退回原模式：${out.reason}")
+                            return null
+                        }
+                        log("⏸ 纪念册模式（学习）暂缓：${out.reason}")
+                        view.noteActivity("waiting", out.reason.take(40))
+                        arm(60_000L, "card-blocked")
+                        return "card-blocked:${out.reason}"
+                    }
+                    log("🎓 双轨纪念册：学习暂缓（${out.reason}），转刷职业纪念卡")
+                }
+            }
+        }
+
+        // —— B. 打工职业纪念卡轨道（`work` 独占，或 `both` 在学习完成/暂缓后接管） ——
+        if (careers.isEmpty()) {
+            if (fromFatigue) return null
+            val reason = "未检测到已解锁职业，无法收集职业纪念卡"
+            view.cardSnapshot = buildCardProgressSnapshot(nowMs, "blocked", reason, 0L, "", null, albumList, careers, albumDetails, studyAlbumList = studyAlbumList)
+            view.noteActivity("waiting", reason)
+            arm(5 * 60_000L, "card-no-career")
+            return "card-blocked:$reason"
         }
 
         // 强约束雇大号前置检查：大号不可雇且不放行时立即按原联动策略等待，绝不提前烧刷新券
@@ -4669,7 +6225,7 @@ class AutoRunner(
             if (!forceFresh && hiredPetIdForCatalog.isEmpty()) {
                 snap.v2701WorkCatalogs[ct]?.takeIf { it.offers.isNotEmpty() }?.let { cached ->
                     view.v2701Enabled = true
-                    if (cached.albumId.isNotEmpty()) view.cardAlbumIds[ct] = cached.albumId
+                    if (cached.albumId.isNotEmpty()) noteCardAlbumId(ct, cached.albumId)
                     observed[ct] = cached
                     return cached
                 }
@@ -4679,7 +6235,7 @@ class AutoRunner(
                 ?: return null
             view.v2701Enabled = true
             view.noteV2701Catalog(loaded.freeRefreshLeft, loaded.refreshTicketCount)
-            if (loaded.albumId.isNotEmpty()) view.cardAlbumIds[ct] = loaded.albumId
+            if (loaded.albumId.isNotEmpty()) noteCardAlbumId(ct, loaded.albumId)
             observed[ct] = loaded
             return loaded
         }
@@ -4692,7 +6248,7 @@ class AutoRunner(
                 val needClean = cur.offers.filter { !it.isSick && it.cleanCost > 0L }.minOfOrNull { it.cleanCost.toInt() } ?: 0
                 if (needStamina > 0 || needClean > 0) {
                     ensurePreTaskCare(
-                        taskName = "纪念卡委托",
+                        taskName = "纪念册委托",
                         snap = snap,
                         estStaminaCost = needStamina,
                         estCleanCost = needClean,
@@ -4711,7 +6267,7 @@ class AutoRunner(
                         is PetResult.Ok -> {
                             view.noteV2701Catalog(r.value.freeRefreshLeft, r.value.refreshTicketCount)
                             daily.noteWorkRefresh(useTicket)
-                            if (r.value.albumId.isNotEmpty()) view.cardAlbumIds[ct] = r.value.albumId
+                            if (r.value.albumId.isNotEmpty()) noteCardAlbumId(ct, r.value.albumId)
                             observed[ct] = r.value
                             WorkOfferPolicy.RefreshOutcome.Ok(r.value)
                         }
@@ -4728,33 +6284,50 @@ class AutoRunner(
             return res
         }
 
-        fun handleAllComplete(activeCt: Long, activeName: String, activeCat: V2701WorkCatalog?, reason: String): String? {
-            view.cardSnapshot = buildCardProgressSnapshot(
-                nowMs = nowMs,
-                phase = "done",
-                reason = reason,
-                activeCareerType = activeCt,
-                activeCareerName = activeName,
-                activeCatalog = activeCat,
-                albumList = albumList,
-                careers = careers,
-                observedCatalogs = observed,
+        fun handleWorkComplete(activeCt: Long, activeName: String, activeCat: V2701WorkCatalog?, workDoneMsg: String): String? {
+            val studyBlk = studyOutcome as? StudyCardStepOutcome.Blocked
+            if (track == CardCollectPolicy.Track.BOTH && studyBlk != null) {
+                val why = "职业纪念卡已集齐，但学习纪念册暂缓：${studyBlk.reason}"
+                view.cardSnapshot = buildCardProgressSnapshot(
+                    nowMs = nowMs,
+                    phase = "blocked",
+                    reason = why,
+                    activeCareerType = activeCt,
+                    activeCareerName = activeName,
+                    activeCatalog = activeCat,
+                    albumList = albumList,
+                    careers = careers,
+                    albumDetails = albumDetails,
+                    observedCatalogs = observed,
+                    studyAlbumList = studyAlbumList,
+                    activeSchoolStage = studyBlk.stage,
+                    activeSchoolName = studyBlk.schoolName,
+                    activeGradeName = studyBlk.gradeName,
+                    activeStudyCatalog = studyBlk.catalog,
+                )
+                if (fromFatigue) return null
+                log("⏸ 纪念册模式暂缓：$why")
+                view.noteActivity("waiting", why.take(40))
+                arm(60_000L, "card-blocked")
+                return "card-blocked:$why"
+            }
+            val finalMsg = if (track == CardCollectPolicy.Track.BOTH) {
+                "学习纪念册与职业纪念卡已全部集齐"
+            } else {
+                workDoneMsg
+            }
+            val studyDone = studyOutcome as? StudyCardStepOutcome.AllComplete
+            return handleAllComplete(
+                activeCt = activeCt,
+                activeName = activeName,
+                activeCat = activeCat,
+                reason = finalMsg,
+                observed = observed,
+                activeSchoolStage = studyDone?.stage ?: 0,
+                activeSchoolName = studyDone?.schoolName.orEmpty(),
+                activeGradeName = studyDone?.gradeName.orEmpty(),
+                activeStudyCat = studyDone?.catalog,
             )
-            if (fromFatigue) {
-                fatigueCardAllClearUntilMs = nowMs + 30 * 60_000L
-                log("🎴 疲劳后刷纪念卡：$reason，30 分钟内退回原模式继续")
-                return null
-            }
-            val targetMode = CardCollectPolicy.resolveAfterDoneMode(config.cardAfterDone, config.cardPrevMode)
-            if (targetMode != "notify") {
-                if (onCardDone(targetMode, modeEpoch, reason)) return "card-switched:$targetMode"
-            }
-            alerts.set(Alerts.CARD_DONE, "$reason（已保持当前状态，可切回日常模式或更换职业继续收集）", Alerts.Level.INFO, incident = "done_${config.cardCareer}")
-            log("🎉 纪念卡模式：$reason")
-            view.noteActivity("idle", reason)
-            onStatusChanged("纪念卡已集齐")
-            arm(30 * 60_000L, "card-done")
-            return "card-done"
         }
 
         var chosenCareer = 0L
@@ -4767,19 +6340,27 @@ class AutoRunner(
 
         if (config.cardCareer > 0L) {
             val ct = config.cardCareer
-            val name = careers[ct] ?: CareerNode.defaultCareerName(ct.toInt())
+            val meta = careers[ct]
+            val name = meta?.majorName ?: CareerNode.majorCareerName(ct.toInt())
             val cat = fetchWorkCatalog(ct)
             if (cat == null) {
                 blockedReason = "未读到「$name」的新版委托目录（v2701），稍后重试"
             } else {
-                val alb = CardCollectPolicy.matchAlbum(albumList, ct, name, cat, view.cardAlbumIds)
-                if (alb?.isComplete == true && cat.offers.none { it.needsCardCollect }) {
-                    val doneMsg = "「${cat.careerName.ifBlank { name }}」（${alb.name} ${alb.collectedCount}/${alb.totalCount}）纪念卡已全部集齐"
-                    return handleAllComplete(ct, name, cat, doneMsg)
+                val agg = aggregateCareer(albumList, meta, ct, cat, albumDetails)
+                val resolvedName = CardCollectPolicy.resolveMajorCareerName(
+                    careerType = ct,
+                    sectionName = agg.sectionName,
+                    treeColumnName = meta?.treeColumnName.orEmpty(),
+                    tierName = cat.careerName.ifBlank { meta?.tierName.orEmpty() },
+                    careerLevel = maxOf(meta?.careerLevel ?: 0, cat.careerLevel),
+                )
+                if (agg.isComplete && cat.offers.none { it.needsCardCollect }) {
+                    val doneMsg = "「$resolvedName」（${agg.collected}/${agg.total}）职业纪念卡已全部集齐"
+                    return handleWorkComplete(ct, resolvedName, cat, doneMsg)
                 }
                 val session = runSessionWithCare(ct, cat)
                 chosenCareer = ct
-                chosenCareerName = session.finalCatalog.careerName.ifBlank { name }
+                chosenCareerName = resolvedName
                 chosenCatalog = session.finalCatalog
                 chosenOffer = session.chosen
                 isUncollectedTarget = session.isUncollectedTarget
@@ -4795,7 +6376,7 @@ class AutoRunner(
                 }
             }
         } else {
-            // 不指定职业：跳过已确认 100% 集齐图鉴的职业，粘性优先上次职业，命中首张未集齐单立即早停
+            // 不指定职业：跳过已确认 100% 集齐精确单卡的职业线，粘性优先上次职业，命中首张未集齐单立即早停
             val orderedTypes = buildList {
                 if (cardLastCareerType > 0L && cardLastCareerType in careers) add(cardLastCareerType)
                 careers.keys.forEach { if (it != cardLastCareerType) add(it) }
@@ -4811,12 +6392,11 @@ class AutoRunner(
             var completeCareers = 0
 
             for (ct in orderedTypes) {
-                val name = careers[ct].orEmpty()
-                // 若此前已经通过精确 albumId 确认该职业图鉴 100% 满，直接跳过免读 0x9fc2_0
+                val meta = careers[ct]
                 val knownAlbumId = view.cardAlbumIds[ct].orEmpty()
                 if (knownAlbumId.isNotEmpty()) {
-                    val knownAlb = albumList?.findById(knownAlbumId)
-                    if (knownAlb?.isComplete == true) {
+                    val preAgg = aggregateCareer(albumList, meta, ct, null, albumDetails)
+                    if (preAgg.isComplete) {
                         checkedCareers++
                         completeCareers++
                         continue
@@ -4824,8 +6404,15 @@ class AutoRunner(
                 }
                 val cat = fetchWorkCatalog(ct) ?: continue
                 checkedCareers++
-                val alb = CardCollectPolicy.matchAlbum(albumList, ct, name, cat, view.cardAlbumIds)
-                if (alb?.isComplete == true && cat.offers.none { it.needsCardCollect }) {
+                val agg = aggregateCareer(albumList, meta, ct, cat, albumDetails)
+                val resolvedName = CardCollectPolicy.resolveMajorCareerName(
+                    careerType = ct,
+                    sectionName = agg.sectionName,
+                    treeColumnName = meta?.treeColumnName.orEmpty(),
+                    tierName = cat.careerName.ifBlank { meta?.tierName.orEmpty() },
+                    careerLevel = maxOf(meta?.careerLevel ?: 0, cat.careerLevel),
+                )
+                if (agg.isComplete && cat.offers.none { it.needsCardCollect }) {
                     completeCareers++
                     continue
                 }
@@ -4836,7 +6423,7 @@ class AutoRunner(
                     val needClean = curCat.offers.filter { !it.isSick && it.cleanCost > 0L }.minOfOrNull { it.cleanCost.toInt() } ?: 0
                     if (needStamina > 0 || needClean > 0) {
                         ensurePreTaskCare(
-                            taskName = "纪念卡委托",
+                            taskName = "纪念册委托",
                             snap = snap,
                             estStaminaCost = needStamina,
                             estCleanCost = needClean,
@@ -4851,15 +6438,15 @@ class AutoRunner(
                 }
                 if (sel.isUncollectedTarget && sel.offer != null) {
                     chosenCareer = ct
-                    chosenCareerName = curCat.careerName.ifBlank { name }
+                    chosenCareerName = resolvedName
                     chosenCatalog = curCat
                     chosenOffer = sel.offer
                     isUncollectedTarget = true
                     break
                 }
                 if (sel.offer != null) {
-                    val missingAlb = alb?.missingCount ?: Int.MAX_VALUE
-                    fullBoardCands += FullBoardCand(ct, curCat.careerName.ifBlank { name }, curCat, missingAlb)
+                    val missingAlb = if (agg.total > 0) agg.missingCount else Int.MAX_VALUE
+                    fullBoardCands += FullBoardCand(ct, resolvedName, curCat, missingAlb)
                 } else if (blockedReason.isEmpty()) {
                     blockedReason = sel.reason
                 }
@@ -4867,9 +6454,10 @@ class AutoRunner(
 
             if (chosenOffer == null) {
                 if (fullBoardCands.isEmpty() && checkedCareers > 0 && completeCareers == checkedCareers) {
+                    val allAgg = CardCollectPolicy.aggregateAllCareers(albumList, albumDetails)
                     val doneMsg = "全部 $completeCareers 个已解锁职业纪念卡均已集齐" +
-                        (albumList?.takeIf { it.totalCards > 0 }?.let { "（总图鉴 ${it.totalCollected}/${it.totalCards}）" }.orEmpty())
-                    return handleAllComplete(0L, "", null, doneMsg)
+                        (allAgg.takeIf { it.total > 0 }?.let { "（全职业图鉴 ${it.collected}/${it.total}）" }.orEmpty())
+                    return handleWorkComplete(0L, "", null, doneMsg)
                 }
                 // 所有未满图鉴职业当前 4 张委托均已集齐 → 挑首个未满职业执行换池（免费刷新 → 刷新券 → 最短一趟）
                 val cand = fullBoardCands.minByOrNull { c ->
@@ -4881,7 +6469,7 @@ class AutoRunner(
                 if (cand != null) {
                     val session = runSessionWithCare(cand.ct, cand.cat)
                     chosenCareer = cand.ct
-                    chosenCareerName = session.finalCatalog.careerName.ifBlank { cand.name }
+                    chosenCareerName = cand.name
                     chosenCatalog = session.finalCatalog
                     chosenOffer = session.chosen
                     isUncollectedTarget = session.isUncollectedTarget
@@ -4892,7 +6480,7 @@ class AutoRunner(
                         blockedReason = when (val act = session.action) {
                             is CardCollectPolicy.StepAction.NeedCare -> act.reason
                             is CardCollectPolicy.StepAction.NoneAvailable -> act.reason
-                            else -> "当前暂无可接纪念卡委托"
+                            else -> "当前暂无可接职业纪念卡委托"
                         }
                     }
                 }
@@ -4901,7 +6489,7 @@ class AutoRunner(
 
         val offer = chosenOffer
         if (offer == null) {
-            val why = blockedReason.ifBlank { "当前暂无满足条件的纪念卡委托" }
+            val why = blockedReason.ifBlank { "当前暂无满足条件的纪念册委托" }
             view.cardSnapshot = buildCardProgressSnapshot(
                 nowMs = nowMs,
                 phase = "blocked",
@@ -4911,20 +6499,22 @@ class AutoRunner(
                 activeCatalog = chosenCatalog,
                 albumList = albumList,
                 careers = careers,
+                albumDetails = albumDetails,
                 observedCatalogs = observed,
+                studyAlbumList = studyAlbumList,
             )
             if (fromFatigue) {
-                log("🎴 疲劳后刷纪念卡暂退回原模式：$why")
+                log("🎴 疲劳后刷纪念册暂退回原模式：$why")
                 return null
             }
-            log("⏸ 纪念卡模式暂缓：$why")
+            log("⏸ 纪念册模式暂缓：$why")
             view.noteActivity("waiting", why.take(40))
             arm(60_000L, "card-blocked")
             return "card-blocked:$why"
         }
 
         cardLastCareerType = chosenCareer
-        val prefix = if (fromFatigue) "疲劳后刷纪念卡" else "纪念卡模式"
+        val prefix = if (fromFatigue) "疲劳后刷纪念册" else "纪念册模式"
         val phase = if (isUncollectedTarget) "collecting" else "rotating"
         val cardProg = if (offer.collect.maxCount > 0) offer.cardProgressLabel else "图鉴未满"
         val reason = "$prefix[$chosenCareerName]：${refreshSummary}" +
@@ -4942,14 +6532,16 @@ class AutoRunner(
             activeCatalog = chosenCatalog,
             albumList = albumList,
             careers = careers,
+            albumDetails = albumDetails,
             observedCatalogs = observed,
+            studyAlbumList = studyAlbumList,
         )
         val d = Decision(
             kind = Kind.WORK,
             detail = offer.name,
             reason = reason,
             sub = 0L,
-            cause = if (fromFatigue) "疲劳刷卡·${chosenCareerName}" else "纪念卡·${chosenCareerName}",
+            cause = if (fromFatigue) "疲劳纪念册·${chosenCareerName}" else "纪念册·${chosenCareerName}",
             v2701EventId = offer.eventId,
         )
         activeStep = null
@@ -5132,6 +6724,10 @@ class AutoRunner(
         offerFatigued: Boolean = false,
     ): HourglassRunResult? {
         if (sid.isEmpty() || (tag != "work" && tag != "study")) return null
+        val hgCfg = config.hourglassConfig
+        if (!config.hourglassOn || hgCfg.strategy != HourglassPolicy.Strategy.FULL_45) {
+            daily.clearHourglassFullBatchRemaining()
+        }
         val familyHint = if (tag == "study") ItemFamily.STUDY else ItemFamily.WORK
         val raw = initialProgressRaw ?: run {
             if (!config.hourglassOn) return null
@@ -5149,6 +6745,9 @@ class AutoRunner(
         }
         if (!config.hourglassOn) return null
         if (stocks.isEmpty()) {
+            if (hgCfg.strategy == HourglassPolicy.Strategy.FULL_45) {
+                daily.clearHourglassFullBatchRemaining()
+            }
             val skipKey = "$sid:empty"
             if (lastHourglassSkipLogKey != skipKey) {
                 lastHourglassSkipLogKey = skipKey
@@ -5156,6 +6755,14 @@ class AutoRunner(
             }
             return null
         }
+
+        val usableAvailBefore = HourglassPolicy.totalAvailableCount(stocks, hgCfg.reserve)
+        if (hgCfg.strategy == HourglassPolicy.Strategy.FULL_45 && usableAvailBefore <= 0L) {
+            daily.clearHourglassFullBatchRemaining()
+        }
+        val prevFullBatchRem = if (hgCfg.strategy == HourglassPolicy.Strategy.FULL_45) {
+            daily.hourglassFullBatchRemaining()
+        } else 0
 
         val now0 = System.currentTimeMillis()
         val timing0 = OutdoorV2701Parser.progressTiming(raw)
@@ -5182,8 +6789,9 @@ class AutoRunner(
             taskDurationMin = taskDurMin,
             nowSec = now0 / 1000L,
             knownRecoverableKeys = daily.knownRecoverableHourglasses(),
+            fullBatchRemaining = prevFullBatchRem,
         )
-        val plan = HourglassPolicy.plan(stocks, config.hourglassConfig, ctx)
+        val plan = HourglassPolicy.plan(stocks, hgCfg, ctx)
         if (plan.isEmpty) {
             val reason = plan.skippedReason.ifBlank { "未满足加速触发条件" }
             val skipKey = "$sid:$reason"
@@ -5229,9 +6837,32 @@ class AutoRunner(
 
         daily.noteHourglassUsed(totalUsed, totalSaved)
         val afterRaw = PetResult.read { service.story.progressRaw(sid) }.getOrNull()
-        if (afterRaw != null && afterRaw.isNotEmpty()) {
-            val afterStocks = OutdoorV2701Parser.progressHourglasses(afterRaw, familyHint)
-            if (afterStocks.isNotEmpty()) view.noteV2701Hourglasses(afterStocks)
+        val afterStocks = if (afterRaw != null && afterRaw.isNotEmpty()) {
+            OutdoorV2701Parser.progressHourglasses(afterRaw, familyHint)
+        } else emptyList()
+        if (afterStocks.isNotEmpty()) {
+            view.noteV2701Hourglasses(afterStocks)
+        }
+        if (hgCfg.strategy == HourglassPolicy.Strategy.FULL_45) {
+            // 已秒结的故事进度回包可能不再携带 f16 道具栏，空列表时按「前值 - 实耗」推算剩余可用库存
+            val availAfter = if (afterStocks.isNotEmpty()) {
+                HourglassPolicy.totalAvailableCount(afterStocks, hgCfg.reserve)
+            } else {
+                (usableAvailBefore - totalUsed.toLong()).coerceAtLeast(0L)
+            }
+            val nextBatchRem = HourglassPolicy.nextFullBatchRemaining(
+                strategy = hgCfg.strategy,
+                planInitialBudget = plan.fullBatchInitial,
+                previousRemaining = prevFullBatchRem,
+                usedCount = totalUsed,
+                availAfter = availAfter,
+            )
+            daily.setHourglassFullBatchRemaining(nextBatchRem)
+            if (nextBatchRem > 0) {
+                log("⏳ 满 ${HourglassPolicy.FULL_BATCH_TARGET} 颗整批沙漏：本趟已用 ${totalUsed} 颗，余下 ${nextBatchRem} 颗将在下趟自动续用完")
+            } else {
+                log("⏳ 满 ${HourglassPolicy.FULL_BATCH_TARGET} 颗整批沙漏：本批已全部用完（本趟 ${totalUsed} 颗），下次满 ${HourglassPolicy.FULL_BATCH_TARGET} 颗再触发")
+            }
         }
         val now1 = System.currentTimeMillis()
         val afterTiming = afterRaw?.let { OutdoorV2701Parser.progressTiming(it) }
@@ -5381,7 +7012,7 @@ class AutoRunner(
         (if (sub > 0) firstOrNull { it.subEventType == sub } else null) ?: firstOrNull { it.name == name }
 
     private fun noteFeeShortfall(st: Step?, snap: Snapshot) {
-        if (st == null || st.kind != StepKind.STUDY || daily.count(KEY_FEE_ALERT) > 0) return
+        if (st == null || !st.isStudyLike || daily.count(KEY_FEE_ALERT) > 0) return
         daily.increment(KEY_FEE_ALERT)
         val course = snap.courses.firstOrNull { st.sub > 0L && it.subEventType == st.sub }
             ?: snap.courses.firstOrNull { st.itemName.isNotBlank() && it.name == st.itemName }
@@ -5808,6 +7439,18 @@ class AutoRunner(
         return when (val dec = plan.decision) {
             is CareerPlanner.CareerDecision.Study ->
                 Decision(Kind.STUDY, dec.course.name, dec.reason, sub = dec.course.subEventType, cause = "开职业")
+            is CareerPlanner.CareerDecision.StudyRequiredCourse ->
+                Decision(
+                    kind = Kind.STUDY,
+                    detail = dec.course.displayLabel,
+                    reason = dec.reason,
+                    cause = "开职业·前置必修课",
+                    targetAttr = dec.targetAttr.takeIf { it != Attr.NONE },
+                    v2701EventId = dec.course.eventId,
+                    schoolStage = dec.course.schoolStage,
+                    schoolGrade = dec.course.schoolGrade,
+                    pinExactEvent = true,
+                )
             is CareerPlanner.CareerDecision.NeedPreCare -> when {
                 snap.stamina < dec.needStamina && canFeedNow(snap) ->
                     Decision(Kind.FEED, "biscuit", dec.reason, cause = "开职业·课前补给")

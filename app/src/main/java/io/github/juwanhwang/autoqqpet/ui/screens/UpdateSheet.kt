@@ -106,6 +106,7 @@ internal fun UpdateSheet(
             cancelFlag.set(true)
             onDismiss()
         },
+        sheetGesturesEnabled = false,
         title = "发现新版本 ${info.tag}",
         subtitle = buildString {
             append("当前 v${BuildConfig.VERSION_NAME}")

@@ -147,8 +147,12 @@ data class FullSnapshot(
         /** 已完成任务精确秒数（-1 = 旧版没给）。短冒险 45 秒，不能用分钟口径。 */
         val studyWorkSec: Int = -1,
         val adventureSec: Int = -1,
-        /** 规划口径的当日学工疲劳分钟（含进行中与人工校准偏移；-1 = 旧版没给）。 */
+        /** 规划口径的当日自家学工疲劳分钟（含进行中与人工校准偏移，不含被雇佣；-1 = 旧版没给）。 */
         val planningStudyWorkMin: Int = -1,
+        /** 今日已完成的被雇佣打工次数、总秒数与独立被雇累计分钟（上限 4h = 240 分，不计入自家学工疲劳）。 */
+        val hiredWork: Int = 0,
+        val hiredSec: Int = 0,
+        val hiredPlanningMin: Int = 0,
         /** 今日累计场外/活动支出（已从收益口径剔除）。 */
         val goldExternalOut: Long = 0L,
     ) {
@@ -252,15 +256,27 @@ data class FullSnapshot(
         )
     }
 
-    /** 切换纪念卡目标职业时不误展示旧目标的完成提醒。 */
-    fun forCardCareer(targetCareer: Long): FullSnapshot {
+    /** 切换纪念册收集类型、目标职业或目标学园时不误展示旧目标的完成提醒。 */
+    fun forCardConfig(track: String, targetCareer: Long, targetSchool: Int): FullSnapshot {
         val previous = card ?: return this
-        if (previous.targetCareer == targetCareer) return this
+        if (previous.track == track && previous.targetCareer == targetCareer && previous.targetSchool == targetSchool) {
+            return this
+        }
         return copy(
-            card = previous.copy(targetCareer = targetCareer, phase = "syncing", reason = "正在切换纪念卡目标职业…"),
+            card = previous.copy(
+                track = track,
+                targetCareer = targetCareer,
+                targetSchool = targetSchool,
+                phase = "syncing",
+                reason = "正在同步纪念册进度…",
+            ),
             alerts = alerts.filterNot { it.id == "card_done" },
         )
     }
+
+    /** 兼容旧调用：切换纪念册目标职业时不误展示旧目标的完成提醒。 */
+    fun forCardCareer(targetCareer: Long): FullSnapshot =
+        forCardConfig(card?.track ?: "work", targetCareer, card?.targetSchool ?: 0)
 
     companion object {
         /** 解析失败返回 null（交给旧数据源兜底），绝不抛。 */
@@ -391,6 +407,35 @@ data class FullSnapshot(
                     offerTotal = x.optInt("offer_total", 0),
                 )
             }
+            val studyOffersArr = o.optJSONArray("study_offers")
+            val studyOffers = if (studyOffersArr == null) emptyList() else (0 until studyOffersArr.length()).mapNotNull { i ->
+                val x = studyOffersArr.optJSONObject(i) ?: return@mapNotNull null
+                val name = x.strOrEmpty("name")
+                if (name.isEmpty()) return@mapNotNull null
+                CardOfferSnap(
+                    name = name,
+                    durationMin = x.optInt("dur", 0),
+                    collected = x.optInt("collected", 0),
+                    maxCount = x.optInt("max", 0),
+                    done = x.optBoolean("done", false),
+                )
+            }
+            val studySchoolsArr = o.optJSONArray("study_schools")
+            val studySchools = if (studySchoolsArr == null) emptyList() else (0 until studySchoolsArr.length()).mapNotNull { i ->
+                val x = studySchoolsArr.optJSONObject(i) ?: return@mapNotNull null
+                val stage = x.optInt("stage", 0)
+                val name = x.strOrEmpty("name")
+                if (stage <= 0 && name.isEmpty()) return@mapNotNull null
+                CardSchoolSnap(
+                    stage = stage,
+                    schoolName = name,
+                    collected = x.optInt("collected", 0),
+                    total = x.optInt("total", 0),
+                    diplomaUnlocked = x.optBoolean("diploma", false),
+                    hasDiploma = x.optBoolean("has_diploma", false),
+                    unlocked = x.optBoolean("unlocked", false),
+                )
+            }
             CardSnap(
                 at = o.optLong("at", 0L),
                 targetCareer = o.optLong("target_career", 0L),
@@ -403,10 +448,24 @@ data class FullSnapshot(
                 albumTotal = o.optInt("album_total", -1),
                 totalCollected = o.optInt("total_collected", -1),
                 totalCards = o.optInt("total_cards", -1),
+                totalGroups = o.optInt("total_groups", 0),
                 todayDrops = o.optInt("today_drops", 0),
                 lastDropText = o.strOrEmpty("last_drop"),
                 offers = offers,
                 careers = careers,
+                track = o.strOrEmpty("track").ifEmpty { "work" },
+                targetSchool = o.optInt("target_school", 0),
+                activeSchool = o.optInt("active_school", 0),
+                activeSchoolName = o.strOrEmpty("active_school_name"),
+                activeGradeName = o.strOrEmpty("active_grade_name"),
+                studyAlbumCollected = o.optInt("study_album_collected", -1),
+                studyAlbumTotal = o.optInt("study_album_total", -1),
+                studyTotalCollected = o.optInt("study_total_collected", -1),
+                studyTotalCards = o.optInt("study_total_cards", -1),
+                studyDiplomasCollected = o.optInt("study_diplomas_collected", 0),
+                studyDiplomasTotal = o.optInt("study_diplomas_total", 0),
+                studyOffers = studyOffers,
+                studySchools = studySchools,
             )
         }.getOrNull()
 
@@ -560,6 +619,9 @@ data class FullSnapshot(
                 studyWorkSec = if (o.has("study_work_sec")) o.optInt("study_work_sec") else -1,
                 adventureSec = if (o.has("adventure_sec")) o.optInt("adventure_sec") else -1,
                 planningStudyWorkMin = if (o.has("planning_study_work_min")) o.optInt("planning_study_work_min") else -1,
+                hiredWork = o.optInt("hired_work", 0).coerceAtLeast(0),
+                hiredSec = o.optInt("hired_sec", 0).coerceAtLeast(0),
+                hiredPlanningMin = o.optInt("hired_planning_min", 0).coerceAtLeast(0),
                 goldExternalOut = o.optLong("gold_external_out", 0L).coerceAtLeast(0L),
             )
         }

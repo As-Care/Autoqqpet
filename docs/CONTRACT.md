@@ -161,7 +161,7 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `ad_study_on` | bool | false | v2701 新版学习（`6100_10_*`）结算后自动领激励广告奖励（`rewardType=63`；冲榜期间跳过） | U,Q / R |
 | `hourglass_on` | bool | false | 自动使用加速沙漏总开关（仅自家非被雇学工，与普通加成道具严格隔离，不增疲劳） | U,Q / R |
 | `hourglass_scope` | string | `work` | 沙漏适用范围：`work` 仅打工 / `study` 仅学习 / `both` 打工和学习（冒险不支持） | U,Q / R |
-| `hourglass_strategy` | string | `min_remain` | 沙漏触发策略：`anti_overflow` 防恢复溢出 / `min_remain` 剩余达阈值 / `rank_only` 仅冲榜 / `burn_all` 有库存就用 | U,Q / R |
+| `hourglass_strategy` | string | `min_remain` | 沙漏触发策略：`anti_overflow` 防恢复溢出 / `min_remain` 剩余达阈值 / `rank_only` 仅冲榜 / `burn_all` 有库存就用 / `full_45` 满45颗整批用（满45颗触发一次用完45颗，不满45颗不用） | U,Q / R |
 | `hourglass_fatigue_mode` | string | `anti_overflow` | 疲劳期沙漏策略：`anti_overflow` 仅防满仓溢出（默认，未疲劳满档期全力加速，疲劳期停用批量加速、仅满仓暂停恢复时用 1 颗，冲榜豁免）/ `pause` 疲劳期完全停用（冲榜豁免）/ `allow` 疲劳期照常使用 | U,Q / R |
 | `hourglass_min_remain_min` | int 5..240 | 30 | `min_remain` 策略触发的最短剩余时长（分钟） | U,Q / R |
 | `hourglass_reserve` | int 0..999 | 0 | 沙漏保留底线（可用数 `<= reserve` 停止使用） | U,Q / R |

@@ -41,7 +41,7 @@ object SettingKeys {
     val ATTR = Def("attr", Type.STRING, "力量", "目标属性", "属性优先时要练的属性，最优调度和旧学习优先都用它；选「均衡」时学习在力量、智力、魅力之间轮着来", choices = listOf("力量", "智力", "魅力", "均衡"))
     val ADV_MODE = Def(
         "adv_mode", Type.STRING, "auto", "怎么干活",
-        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；career=开职业，自动冲刺三隐藏与万象宗师；rank=一键冲榜，全自动周日卡分+周一至周六24小时45分连轴+周日尾盘定榜；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班；card=纪念卡，自动挑未集齐纪念卡的委托打工收集图鉴",
+        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；career=开职业，自动冲刺三隐藏与万象宗师；rank=一键冲榜，全自动周日卡分+周一至周六24小时45分连轴+周日尾盘定榜；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班；card=纪念册，自动收集职业纪念卡或学习成长纪念册（结课/毕业证书）",
         choices = listOf("preset", "auto", "career", "rank", "mix", "work", "only", "custom", "card"),
     )
     val PRESET_SCHEDULE = Def(
@@ -129,6 +129,14 @@ object SettingKeys {
     val AD_COIN_ON = b("ad_coin_on", false, "结算广告金币", "打工结算后自动领取结算页的广告金币")
     val AD_BACKGROUND_CLAIM_ON = b("ad_background_claim_on", false, "后台领取广告奖励", "跳过广告播放直接上报完成领取；属于伪造广告曝光，可能触发账号风控或封禁，默认关（正常播放后领取）")
     val AD_SWEEP_MAX = i("ad_sweep_max", 500, "历史广告补领每次扫描条数", "每次补领最多扫描多少条出门记录，0=不限（一直扫到最早一条），默认 500", 0L..2000L)
+    val AD_SWEEP_KIND = Def(
+        "ad_sweep_kind",
+        Type.STRING,
+        "all",
+        "历史广告补领范围",
+        "选择补领哪些已完成的出门记录结算广告：all=打工+学习（默认）、work=仅打工、study=仅新版学习",
+        choices = listOf("all", "work", "study"),
+    )
     val WORK_ITEM_ON = b("work_item_on", false, "打工自动用加成道具", "每趟打工开始后自动用一瓶打工加成道具（元气美式/波波奶茶等，每杯+500金币）；背包里没有就跳过")
     val STUDY_ITEM_ON = b("study_item_on", false, "学习自动用加成道具", "每趟学习开始后自动用一瓶学习加成道具（高钙奶/咕噜酸奶等，每杯+1属性）；每趟限 1 杯，背包里没有就跳过")
     val FRIEND_CARE_ON = b("friend_care_on", false, "替好友喂食洗澡", "好友体力或清洁低于阈值时，用自己的饼干、香皂帮他喂食洗澡")
@@ -340,8 +348,8 @@ object SettingKeys {
     )
     val HOURGLASS_STRATEGY = Def(
         "hourglass_strategy", Type.STRING, "min_remain", "沙漏使用策略",
-        "anti_overflow=防恢复溢出（满仓暂停恢复时用 1 颗重启倒计时）；min_remain=剩余达指定时长时用；rank_only=仅冲榜模式用；burn_all=有库存就用（防尾部浪费）",
-        choices = listOf("anti_overflow", "min_remain", "rank_only", "burn_all"),
+        "anti_overflow=防恢复溢出（满仓暂停恢复时用 1 颗重启倒计时）；min_remain=剩余达指定时长时用；rank_only=仅冲榜模式用；burn_all=有库存就用（防尾部浪费）；full_45=满45颗整批用（满45颗触发一次用完45颗，不满45颗不用）",
+        choices = listOf("anti_overflow", "min_remain", "rank_only", "burn_all", "full_45"),
     )
     val HOURGLASS_FATIGUE_MODE = Def(
         "hourglass_fatigue_mode", Type.STRING, "anti_overflow", "疲劳期沙漏策略",
@@ -364,11 +372,16 @@ object SettingKeys {
         0L..50L,
     )
 
-    // —— 疲劳后动作（满 8 小时自动接管，优先级仅低于冲榜与手动纪念卡模式） ——
+    // —— 疲劳后动作（支持 8h 疲劳线与 12h 重度疲劳线双档接管，优先级仅低于冲榜与手动纪念册模式） ——
     val FATIGUE_ACTION = Def(
-        "fatigue_action", Type.STRING, "none", "疲劳后动作",
-        "none=跟随原模式；study_unfinished=满 8 小时疲劳后自动扫描并补修各学园未结课课程拿结课属性奖励；collect_cards=前 8 小时照常跑原模式赚满金币，满 8 小时疲劳后自动转刷未集齐纪念卡委托",
-        choices = listOf("none", "study_unfinished", "collect_cards"),
+        "fatigue_action", Type.STRING, "none", "8h 疲劳线后动作",
+        "none=跟随原模式；study_unfinished=满 8 小时疲劳后自动扫描并补修各学园未结课课程拿结课属性奖励；collect_cards=满 8 小时疲劳后自动转刷成长纪念册；adventure=满 8 小时疲劳后自动转去冒险",
+        choices = listOf("none", "study_unfinished", "collect_cards", "adventure"),
+    )
+    val HEAVY_FATIGUE_ACTION = Def(
+        "heavy_fatigue_action", Type.STRING, "none", "12h 重度疲劳线后动作",
+        "none=延续当前（8h 有设则沿用，否则跟随原模式）；study_unfinished=满 12 小时重度疲劳（一折）后自动补修未结课课程；collect_cards=满 12 小时重度疲劳后自动转刷成长纪念册；adventure=满 12 小时重度疲劳后自动转去冒险",
+        choices = listOf("none", "study_unfinished", "collect_cards", "adventure"),
     )
     val FATIGUE_STUDY_ATTR = Def(
         "fatigue_study_attr", Type.STRING, "auto", "疲劳补修课程属性",
@@ -376,14 +389,33 @@ object SettingKeys {
         choices = listOf("auto", "力量", "智力", "魅力"),
     )
 
-    // —— 纪念卡收集模式（v2701 打工委托纪念卡自动刷图鉴） ——
+    // —— 纪念册收集模式（支持打工职业纪念卡 / 学习成长纪念册 / 全部双轨切换） ——
+    val CARD_TRACK = Def(
+        "card_track", Type.STRING, "work", "纪念册收集类型",
+        "work=打工职业纪念卡；study=学习成长纪念册（结课证书与毕业证书）；both=全部双轨（先清学习纪念册，再刷职业纪念卡）",
+        choices = listOf("work", "study", "both"),
+    )
     val CARD_CAREER = Def(
-        "card_career", Type.LONG, 0L, "纪念卡目标职业",
+        "card_career", Type.LONG, 0L, "纪念册目标职业",
         "0=不指定职业（自动巡检全部未集齐的已解锁职业）；1..8=仅收集指定职业线的纪念卡",
         range = 0L..99L,
     )
+    val CARD_SCHOOL_STAGE = i(
+        "card_school_stage", 0, "学习纪念册目标学园",
+        "0=不指定学园（自动巡检全部已解锁学园）；1=初级学园、2=中级学园、3=高级学园、4=进修学院",
+        0L..10L,
+    )
+    val CARD_STUDY_ATTR = Def(
+        "card_study_attr", Type.STRING, "auto", "学习纪念册属性筛选",
+        "auto=全部属性自动收集；力量/智力/魅力=仅收集对应属性的未结课课程结课证书",
+        choices = listOf("auto", "力量", "智力", "魅力"),
+    )
+    val CARD_STUDY_GRADUATE_ON = b(
+        "card_study_graduate_on", true, "未毕业继续修学分冲毕业证",
+        "当学园年级课程全结课但尚未毕业时，自动修最高学分课拿毕业证书并解锁下一年级/学园；关闭则只补结课证书",
+    )
     val CARD_STRATEGY = Def(
-        "card_strategy", Type.STRING, "shortest", "纪念卡选单策略",
+        "card_strategy", Type.STRING, "shortest", "职业纪念卡选单策略",
         "shortest=最短耗时优先（10分钟最快抽卡）；most_missing=缺卡最多优先（0/3 先做）；net_gold=兼顾净时薪金币",
         choices = listOf("shortest", "most_missing", "net_gold"),
     )
@@ -396,13 +428,13 @@ object SettingKeys {
         "当前职业 4 张委托均已集齐且图鉴未满时，允许消耗委托刷新券换池（复用保留底线与单轮上限）",
     )
     val CARD_AFTER_DONE = Def(
-        "card_after_done", Type.STRING, "prev", "纪念卡集齐后动作",
+        "card_after_done", Type.STRING, "prev", "纪念册集齐后动作",
         "prev=切回原模式；preset=最优排班；auto=最优调度；only=只冒险；custom=排班；notify=仅提醒保持待机",
         choices = listOf("prev", "preset", "auto", "only", "custom", "notify"),
     )
     val CARD_PREV_MODE = Def(
-        "card_prev_mode", Type.STRING, "auto", "纪念卡前原模式",
-        "切入「纪念卡」模式前正在使用的模式，用于集齐后自动切回",
+        "card_prev_mode", Type.STRING, "auto", "纪念册前原模式",
+        "切入「纪念册」模式前正在使用的模式，用于集齐后自动切回",
         choices = listOf("preset", "auto", "only", "custom", "mix", "work"),
     )
 
@@ -488,24 +520,24 @@ object SettingKeys {
         "抢到红包后自动发送的感谢文字（默认「谢谢老板」）",
     )
     val RED_PACKET_KEEPALIVE_ON = b(
-        "red_packet_keepalive_on", false, "息屏长连接保活",
-        "息屏期间按设定间隔静默唤醒 QQ 并维护消息监听连接，降低系统休眠/墓碑导致的消息延迟（会略微增加后台耗电）",
+        "red_packet_keepalive_on", false, "后台与息屏长连接保活",
+        "退后台及息屏期间按设定间隔静默唤醒 QQ 并维护消息监听连接，降低系统休眠/墓碑导致的消息延迟（会略微增加后台耗电）",
     )
     val RED_PACKET_KEEPALIVE_INTERVAL_MIN = i(
-        "red_packet_keepalive_interval_min", 3, "息屏保活间隔",
-        "息屏状态下每隔多少分钟静默唤醒并探测一次 QQ 长连接（1..15 分钟，默认 3 分钟）",
+        "red_packet_keepalive_interval_min", 3, "后台/息屏保活间隔",
+        "退后台及息屏状态下每隔多少分钟静默唤醒并探测一次 QQ 长连接（1..15 分钟，默认 3 分钟）",
         1L..15L,
     )
     val RED_PACKET_PUSH_WAKE_ON = b(
         "red_packet_push_wake_on", false, "通知栏红包推送唤醒同步",
-        "依赖系统「通知使用权」：息屏收到 QQ/厂商推送的 [QQ红包] 通知时，立即静默唤醒 QQ 并精准同步对应会话的未领红包",
+        "依赖系统「通知使用权」：退后台或息屏收到 QQ/厂商推送的 [QQ红包] 通知时，立即静默唤醒 QQ 并精准同步对应会话的未领红包",
     )
 
     val ALL: List<Def> = listOf(
         AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
         HIRE_FEED_MODE, HIRE_FEED_COUNT, HIRE_FEED_TARGET,
         GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, MOOD_ADV_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
-        SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, COINBAG_SHARE_DOUBLE_ON, COINBAG_SHARE_TARGET_UIN, COINBAG_SHARE_TARGET_NAME, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QUICK_SPARK_TARGETS, DAILY_SPARK_ON, DAILY_SPARK_AT_MIN, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
+        SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, COINBAG_SHARE_DOUBLE_ON, COINBAG_SHARE_TARGET_UIN, COINBAG_SHARE_TARGET_NAME, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QUICK_SPARK_TARGETS, DAILY_SPARK_ON, DAILY_SPARK_AT_MIN, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX, AD_SWEEP_KIND,
         WORK_ITEM_ON, STUDY_ITEM_ON,
         FRIEND_CARE_ON, FRIEND_CARE_MAX, FRIEND_CARE_FLOOR, FRIEND_ONECLICK_ON, FRIEND_ONECLICK_MAX, DAILY_REPORT_ON,
         MAIL_CLAIM_ON, SETTLE_CLAIM_ON, ATTR_READ_ON, EXP_READ_ON, PK_MARGIN, SPARK_ON, SPARK_MAX, SPARK_PER_ROUND, SPARK_REMIND_ON,
@@ -524,8 +556,9 @@ object SettingKeys {
         AD_STUDY_ON,
         HOURGLASS_ON, HOURGLASS_SCOPE, HOURGLASS_STRATEGY, HOURGLASS_FATIGUE_MODE,
         HOURGLASS_MIN_REMAIN_MIN, HOURGLASS_RESERVE, HOURGLASS_MAX_PER_TASK,
-        FATIGUE_ACTION, FATIGUE_STUDY_ATTR,
-        CARD_CAREER, CARD_STRATEGY, CARD_FREE_REFRESH, CARD_TICKET_REFRESH, CARD_AFTER_DONE, CARD_PREV_MODE,
+        FATIGUE_ACTION, HEAVY_FATIGUE_ACTION, FATIGUE_STUDY_ATTR,
+        CARD_TRACK, CARD_CAREER, CARD_SCHOOL_STAGE, CARD_STUDY_ATTR, CARD_STUDY_GRADUATE_ON,
+        CARD_STRATEGY, CARD_FREE_REFRESH, CARD_TICKET_REFRESH, CARD_AFTER_DONE, CARD_PREV_MODE,
         RED_PACKET_ON, RED_PACKET_LIST_MODE, RED_PACKET_GROUPS, RED_PACKET_FRIENDS,
         RED_PACKET_SKIP_SELF, RED_PACKET_NORMAL_ON, RED_PACKET_PASSWORD_ON, RED_PACKET_VOICE_ON,
         RED_PACKET_KEYWORD_FILTER_ON, RED_PACKET_FILTER_KEYWORDS, RED_PACKET_NOTIFY_ON,

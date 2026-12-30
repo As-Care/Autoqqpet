@@ -19,10 +19,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import io.github.juwanhwang.autoqqpet.pet.AdSweepState
+import io.github.juwanhwang.autoqqpet.store.SettingKeys
 import io.github.juwanhwang.autoqqpet.ui.components.AevumButton
 import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
 import io.github.juwanhwang.autoqqpet.ui.components.ButtonTone
 import io.github.juwanhwang.autoqqpet.ui.components.Page
+import io.github.juwanhwang.autoqqpet.ui.components.SegmentOption
+import io.github.juwanhwang.autoqqpet.ui.components.SegmentedPicker
+import io.github.juwanhwang.autoqqpet.ui.data.Backend
 import io.github.juwanhwang.autoqqpet.ui.data.LiveState
 import io.github.juwanhwang.autoqqpet.ui.settings.SettingsRegistry
 import io.github.juwanhwang.autoqqpet.ui.theme.Aevum
@@ -33,8 +37,10 @@ import kotlinx.coroutines.delay
 /** 历史广告补领：进度看这里，退出页面后仍在后台继续。 */
 @Composable
 fun AdSweepScreen(live: LiveState, onBack: () -> Unit) {
+    @Suppress("UNUSED_VARIABLE") val dataVersion = live.dataVersion
     val p = live.adSweep
     val c = Aevum.colors
+    val sweepKind = live.backend.string(SettingKeys.AD_SWEEP_KIND.key, "all")
     var starting by remember(p.startedAt, p.running) { mutableStateOf(false) }
     var cancelling by remember(p.startedAt, p.running) { mutableStateOf(false) }
     var hint by remember(p.startedAt, p.running) { mutableStateOf("") }
@@ -57,7 +63,38 @@ fun AdSweepScreen(live: LiveState, onBack: () -> Unit) {
         }
     }
 
-    Page("历史广告", onBack = onBack, subtitle = "结算广告奖励补领") {
+    Page("历史广告", onBack = onBack, subtitle = "结算广告奖励补领（支持打工与新版学习）") {
+        item(key = "scope") {
+            Spacer(Modifier.height(Space.md))
+            AevumCard {
+                Text("补领范围", style = AevumType.bodyStrong, color = c.ink)
+                Spacer(Modifier.height(Space.sm))
+                SegmentedPicker(
+                    options = listOf(
+                        SegmentOption("all", "打工 + 学习"),
+                        SegmentOption("work", "仅打工"),
+                        SegmentOption("study", "仅学习"),
+                    ),
+                    selectedKey = sweepKind,
+                    onSelect = { key ->
+                        if (!p.running) {
+                            live.backend.setChoice(SettingKeys.AD_SWEEP_KIND.key, key, Backend.SETOPT)
+                        }
+                    },
+                    contentDescription = "历史广告补领范围",
+                )
+                Spacer(Modifier.height(Space.xs))
+                Text(
+                    when (sweepKind) {
+                        "study" -> "仅补领新版学习（6100_10_*）未领的结算广告奖励；旧版学习无结算广告会自动跳过。"
+                        "work" -> "仅补领已完成打工未领的结算广告金币奖励。"
+                        else -> "同时补领已完成打工（金币）与新版学习（6100_10_*）未领的结算广告奖励；旧版学习与冒险/PK 会自动跳过。"
+                    },
+                    style = AevumType.caption,
+                    color = c.inkMuted,
+                )
+            }
+        }
         item(key = "limit") {
             Spacer(Modifier.height(Space.md))
             SettingsCard(live, SettingsRegistry.adSweepPage, note = {})

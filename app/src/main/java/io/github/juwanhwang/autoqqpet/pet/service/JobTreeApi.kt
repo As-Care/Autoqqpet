@@ -1,6 +1,7 @@
 package io.github.juwanhwang.autoqqpet.pet.service
 
 import io.github.juwanhwang.autoqqpet.net.Commands
+import io.github.juwanhwang.autoqqpet.net.Proto
 import io.github.juwanhwang.autoqqpet.pet.CareerNode
 import io.github.juwanhwang.autoqqpet.pet.JobTree
 import io.github.juwanhwang.autoqqpet.pet.PetResult
@@ -39,7 +40,20 @@ class JobTreeApi(private val s: PetSession) : JobTreeGateway {
     private fun fetchTreeFor(petId: String?): PetResult<JobTree> = PetResult.read {
         val owner = s.careerOwner()
         val id = petId?.takeIf { it.isNotBlank() } ?: s.ensurePetId()
-        val raw = s.read(Commands.JOB_TREE, JobTreeParser.encodeTreeReq(id))
+        val rawV2701 = runCatching {
+            s.read(Commands.JOB_TREE, JobTreeParser.encodeTreeReq(id, Proto.OUTDOOR_V2701))
+        }.getOrElse { e ->
+            if (e is InterruptedException) throw e
+            null
+        }
+        val parsedV2701 = rawV2701?.let { JobTreeParser.parseTree(it) }
+        if (parsedV2701 != null) {
+            if (petId.isNullOrBlank()) check(s.matchesCareerOwner(owner) && s.petId == id) {
+                "读取职业树期间账号或宠物已切换"
+            }
+            return@read parsedV2701
+        }
+        val raw = s.read(Commands.JOB_TREE, JobTreeParser.encodeTreeReq(id, Proto.OUTDOOR_V))
         if (petId.isNullOrBlank()) check(s.matchesCareerOwner(owner) && s.petId == id) {
             "读取职业树期间账号或宠物已切换"
         }

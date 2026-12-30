@@ -126,6 +126,9 @@ object StatusSnapshot {
                 .put("study_work_sec", done.studyWorkSec)
                 .put("adventure_sec", done.adventureSec)
                 .put("planning_study_work_min", d.fatigueMinutes())
+                .put("hired_work", done.hiredOutWork)
+                .put("hired_sec", done.hiredOutSec)
+                .put("hired_planning_min", d.hiredOutMinutes())
                 .put("gold_start", goldStart)
                 .put("gold_now", goldNow)
                 .put("gold_external_out", goldExternalOut)
@@ -389,7 +392,7 @@ object StatusSnapshot {
             .put("today_rounds", snap.todayRounds)
     }
 
-    /** 拼装可选顶层 `"card"` JSON（仅在纪念卡模式、疲劳后刷纪念卡或有纪念卡快照/当日掉落时输出，向后兼容旧 UI）。 */
+    /** 拼装可选顶层 `"card"` JSON（仅在纪念册模式、疲劳后刷纪念册或有纪念册快照/当日掉落时输出，向后兼容旧 UI）。 */
     internal fun buildCardJson(
         cfg: RunnerConfig?,
         v: RunnerView,
@@ -401,38 +404,68 @@ object StatusSnapshot {
         val active = cfg?.cardMode == true || cfg?.fatigueCollectCardsOn == true
         val cached = v.cardSnapshot
         val albumList = v.cardAlbumList
+        val studyAlbumList = v.studyAlbumList
         if (!active && cached == null && todayDrops <= 0) return null
 
+        val allFallback = io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.aggregateAllCareers(
+            albumList = albumList,
+            albumDetails = v.cardAlbumDetails.mapValues { it.value.detail },
+        )
+        val studySchoolsFallback = io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.aggregateStudySchools(
+            albumList = studyAlbumList,
+            albumDetails = v.studyAlbumDetails.mapValues { it.value.detail },
+        )
+        val studyTotalsFallback = io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.aggregateStudyAll(studySchoolsFallback)
         val snap = cached?.copy(
             todayDrops = maxOf(cached.todayDrops, todayDrops),
             lastDropText = lastDrop.ifBlank { cached.lastDropText },
         ) ?: io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.CardProgressSnapshot(
-            at = v.cardAlbumListAt.takeIf { it > 0L } ?: 0L,
+            at = maxOf(v.cardAlbumListAt, v.studyAlbumListAt).takeIf { it > 0L } ?: 0L,
             targetCareerType = cfg?.cardCareer ?: 0L,
             activeCareerType = cfg?.cardCareer ?: 0L,
             activeCareerName = "",
             activeAlbumName = "",
             phase = if (active) "syncing" else "",
-            reason = if (active) "等待读取纪念卡图鉴…" else "",
+            reason = if (active) "等待读取成长纪念册…" else "",
             albumCollected = -1,
             albumTotal = -1,
-            totalCollected = albumList?.totalCollected ?: -1,
-            totalCards = albumList?.totalCards ?: -1,
+            totalCollected = allFallback.collected,
+            totalCards = allFallback.total,
             todayDrops = todayDrops,
             lastDropText = lastDrop,
+            totalGroups = allFallback.totalGroups,
+            track = cfg?.cardTrack ?: io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.Track.WORK.key,
+            targetSchoolStage = cfg?.cardSchoolStage ?: 0,
+            studyTotalCollected = studyTotalsFallback.collected,
+            studyTotalCards = studyTotalsFallback.total,
+            studyDiplomasCollected = studyTotalsFallback.diplomasCollected,
+            studyDiplomasTotal = studyTotalsFallback.diplomasTotal,
+            studySchools = studySchoolsFallback,
         )
         return JSONObject()
             .put("at", snap.at)
+            .put("track", snap.track)
             .put("target_career", snap.targetCareerType)
             .put("active_career", snap.activeCareerType)
             .put("active_career_name", snap.activeCareerName)
             .put("active_album_name", snap.activeAlbumName)
+            .put("target_school", snap.targetSchoolStage)
+            .put("active_school", snap.activeSchoolStage)
+            .put("active_school_name", snap.activeSchoolName)
+            .put("active_grade_name", snap.activeGradeName)
             .put("phase", snap.phase)
             .put("reason", snap.reason)
             .put("album_collected", snap.albumCollected)
             .put("album_total", snap.albumTotal)
             .put("total_collected", snap.totalCollected)
             .put("total_cards", snap.totalCards)
+            .put("total_groups", snap.totalGroups)
+            .put("study_album_collected", snap.studyAlbumCollected)
+            .put("study_album_total", snap.studyAlbumTotal)
+            .put("study_total_collected", snap.studyTotalCollected)
+            .put("study_total_cards", snap.studyTotalCards)
+            .put("study_diplomas_collected", snap.studyDiplomasCollected)
+            .put("study_diplomas_total", snap.studyDiplomasTotal)
             .put("today_drops", snap.todayDrops)
             .put("last_drop", snap.lastDropText)
             .put(
@@ -464,6 +497,38 @@ object StatusSnapshot {
                                 .put("total", c.total)
                                 .put("offer_uncollected", c.offerUncollected)
                                 .put("offer_total", c.offerTotal),
+                        )
+                    }
+                },
+            )
+            .put(
+                "study_offers",
+                JSONArray().apply {
+                    snap.studyOffers.forEach { of ->
+                        put(
+                            JSONObject()
+                                .put("name", of.name)
+                                .put("dur", of.durationMin)
+                                .put("collected", of.collected)
+                                .put("max", of.maxCount)
+                                .put("done", of.isCollected),
+                        )
+                    }
+                },
+            )
+            .put(
+                "study_schools",
+                JSONArray().apply {
+                    snap.studySchools.forEach { sc ->
+                        put(
+                            JSONObject()
+                                .put("stage", sc.stage)
+                                .put("name", sc.schoolName)
+                                .put("collected", sc.collected)
+                                .put("total", sc.total)
+                                .put("diploma", sc.diplomaUnlocked)
+                                .put("has_diploma", sc.hasDiploma)
+                                .put("unlocked", sc.unlocked),
                         )
                     }
                 },

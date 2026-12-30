@@ -134,7 +134,7 @@ import java.time.LocalDate
 
 // 次数与分钟的可输范围：与 Schedule.sanitized() 的钳位一致（两边不一致会“输了却被改掉”）
 private val COUNT_RANGE = 1..99
-private val MINUTES_RANGE = 5..720
+private val MINUTES_RANGE = 5..1440
 
 /**
  * 排班编辑器。
@@ -841,6 +841,7 @@ private fun NextSchedulePickerSheet(
     val haptics = rememberHaptics()
     AevumSheet(
         onDismiss = onDismiss,
+        sheetGesturesEnabled = false,
         title = "选择下一套排班",
         subtitle = "当前排班跑完一轮后，自动切换到所选排班继续执行。",
     ) {
@@ -973,13 +974,13 @@ internal fun isScheduleFinishedForDay(
 // ── 步骤卡 ───────────────────────────────────────
 
 private fun kindTint(k: StepKind, c: io.github.juwanhwang.autoqqpet.ui.theme.AevumColors) = when (k) {
-    StepKind.STUDY -> c.study
+    StepKind.STUDY, StepKind.STUDY_UNFINISHED -> c.study
     StepKind.WORK -> c.work
     StepKind.ADVENTURE -> c.adventure
 }
 
 private fun kindGlyph(k: StepKind): ImageVector = when (k) {
-    StepKind.STUDY -> Glyphs.Book
+    StepKind.STUDY, StepKind.STUDY_UNFINISHED -> Glyphs.Book
     StepKind.WORK -> Glyphs.Briefcase
     StepKind.ADVENTURE -> Glyphs.Compass
 }
@@ -990,16 +991,19 @@ private fun stepGroup(s: Step): String = when (s.kind) {
         val attrText = s.attr.ifBlank { "任意属性" }
         if (s.hasPinnedSchool) "${s.schoolDisplayLabel()} · $attrText" else attrText
     }
+    StepKind.STUDY_UNFINISHED -> s.attr.ifBlank { "全部属性" }
     StepKind.ADVENTURE -> "冒险"
 }
 
 internal fun stepTitle(s: Step): String {
+    if (s.kind == StepKind.STUDY_UNFINISHED) return "补修未结课 · ${stepGroup(s)}"
     val kind = Copy.kindLabel(toKind(s.kind))
     val group = stepGroup(s)
     return if (s.kind == StepKind.ADVENTURE && group == kind) kind else "$kind · $group"
 }
 
 private fun stepItem(s: Step): String = when {
+    s.kind == StepKind.STUDY_UNFINISHED -> "自动跨学园巡检全部已解锁年级（按差几节结课优先）"
     s.hasPinnedCourse -> {
         val base = s.itemName.ifBlank { s.eventId }
         val durPart = if (s.dur > 0) " · ${Copy.duration(s.dur)}" else ""
@@ -1014,7 +1018,7 @@ private fun stepItem(s: Step): String = when {
 }
 
 private fun templatePillText(s: Step): String {
-    val kind = Copy.kindLabel(toKind(s.kind))
+    val kind = if (s.kind == StepKind.STUDY_UNFINISHED) "补修未结课" else Copy.kindLabel(toKind(s.kind))
     val dur = if (s.dur > 0) " ${Copy.duration(s.dur).replace(" ", "")}" else ""
     val goal = when (s.goal) {
         GoalType.FOREVER -> "循环"
@@ -1156,7 +1160,7 @@ private fun StepCard(
 }
 
 private fun toKind(k: StepKind) = when (k) {
-    StepKind.STUDY -> io.github.juwanhwang.autoqqpet.ui.data.TaskKind.STUDY
+    StepKind.STUDY, StepKind.STUDY_UNFINISHED -> io.github.juwanhwang.autoqqpet.ui.data.TaskKind.STUDY
     StepKind.WORK -> io.github.juwanhwang.autoqqpet.ui.data.TaskKind.WORK
     StepKind.ADVENTURE -> io.github.juwanhwang.autoqqpet.ui.data.TaskKind.ADVENTURE
 }
@@ -1244,10 +1248,16 @@ private fun EmptySchedule(onTemplate: (Schedule, String) -> Unit) {
 private fun TemplateSheet(onDismiss: () -> Unit, onSelect: (Schedule, String) -> Unit) {
     AevumSheet(
         onDismiss = onDismiss,
+        sheetGesturesEnabled = false,
         title = "预设模板",
         subtitle = "套用后将替换当前自定义排班；也可直接在主页「怎么干活 → 最优排班」里一键切换。",
     ) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+        ) {
             TemplateCardList(onTemplate = onSelect, animateStagger = false)
         }
     }
@@ -1297,7 +1307,8 @@ private fun ruleSentence(r: Rule): String {
         RuleWhen.CLEAN_BELOW -> "清洁低于 ${r.value} 时"
         RuleWhen.STUDY_FEE_UNAFFORDABLE -> "学费不够时"
         RuleWhen.STEP_UNAVAILABLE -> "这一步做不了时"
-        RuleWhen.PAY_TIRED -> "今天学累了时"
+        RuleWhen.PAY_TIRED -> "到达 8h 疲劳线时"
+        RuleWhen.HEAVY_TIRED -> "到达 12h 重度疲劳线时"
     }
     return "$whenText，${r.then.cn}"
 }
@@ -1307,7 +1318,7 @@ private fun ruleGlyph(r: RuleWhen): ImageVector = when (r) {
     RuleWhen.STAMINA_BELOW -> Glyphs.Bolt
     RuleWhen.CLEAN_BELOW -> Glyphs.Drop
     RuleWhen.STEP_UNAVAILABLE -> Glyphs.Warning
-    RuleWhen.PAY_TIRED -> Glyphs.Moon
+    RuleWhen.PAY_TIRED, RuleWhen.HEAVY_TIRED -> Glyphs.Moon
 }
 
 @Composable
@@ -1333,7 +1344,7 @@ private fun RuleWizard(onDismiss: () -> Unit, onSave: (Rule) -> Unit) {
     var draft by remember { mutableStateOf(Rule(id = "r" + System.currentTimeMillis() % 100000, cond = RuleWhen.STEP_UNAVAILABLE)) }
     val numeric = draft.cond == RuleWhen.GOLD_BELOW || draft.cond == RuleWhen.STAMINA_BELOW || draft.cond == RuleWhen.CLEAN_BELOW
     val titles = listOf("什么时候", "低于多少", "怎么办")
-    AevumSheet(onDismiss = onDismiss) {
+    AevumSheet(onDismiss = onDismiss, sheetGesturesEnabled = false) {
         WizardHeader(titles[page], page = if (numeric) page else if (page == 2) 1 else 0, total = if (numeric) 3 else 2, onBack = if (page > 0) {
             { page = if (page == 2 && !numeric) 0 else page - 1 }
         } else null)
@@ -1493,25 +1504,35 @@ private fun StepWizard(
         add(WizPage.KIND)
         if (draft.kind == StepKind.STUDY) add(WizPage.SCHOOL)
         if (draft.kind != StepKind.ADVENTURE) add(WizPage.GROUP)
-        add(WizPage.ITEM); add(WizPage.GOAL)
+        if (draft.kind != StepKind.STUDY_UNFINISHED) add(WizPage.ITEM)
+        add(WizPage.GOAL)
         if (draft.goal != GoalType.FOREVER) add(WizPage.NUMBER)
     }
     val title = when (page) {
         WizPage.KIND -> if (isNew) "新的一步：做什么" else "这一步做什么"
         WizPage.SCHOOL -> "选学院与年级"
-        WizPage.GROUP -> if (draft.kind == StepKind.STUDY) "加哪个属性" else "去哪打工"
+        WizPage.GROUP -> when (draft.kind) {
+            StepKind.STUDY -> "加哪个属性"
+            StepKind.STUDY_UNFINISHED -> "补修哪个属性"
+            else -> "去哪打工"
+        }
         WizPage.ITEM -> "做哪一条"
         WizPage.GOAL -> "做到什么程度"
         WizPage.NUMBER -> if (draft.goal == GoalType.COUNT) "做几次" else "做多久"
     }
-    AevumSheet(onDismiss = onDismiss) {
+    AevumSheet(onDismiss = onDismiss, sheetGesturesEnabled = false) {
         WizardHeader(title, page = pages.indexOf(page).coerceAtLeast(0), total = pages.size, onBack = if (history.isNotEmpty()) {
             { page = history.removeAt(history.lastIndex) }
         } else null)
         WizardPages(page.ordinal) { k ->
             when (WizPage.entries[k]) {
                 WizPage.KIND -> ChoiceList(
-                    StepKind.entries.map { ChoiceItem(it.name, it.cn, glyph = kindGlyph(it), tint = kindTint(it, c)) },
+                    StepKind.entries.map {
+                        val sub = if (it == StepKind.STUDY_UNFINISHED) {
+                            "自动跨学园巡检全部已解锁年级的未结课课程，收割结课奖励"
+                        } else null
+                        ChoiceItem(it.name, it.cn, sub, glyph = kindGlyph(it), tint = kindTint(it, c))
+                    },
                     selected = draft.kind.name,
                 ) { k ->
                     val kind = StepKind.valueOf(k)
@@ -1523,7 +1544,7 @@ private fun StepWizard(
                     go(
                         when (kind) {
                             StepKind.STUDY -> WizPage.SCHOOL
-                            StepKind.WORK -> WizPage.GROUP
+                            StepKind.STUDY_UNFINISHED, StepKind.WORK -> WizPage.GROUP
                             StepKind.ADVENTURE -> WizPage.ITEM
                         },
                     )
@@ -1655,7 +1676,38 @@ private fun StepWizard(
                         }
                     }
                 }
-                WizPage.GROUP -> if (draft.kind == StepKind.STUDY) {
+                WizPage.GROUP -> if (draft.kind == StepKind.STUDY_UNFINISHED) {
+                    val attrs = listOf("", "力量", "智力", "魅力")
+                    Column {
+                        Text(
+                            "会从最高已解锁学园向低学园逐级扫描，优先挑差 1 节结课的短课；全部补完后自动跳过或走规则。",
+                            style = AevumType.caption,
+                            color = c.inkMuted,
+                        )
+                        Spacer(Modifier.height(Space.sm))
+                        ChoiceList(
+                            attrs.map {
+                                val label = if (it.isEmpty()) "全部属性（自动）" else it
+                                val detail = if (it.isEmpty()) "不限属性，自动清完所有已解锁年级的未结课课程" else "仅补修含「$it」奖励的未结课课程"
+                                ChoiceItem(it.ifEmpty { "*" }, label, detail)
+                            },
+                            selected = draft.attr.ifEmpty { "*" },
+                        ) { k ->
+                            val nextAttr = if (k == "*") "" else k
+                            draft = draft.copy(
+                                attr = nextAttr,
+                                schoolStage = 0,
+                                schoolGrade = 0,
+                                schoolLabel = "",
+                                eventId = "",
+                                sub = 0L,
+                                itemName = "",
+                                dur = 0,
+                            )
+                            go(WizPage.GOAL)
+                        }
+                    }
+                } else if (draft.kind == StepKind.STUDY) {
                     val hasRandom = courses.any { !it.isV2701 && it.attrLabel == "随机" } || draft.attr == "随机"
                     val attrs = buildList {
                         add(""); add("力量"); add("智力"); add("魅力"); add("均衡")
@@ -1984,7 +2036,13 @@ private fun StepWizard(
                     val goals = buildList {
                         add(ChoiceItem(GoalType.COUNT.name, "做够次数", "例如 6 次后进下一步"))
                         add(ChoiceItem(GoalType.MINUTES.name, "做够时长", "按任务时长累计，单位分钟"))
-                        if (isLast) add(ChoiceItem(GoalType.FOREVER.name, "一直循环", "只有最后一步可以"))
+                        if (isLast) add(
+                            ChoiceItem(
+                                GoalType.FOREVER.name,
+                                "一直循环",
+                                if (draft.kind == StepKind.STUDY_UNFINISHED) "全部未结课补完后自动结束或按规则处理" else "只有最后一步可以",
+                            ),
+                        )
                     }
                     ChoiceList(goals, selected = draft.goal.name) { k ->
                         val g = GoalType.valueOf(k)
@@ -2005,7 +2063,7 @@ private fun StepWizard(
                         NumberStepper(
                             n, if (count) COUNT_RANGE else MINUTES_RANGE, if (count) "次" else "分钟",
                             onChange = { n = it },
-                            presets = if (count) listOf(1, 3, 6, 10) else listOf(30, 60, 120, 240),
+                            presets = if (count) listOf(1, 3, 6, 10) else listOf(60, 240, 480, 720),
                             step = if (count) 1 else 5,
                         )
                         Spacer(Modifier.height(Space.xl))

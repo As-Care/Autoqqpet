@@ -230,8 +230,12 @@ class TaskFlowCoinBagItemFixTest {
     @Test
     fun coinBagPermanentVsTransientRejectionClassification() {
         assertTrue(FriendManager.isCoinBagPermanentRejection(135092, "福袋已领完"))
-        assertTrue(FriendManager.isCoinBagPermanentRejection(135098, "已领取过"))
+        assertTrue(FriendManager.isCoinBagPermanentRejection(135093, "来晚一步，福袋被抢光了"))
+        assertTrue(FriendManager.isCoinBagPermanentRejection(135098, "今天开袋次数已达上限"))
         assertTrue(FriendManager.isCoinBagPermanentRejection(999999, "福袋已过期"))
+        assertEquals(FriendManager.CoinBagRejectKind.DAILY_CAP, FriendManager.classifyCoinBagRejection(135098, "今天开袋次数已达上限"))
+        assertEquals(FriendManager.CoinBagRejectKind.PERMANENT_BAG, FriendManager.classifyCoinBagRejection(135093, "来晚一步"))
+        assertEquals(FriendManager.CoinBagRejectKind.RISK_CONTROL, FriendManager.classifyCoinBagRejection(10086, "当前账号存在安全风险，请稍后再试"))
         assertFalse(FriendManager.isCoinBagPermanentRejection(150, "no privilege"))
         assertFalse(FriendManager.isCoinBagPermanentRejection(-1, "network timeout"))
         assertFalse(FriendManager.isCoinBagPermanentRejection(10001, "系统繁忙请稍后重试"))

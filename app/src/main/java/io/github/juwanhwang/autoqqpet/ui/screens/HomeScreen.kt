@@ -628,8 +628,13 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                 snap = snap,
                                 dataVersion = live.dataVersion,
                                 backend = backend,
-                                onSelectAction = { action ->
+                                onSelectAction8h = { action ->
                                     backend.setFatigueAction(action)
+                                    if (action == "collect_cards") backend.requestCardPreview(force = false)
+                                    live.refresh()
+                                },
+                                onSelectAction12h = { action ->
+                                    backend.setHeavyFatigueAction(action)
                                     if (action == "collect_cards") backend.requestCardPreview(force = false)
                                     live.refresh()
                                 },
@@ -909,11 +914,11 @@ internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String
         val card = s.card
         val reason = card?.reason?.trim().orEmpty()
         when (card?.phase) {
-            "done" -> return Triple("纪念卡已集齐", reason.ifEmpty { "目标纪念卡已全部集齐" }, "success")
-            "blocked" -> return Triple("纪念卡暂缓", reason.ifEmpty { defaultSub }, "warning")
+            "done" -> return Triple("纪念册已集齐", reason.ifEmpty { "目标纪念册已全部集齐" }, "success")
+            "blocked" -> return Triple("纪念册暂缓", reason.ifEmpty { defaultSub }, "warning")
             "rotating" -> return Triple("等待换池收集", reason.ifEmpty { defaultSub }, "accent")
-            "syncing" -> return Triple("同步纪念卡图鉴", reason.ifEmpty { "正在读取各职业纪念卡进度" }, "accent")
-            else -> if (reason.isNotEmpty()) return Triple("收集纪念卡", reason, "accent")
+            "syncing" -> return Triple("同步纪念册图鉴", reason.ifEmpty { "正在读取成长纪念册进度" }, "accent")
+            else -> if (reason.isNotEmpty()) return Triple("收集纪念册", reason, "accent")
         }
     }
     return Triple("稍作休息", defaultSub, "accent")
@@ -1205,8 +1210,8 @@ private fun alertTitle(id: String, text: String = ""): String = when (id) {
         else -> "本周冲榜已定榜"
     }
     "card_done" -> when {
-        text.contains("自动切换") -> "纪念卡已集齐 · 已自动切换"
-        else -> "纪念卡已集齐"
+        text.contains("自动切换") -> "纪念册已集齐 · 已自动切换"
+        else -> "纪念册已集齐"
     }
     else -> "需要你看一眼"
 }
@@ -1417,25 +1422,40 @@ private fun Today(snap: PetSnapshot) {
             // 只算已完成：次数与时长同源。某一类次数为 0 且时长为 0 → 不显示它的时长，构成条也不画
             val swSec = t?.let { if (it.studyWorkSec >= 0) it.studyWorkSec else it.studyWorkMinutes * 60 } ?: 0
             val advSec = t?.let { if (it.adventureSec >= 0) it.adventureSec else it.adventureMinutes * 60 } ?: 0
+            val hiredWork = t?.hiredWork ?: 0
+            val hiredSec = t?.hiredSec ?: 0
             val swShown = t != null && (t.study + t.work > 0 || swSec > 0)
             val advShown = t != null && (t.adventure > 0 || advSec > 0)
+            val hiredShown = t != null && (hiredWork > 0 || hiredSec > 0)
             if (t == null) {
                 Text("今天的数据还没同步过来", style = AevumType.label, color = c.inkMuted)
-            } else if (!swShown && !advShown) {
+            } else if (!swShown && !advShown && !hiredShown) {
                 Text("今天还没有完成的任务", style = AevumType.label, color = c.inkMuted)
             } else {
-                val sw = if (swShown) swSec.toFloat() else 0f
-                val adv = if (advShown) advSec.toFloat() else 0f
-                val total = (sw + adv).coerceAtLeast(1f)
-                Row(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(50)).background(c.sunken)) {
-                    if (sw > 0f) Box(Modifier.weight(sw / total).fillMaxSize().background(c.accent))
-                    if (adv > 0f) Box(Modifier.weight(adv / total).fillMaxSize().background(c.adventure))
+                if (swShown || advShown) {
+                    val sw = if (swShown) swSec.toFloat() else 0f
+                    val adv = if (advShown) advSec.toFloat() else 0f
+                    val total = (sw + adv).coerceAtLeast(1f)
+                    Row(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(50)).background(c.sunken)) {
+                        if (sw > 0f) Box(Modifier.weight(sw / total).fillMaxSize().background(c.accent))
+                        if (adv > 0f) Box(Modifier.weight(adv / total).fillMaxSize().background(c.adventure))
+                    }
+                    Spacer(Modifier.height(Space.sm))
+                    Row(Modifier.fillMaxWidth()) {
+                        if (swShown) Text("学工 ${Copy.durationSec(swSec)}", style = AevumType.label, color = c.inkMuted, modifier = Modifier.weight(1f))
+                        else Spacer(Modifier.weight(1f))
+                        if (advShown) Text("冒险 ${Copy.durationSec(advSec)}", style = AevumType.label, color = c.inkMuted)
+                    }
                 }
-                Spacer(Modifier.height(Space.sm))
-                Row(Modifier.fillMaxWidth()) {
-                    if (swShown) Text("学工 ${Copy.durationSec(swSec)}", style = AevumType.label, color = c.inkMuted, modifier = Modifier.weight(1f))
-                    else Spacer(Modifier.weight(1f))
-                    if (advShown) Text("冒险 ${Copy.durationSec(advSec)}", style = AevumType.label, color = c.inkMuted)
+                if (hiredShown) {
+                    if (swShown || advShown) Spacer(Modifier.height(Space.xs))
+                    val hiredText = buildString {
+                        append("被雇佣")
+                        if (hiredWork > 0) append(" ${hiredWork} 次")
+                        if (hiredSec > 0) append(" · ${Copy.durationSec(hiredSec)} / 4小时")
+                        append("（独立上限，不计入自家学工疲劳）")
+                    }
+                    Text(hiredText, style = AevumType.caption, color = c.inkMuted)
                 }
             }
         }
@@ -1631,32 +1651,38 @@ private fun ForceRestartQQBar(
 }
 
 /**
- * 首页「疲劳后动作」快捷卡片：挂在「怎么干活」卡片区下方（冲榜与手动【纪念卡】模式隐藏，优先级仅低于冲榜与手动纪念卡）。
- * 支持三挡切换：
- * - `none`：跟随原模式；
- * - `study_unfinished`：满 8 小时后优先补修未结课课程拿结课额外属性奖励；
- * - `collect_cards`：前 8 小时走原模式赚满收益，满 8 小时后自动转刷未集齐职业纪念卡。
+ * 首页「疲劳后动作」快捷卡片：挂在「怎么干活」卡片区下方（冲榜与手动【纪念册】模式隐藏，优先级仅低于冲榜与手动纪念册）。
+ * 支持双阈值独立配置：
+ * - **到达 8h 疲劳线**（满 8 小时，进入轻度疲劳）：`none` 跟随 / `study_unfinished` 补未结课 / `collect_cards` 刷纪念册 / `adventure` 去冒险；
+ * - **到达 12h 重度疲劳线**（满 12 小时，进入一折重度疲劳）：`none` 延续 / `study_unfinished` 补未结课 / `collect_cards` 刷纪念册 / `adventure` 去冒险。
  */
 @Composable
 private fun FatiguePostActionCard(
     snap: PetSnapshot,
     dataVersion: Int,
     backend: Backend,
-    onSelectAction: (String) -> Unit,
+    onSelectAction8h: (String) -> Unit,
+    onSelectAction12h: (String) -> Unit,
     onSelectAttr: (String) -> Unit,
     onRefresh: () -> Unit,
 ) {
     val c = Aevum.colors
     val reduced = reducedMotion
-    val action = snap.fatigueAction.ifBlank { "none" }
-    val enabled = action != "none"
+    val action8 = snap.fatigueAction.ifBlank { "none" }
+    val action12 = snap.heavyFatigueAction.ifBlank { "none" }
+    val enabled = action8 != "none" || action12 != "none"
+    val needsStudyAttr = action8 == "study_unfinished" || action12 == "study_unfinished"
+    val needsCards = action8 == "collect_cards" || action12 == "collect_cards"
+    val needsAdvHint = action8 == "adventure" || action12 == "adventure"
     val todayMin = snap.today?.planningStudyWorkMinutes ?: snap.today?.studyWorkMinutes ?: 0
-    val isTiredNow = snap.today?.tired == true || todayMin >= io.github.juwanhwang.autoqqpet.optimizer.FATIGUE_CAP_MIN
+    val isHeavyNow = todayMin >= io.github.juwanhwang.autoqqpet.optimizer.HEAVY_FATIGUE_CAP_MIN
+    val isTiredNow = isHeavyNow || snap.today?.tired == true || todayMin >= io.github.juwanhwang.autoqqpet.optimizer.FATIGUE_CAP_MIN
     val statusBadge = when {
         !enabled -> null
-        isTiredNow -> "已疲劳 · 接管中"
-        todayMin > 0 -> "今日 ${Copy.duration(todayMin)} / 8小时"
-        else -> "满 8 小时自动接管"
+        isHeavyNow -> "已达 12h 重度疲劳"
+        isTiredNow -> if (action12 != "none") "已疲劳 · ${Copy.duration(todayMin)}/12h" else "已疲劳 · 接管中"
+        todayMin > 0 -> "今日 ${Copy.duration(todayMin)} / 8h·12h"
+        else -> "8h / 12h 自动接管"
     }
     Column {
         SectionLabel(
@@ -1668,27 +1694,71 @@ private fun FatiguePostActionCard(
             },
         )
         AevumCard(contentPadding = PaddingValues(Space.lg)) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = Space.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Glyphs.Moon, null, tint = if (isTiredNow && !isHeavyNow) c.accent else c.inkMuted, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("到达 8h 疲劳线", style = AevumType.label, color = c.ink, modifier = Modifier.weight(1f))
+                Text("进入轻度疲劳", style = AevumType.caption, color = c.inkMuted)
+            }
             SegmentedPicker(
                 options = listOf(
-                    SegmentOption("none", "跟随原模式"),
-                    SegmentOption("study_unfinished", "补修未结课"),
-                    SegmentOption("collect_cards", "刷纪念卡"),
+                    SegmentOption("none", "跟随"),
+                    SegmentOption("study_unfinished", "补未结课"),
+                    SegmentOption("collect_cards", "刷纪念册"),
+                    SegmentOption("adventure", "去冒险"),
                 ),
-                selectedKey = action,
-                onSelect = onSelectAction,
-                contentDescription = "疲劳后动作",
+                selectedKey = action8,
+                onSelect = onSelectAction8h,
+                contentDescription = "到达 8h 疲劳线后动作",
             )
-            if (action == "none") {
+
+            Spacer(Modifier.height(Space.md))
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = Space.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Glyphs.Moon, null, tint = if (isHeavyNow) c.accent else c.inkMuted, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("到达 12h 重度疲劳线", style = AevumType.label, color = c.ink, modifier = Modifier.weight(1f))
+                Text("进入一折时段", style = AevumType.caption, color = c.inkMuted)
+            }
+            SegmentedPicker(
+                options = listOf(
+                    SegmentOption("none", "延续"),
+                    SegmentOption("study_unfinished", "补未结课"),
+                    SegmentOption("collect_cards", "刷纪念册"),
+                    SegmentOption("adventure", "去冒险"),
+                ),
+                selectedKey = action12,
+                onSelect = onSelectAction12h,
+                contentDescription = "到达 12h 重度疲劳线后动作",
+            )
+
+            if (!enabled) {
                 Spacer(Modifier.height(Space.xs))
                 Text(
-                    "前 8 小时满档跑原模式；可选满 8 小时疲劳后自动转去「补修未结课课程」或「刷纪念卡」。",
+                    "可分别设置学工满 8 小时（轻度疲劳）与满 12 小时（一折重度疲劳）后的自动接管动作；12h 选「延续」则保持 8h 或原模式不变。",
+                    style = AevumType.caption,
+                    color = c.inkMuted,
+                    modifier = Modifier.padding(horizontal = Space.xs),
+                )
+            } else if (needsAdvHint && !needsStudyAttr && !needsCards) {
+                Spacer(Modifier.height(Space.xs))
+                val advName = snap.autoAdvName.ifBlank { snap.advOnlyName }
+                val advNote = if (advName.isNotBlank()) "优先刷「$advName」" else "自动选时薪最高冒险"
+                Text(
+                    "达到对应疲劳线后自动改刷冒险（$advNote，不受疲劳打折，受每日上限与不跨 0 点保护）。",
                     style = AevumType.caption,
                     color = c.inkMuted,
                     modifier = Modifier.padding(horizontal = Space.xs),
                 )
             }
+
             AnimatedVisibility(
-                visible = action == "study_unfinished",
+                visible = needsStudyAttr,
                 enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                 exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
             ) {
@@ -1725,7 +1795,7 @@ private fun FatiguePostActionCard(
                 }
             }
             AnimatedVisibility(
-                visible = action == "collect_cards",
+                visible = needsCards,
                 enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                 exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
             ) {

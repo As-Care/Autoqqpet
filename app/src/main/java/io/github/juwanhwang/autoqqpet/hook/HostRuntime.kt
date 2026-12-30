@@ -95,12 +95,17 @@ object HostRuntime {
     )
     internal val cardPreviewKeys = setOf(
         SettingKeys.ADV_MODE.key,
+        SettingKeys.CARD_TRACK.key,
         SettingKeys.CARD_CAREER.key,
+        SettingKeys.CARD_SCHOOL_STAGE.key,
+        SettingKeys.CARD_STUDY_ATTR.key,
+        SettingKeys.CARD_STUDY_GRADUATE_ON.key,
         SettingKeys.CARD_STRATEGY.key,
         SettingKeys.CARD_FREE_REFRESH.key,
         SettingKeys.CARD_TICKET_REFRESH.key,
         SettingKeys.CARD_AFTER_DONE.key,
         SettingKeys.FATIGUE_ACTION.key,
+        SettingKeys.HEAVY_FATIGUE_ACTION.key,
     )
     private val careerPreviewLock = Any()
     private val cardPreviewLock = Any()
@@ -109,6 +114,7 @@ object HostRuntime {
     @Volatile private var lastCareerPreviewFetchOwner = ""
     @Volatile private var lastCardPreviewFetchAt = 0L
     @Volatile private var lastCardPreviewFetchOwner = ""
+    @Volatile private var lastCardPreviewFetchScope = ""
     /** 切号后重建 FriendManager 的回调（由 HostEntry 注入）。 */
     @Volatile internal var onAccountSwitchedFriends: (() -> Unit)? = null
     /** 仅单测注入 Context 使用；生产环境恒为 null。 */
@@ -122,6 +128,7 @@ object HostRuntime {
         synchronized(cardPreviewLock) {
             lastCardPreviewFetchAt = 0L
             lastCardPreviewFetchOwner = ""
+            lastCardPreviewFetchScope = ""
         }
     }
 
@@ -198,7 +205,13 @@ object HostRuntime {
         view.ensureJobTreeOwner(owner)
         val target = currentCareerTargetIfActive() ?: return false
         if (owner != view.jobTreeOwner) return false
-        val tree = view.jobTree ?: return false
+        val rawTree = view.jobTree ?: return false
+        val studyDetails = view.studyAlbumDetails.mapValues { it.value.detail }
+        val tree = if (studyDetails.isNotEmpty()) {
+            rawTree.withHiddenGildedFallbacksFromAlbums(view.studyAlbumList, studyDetails)
+        } else {
+            rawTree
+        }
         val unlock = StatusSnapshot.buildUnlockSummary(runner?.config, daily, view.unlockSummary)
         view.unlockSummary = unlock
         val at = view.jobTreeAt.takeIf { it > 0L } ?: System.currentTimeMillis()
@@ -437,7 +450,15 @@ object HostRuntime {
             val prev = lastObservedMode
             val targetChanged = cfg.careerMode && runner?.config?.let { it.careerMode && it.careerTarget != cfg.careerTarget } == true
             val rankTrackChanged = cfg.rankMode && runner?.config?.let { it.rankMode && it.rankTrack != cfg.rankTrack } == true
-            val cardCareerChanged = cfg.cardMode && runner?.config?.let { it.cardMode && it.cardCareer != cfg.cardCareer } == true
+            val cardCareerChanged = cfg.cardMode && runner?.config?.let {
+                it.cardMode && (
+                    it.cardTrack != cfg.cardTrack ||
+                        it.cardCareer != cfg.cardCareer ||
+                        it.cardSchoolStage != cfg.cardSchoolStage ||
+                        it.cardStudyAttr != cfg.cardStudyAttr ||
+                        it.cardStudyGraduateOn != cfg.cardStudyGraduateOn
+                    )
+            } == true
             if ((prev != null && prev != cfg.mode) || targetChanged || rankTrackChanged || cardCareerChanged) {
                 modeEpoch.incrementAndGet()
             }
@@ -713,7 +734,7 @@ object HostRuntime {
     }
 
     /**
-     * 纪念卡目标集齐后的自动切挡（严格防误覆盖）：
+     * 纪念册目标集齐后的自动切挡（严格防误覆盖）：
      * 在锁内验证 `modeEpoch == expectedEpoch` 且当前持久化 `adv_mode == "card"`。
      */
     fun autoSwitchFromCard(targetMode: String, expectedEpoch: Long, reason: String): Boolean {
@@ -722,7 +743,7 @@ object HostRuntime {
             val sp = settings() ?: return false
             val curMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
             if (modeEpoch.get() != expectedEpoch || curMode != "card") {
-                logLine("🛡 用户已手动切换模式，跳过纪念卡集齐自动切挡（当前=${advModeCn(curMode)}，期望代号=$expectedEpoch/当前=${modeEpoch.get()}）")
+                logLine("🛡 用户已手动切换模式，跳过纪念册集齐自动切挡（当前=${advModeCn(curMode)}，期望代号=$expectedEpoch/当前=${modeEpoch.get()}）")
                 return false
             }
             persist(
@@ -748,14 +769,14 @@ object HostRuntime {
         alerts.set(Alerts.CARD_DONE, alertMsg, Alerts.Level.INFO, incident = "switched_${sanitized}_${expectedEpoch}")
         logLine("🎴 $alertMsg")
         rebuildRunner()
-        sendStatus("纪念卡已集齐，已切换为${advModeCn(sanitized)}")
-        rearmSoon("纪念卡集齐自动切挡")
+        sendStatus("纪念册已集齐，已切换为${advModeCn(sanitized)}")
+        rearmSoon("纪念册集齐自动切挡")
         return true
     }
 
     /**
-     * 轻量只读刷新纪念卡图鉴进度预览（仅走 `0x9fbf_0` + 必要时 1 包 `0x9fc2_0`，绝不发写包）：
-     * - 供切换到【纪念卡】模式、疲劳后选择【刷纪念卡】、或手动点击「刷新图鉴进度」时即时渲染进度卡片。
+     * 轻量只读刷新纪念册图鉴进度预览（仅走 `0x9fbf_0` + 必要时 1 包目录读，绝不发写包）：
+     * - 供切换到【纪念册】模式、切换收集类型（打工职业/学习学园/全部）、疲劳后选择【刷纪念册】、或手动点击「刷新图鉴」时即时渲染进度卡片。
      */
     fun refreshCardPreview(
         forceFetch: Boolean = false,
@@ -768,12 +789,21 @@ object HostRuntime {
         val owner = currentCareerOwner()
         view.ensureJobTreeOwner(owner)
         val now = System.currentTimeMillis()
-        val stale = view.cardAlbumList == null || (now - view.cardAlbumListAt) > CAREER_PREVIEW_STALE_MS ||
-            view.cardSnapshot == null || view.cardSnapshot?.targetCareerType != cfg.cardCareer
+        val track = io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.Track.of(cfg.cardTrack)
+        val workMissing = track.includesWork && (view.cardAlbumList == null || (now - view.cardAlbumListAt) > CAREER_PREVIEW_STALE_MS)
+        val studyMissing = track.includesStudy && (view.studyAlbumList == null || (now - view.studyAlbumListAt) > CAREER_PREVIEW_STALE_MS)
+        val fetchScope = "${cfg.cardTrack}|${cfg.cardCareer}|${cfg.cardSchoolStage}|${cfg.cardStudyAttr}|${cfg.cardStudyGraduateOn}"
+        val stale = workMissing || studyMissing ||
+            view.cardSnapshot == null ||
+            view.cardSnapshot?.track != cfg.cardTrack ||
+            view.cardSnapshot?.targetCareerType != cfg.cardCareer ||
+            view.cardSnapshot?.targetSchoolStage != cfg.cardSchoolStage ||
+            (lastCardPreviewFetchScope.isNotEmpty() && lastCardPreviewFetchScope != fetchScope)
         if (!forceFetch && !stale) return true
-        val throttledSameOwner = (owner.isEmpty() || owner == lastCardPreviewFetchOwner) &&
+        val throttledSameScope = (owner.isEmpty() || owner == lastCardPreviewFetchOwner) &&
+            fetchScope == lastCardPreviewFetchScope &&
             (now - lastCardPreviewFetchAt in 0L until CAREER_PREVIEW_THROTTLE_MS)
-        if (!forceFetch && throttledSameOwner) return false
+        if (!forceFetch && throttledSameScope) return false
 
         fun doFetch(): Boolean {
             val host = service ?: return false
@@ -782,11 +812,14 @@ object HostRuntime {
             val fetchStart = System.currentTimeMillis()
             synchronized(cardPreviewLock) {
                 val sameOwner = fetchOwner.isEmpty() || fetchOwner == lastCardPreviewFetchOwner
-                if (!forceFetch && sameOwner && fetchStart - lastCardPreviewFetchAt in 0L until CAREER_PREVIEW_THROTTLE_MS) {
+                if (!forceFetch && sameOwner && fetchScope == lastCardPreviewFetchScope &&
+                    fetchStart - lastCardPreviewFetchAt in 0L until CAREER_PREVIEW_THROTTLE_MS
+                ) {
                     return false
                 }
                 lastCardPreviewFetchAt = fetchStart
                 lastCardPreviewFetchOwner = fetchOwner
+                lastCardPreviewFetchScope = fetchScope
             }
             val r = runner ?: return false
             val ok = runCatching { r.refreshCardPreviewNow(forceFetch = forceFetch) }.getOrDefault(false)
@@ -928,7 +961,7 @@ object HostRuntime {
         "auto" -> "最优调度"
         "career" -> "开职业"
         "rank" -> "冲榜"
-        "card" -> "纪念卡"
+        "card" -> "纪念册"
         "only" -> "只重复冒险"
         "work" -> "工作优先"
         "custom" -> "自定义排班"

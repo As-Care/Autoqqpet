@@ -41,10 +41,14 @@ data class Decision(
     val minDurationSec: Long = 0L,
     /** 单次任务允许的最大时长秒数（用于最优排班/最优调度/开职业打工午夜不跨 0 点与冲榜尾盘约束；0=不限）。 */
     val maxDurationSec: Long = 0L,
-    /** 自定义排班钉住的 v2701 学园阶段（1初级/2中级/3高级/4进修；0=跟随宠物当前最高学园）。 */
+    /** 自定义排班或开职业必修课钉住的 v2701 学园阶段（1初级/2中级/3高级/4进修；0=跟随宠物当前最高学园）。 */
     val schoolStage: Int = 0,
-    /** 自定义排班钉住的 v2701 学园年级（1..16；0=跟随目标学园当前年级）。 */
+    /** 自定义排班或开职业必修课钉住的 v2701 学园年级（1..16；0=跟随目标学园当前年级）。 */
     val schoolGrade: Int = 0,
+    /** 强制按 [v2701EventId] 精确钉选该门课程（即使已结课进入「进阶学习」也不替换，用于开职业前置必修课等场景）。 */
+    val pinExactEvent: Boolean = false,
+    /** 排班「补修未结课」等跨学园预解析出的目标 v2701 课程，供 startMain 直接复用零重复发包。 */
+    val preResolvedV2701Study: io.github.juwanhwang.autoqqpet.pet.V2701StudyOffer? = null,
 )
 
 /** 快照：喂给规划器的实时状态。 */
@@ -205,6 +209,41 @@ class DayPlanner(
         return (within + (durationMin - within) * CROSS_PENALTY) / durationMin
     }
 
+    /**
+     * 在已筛选的同目标属性候选课程池中择优（最优调度 / 自定义排班普通学习步共用）：
+     *  - 若存在尚未结课的 v2701 课程，且其每小时纯属性产出不低于全池最优的 90%，
+     *    优先从未结课课程中挑（先按距离结课剩余课时最少，再按综合 `courseRate` 最高、学费更低），
+     *    避免学完第 1 门后一直卡在已结课课程、不去学第 2 门拿结课属性奖励并解锁后续课程；
+     *  - 若全部已结课（或旧版无结课轨道），沿用原有 `courseRate` 最高口径。
+     */
+    internal fun pickBestStudyCourse(
+        pool: List<CourseInfo>,
+        fatigueMin: Int = 0,
+        fatigueTextSubs: Set<Long> = emptySet(),
+    ): CourseInfo? {
+        if (pool.isEmpty()) return null
+        fun factorOf(c: CourseInfo): Double =
+            if (fatigueMin > 0 || fatigueTextSubs.isNotEmpty()) {
+                crossFactor(c.durationMin, fatigueMin, c.subEventType in fatigueTextSubs)
+            } else 1.0
+        fun rawPerHour(c: CourseInfo): Double =
+            if (c.durationMin <= 0) 0.0 else c.attrGain * factorOf(c) * 60.0 / c.durationMin
+        fun remOf(c: CourseInfo): Int =
+            if (c.hasCompletionBonus && c.remainingLessons > 0) c.remainingLessons else Int.MAX_VALUE
+
+        val maxRaw = pool.maxOf { rawPerHour(it) }
+        val unfinished = pool.filter { c ->
+            c.hasCompletionBonus && (maxRaw <= 0.0 || rawPerHour(c) >= maxRaw * 0.90 - 1e-6)
+        }
+        val activePool = unfinished.ifEmpty { pool }
+        return activePool.maxWithOrNull(
+            compareBy<CourseInfo> { if (it.hasCompletionBonus) 1 else 0 }
+                .thenBy { -remOf(it) }
+                .thenBy { courseRate(it, factorOf(it)) }
+                .thenBy { -it.fee },
+        )
+    }
+
     fun decide(s: Snapshot): Decision {
         // 降效是“按档位”剔除的：只跳过今天被削的那几条，没被削的（往往是短档）照做。
         val freshCourses = s.courses.filterNot { it.subEventType in s.penalizedSubs }
@@ -214,14 +253,14 @@ class DayPlanner(
         if (!s.feedBlocked && s.stamina < staminaFloor) return Decision(Kind.FEED, "biscuit", "体力${s.stamina}<地板，先喂", trace = "照顾优先：体力${s.stamina}<地板${staminaFloor}（未参比学工）", cause = "照顾·体力")
         if (!s.bathBlocked && s.clean < cleanFloor) return Decision(Kind.BATH, "soap", "清洁${s.clean}<地板，先洗", trace = "照顾优先：清洁${s.clean}<地板${cleanFloor}（未参比学工）", cause = "照顾·清洁")
     
-        // 2) 目标属性最优课（可负担：学费后金币仍 >= 预留）
+        // 2) 目标属性最优课（可负担：学费后金币仍 >= 预留；同属性收益相当时优先未结课课程自动顺延解锁下一门）
         val affordableCourses = freshCourses.filter {
             it.canDo && it.durationMin > 0 && (s.gold - it.fee) >= goldReserve
         }
         val attrOrder = studyAttrOrder.ifEmpty { listOf(targetAttr) }
         val targetCourses = attrOrder.firstNotNullOfOrNull { a -> affordableCourses.filter { it.attr == a }.ifEmpty { null } } ?: emptyList()
         val studyPool = targetCourses.ifEmpty { affordableCourses.filter { it.attr == Attr.RANDOM } }
-        val bestStudy = studyPool.maxByOrNull { courseRate(it, crossFactor(it.durationMin, s.fatigueMin, it.subEventType in s.fatigueTextSubs)) }
+        val bestStudy = pickBestStudyCourse(studyPool, s.fatigueMin, s.fatigueTextSubs)
 
         // 3) 候选池：学习/冒险/打工折算成同一量纲（目标属性等效/小时）
         val cands = ArrayList<Cand>()
@@ -360,6 +399,8 @@ class DayPlanner(
     private fun freshOf(s: Snapshot): List<CourseInfo> = s.courses.filterNot { it.subEventType in s.penalizedSubs }
 }
 
-/** 8 小时疲劳线（分钟）与跨线部分的收益系数（真机 10-12：30min 课 60→16/h ≈ 0.27）。 */
+/** 8 小时疲劳线（分钟）、12 小时重度疲劳线（分钟，进入一折时段）、被雇佣独立 4 小时不疲劳上限（分钟）与跨线部分的收益系数（真机 10-12：30min 课 60→16/h ≈ 0.27）。 */
 const val FATIGUE_CAP_MIN = 480
+const val HEAVY_FATIGUE_CAP_MIN = 720
+const val HIRED_FATIGUE_CAP_MIN = 240
 const val CROSS_PENALTY = 0.25

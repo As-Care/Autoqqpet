@@ -84,16 +84,21 @@ class SideTasks(
 
     /**
      * 离下一次福袋扫描还有多久（主循环拿它把唤醒提前到扫描点，保证间隔是真的）。
-     * 没开福袋 / 好友通道不在 / 今天已领到上限 → 不用为它醒，返回 [Long.MAX_VALUE]。
+     * 没开福袋 / 好友通道不在 / 今天已领到用户上限或服务端每日开袋上限（如 code=135098） / 当日风控熔断 → 不用为它醒，返回 [Long.MAX_VALUE]；
+     * 处于风控/频控冷却中 → 返回冷却剩余时间与扫描间隔的较大值，绝不提前唤醒刷包。
      */
     fun coinBagWaitMs(now: Long = System.currentTimeMillis()): Long {
-        if (!config.coinBagOn || friends == null) return Long.MAX_VALUE
+        val f = friends ?: return Long.MAX_VALUE
+        if (!config.coinBagOn) return Long.MAX_VALUE
         val cap = config.coinBagMaxPerDay
         if (cap > 0 && daily.count("coinbag") >= cap) return Long.MAX_VALUE
+        if (daily.isFriendCoinBagCappedToday() || f.isFriendCoinBagCappedToday()) return Long.MAX_VALUE
+        val backoffWait = f.coinBagBackoffWaitMs(now)
+        if (backoffWait == Long.MAX_VALUE) return Long.MAX_VALUE
         val next = nextDue["coinbag"] ?: 0L
-        if (next > 0L) return (next - now).coerceAtLeast(0L)
-        val every = config.coinBagEveryMin.coerceAtLeast(1) * 60_000L
-        return waitUntil(last["coinbag"] ?: 0L, every, now)
+        val intervalWait = if (next > 0L) (next - now).coerceAtLeast(0L)
+        else waitUntil(last["coinbag"] ?: 0L, config.coinBagEveryMin.coerceAtLeast(1) * 60_000L, now)
+        return maxOf(intervalWait, backoffWait)
     }
 
     /**
@@ -167,10 +172,17 @@ class SideTasks(
                     oneClickCap = config.friendOneClickMaxPerDay, push = config.feedPushOn)
                 if (n > 0) "代照顾好友 $n 次" else null
             }
-            step(config.coinBagOn && due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L)) {
+            step(
+                config.coinBagOn &&
+                    !daily.isFriendCoinBagCappedToday() &&
+                    !f.isFriendCoinBagCappedToday() &&
+                    f.coinBagBackoffWaitMs() <= 0L &&
+                    (config.coinBagMaxPerDay <= 0 || daily.count("coinbag") < config.coinBagMaxPerDay) &&
+                    due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L),
+            ) {
                 val n = f.coinBagRound(
                     cap = config.coinBagMaxPerDay,
-                    perRound = maxOf(config.sparkPerRound, 20),
+                    perRound = config.sparkPerRound.coerceIn(4, 10),
                     shareDoubleOn = config.coinBagShareDoubleOn,
                     shareTargetUin = config.coinBagShareTargetUin,
                 )

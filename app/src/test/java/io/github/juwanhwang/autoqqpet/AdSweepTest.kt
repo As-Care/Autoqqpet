@@ -144,4 +144,66 @@ class AdSweepTest {
         assertEquals(0, finished.pending)
         assertEquals(listOf("6400_10", "6400_10"), calls)
     }
+
+    @Test fun studyScopeClaimsV2701StudyAndSwitchingScopeResetsCursorWithoutReclaimingDone() {
+        val work1 = OutingRecord("6400_10_w1", "美术馆布展", 1, "", 500)
+        val studyNew1 = OutingRecord("6100_10_s1", "跨栏进阶训练", 1, "", 400)
+        val studyLegacy = OutingRecord("6100_legacy_uuid", "旧版学习", 1, "", 300)
+        val work2 = OutingRecord("6400_w2", "老打工", 1, "", 200)
+        val studyNew2 = OutingRecord("6100_10_s2", "素描基础", 1, "", 100)
+        val allPages = listOf(work1, studyNew1, studyLegacy, work2, studyNew2)
+
+        assertTrue(AdHistorySweeper.isEligibleStoryId("6100_10_s1", AdHistorySweeper.SweepScope.STUDY))
+        assertFalse(AdHistorySweeper.isEligibleStoryId("6100_legacy_uuid", AdHistorySweeper.SweepScope.STUDY))
+        assertFalse(AdHistorySweeper.isEligibleStoryId("6400_10_w1", AdHistorySweeper.SweepScope.STUDY))
+        assertTrue(AdHistorySweeper.isEligibleStoryId("6100_10_s1", AdHistorySweeper.SweepScope.ALL))
+        assertTrue(AdHistorySweeper.isEligibleStoryId("6400_10_w1", AdHistorySweeper.SweepScope.ALL))
+        assertEquals(RewardAdApi.TYPE_STUDY_V2701, RewardAdApi.storyRewardType("6100_10_s1"))
+        assertEquals(RewardAdApi.TYPE_STORY_COIN, RewardAdApi.storyRewardType("6400_10_w1"))
+
+        // 0. 模拟旧版 v2.2.32 仅打工断点（无 scan_scope 键但有历史游标 200ms）：升级后切「打工+学习」应重置游标并扫到近期学习
+        app.getSharedPreferences("autoqqpet_ad_history", Context.MODE_PRIVATE).edit()
+            .clear()
+            .putLong("scan_cursor_ms", 200L)
+            .putString("done_csv", "6400_10_w1")
+            .commit()
+        val upgradedClaimed = mutableListOf<String>()
+        val pageLoader: (Int, Long) -> OutingPage = { _, cursor ->
+            val items = if (cursor == 0L) allPages else allPages.filter { it.atMs < cursor }
+            OutingPage(items)
+        }
+        val upgraded = AdHistorySweeper(app, {}, {}, { "pet" }, pageLoader) { _, id, _, _ ->
+            upgradedClaimed += id
+            success
+        }.sweep(maxScan = 10, scope = AdHistorySweeper.SweepScope.ALL)
+        assertEquals(3, upgraded.ok)
+        assertEquals(listOf("6100_10_s1", "6400_w2", "6100_10_s2"), upgradedClaimed)
+
+        // 清空后验证 仅打工 → 仅学习 → 打工+学习 切换闭环
+        app.getSharedPreferences("autoqqpet_ad_history", Context.MODE_PRIVATE).edit().clear().commit()
+        val claimed = mutableListOf<String>()
+        val claimer: (String, String, Boolean, () -> Boolean) -> AdResult = { _, id, _, _ ->
+            claimed += id
+            success
+        }
+
+        // 1. 先按「仅打工」扫完全部历史
+        val workOutcome = AdHistorySweeper(app, {}, {}, { "pet" }, pageLoader, claimer)
+            .sweep(maxScan = 10, scope = AdHistorySweeper.SweepScope.WORK)
+        assertEquals(2, workOutcome.ok)
+        assertEquals(listOf("6400_10_w1", "6400_w2"), claimed)
+
+        // 2. 切到「仅学习」：自动重置游标补扫近期新版学习（6100_10_*），跳过旧版 6100_<uuid>
+        val studyOutcome = AdHistorySweeper(app, {}, {}, { "pet" }, pageLoader, claimer)
+            .sweep(maxScan = 10, scope = AdHistorySweeper.SweepScope.STUDY)
+        assertEquals(2, studyOutcome.ok)
+        assertEquals(listOf("6400_10_w1", "6400_w2", "6100_10_s1", "6100_10_s2"), claimed)
+
+        // 3. 再切到「打工 + 学习」：done_csv 共享保留，已领过的 4 条不会重复补领
+        val allOutcome = AdHistorySweeper(app, {}, {}, { "pet" }, pageLoader, claimer)
+            .sweep(maxScan = 10, scope = AdHistorySweeper.SweepScope.ALL)
+        assertEquals(0, allOutcome.ok)
+        assertEquals(0, allOutcome.tried)
+        assertEquals(4, claimed.size)
+    }
 }

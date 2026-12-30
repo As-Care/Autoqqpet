@@ -403,6 +403,33 @@ class Backend(context: Context) {
         send("red_packet_records_clear")
     }
 
+    /** 读取独立抢红包滚动运行日志（包含模块侧推送唤醒/保活与 QQ 侧跳过/拆包日志，最新在前）。 */
+    fun readRedPacketLogs(): List<io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry> =
+        Store.readRedPacketLogs(ctx)
+
+    /** 静默向 QQ 拉取独立抢红包滚动运行日志并合并到主存。 */
+    fun syncRedPacketLogs(onDone: () -> Unit = {}) {
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            val payload = msg.data.getString("payload").orEmpty()
+            if (payload.isNotBlank() && payload != "[]") {
+                Store.mergeRedPacketLogs(ctx, payload)
+                touched()
+            }
+            onDone()
+            true
+        })
+        send("red_packet_logs_sync") {
+            putExtra("reply", reply)
+        }
+    }
+
+    /** 清空独立抢红包滚动运行日志（同时清理主存与 QQ 本地缓冲）。 */
+    fun clearRedPacketLogs() = guard {
+        Store.clearRedPacketLogs(ctx)
+        touched()
+        send("red_packet_logs_clear")
+    }
+
     /** 手动一键补领 24 小时内历史未领红包（严格遵守黑白名单、慢速 2~3.5s、不发感谢、遇风控即停）。 */
     fun startRedPacketSweep(onDone: (String) -> Unit = {}) {
         if (redPacketSweepStatus?.running == true) return
@@ -572,9 +599,13 @@ class Backend(context: Context) {
     val presetSchedule: String
         get() = prefs.getString(KEY_PRESET_SCHEDULE, Schedule.PRESET_GOLD_SAFE) ?: Schedule.PRESET_GOLD_SAFE
 
-    /** 疲劳后动作（none / study_unfinished）。 */
+    /** 8h 疲劳线后动作（none / study_unfinished / collect_cards / adventure）。 */
     val fatigueAction: String
         get() = prefs.getString(SettingKeys.FATIGUE_ACTION.key, "none") ?: "none"
+
+    /** 12h 重度疲劳线后动作（none / study_unfinished / collect_cards / adventure）。 */
+    val heavyFatigueAction: String
+        get() = prefs.getString(SettingKeys.HEAVY_FATIGUE_ACTION.key, "none") ?: "none"
 
     /** 疲劳后补修未结课课程的属性范围（auto / 力量 / 智力 / 魅力）。 */
     val fatigueStudyAttr: String
@@ -586,6 +617,14 @@ class Backend(context: Context) {
         touched()
         Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.FATIGUE_ACTION.key to value))
         setOpt(SettingKeys.FATIGUE_ACTION.key, value)
+    }
+
+    fun setHeavyFatigueAction(value: String) = guard {
+        if (value !in SettingKeys.HEAVY_FATIGUE_ACTION.choices) return@guard
+        prefs.edit().putString(SettingKeys.HEAVY_FATIGUE_ACTION.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.HEAVY_FATIGUE_ACTION.key to value))
+        setOpt(SettingKeys.HEAVY_FATIGUE_ACTION.key, value)
     }
 
     fun setFatigueStudyAttr(value: String) = guard {
@@ -822,9 +861,21 @@ class Backend(context: Context) {
         setOpt(SettingKeys.RANK_TURBO_ON.key, value)
     }
 
-    /** 「纪念卡」收集模式设置读写（同步本地 prefs + 主存 + QQ setopt）。 */
+    /** 「纪念册」收集模式设置读写（同步本地 prefs + 主存 + QQ setopt）。 */
+    val cardTrack: String
+        get() = SettingKeys.string(prefs, SettingKeys.CARD_TRACK)
+
     val cardCareer: Long
         get() = SettingKeys.long(prefs, SettingKeys.CARD_CAREER)
+
+    val cardSchoolStage: Int
+        get() = SettingKeys.int(prefs, SettingKeys.CARD_SCHOOL_STAGE)
+
+    val cardStudyAttr: String
+        get() = SettingKeys.string(prefs, SettingKeys.CARD_STUDY_ATTR)
+
+    val cardStudyGraduateOn: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.CARD_STUDY_GRADUATE_ON)
 
     val cardStrategy: String
         get() = SettingKeys.string(prefs, SettingKeys.CARD_STRATEGY)
@@ -841,12 +892,43 @@ class Backend(context: Context) {
     val cardPrevMode: String
         get() = SettingKeys.string(prefs, SettingKeys.CARD_PREV_MODE)
 
+    fun setCardTrack(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.CARD_TRACK, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.CARD_TRACK.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_TRACK.key to v))
+        setOpt(SettingKeys.CARD_TRACK.key, v)
+    }
+
     fun setCardCareer(value: Long) = guard {
         val v = value.coerceAtLeast(0L)
         prefs.edit().putLong(SettingKeys.CARD_CAREER.key, v).apply()
         touched()
         Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_CAREER.key to v))
         setOpt(SettingKeys.CARD_CAREER.key, v.toString())
+    }
+
+    fun setCardSchoolStage(value: Int) = guard {
+        val v = (SettingKeys.coerce(SettingKeys.CARD_SCHOOL_STAGE, value) as? Int) ?: return@guard
+        prefs.edit().putInt(SettingKeys.CARD_SCHOOL_STAGE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_SCHOOL_STAGE.key to v))
+        setOpt(SettingKeys.CARD_SCHOOL_STAGE.key, v.toString())
+    }
+
+    fun setCardStudyAttr(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.CARD_STUDY_ATTR, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.CARD_STUDY_ATTR.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_STUDY_ATTR.key to v))
+        setOpt(SettingKeys.CARD_STUDY_ATTR.key, v)
+    }
+
+    fun setCardStudyGraduateOn(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.CARD_STUDY_GRADUATE_ON.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_STUDY_GRADUATE_ON.key to value))
+        setOpt(SettingKeys.CARD_STUDY_GRADUATE_ON.key, value)
     }
 
     fun setCardStrategy(value: String) = guard {
@@ -1286,9 +1368,10 @@ class Backend(context: Context) {
     /** 历史广告补领：查询当前进度。 */
     fun queryAdSweep() = send(AdSweepState.CMD_STATUS)
 
-    /** 历史广告补领：开始一轮（QQ 侧在后台跑，进度走广播）。每条数可在设置里调（默认 500）。 */
+    /** 历史广告补领：开始一轮（QQ 侧在后台跑，进度走广播）。扫描条数与范围（打工/学习/全部）可在页面里调。 */
     fun startAdSweep() = send("adall") {
         putExtra("max", prefs.getInt(SettingKeys.AD_SWEEP_MAX.key, 500))
+        putExtra("kind", prefs.getString(SettingKeys.AD_SWEEP_KIND.key, "all") ?: "all")
         putExtra("background", if (prefs.getBoolean(SettingKeys.AD_BACKGROUND_CLAIM_ON.key, false)) "1" else "0")
     }
     fun cancelAdSweep(startedAt: Long) = send("adsweepstop") { putExtra("startedAt", startedAt) }

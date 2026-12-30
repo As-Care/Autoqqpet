@@ -69,9 +69,39 @@ object StudyOfferPolicy {
         val reason: String = "",
     )
 
-    /** 判定当前是否已进入疲劳期（满 8 小时 480 分钟或服务端已确认整体疲劳），可触发疲劳后动作。 */
+    /** 判定当前是否已进入 8 小时轻度疲劳线（满 8 小时 480 分钟或服务端已确认整体疲劳）。 */
     fun isFatiguedForPostAction(fatigueMinutesToday: Int, payTired: Boolean): Boolean =
         fatigueMinutesToday >= FATIGUE_CAP_MIN || payTired
+
+    /** 判定当前是否已进入 12 小时重度疲劳线（仅按当日累计学工 ≥ 720 分钟判定，不被 8 小时轻度疲劳误触发）。 */
+    fun isHeavyFatiguedForPostAction(fatigueMinutesToday: Int): Boolean =
+        fatigueMinutesToday >= HEAVY_FATIGUE_CAP_MIN
+
+    /**
+     * 按当前疲劳时长解析本轮应触发的疲劳后动作，返回 `(action, triggeredByHeavy12h)`：
+     * - 到达 12h 重度疲劳线且配置了 12h 动作 → 优先执行 12h 动作（`triggeredByHeavy12h = true`）；
+     * - 到达 12h 重度疲劳线但 12h 设为 `none`（延续）→ 沿用 8h 动作（若有配置）；
+     * - 仅到达 8h 疲劳线（未满 12h）→ 执行 8h 动作（若有配置）；
+     * - 未达 8h → 返回 `"none" to false`。
+     */
+    fun resolveActiveFatigueAction(
+        fatigueAction8h: String,
+        heavyFatigueAction12h: String,
+        fatigueMinutesToday: Int,
+        payTired: Boolean,
+    ): Pair<String, Boolean> {
+        val a8 = fatigueAction8h.trim().ifBlank { RunnerConfig.FATIGUE_ACTION_NONE }
+        val a12 = heavyFatigueAction12h.trim().ifBlank { RunnerConfig.FATIGUE_ACTION_NONE }
+        if (isHeavyFatiguedForPostAction(fatigueMinutesToday)) {
+            if (a12 != RunnerConfig.FATIGUE_ACTION_NONE) return a12 to true
+            if (a8 != RunnerConfig.FATIGUE_ACTION_NONE) return a8 to false
+            return RunnerConfig.FATIGUE_ACTION_NONE to false
+        }
+        if (isFatiguedForPostAction(fatigueMinutesToday, payTired) && a8 != RunnerConfig.FATIGUE_ACTION_NONE) {
+            return a8 to false
+        }
+        return RunnerConfig.FATIGUE_ACTION_NONE to false
+    }
 
     /**
      * 疲劳后补修未结课课程纯逻辑策略：
@@ -280,10 +310,12 @@ object StudyOfferPolicy {
             }
         }
 
-        // 2. 冲榜（学分榜）：学分时薪最高优先
+        // 2. 冲榜（学分榜）：学分时薪最高优先，同学分时薪下优先未结课课程（0 速度损失顺手解锁下一门）
         if (ctx.inRankMode) {
             val picked = ready.maxWith(
-                compareBy<V2701StudyOffer> { creditPerHour(it) }
+                compareBy<V2701StudyOffer> { kotlin.math.round(creditPerHour(it) * 10.0) }
+                    .thenBy { if (it.hasCompletionBonusRemaining) 1 else 0 }
+                    .thenBy { if (it.hasCompletionBonusRemaining && it.remainingLessons > 0) -it.remainingLessons else Int.MIN_VALUE }
                     .thenBy { if (matchesAttr(it, ctx.preferredAttr)) 1 else 0 }
                     .thenBy { it.studyCredit }
                     .thenBy { if (it.recommended) 1 else 0 }
@@ -292,9 +324,21 @@ object StudyOfferPolicy {
             return Selection(offer = picked, reason = "冲榜学分时薪最高")
         }
 
-        // 3. 日常模式：优先匹配目标属性与期望时长，其次综合时薪
-        val picked = ready.maxWith(
+        // 3. 日常模式：优先匹配目标属性；同属性内若存在效率不低于最优 90% 的未结课课程，优先学完解锁下一门
+        val attrMatchedReady = if (cleanAttr.isNotEmpty()) {
+            ready.filter { matchesAttr(it, cleanAttr) }.ifEmpty { ready }
+        } else {
+            ready
+        }
+        val maxAttrRate = attrMatchedReady.maxOf { attrGainPerHour(it, cleanAttr) }
+        val unfinishedGood = attrMatchedReady.filter { o ->
+            o.hasCompletionBonusRemaining && (maxAttrRate <= 0.0 || attrGainPerHour(o, cleanAttr) >= maxAttrRate * 0.90 - 1e-6)
+        }
+        val dailyPool = unfinishedGood.ifEmpty { attrMatchedReady }
+        val picked = dailyPool.maxWith(
             compareBy<V2701StudyOffer> { if (matchesAttr(it, ctx.preferredAttr)) 1 else 0 }
+                .thenBy { if (it.hasCompletionBonusRemaining) 1 else 0 }
+                .thenBy { if (it.hasCompletionBonusRemaining && it.remainingLessons > 0) -it.remainingLessons else Int.MIN_VALUE }
                 .thenBy {
                     if (ctx.preferredDurationMin > 0 && it.durationMin > 0) {
                         -kotlin.math.abs(it.durationMin - ctx.preferredDurationMin)
@@ -305,6 +349,9 @@ object StudyOfferPolicy {
                 .thenBy { if (it.recommended) 1 else 0 }
                 .thenBy { -it.goldCost },
         )
-        return Selection(offer = picked, reason = "按目标属性与收益择优")
+        return Selection(
+            offer = picked,
+            reason = if (unfinishedGood.isNotEmpty()) "按目标属性优先未结课课程" else "按目标属性与收益择优",
+        )
     }
 }

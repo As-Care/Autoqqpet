@@ -733,7 +733,7 @@ class RedPacketPolicyTest {
         assertEquals(15, SettingKeys.coerce(SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN, "15"))
         assertNull(SettingKeys.coerce(SettingKeys.RED_PACKET_KEEPALIVE_INTERVAL_MIN, "16"))
 
-        // 宠物托管暂停但自动抢红包息屏保活开启时，常驻通知展示清晰的息屏保活态
+        // 宠物托管暂停但自动抢红包保活开启时，常驻通知展示清晰的红包保活态
         val copy = io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService.formatNotification(
             autoOn = false,
             offlineStopped = false,
@@ -743,7 +743,7 @@ class RedPacketPolicyTest {
             wakeSec = -1,
             redPacketKeepAliveMin = 3,
         )
-        assertEquals("Autoqqpet · 息屏保活中", copy.title)
+        assertEquals("Autoqqpet · 红包保活中", copy.title)
         assertTrue(copy.text.contains("3 分钟"))
 
         // enabled_notification_listeners 匹配纯函数（完整类名与缩写类名均识别）
@@ -770,5 +770,94 @@ class RedPacketPolicyTest {
                 cls,
             ),
         )
+    }
+
+    @Test
+    fun pushNotificationMatchingHandlesFoldedInboxLinesAndCountPrefix() {
+        // 1. InboxStyle 多条折叠通知：EXTRA_TEXT 仅显示「3条新消息」，[QQ红包] 在 extraLines 里
+        val inbox = RedPacketPolicy.matchPushNotification(
+            packageName = "com.tencent.mobileqq",
+            channelId = "CHANNEL_ID_OTHER",
+            notificationId = 200,
+            title = "QQ",
+            text = "3条新消息",
+            extraLines = listOf(
+                "普通群: 吃午饭了吗",
+                "[2条]测试抢包群: 张三: [QQ红包]恭喜发财",
+            ),
+        )
+        assertNotNull(inbox)
+        assertEquals("测试抢包群", inbox!!.peerHint)
+        assertFalse(inbox.isVoiceHint)
+
+        // 2. 带 [N条] 前缀的标题同样剥离干净
+        val prefixed = RedPacketPolicy.matchPushNotification(
+            packageName = "com.tencent.mobileqq",
+            channelId = "CHANNEL_ID_OTHER",
+            notificationId = 201,
+            title = "[5条] 家族大群",
+            text = "5条新消息",
+            extraLines = listOf("表哥: [语音红包]新年快乐"),
+        )
+        assertNotNull(prefixed)
+        assertEquals("家族大群", prefixed!!.peerHint)
+        assertTrue(prefixed.isVoiceHint)
+    }
+
+    @Test
+    fun redPacketLogCodecMergesDedupsClearsCapsAndFormats() {
+        val e1 = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry(
+            atMs = 1_700_000_001_000L,
+            cat = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.CAT_WAKE,
+            source = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.SRC_APP,
+            text = "通知栏捕获 QQ 红包推送（测试群）",
+        )
+        val e2 = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry(
+            atMs = 1_700_000_002_000L,
+            cat = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.CAT_SKIP,
+            source = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.SRC_QQ,
+            text = "跳过群「测试群」：命中关键词「挂」",
+        )
+        val e3 = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry(
+            atMs = 1_700_000_003_000L,
+            cat = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.CAT_GRAB,
+            source = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.SRC_QQ,
+            text = "抢到 +0.88元",
+        )
+
+        // 编解码往返 + 去重 + 最新在前排序
+        val merged = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.merge(
+            existing = listOf(e1, e2),
+            incoming = listOf(e2, e3),
+        )
+        assertEquals(listOf(e3, e2, e1), merged)
+        val roundTrip = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.parseList(
+            io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.encodeList(merged),
+        )
+        assertEquals(merged, roundTrip)
+
+        // clearedAtMs 墓碑过滤旧日志 + cap 上限截断
+        val afterClear = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.merge(
+            existing = merged,
+            incoming = emptyList(),
+            clearedAtMs = 1_700_000_002_000L,
+        )
+        assertEquals(listOf(e3), afterClear)
+
+        val capped = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.merge(
+            existing = merged,
+            incoming = emptyList(),
+            cap = 2,
+        )
+        assertEquals(listOf(e3, e2), capped)
+
+        // 导出复制文案包含来源与分类标签
+        val copied = io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec.formatForCopy(
+            merged,
+            zone = java.time.ZoneOffset.UTC,
+        )
+        assertTrue(copied.contains("[QQ/拆包] 抢到 +0.88元"))
+        assertTrue(copied.contains("[QQ/跳过] 跳过群「测试群」：命中关键词「挂」"))
+        assertTrue(copied.contains("[本机/唤醒/监听] 通知栏捕获 QQ 红包推送（测试群）"))
     }
 }

@@ -10,9 +10,9 @@ import kotlin.random.Random
  * 硬性安全约束：
  * 1. 仅限自家开启且未被好友雇佣的打工/学习任务（冒险/PK、外部任务、被雇打工一律硬拒）；
  * 2. 绝不硬编码 itemId，动态按 `speedupSec > 0` 降序规划并规避尾部浪费；
- * 3. 四种策略：`anti_overflow` / `min_remain` / `rank_only` / `burn_all`，严格遵守保留底线、单趟上限与服务端 `useLimit`；
+ * 3. 五种策略：`anti_overflow` / `min_remain` / `rank_only` / `burn_all` / `full_45`（满 45 颗触发一次整批用完 45 颗，不满 45 颗不用），严格遵守保留底线、单趟上限与服务端 `useLimit`；
  * 4. 疲劳期收益保护（`FatigueMode`）：默认 `anti_overflow`（未疲劳前 8 小时 100% 满收益期全力加速；进入疲劳期后停止批量消耗，
- *    仅在可恢复沙漏满仓暂停时用 1 颗重启倒计时；冲榜模式与 `anti_overflow`/`rank_only` 策略自动豁免）；
+ *    常规策略在可恢复沙漏满仓暂停时用 1 颗重启倒计时，`full_45` 策略不零散扣 1 颗而是整批留给满档期；冲榜模式与 `anti_overflow`/`rank_only` 策略自动豁免）；
  * 5. 发包节流严格 `>= 600ms`（默认 `750..1150ms`），遇 `135105` / `133111` 指数退避 `1500ms -> 3000ms` 最多重试 2 次，
  *    且与普通加成道具熔断桶严格隔离（绝不污染 `item_reject_$family`）。
  */
@@ -37,6 +37,9 @@ object HourglassPolicy {
 
     /** 单包 `0x9d9e_0` 批量消耗稳妥上限（实机已验证 10 颗稳定通过，超过时自动分片发送防大包被拒）。 */
     const val MAX_SINGLE_USE_BATCH = 10
+
+    /** `full_45` 策略触发门槛与单批消耗目标颗数（满 45 颗用一次、一次用完 45 颗，不满 45 颗不用）。 */
+    const val FULL_BATCH_TARGET = 45
 
     /** 疲劳期门限（分钟：每日累计 8 小时满档上线）。 */
     const val FATIGUE_MINUTES_THRESHOLD = WorkOfferPolicy.FATIGUE_MINUTES_THRESHOLD
@@ -85,6 +88,7 @@ object HourglassPolicy {
         MIN_REMAIN("min_remain", "按剩余时长"),
         RANK_ONLY("rank_only", "仅冲榜模式"),
         BURN_ALL("burn_all", "有库存就用"),
+        FULL_45("full_45", "满45颗整批用"),
         ;
 
         companion object {
@@ -92,6 +96,7 @@ object HourglassPolicy {
                 ANTI_OVERFLOW.key -> ANTI_OVERFLOW
                 RANK_ONLY.key -> RANK_ONLY
                 BURN_ALL.key -> BURN_ALL
+                FULL_45.key -> FULL_45
                 else -> MIN_REMAIN
             }
         }
@@ -126,6 +131,8 @@ object HourglassPolicy {
         val nowSec: Long = 0L,
         /** 本号历史曾观察到自动恢复倒计时的沙漏 `(familyId, itemId)` 集合，用于准确识别满仓暂停恢复。 */
         val knownRecoverableKeys: Set<Pair<Long, Long>> = emptySet(),
+        /** `full_45` 策略当前尚未用完的整批余量（`> 0` 表示前趟短单/限额未耗尽 45 颗，本趟自动续用）。 */
+        val fullBatchRemaining: Int = 0,
     )
 
     data class PlanStep(
@@ -141,6 +148,8 @@ object HourglassPolicy {
         val fatigueDowngraded: Boolean = false,
         val blockedByFatigue: Boolean = false,
         val downgradeLabel: String = "",
+        /** `full_45` 本轮规划启动时的批次预算（新触发为 45，续批为余量与当前可用库存的较小值；其余策略为 0）。 */
+        val fullBatchInitial: Int = 0,
     ) {
         val totalCount: Int get() = steps.sumOf { it.count }
         val totalSavedSec: Long get() = steps.sumOf { it.expectedSavedSec }
@@ -180,10 +189,44 @@ object HourglassPolicy {
         else -> null
     }
 
+    /** 统计当前可用沙漏在扣除每档保留底线 [reserve] 后的总可用颗数。 */
+    fun totalAvailableCount(stocks: List<V2701HourglassStock>, reserve: Int): Long {
+        val keep = reserve.coerceAtLeast(0).toLong()
+        return stocks.asSequence()
+            .filter { it.canUseNow }
+            .sumOf { (it.count - keep).coerceAtLeast(0L) }
+    }
+
+    /**
+     * 计算 `full_45` 策略执行完本轮后的「本批剩余待续颗数」：
+     * - 非 `full_45` 策略恒返回 `0`；
+     * - 执行后可用库存已耗尽（`availAfter <= 0`）立即归零，避免后续自动恢复 1 颗被误消耗；
+     * - 本轮实际消耗 `usedCount <= 0` 时不凭空启动新批次，仅按可用库存钳位旧余量。
+     */
+    fun nextFullBatchRemaining(
+        strategy: Strategy,
+        planInitialBudget: Int,
+        previousRemaining: Int,
+        usedCount: Int,
+        availAfter: Long,
+    ): Int {
+        if (strategy != Strategy.FULL_45) return 0
+        if (availAfter <= 0L) return 0
+        if (usedCount <= 0) {
+            return minOf(previousRemaining.coerceAtLeast(0).toLong(), availAfter)
+                .coerceAtMost(FULL_BATCH_TARGET.toLong())
+                .toInt()
+        }
+        val base = if (planInitialBudget > 0) planInitialBudget else previousRemaining.coerceAtLeast(0)
+        val left = (base - usedCount).coerceAtLeast(0).toLong()
+        return minOf(left, availAfter).coerceAtMost(FULL_BATCH_TARGET.toLong()).toInt()
+    }
+
     /**
      * 计算单种沙漏的本次建议消耗个数（纯函数）。
      *
-     * @param thresholdAlreadyMet 多档位联合规划时，外层已通过初始 `remainingSec` 满足触发门限时传 `true`。
+     * @param thresholdAlreadyMet 多档位联合规划时，外层已通过初始 `remainingSec` / 库存门限时传 `true`。
+     * @param fullBatchBudget `full_45` 策略当前剩余可分配批次预算（`> 0` 时按此上限分配，不受 `maxPerTask` 截断）。
      */
     fun planBatch(
         stock: V2701HourglassStock,
@@ -194,6 +237,7 @@ object HourglassPolicy {
         thresholdAlreadyMet: Boolean = false,
         knownRecoverable: Boolean = false,
         nowSec: Long = 0L,
+        fullBatchBudget: Int = 0,
     ): Int {
         if (!stock.canUseNow || remainingSec <= 0L) return 0
         val avail = (stock.count - cfg.reserve.coerceAtLeast(0).toLong()).coerceAtLeast(0L)
@@ -202,7 +246,9 @@ object HourglassPolicy {
         val limitLeft = stock.remainingUseLimit
         if (limitLeft <= 0L) return 0
 
-        val taskBudget = if (cfg.maxPerTask > 0) {
+        val taskBudget = if (cfg.strategy == Strategy.FULL_45) {
+            if (fullBatchBudget > 0) fullBatchBudget.toLong() else FULL_BATCH_TARGET.toLong()
+        } else if (cfg.maxPerTask > 0) {
             (cfg.maxPerTask - usedInTask.coerceAtLeast(0)).coerceAtLeast(0).toLong()
         } else {
             avail
@@ -239,6 +285,19 @@ object HourglassPolicy {
                 val rem = remainingSec % sp
                 val addTail = rem > BURN_ALL_TAIL_MIN_SEC && rem >= (sp / 3L).coerceAtLeast(1L)
                 if (addTail) floor + 1L else floor
+            }
+            Strategy.FULL_45 -> {
+                val ready = thresholdAlreadyMet || fullBatchBudget > 0 || avail >= FULL_BATCH_TARGET.toLong()
+                if (!ready) {
+                    0L
+                } else {
+                    // 刚开工的 45 分钟任务剩余常为 2695~2699s，余数 >= 1/3 颗（60s 沙漏为 20s）补齐最后一颗秒结；
+                    // 若只剩寥寥几秒则不浪费整颗沙漏，留给下趟任务。
+                    val floor = remainingSec / sp
+                    val rem = remainingSec % sp
+                    val minUseful = (sp / 3L).coerceAtLeast(10L)
+                    if (rem >= minUseful) floor + 1L else floor
+                }
             }
         }
 
@@ -292,10 +351,16 @@ object HourglassPolicy {
             cfg.strategy != Strategy.RANK_ONLY &&
             cfg.fatigueMode != FatigueMode.ALLOW
 
-        if (fatigueApplies && cfg.fatigueMode == FatigueMode.PAUSE) {
+        if (fatigueApplies && (cfg.fatigueMode == FatigueMode.PAUSE || cfg.strategy == Strategy.FULL_45)) {
+            val reason = if (cfg.strategy == Strategy.FULL_45) {
+                val suffix = if (ctx.fullBatchRemaining > 0) "（本批余 ${ctx.fullBatchRemaining} 颗待续）" else ""
+                "当前处于疲劳期（收益折损），满 ${FULL_BATCH_TARGET} 颗整批策略不零散扣 1 颗，已暂存留给未疲劳满档期$suffix"
+            } else {
+                "当前处于疲劳期（收益折损），按策略停用沙漏以留给未疲劳满档期"
+            }
             return PlanResult(
                 steps = emptyList(),
-                skippedReason = "当前处于疲劳期（收益折损），按策略停用沙漏以留给未疲劳满档期",
+                skippedReason = reason,
                 blockedByFatigue = true,
             )
         }
@@ -309,12 +374,42 @@ object HourglassPolicy {
             return PlanResult(emptyList(), "剩余时长(${ctx.remainingSec}s)未达触发阈值(${effectiveCfg.minRemainMin}分钟)")
         }
 
+        var fullBatchInitial = 0
+        var fullBatchBudget = 0
+        if (effectiveCfg.strategy == Strategy.FULL_45) {
+            val reserve = effectiveCfg.reserve.coerceAtLeast(0).toLong()
+            val totalAvail = totalAvailableCount(usable, effectiveCfg.reserve)
+            val activeBurst = ctx.fullBatchRemaining.coerceAtLeast(0)
+            if (activeBurst > 0) {
+                fullBatchInitial = minOf(activeBurst.toLong(), totalAvail)
+                    .coerceAtMost(FULL_BATCH_TARGET.toLong())
+                    .toInt()
+                fullBatchBudget = fullBatchInitial
+            } else if (totalAvail >= FULL_BATCH_TARGET.toLong()) {
+                fullBatchInitial = FULL_BATCH_TARGET
+                fullBatchBudget = FULL_BATCH_TARGET
+            } else {
+                val reserveHint = if (reserve > 0L) "（扣保留底线 ${reserve} 颗后）" else ""
+                return PlanResult(
+                    steps = emptyList(),
+                    skippedReason = "当前可用沙漏 ${totalAvail} 颗${reserveHint}，不满 $FULL_BATCH_TARGET 颗，按策略暂不使用",
+                )
+            }
+            if (fullBatchBudget <= 0) {
+                return PlanResult(
+                    steps = emptyList(),
+                    skippedReason = "当前可用沙漏不足，按策略暂不使用",
+                )
+            }
+        }
+
         val steps = ArrayList<PlanStep>()
         var remSec = ctx.remainingSec
         var usedSoFar = ctx.usedInTask.coerceAtLeast(0)
 
         for (stock in usable) {
             if (remSec <= 0L) break
+            if (effectiveCfg.strategy == Strategy.FULL_45 && fullBatchBudget <= 0) break
             val knownRec = (stock.familyId to stock.itemId) in ctx.knownRecoverableKeys
             val count = planBatch(
                 stock = stock,
@@ -322,9 +417,10 @@ object HourglassPolicy {
                 usedInTask = usedSoFar,
                 cfg = effectiveCfg,
                 inRankMode = ctx.inRankMode,
-                thresholdAlreadyMet = minRemainThresholdMet,
+                thresholdAlreadyMet = minRemainThresholdMet || effectiveCfg.strategy == Strategy.FULL_45,
                 knownRecoverable = knownRec,
                 nowSec = ctx.nowSec,
+                fullBatchBudget = fullBatchBudget,
             )
             if (count <= 0) continue
 
@@ -341,6 +437,9 @@ object HourglassPolicy {
             )
             remSec = (remSec - rawSaved).coerceAtLeast(0L)
             usedSoFar += count
+            if (effectiveCfg.strategy == Strategy.FULL_45) {
+                fullBatchBudget = (fullBatchBudget - count).coerceAtLeast(0)
+            }
 
             // anti_overflow 每次只需消耗 1 颗重启自动恢复计时
             if (effectiveCfg.strategy == Strategy.ANTI_OVERFLOW) break
@@ -357,6 +456,7 @@ object HourglassPolicy {
             fatigueDowngraded = fatigueDowngraded,
             blockedByFatigue = steps.isEmpty() && fatigueDowngraded,
             downgradeLabel = downgradeLabel,
+            fullBatchInitial = if (steps.isNotEmpty()) fullBatchInitial else 0,
         )
     }
 

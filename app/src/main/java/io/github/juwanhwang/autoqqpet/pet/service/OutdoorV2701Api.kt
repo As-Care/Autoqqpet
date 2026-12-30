@@ -3,6 +3,7 @@ package io.github.juwanhwang.autoqqpet.pet.service
 import io.github.juwanhwang.autoqqpet.net.Commands
 import io.github.juwanhwang.autoqqpet.net.Proto
 import io.github.juwanhwang.autoqqpet.pet.StartedStory
+import io.github.juwanhwang.autoqqpet.pet.V2701AlbumDetail
 import io.github.juwanhwang.autoqqpet.pet.V2701AlbumList
 import io.github.juwanhwang.autoqqpet.pet.V2701Proto
 import io.github.juwanhwang.autoqqpet.pet.V2701StudyCatalog
@@ -27,6 +28,18 @@ class OutdoorV2701Api(private val s: PetSession) {
             ),
             tab = tab,
         )
+
+    /** `0x9fc0_0`：读取单册成长图鉴精确单卡进度（只读，按 `albumId` 返回每组单卡解锁真值）。 */
+    fun collectionDetail(albumId: String, passThrough: String = ""): V2701AlbumDetail? {
+        if (albumId.isBlank()) return null
+        return OutdoorV2701Parser.collectionDetail(
+            s.read(
+                Commands.COLLECTION_V2701_DETAIL,
+                collectionDetailBody(petId = s.ensurePetId(), albumId = albumId, passThrough = passThrough),
+            ),
+            albumId = albumId,
+        )
+    }
 
     /** `0x9fc1_0`：读取 v2701 学习课程目录（只读）。 */
     fun studyCatalog(
@@ -118,6 +131,16 @@ class OutdoorV2701Api(private val s: PetSession) {
             petId: String,
             tab: Int = V2701Proto.COLLECTION_TAB_JOB,
         ): ByteArray = OutdoorV2701Parser.collectionListReqBody(petId = petId, tab = tab)
+
+        fun collectionDetailBody(
+            petId: String,
+            albumId: String,
+            passThrough: String = "",
+        ): ByteArray = OutdoorV2701Parser.collectionDetailReqBody(
+            petId = petId,
+            albumId = albumId,
+            passThrough = passThrough,
+        )
 
         fun studyCatalogBody(
             petId: String,

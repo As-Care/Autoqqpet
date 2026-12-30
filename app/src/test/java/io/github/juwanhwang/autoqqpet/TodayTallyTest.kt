@@ -87,4 +87,30 @@ class TodayTallyTest {
         assertEquals(5, tl.count { !it.duplicate })
         assertEquals(tl.sortedBy { it.at }, tl)
     }
+
+    /** 被雇佣打工有独立 4h 上限：不计入自家学工次数/时长与 8h/12h 疲劳，但单独统计被雇次数与时长，且实收金币保留。 */
+    @Test fun hiredOutWorkExcludedFromOwnStudyWorkAndFatigue() {
+        val lines = listOf(
+            "00:08:30|work|240m|6400_hired_1|结算补记|结|被雇|赏=金币:1967",
+            "05:00:00|work|120m|6400_hired_legacy|补记|结|赏=金币:800",   // 旧行无 |被雇 标，靠 confirmedHiredIds 兜底识别
+            "08:00:00|work|45m|6400_own_1|结|赏=金币:300,工分:54",
+            "09:00:00|study|30m|6100_own_1|结|赏=智力:25",
+        )
+        val confirmed = setOf("6400_hired_legacy")
+        val t = TodayTally.tally(lines, now = at(23, 0), day = day, zone = zone, confirmedHiredIds = confirmed)
+        assertEquals(1, t.study)
+        assertEquals(1, t.work)
+        assertEquals((45 + 30) * 60, t.studyWorkSec)
+        assertEquals(2, t.hiredOutWork)
+        assertEquals((240 + 120) * 60, t.hiredOutSec)
+
+        // 自家疲劳仅 75 分（45+30），不被 360 分被雇佣污染；被雇独立时长为 360 分
+        assertEquals(75, io.github.juwanhwang.autoqqpet.pet.DailyStore.fatigueMinutesFromLines(lines, 0, day, confirmed))
+        assertEquals(360, io.github.juwanhwang.autoqqpet.pet.DailyStore.hiredOutMinutesFromLines(lines, day, confirmed))
+
+        // 被雇行的金币实收仍完整保留在 Entry.rewards 中
+        val hiredEntry = TodayTally.parse(lines[0], day, zone)!!
+        assertEquals(true, hiredEntry.hiredOut)
+        assertEquals(1967, hiredEntry.rewards["金币"])
+    }
 }

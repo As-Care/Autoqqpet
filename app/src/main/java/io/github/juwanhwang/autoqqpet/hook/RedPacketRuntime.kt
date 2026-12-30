@@ -7,6 +7,8 @@ import android.os.PowerManager
 import io.github.juwanhwang.autoqqpet.log.PLog
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketRecord
 import io.github.juwanhwang.autoqqpet.pet.service.RedPacketApi
@@ -35,6 +37,8 @@ object RedPacketRuntime {
     private const val SEEN_CAP = 256
     private const val LOCAL_PREFS = "autoqqpet_red_packet_records"
     private const val LOCAL_KEY = "records"
+    private const val LOCAL_LOG_KEY = "runtime_logs"
+    private const val LOCAL_LOG_CAP = RedPacketLogCodec.MAX_ENTRIES
     /** 红包雨并发保护：连续拆包发包最小间距，单包零额外等待。 */
     private const val GRAB_PACE_MIN_MS = 280L
     private const val GRAB_PACE_MAX_MS = 450L
@@ -51,16 +55,21 @@ object RedPacketRuntime {
     private const val WAKE_MAX_MS = 120_000L
     private const val KEEPALIVE_WAKE_MS = 12_000L
     private const val KEEPALIVE_THROTTLE_MS = 45_000L
+    private const val KEEPALIVE_LOG_GAP_MS = 5L * 60_000L
     private const val PUSH_WAKE_LOCK_MS = 35_000L
     private const val PUSH_WAKE_WAIT_ONRECV_MS = 600L
-    private const val PUSH_WAKE_RECENT_SEC = 10L * 60L
+    private const val PUSH_WAKE_RETRY_WAIT_MS = 1_200L
+    /** 推送唤醒查最近会话的窗口扩大至 24 小时，避免刚解冻时本地 recent 尚未刷新导致漏掉私聊或较久未发言的群。 */
+    private const val PUSH_WAKE_RECENT_SEC = RedPacketPolicy.HISTORICAL_WINDOW_SEC
     private const val SKIP_LOG_CAP = 128
 
     private val lock = Any()
     private val recordLock = Any()
+    private val runtimeLogLock = Any()
     private val grabPaceLock = Any()
     private var lastGrabDispatchMs: Long = 0L
     @Volatile private var lastKeepAlivePingMs: Long = 0L
+    @Volatile private var lastKeepAliveLogMs: Long = 0L
     private val pushWakeInFlight = AtomicBoolean(false)
     private val consecutiveRiskCount = AtomicInteger(0)
     @Volatile private var riskCooldownUntilMs: Long = 0L
@@ -144,6 +153,7 @@ object RedPacketRuntime {
                     api?.unregisterMsgListener(handle)
                     handle = null
                     boundUin = ""
+                    appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "⏹ 自动抢红包已关闭，消息监听已注销")
                 }
                 return
             }
@@ -154,7 +164,8 @@ object RedPacketRuntime {
             val prevHandle = handle
             val sameService = curSvc == null || prevHandle?.msgService === curSvc
             if (prevHandle != null && curUin.isNotEmpty() && curUin == boundUin && sameService) return
-            if (prevHandle != null && curUin == boundUin && !sameService) {
+            val rebuilt = prevHandle != null && curUin == boundUin && !sameService
+            if (rebuilt) {
                 PLog.i(TAG, "🧧 检测到 QQNT IKernelMsgService 重建，重新绑定红包消息监听")
             }
             consecutiveRiskCount.set(0)
@@ -163,8 +174,17 @@ object RedPacketRuntime {
                 curApi.unregisterMsgListener(prevHandle)
                 handle = null
             }
-            handle = curApi.registerMsgListener { pkt -> onIncomingPacket(pkt) }
-            if (handle != null) boundUin = curUin
+            val newHandle = curApi.registerMsgListenerWithSource { pkt, channelTag ->
+                onIncomingPacket(pkt = pkt, channelTag = channelTag)
+            }
+            handle = newHandle
+            if (newHandle != null) {
+                boundUin = curUin
+                val actionText = if (rebuilt) "🔄 检测到 QQNT 服务重建，已重新绑定监听" else "🔗 已绑定 QQNT 消息监听"
+                appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "$actionText（QQ=$curUin，id=${newHandle.listenerId}）")
+            } else {
+                appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "⚠️ 注册 QQNT 消息监听失败（QQ=$curUin）")
+            }
         }
     }
 
@@ -191,7 +211,39 @@ object RedPacketRuntime {
         }
     }
 
-    /** 息屏长连接保活探测：复查并热修 `IKernelMsgListener` 绑定 + 维护 QQNT/MSF 连接活跃（零多余红包查询包）。 */
+    /** 读取 QQ 本地滚动缓冲里的独立抢红包运行日志（JSON 数组，最新在前）。 */
+    fun readLocalLogsJson(ctx: Context? = null): String {
+        val c = ctx ?: HostRuntime.appContext() ?: return "[]"
+        return synchronized(runtimeLogLock) {
+            c.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE).getString(LOCAL_LOG_KEY, "[]") ?: "[]"
+        }
+    }
+
+    /** 清空 QQ 本地独立抢红包运行日志缓冲。 */
+    fun clearLocalLogs(ctx: Context? = null) {
+        val c = ctx ?: HostRuntime.appContext() ?: return
+        synchronized(runtimeLogLock) {
+            c.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE).edit().putString(LOCAL_LOG_KEY, "[]").commit()
+        }
+    }
+
+    /** 向 QQ 本地独立红包滚动日志落盘一条记录（供红包页「运行日志」查看跳过原因、推送唤醒与拆包全过程）。 */
+    private fun appendRuntimeLog(cat: String, text: String, atMs: Long = System.currentTimeMillis()) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val ctx = HostRuntime.appContext() ?: return
+        runCatching {
+            val entry = RedPacketLogEntry(atMs = atMs, cat = cat, source = RedPacketLogEntry.SRC_QQ, text = clean)
+            synchronized(runtimeLogLock) {
+                val sp = ctx.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE)
+                val existing = RedPacketLogCodec.parseList(sp.getString(LOCAL_LOG_KEY, null))
+                val merged = RedPacketLogCodec.merge(existing, listOf(entry), cap = LOCAL_LOG_CAP)
+                sp.edit().putString(LOCAL_LOG_KEY, RedPacketLogCodec.encodeList(merged)).commit()
+            }
+        }
+    }
+
+    /** 后台与息屏长连接保活探测：复查并热修 `IKernelMsgListener` 绑定 + 维护 QQNT/MSF 连接活跃（零多余红包查询包）。 */
     fun onKeepAlivePing() {
         val cfg = readConfig(HostRuntime.settings())
         if (!cfg.enabled || !cfg.keepAliveOn) return
@@ -202,19 +254,30 @@ object RedPacketRuntime {
         try {
             worker.execute {
                 try {
+                    val beforeHandle = handle
                     sync()
+                    val rebound = handle !== beforeHandle && handle != null
                     val curApi = ensureApi(null) ?: return@execute
                     val res = curApi.keepAliveKernelAndMsf()
-                    PLog.d(TAG, "🔋 息屏保活探测完成（$res）")
+                    val screenTag = if (isScreenInteractive()) "亮屏" else "熄屏"
+                    if (rebound || now - lastKeepAliveLogMs >= KEEPALIVE_LOG_GAP_MS) {
+                        lastKeepAliveLogMs = now
+                        appendRuntimeLog(
+                            RedPacketLogEntry.CAT_WAKE,
+                            "🔋 保活探测完成（${screenTag}·$res${if (rebound) "·已重绑监听" else ""}）",
+                        )
+                    }
+                    PLog.d(TAG, "🔋 后台/息屏保活探测完成（${screenTag}·$res）")
                 } catch (t: Throwable) {
-                    PLog.d(TAG, "息屏保活探测异常：${t.message}")
+                    appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "⚠️ 保活探测异常：${t.message}")
+                    PLog.d(TAG, "保活探测异常：${t.message}")
                 } finally {
                     releaseWakeLock(wl)
                 }
             }
         } catch (t: Throwable) {
             releaseWakeLock(wl)
-            PLog.w(TAG, "提交息屏保活探测任务失败：${t.message}")
+            PLog.w(TAG, "提交保活探测任务失败：${t.message}")
         }
     }
 
@@ -222,14 +285,20 @@ object RedPacketRuntime {
      * 通知栏收到 QQ/厂商推送 `[QQ红包]` 后的兜底同步：
      *  1. 立即同步持短期唤醒锁、复查监听并唤醒 QQNT/MSF；
      *  2. 留 600ms 给实时 `onRecvMsg` 优先处理（已抢到的自动经 `seenBillNos` 去重）；
-     *  3. 按推送标题里的群名/好友名精准挑选最多 3 个允许会话，直调官方 `GetUpForGrabs`（群聊）或 `getMsgs`（私聊），
-     *     将尚未处理的未领红包直接送入 [onIncomingPacket] 走全套黑白名单/关键词/延迟/拆包管线。
+     *  3. 按推送标题里的群名/好友名精准挑选最多 3 个允许会话（24h 活跃会话 + 群名册），直调官方 `GetUpForGrabs`（群聊）或 `getMsgs`（私聊）；
+     *  4. 若首轮未发现新增未领包（例如刚从系统冻结解冻、MSF 重连耗时 ~1s），间隔 1.2s 做一次轻量复查后再结束。
      */
     fun onPushWakeSync(peerHint: String, bodyHint: String) {
         val cfg = readConfig(HostRuntime.settings())
-        if (!cfg.enabled || !cfg.pushWakeOn) return
+        if (!cfg.enabled || !cfg.pushWakeOn) {
+            appendRuntimeLog(RedPacketLogEntry.CAT_SKIP, "⏭ 收到推送唤醒但开关未开（enabled=${cfg.enabled} pushWake=${cfg.pushWakeOn}）")
+            return
+        }
         val nowMs = System.currentTimeMillis()
-        if (nowMs < riskCooldownUntilMs) return
+        if (nowMs < riskCooldownUntilMs) {
+            appendRuntimeLog(RedPacketLogEntry.CAT_SKIP, "🛡️ 推送唤醒跳过：当前处于风控冷却中（剩 ${(riskCooldownUntilMs - nowMs) / 1000L}s）")
+            return
+        }
         if (!pushWakeInFlight.compareAndSet(false, true)) {
             PLog.d(TAG, "🔔 推送唤醒同步正在进行中，跳过并发重复触发（hint=$peerHint）")
             return
@@ -240,8 +309,11 @@ object RedPacketRuntime {
                 try {
                     sync()
                     val curApi = ensureApi(null) ?: return@execute
-                    if (!curApi.isLoggedIn()) return@execute
-                    curApi.keepAliveKernelAndMsf()
+                    if (!curApi.isLoggedIn()) {
+                        appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "⚠️ 推送唤醒失败：QQ 当前未登录")
+                        return@execute
+                    }
+                    val msfRes = curApi.keepAliveKernelAndMsf()
                     Thread.sleep(PUSH_WAKE_WAIT_ONRECV_MS)
 
                     val recentRaw = curApi.fetchRecentChats(PUSH_WAKE_RECENT_SEC)
@@ -265,42 +337,61 @@ object RedPacketRuntime {
                         maxTargets = 3,
                     )
                     if (targets.isEmpty()) {
-                        PLog.d(TAG, "🔔 推送唤醒同步：未匹配到符合黑白名单的会话（hint=$peerHint）")
+                        val msg = "🔔 推送唤醒未匹配到允许会话（提示=${peerHint.ifBlank { "无" }}，${msfRes}）"
+                        appendRuntimeLog(RedPacketLogEntry.CAT_SKIP, msg)
+                        PLog.d(TAG, msg)
                         return@execute
                     }
-                    PLog.i(
-                        TAG,
-                        "🔔 推送唤醒同步开始（hint=${peerHint.ifBlank { "无" }}，目标=${targets.joinToString("、") { it.peerName.ifBlank { it.peerUin } }}）",
-                    )
-                    var dispatched = 0
-                    for (t in targets) {
-                        val pkts = if (t.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
-                            curApi.fetchGroupUnclaimedPackets(t.peerUin, t.peerName)
-                        } else {
-                            curApi.fetchRecentChatMessagesAsPackets(
-                                chatType = RedPacketPolicy.CHAT_TYPE_C2C,
-                                peerUin = t.peerUin,
-                                peerUid = t.peerUid,
-                                peerName = t.peerName,
-                                limit = 8,
-                            )
+                    val targetNames = targets.joinToString("、") { it.peerName.ifBlank { it.peerUin } }
+                    val startMsg = "🔔 QQ 收到推送唤醒（提示=${peerHint.ifBlank { "无" }}，${msfRes}，目标=$targetNames）"
+                    PLog.i(TAG, startMsg)
+                    appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, startMsg)
+
+                    fun pollTargetsOnce(): Int {
+                        var hit = 0
+                        for (t in targets) {
+                            val pkts = if (t.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+                                curApi.fetchGroupUnclaimedPackets(t.peerUin, t.peerName)
+                            } else {
+                                curApi.fetchRecentChatMessagesAsPackets(
+                                    chatType = RedPacketPolicy.CHAT_TYPE_C2C,
+                                    peerUin = t.peerUin,
+                                    peerUid = t.peerUid,
+                                    peerName = t.peerName,
+                                    limit = 8,
+                                )
+                            }
+                            for (pkt in pkts) {
+                                if (pkt.billNo.isBlank() || pkt.billNo in seenBillNos) continue
+                                hit++
+                                onIncomingPacket(
+                                    pkt = pkt,
+                                    freshWindowSec = RedPacketPolicy.PUSH_WAKE_FRESH_WINDOW_SEC,
+                                    sourceTag = "推送唤醒·",
+                                    channelTag = "推送唤醒",
+                                )
+                            }
                         }
-                        for (pkt in pkts) {
-                            if (pkt.billNo.isBlank() || pkt.billNo in seenBillNos) continue
-                            dispatched++
-                            onIncomingPacket(
-                                pkt = pkt,
-                                freshWindowSec = RedPacketPolicy.PUSH_WAKE_FRESH_WINDOW_SEC,
-                                sourceTag = "推送唤醒·",
-                            )
-                        }
+                        return hit
+                    }
+
+                    var dispatched = pollTargetsOnce()
+                    if (dispatched == 0) {
+                        // 刚从系统墓碑解冻时 MSF 可能还在重连，1.2 秒后再补查一次（已处理的由 seenBillNos 自动去重）
+                        Thread.sleep(PUSH_WAKE_RETRY_WAIT_MS)
+                        curApi.keepAliveKernelAndMsf()
+                        dispatched = pollTargetsOnce()
                     }
                     if (dispatched == 0) {
+                        appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "🔔 推送唤醒同步结束：目标会话暂无新增未处理红包（可能已由实时通道处理或已领完）")
                         PLog.d(TAG, "🔔 推送唤醒同步结束：目标会话暂无新增未处理红包（可能已由实时通道抢完）")
+                    } else {
+                        appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "🔔 推送唤醒命中 $dispatched 个未处理红包并已送入拆包管线")
                     }
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                 } catch (t: Throwable) {
+                    appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "⚠️ 推送唤醒同步异常：${t.message}")
                     PLog.w(TAG, "推送唤醒同步异常：${t.message}")
                 } finally {
                     pushWakeInFlight.set(false)
@@ -654,29 +745,42 @@ object RedPacketRuntime {
         pkt: RedPacketPolicy.IncomingPacket,
         freshWindowSec: Long = RedPacketPolicy.FRESH_WINDOW_SEC,
         sourceTag: String = "",
+        channelTag: String = "实时推送",
     ) {
         val cfg = readConfig(HostRuntime.settings())
         if (!cfg.enabled) return
+        val srcLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+            "群「${pkt.peerName.ifBlank { groupNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
+        } else {
+            "好友「${pkt.senderName.ifBlank { friendNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
+        }
+        val titleTag = pkt.title.take(24).takeIf { it.isNotEmpty() }?.let { "「$it」" }.orEmpty()
         val nowMs = System.currentTimeMillis()
         if (nowMs < riskCooldownUntilMs) {
-            PLog.d(TAG, "自动抢红包处于风控冷却中（剩 ${(riskCooldownUntilMs - nowMs) / 1000L}s），跳过 billNo=${pkt.billNo.take(12)}")
+            val remSec = (riskCooldownUntilMs - nowMs) / 1000L
+            val dedupKey = "cool|${pkt.billNo}"
+            if (pkt.billNo.isBlank() || seenSkipLogBillNos.add(dedupKey)) {
+                appendRuntimeLog(RedPacketLogEntry.CAT_SKIP, "🛡️ 风控冷却中（剩 ${remSec}s），跳过 $srcLabel$titleTag [$channelTag]")
+            }
+            PLog.d(TAG, "自动抢红包处于风控冷却中（剩 ${remSec}s），跳过 billNo=${pkt.billNo.take(12)}")
             return
         }
+        val screenOn = isScreenInteractive()
+        val screenWord = if (screenOn) "亮屏" else "熄屏"
         val decision = RedPacketPolicy.decide(cfg, pkt, freshWindowSec = freshWindowSec)
         when (decision) {
             is RedPacketPolicy.Decision.Skip -> {
-                if (decision.reason.startsWith("命中过滤关键词")) {
-                    if (pkt.billNo.isBlank() || seenSkipLogBillNos.add(pkt.billNo)) {
-                        val srcLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
-                            "群「${pkt.peerName.ifBlank { groupNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
-                        } else {
-                            "好友「${pkt.senderName.ifBlank { friendNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
-                        }
-                        noteLog("🛡️ 关键词过滤跳过红包（${decision.reason}）：$srcLabel「${pkt.title}」")
+                val dedupKey = "${pkt.billNo}|${decision.reason}"
+                if (pkt.billNo.isBlank() || seenSkipLogBillNos.add(dedupKey)) {
+                    appendRuntimeLog(
+                        RedPacketLogEntry.CAT_SKIP,
+                        "⏭ 跳过（${decision.reason}）：$srcLabel$titleTag [$channelTag·$screenWord]",
+                    )
+                    if (decision.reason.startsWith("命中过滤关键词")) {
+                        noteLog("🛡️ 关键词过滤跳过红包（${decision.reason}）：$srcLabel$titleTag", mirrorRuntimeCat = null)
                     }
-                } else {
-                    PLog.d(TAG, "跳过红包 billNo=${pkt.billNo.take(12)}（${decision.reason}）")
                 }
+                PLog.d(TAG, "跳过红包 billNo=${pkt.billNo.take(12)}（${decision.reason}）")
                 return
             }
             is RedPacketPolicy.Decision.NotifyOnly -> {
@@ -690,13 +794,13 @@ object RedPacketRuntime {
                     }
                 }
                 val resolvedSenderName = pkt.senderName.ifBlank { friendNameCache[pkt.senderUin].orEmpty() }
-                val srcLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
+                val voiceSrcLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
                     "群「${resolvedPeerName.ifBlank { pkt.peerUin }}」"
                 } else {
                     "好友「${resolvedSenderName.ifBlank { resolvedPeerName }.ifBlank { pkt.peerUin }}」"
                 }
                 curApi.showVoicePacketAlertNotification(pkt, resolvedPeerName, resolvedSenderName)
-                noteLog("🎤 收到语音红包（已发通知点击直达手动抢）：$srcLabel「${pkt.title}」")
+                noteLog("🎤 收到语音红包（已发通知点击直达手动抢）：$voiceSrcLabel$titleTag [$channelTag·$screenWord]")
                 return
             }
             is RedPacketPolicy.Decision.Grab -> {
@@ -708,16 +812,15 @@ object RedPacketRuntime {
                     0L
                 }
                 val wakeTimeoutMs = (decision.delayMs + thanksBudgetMs + WAKE_BUFFER_MS).coerceIn(WAKE_MIN_MS, WAKE_MAX_MS)
-                val screenOn = isScreenInteractive()
                 val wl = acquireGrabWakeLock(wakeTimeoutMs)
-                PLog.i(
-                    TAG,
-                    "🧧 捕获${decision.kind.label}（${sourceTag}${if (screenOn) "亮屏" else "熄屏"}，延迟 ${decision.delayMs}ms，wakeLock=${wl != null}）billNo=${pkt.billNo.take(12)}",
-                )
+                val captureText = "📥 捕获${decision.kind.label}：$srcLabel$titleTag（$channelTag·$screenWord·延迟 ${decision.delayMs}ms，wakeLock=${wl != null}）"
+                PLog.i(TAG, "$captureText billNo=${pkt.billNo.take(12)}")
+                appendRuntimeLog(RedPacketLogEntry.CAT_GRAB, captureText)
                 try {
                     worker.execute { executeGrab(pkt, decision, wl, screenOn, sourceTag) }
                 } catch (t: Throwable) {
                     releaseWakeLock(wl)
+                    appendRuntimeLog(RedPacketLogEntry.CAT_GRAB, "⚠️ 提交拆包任务失败：$srcLabel（${t.message}）")
                     PLog.w(TAG, "提交自动抢红包任务失败：${t.message}")
                 }
             }
@@ -761,8 +864,12 @@ object RedPacketRuntime {
             }
             // 延迟结束后复查开关与风控冷却，防止用户刚刚关掉开关或刚触发熔断仍发出拆包请求
             val liveCfg = readConfig(HostRuntime.settings())
-            if (!liveCfg.enabled || System.currentTimeMillis() < riskCooldownUntilMs) return
+            if (!liveCfg.enabled || System.currentTimeMillis() < riskCooldownUntilMs) {
+                appendRuntimeLog(RedPacketLogEntry.CAT_SKIP, "⏭ 延迟结束跳过拆包（开关已关或触发风控冷却）：$sourceLabel")
+                return
+            }
             if (curApi.isLocallyHandledInQQ(pkt.billNo, pkt.selfUin)) {
+                appendRuntimeLog(RedPacketLogEntry.CAT_SKIP, "⏭ 延迟期间已在 QQ 内处理，跳过重复拆包：$sourceLabel")
                 PLog.i(TAG, "🧧 延迟期间该红包已在 QQ 内处理，跳过重复拆包：$sourceLabel billNo=${pkt.billNo.take(12)}")
                 return
             }
@@ -778,6 +885,7 @@ object RedPacketRuntime {
                     return
                 }
                 cmdReceipt = receipt
+                appendRuntimeLog(RedPacketLogEntry.CAT_GRAB, "💬 口令已发送（receipt=${receipt.hasCommandFields}）：$sourceLabel")
                 Thread.sleep(250L)
             }
 
@@ -829,6 +937,7 @@ object RedPacketRuntime {
                     }
                 }
                 is RedPacketPolicy.GrabOutcome.AlreadyGrabbedByMe -> {
+                    appendRuntimeLog(RedPacketLogEntry.CAT_SKIP, "⏭ 拆包返回本人已领过：$sourceLabel（${outcome.retMsg}）")
                     PLog.i(TAG, "🧧 红包已领过，跳过重复计入未抢到：$sourceLabel（${outcome.retMsg}）")
                 }
                 is RedPacketPolicy.GrabOutcome.EmptyOrAlready -> {
@@ -859,8 +968,12 @@ object RedPacketRuntime {
         }
     }
 
-    private fun noteLog(msg: String) {
+    private fun noteLog(msg: String, mirrorRuntimeCat: String? = RedPacketLogEntry.CAT_GRAB) {
         PLog.i(TAG, msg)
+        if (mirrorRuntimeCat != null) {
+            val cat = if (msg.contains("历史红包补领") || msg.contains("补领")) RedPacketLogEntry.CAT_SWEEP else mirrorRuntimeCat
+            appendRuntimeLog(cat, msg)
+        }
         runCatching { HostRuntime.daily?.pushEvent(msg) }
     }
 }

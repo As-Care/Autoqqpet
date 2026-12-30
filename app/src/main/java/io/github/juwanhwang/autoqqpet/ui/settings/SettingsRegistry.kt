@@ -243,10 +243,12 @@ object SettingsRegistry {
                     val t = env.today
                     val planning = t?.planningStudyWorkMinutes?.takeIf { it >= 0 }
                     val done = t?.studyWorkMinutes ?: 0
+                    val hired = t?.hiredMinutes ?: 0
                     if (planning != null) {
-                        "当前疲劳 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(planning)} · 已完成学工 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(done)}（点击对齐或校准）"
+                        val hiredPart = if (hired > 0) " · 被雇 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(hired)}/4h" else ""
+                        "自家疲劳 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(planning)} · 已完成学工 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(done)}$hiredPart（点击对齐或校准）"
                     } else {
-                        "对齐当日疲劳值：一键清理被拒/提前召回残留，或手动校准今日已学工时长。"
+                        "对齐当日自家学工疲劳值（独立排除被雇佣 4h 上限）：一键清理残留或手动校准。"
                     }
                 }
             },
@@ -270,7 +272,7 @@ object SettingsRegistry {
                 Option("rank", "冲榜", "周日新开启默认冲下周。请保持参榜地理位置设置开启，周日 22:00 定榜。"),
                 Option("only", "只冒险", "不学习、不打工，只刷冒险"),
                 Option("custom", "排班", "按排班页自己排好的顺序做"),
-                Option("card", "纪念卡", "专刷未集齐纪念卡的打工委托，满 8 小时疲劳后继续专心收集"),
+                Option("card", "纪念册", "专刷成长纪念册（支持打工职业纪念卡 / 学习学园纪念册 / 全部双轨切换），满 8 小时疲劳后继续收集"),
                 Option("mix", "学习优先", "旧逻辑，疲惫后转冒险"),
                 Option("work", "工作优先", "旧逻辑，疲惫后转冒险"),
             ),
@@ -418,11 +420,16 @@ object SettingsRegistry {
             confirmOn = { env ->
                 val res = env.int(K.HOURGLASS_RESERVE.key, id(K.HOURGLASS_RESERVE))
                 val cap = env.int(K.HOURGLASS_MAX_PER_TASK.key, id(K.HOURGLASS_MAX_PER_TASK))
-                val capText = if (cap <= 0) "不限" else "$cap 颗"
+                val strategy = env.string(K.HOURGLASS_STRATEGY.key, sd(K.HOURGLASS_STRATEGY))
+                val capDesc = when {
+                    strategy == "full_45" -> "满 45 颗整批用完"
+                    cap <= 0 -> "单趟上限（不限）"
+                    else -> "单趟上限（$cap 颗）"
+                }
                 DialogSpec(
                     title = "开启自动使用加速沙漏？",
                     message = "开启后，将按策略自动消耗背包中的加速沙漏缩短任务剩余时长，并拿满全额奖励、不增加额外工作疲劳。\n\n" +
-                        "收益与安全保护：仅作用于本模块开启且未被好友雇佣的打工/学习；默认在未疲劳满档期全力加速，进入疲劳期后自动转为仅防满仓溢出（可下方调整，冲榜模式豁免）；遵守保留底线（$res 颗）与单趟上限（$capText），自动避开尾部浪费。",
+                        "收益与安全保护：仅作用于本模块开启且未被好友雇佣的打工/学习；默认在未疲劳满档期全力加速，进入疲劳期后自动转为仅防满仓溢出（可下方调整，冲榜模式豁免）；遵守保留底线（$res 颗）与${capDesc}，自动避开尾部浪费。",
                     confirm = "确认开启",
                     dismiss = "先不用",
                 )
@@ -445,6 +452,7 @@ object SettingsRegistry {
                 Option("min_remain", "按剩余时长触发", "剩余时长达到下方门槛时批量加速，防尾部浪费"),
                 Option("rank_only", "仅冲榜模式使用", "只在冲榜周冲刺期间自动加速"),
                 Option("burn_all", "有库存就用", "按背包可用库存尽量加速，仍保留底线并防尾部浪费"),
+                Option("full_45", "满45颗整批用", "可用沙漏满 45 颗时触发一次并整批用完 45 颗，不满 45 颗暂不用；单趟时长不足会自动续用到下趟用完"),
             ),
             default = sd(K.HOURGLASS_STRATEGY), action = Backend.SETOPT,
             visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
@@ -452,7 +460,7 @@ object SettingsRegistry {
         Choice(
             K.HOURGLASS_FATIGUE_MODE.key, Group.PLAN, "疲劳期沙漏策略", Glyphs.Shield,
             options = listOf(
-                Option("anti_overflow", "仅防满仓溢出（推荐）", "未疲劳满档期全力加速；疲劳期停用批量消耗，仅满仓暂停恢复时用 1 颗重启倒计时（冲榜豁免）"),
+                Option("anti_overflow", "仅防满仓溢出（推荐）", "未疲劳满档期全力加速；疲劳期停用批量消耗（常规策略满仓用 1 颗防溢出，满 45 颗策略不零散扣 1 颗，冲榜豁免）"),
                 Option("pause", "疲劳期完全停用", "进入疲劳期后停止消耗沙漏，全部留给次日未疲劳满档期（冲榜豁免）"),
                 Option("allow", "疲劳期照常使用", "不区分是否疲劳，始终按上方沙漏策略消耗"),
             ),
@@ -477,7 +485,7 @@ object SettingsRegistry {
         NumberSetting(
             K.HOURGLASS_RESERVE.key, Group.PLAN, "沙漏保留底线", Glyphs.Lock,
             unit = "颗", range = 0..999, default = id(K.HOURGLASS_RESERVE), presets = listOf(0, 10, 30, 50),
-            summary = { n -> if (n <= 0) "不留底，按策略与单趟上限使用" else "沙漏库存不高于 $n 颗时停止使用" },
+            summary = { n -> if (n <= 0) "不留底，按所选策略使用" else "沙漏库存不高于 $n 颗时停止使用" },
             action = Backend.SETOPT,
             visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
         ),
@@ -487,25 +495,55 @@ object SettingsRegistry {
             summary = { n -> "单趟任务最多使用 $n 颗沙漏" },
             action = Backend.SETOPT, unlimitedValue = 0,
             sheetNote = "防止单趟异常清空背包；设不限时仍受服务端单趟上限约束。",
-            visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
+            visible = { env ->
+                env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) &&
+                    env.string(K.HOURGLASS_STRATEGY.key, sd(K.HOURGLASS_STRATEGY)) != "full_45"
+            },
         ),
-        // ── 疲劳后动作（优先级仅低于冲榜与手动纪念卡模式） ──
+        // ── 疲劳后动作（8h 疲劳线与 12h 重度疲劳线双档接管，优先级仅低于冲榜与手动纪念册模式） ──
         Choice(
-            K.FATIGUE_ACTION.key, Group.PLAN, "疲劳后动作", Glyphs.Book,
+            K.FATIGUE_ACTION.key, Group.PLAN, "到达 8h 疲劳线后动作", Glyphs.Moon,
             options = listOf(
-                Option("none", "跟随原模式", "满 8 小时疲劳后不做特殊切换，按当前干活方式继续运行"),
+                Option("none", "跟随原模式", "满 8 小时轻度疲劳后不做特殊切换，按当前干活方式继续运行"),
                 Option(
                     "study_unfinished",
                     "补修未结课课程（拿结课奖励）",
-                    "满 8 小时疲劳后自动扫描各学园未结课课程并补修，收割结课额外属性奖励（优先级仅低于冲榜与手动纪念卡；全部结课或触及金币底线自动退回原模式）",
+                    "满 8 小时疲劳后自动扫描各学园未结课课程并补修，收割结课额外属性奖励（优先级仅低于冲榜与手动纪念册；全部结课或触及金币底线自动退回原模式）",
                 ),
                 Option(
                     "collect_cards",
-                    "刷纪念卡（收集职业图鉴）",
-                    "前 8 小时走原模式赚满收益，满 8 小时疲劳后自动接管刷未集齐纪念卡的打工委托；全部集齐后自动退回原模式",
+                    "刷纪念册（职业/学习成长纪念册）",
+                    "前 8 小时走原模式赚满收益，满 8 小时疲劳后自动接管收集成长纪念册（支持切换打工职业/学习学园/全部）；全部集齐后自动退回原模式",
+                ),
+                Option(
+                    "adventure",
+                    "去冒险（不受疲劳打折）",
+                    "满 8 小时疲劳后自动改刷冒险（优先按冒险偏好选最优项，遵守每日上限与不跨 0 点保护）",
                 ),
             ),
             default = sd(K.FATIGUE_ACTION), action = Backend.SETOPT,
+        ),
+        Choice(
+            K.HEAVY_FATIGUE_ACTION.key, Group.PLAN, "到达 12h 重度疲劳线后动作", Glyphs.Moon,
+            options = listOf(
+                Option("none", "延续当前", "满 12 小时一折重度疲劳后不额外切换：若 8h 已设动作则沿用，否则跟随原模式"),
+                Option(
+                    "study_unfinished",
+                    "补修未结课课程（拿结课奖励）",
+                    "满 12 小时进入一折重度疲劳后自动扫描各学园未结课课程并补修（优先级高于 8h 动作，仅低于冲榜与手动纪念册）",
+                ),
+                Option(
+                    "collect_cards",
+                    "刷纪念册（职业/学习成长纪念册）",
+                    "满 12 小时进入一折重度疲劳后自动接管收集所选成长纪念册（职业纪念卡 / 学习学园 / 全部）",
+                ),
+                Option(
+                    "adventure",
+                    "去冒险（不受疲劳打折）",
+                    "满 12 小时进入一折重度疲劳后自动改刷冒险（不受一折影响，遵守每日上限与不跨 0 点保护）",
+                ),
+            ),
+            default = sd(K.HEAVY_FATIGUE_ACTION), action = Backend.SETOPT,
         ),
         Choice(
             K.FATIGUE_STUDY_ATTR.key, Group.PLAN, "疲劳补修课程属性", Glyphs.Target,
@@ -516,11 +554,58 @@ object SettingsRegistry {
                 Option("魅力", "仅魅力", "只补修魅力属性的未结课课程"),
             ),
             default = sd(K.FATIGUE_STUDY_ATTR), action = Backend.SETOPT,
-            visible = { env -> env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "study_unfinished" },
+            visible = { env ->
+                env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "study_unfinished" ||
+                    env.string(K.HEAVY_FATIGUE_ACTION.key, sd(K.HEAVY_FATIGUE_ACTION)) == "study_unfinished"
+            },
         ),
-        // ── 纪念卡收集配置（独立模式与疲劳后刷纪念卡共用） ──
+        // ── 纪念册收集配置（独立模式与疲劳后刷纪念册共用） ──
         Choice(
-            K.CARD_STRATEGY.key, Group.PLAN, "纪念卡多未集齐委托优先", Glyphs.Sparkle,
+            K.CARD_TRACK.key, Group.PLAN, "纪念册收集类型", Glyphs.Sparkle,
+            options = listOf(
+                Option("work", "打工职业（职业纪念卡）", "自动收集各职业打工委托掉落的职业纪念卡"),
+                Option("study", "学习学园（学习纪念册）", "自动收集各学园课程的结课证书，并可选冲毕业证书"),
+                Option("both", "全部（学习 + 职业双轨）", "先清确定性的学习纪念册，再自动转刷职业纪念卡"),
+            ),
+            default = sd(K.CARD_TRACK), action = Backend.SETOPT,
+            visible = { env ->
+                env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards" ||
+                    env.string(K.HEAVY_FATIGUE_ACTION.key, sd(K.HEAVY_FATIGUE_ACTION)) == "collect_cards"
+            },
+        ),
+        Choice(
+            K.CARD_STUDY_ATTR.key, Group.PLAN, "学习纪念册属性筛选", Glyphs.Target,
+            options = listOf(
+                Option("auto", "全部属性", "力量、智力、魅力所有未结课课程都会自动收集"),
+                Option("力量", "仅力量", "只收集力量属性课程的结课证书"),
+                Option("智力", "仅智力", "只收集智力属性课程的结课证书"),
+                Option("魅力", "仅魅力", "只收集魅力属性课程的结课证书"),
+            ),
+            default = sd(K.CARD_STUDY_ATTR), action = Backend.SETOPT,
+            visible = { env ->
+                val cardActive = env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards" ||
+                    env.string(K.HEAVY_FATIGUE_ACTION.key, sd(K.HEAVY_FATIGUE_ACTION)) == "collect_cards"
+                val tr = env.string(K.CARD_TRACK.key, sd(K.CARD_TRACK))
+                cardActive && (tr == "study" || tr == "both")
+            },
+        ),
+        Toggle(
+            K.CARD_STUDY_GRADUATE_ON.key, Group.PLAN, "学习纪念册冲毕业证", Glyphs.Book,
+            on = "某学园课程全结课但尚未毕业时，自动修学分冲毕业证书并解锁下一年级/学园。",
+            off = "只补修未结课课程拿结课证书，不刷纯学分课。",
+            action = Backend.SETOPT, default = bd(K.CARD_STUDY_GRADUATE_ON),
+            visible = { env ->
+                val cardActive = env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards" ||
+                    env.string(K.HEAVY_FATIGUE_ACTION.key, sd(K.HEAVY_FATIGUE_ACTION)) == "collect_cards"
+                val tr = env.string(K.CARD_TRACK.key, sd(K.CARD_TRACK))
+                cardActive && (tr == "study" || tr == "both")
+            },
+        ),
+        Choice(
+            K.CARD_STRATEGY.key, Group.PLAN, "职业纪念卡选单优先", Glyphs.Sparkle,
             options = listOf(
                 Option("shortest", "最短耗时优先（默认）", "优先 10 分钟等耗时最短的未集齐委托，最快抽卡"),
                 Option("most_missing", "缺卡最多优先", "优先 0/3、1/3 缺卡最多的未集齐委托"),
@@ -528,34 +613,43 @@ object SettingsRegistry {
             ),
             default = sd(K.CARD_STRATEGY), action = Backend.SETOPT,
             visible = { env ->
-                env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
-                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards"
+                val cardActive = env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards" ||
+                    env.string(K.HEAVY_FATIGUE_ACTION.key, sd(K.HEAVY_FATIGUE_ACTION)) == "collect_cards"
+                val tr = env.string(K.CARD_TRACK.key, sd(K.CARD_TRACK))
+                cardActive && (tr == "work" || tr == "both")
             },
         ),
         Toggle(
-            K.CARD_FREE_REFRESH.key, Group.PLAN, "纪念卡 4 单全齐免费刷新", Glyphs.Refresh,
+            K.CARD_FREE_REFRESH.key, Group.PLAN, "纪念册 4 单全齐免费刷新", Glyphs.Refresh,
             on = "当前职业 4 张委托均已集齐且图鉴未满时，自动消耗每日免费刷新换池。",
             off = "不自动消耗免费刷新，直接做最短委托换池。",
             action = Backend.SETOPT, default = bd(K.CARD_FREE_REFRESH),
             visible = { env ->
-                env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
-                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards"
+                val cardActive = env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards" ||
+                    env.string(K.HEAVY_FATIGUE_ACTION.key, sd(K.HEAVY_FATIGUE_ACTION)) == "collect_cards"
+                val tr = env.string(K.CARD_TRACK.key, sd(K.CARD_TRACK))
+                cardActive && (tr == "work" || tr == "both")
             },
         ),
         Toggle(
-            K.CARD_TICKET_REFRESH.key, Group.PLAN, "纪念卡 4 单全齐用刷新券", Glyphs.Refresh,
+            K.CARD_TICKET_REFRESH.key, Group.PLAN, "纪念册 4 单全齐用刷新券", Glyphs.Refresh,
             on = "免费刷新用完后继续消耗刷新券换池（遵守打工刷单里的保留底线与单轮上限）。",
             off = "不自动消耗刷新券（默认）。",
             action = Backend.SETOPT, default = bd(K.CARD_TICKET_REFRESH),
             visible = { env ->
-                env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
-                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards"
+                val cardActive = env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
+                    env.string(K.FATIGUE_ACTION.key, sd(K.FATIGUE_ACTION)) == "collect_cards" ||
+                    env.string(K.HEAVY_FATIGUE_ACTION.key, sd(K.HEAVY_FATIGUE_ACTION)) == "collect_cards"
+                val tr = env.string(K.CARD_TRACK.key, sd(K.CARD_TRACK))
+                cardActive && (tr == "work" || tr == "both")
             },
         ),
         Choice(
-            K.CARD_AFTER_DONE.key, Group.PLAN, "纪念卡集齐后动作", Glyphs.Briefcase,
+            K.CARD_AFTER_DONE.key, Group.PLAN, "纪念册集齐后动作", Glyphs.Briefcase,
             options = listOf(
-                Option("prev", "切回原模式", "集齐后自动切回进入纪念卡前的干活模式"),
+                Option("prev", "切回原模式", "集齐后自动切回进入纪念册前的干活模式"),
                 Option("preset", "最优排班", "集齐后切到最优排班"),
                 Option("auto", "最优调度", "集齐后切到最优调度"),
                 Option("only", "只冒险", "集齐后切到只冒险"),
@@ -1475,7 +1569,7 @@ object SettingsRegistry {
             NumberSetting(
                 K.AD_SWEEP_MAX.key, Group.FREEBIES, "每次扫描记录条数", Glyphs.Coin,
                 unit = "条", range = 10..2000, default = id(K.AD_SWEEP_MAX), presets = listOf(500, 1000, 2000),
-                summary = { n -> "每次最多扫描 $n 条出门记录，挑其中未领的已完成打工补领" },
+                summary = { n -> "每次最多扫描 $n 条出门记录，按所选范围补领已完成打工或新版学习广告" },
                 action = Backend.SETOPT, unlimitedValue = 0,
             ),
         )

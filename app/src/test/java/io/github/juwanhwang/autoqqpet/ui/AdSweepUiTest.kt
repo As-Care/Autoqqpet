@@ -89,4 +89,30 @@ class AdSweepUiTest {
             live.stop()
         }
     }
+
+    @Test fun scopePickerPassesAllWorkOrStudyKindToAdSweepCommand() {
+        UiPrefs.init(app)
+        val live = LiveState(app)
+        live.start()
+        try {
+            compose.setContent { AevumTheme { AdSweepScreen(live, onBack = {}) } }
+            // 默认「打工 + 学习」→ kind=all
+            compose.onNodeWithText("开始补领").performClick()
+            assertEquals("all", sent("adall").last().getStringExtra("kind"))
+            compose.mainClock.advanceTimeBy(6500)
+
+            // 切换到「仅学习」→ kind=study
+            compose.onNodeWithText("仅学习").performClick()
+            compose.onNodeWithText("开始补领").performClick()
+            assertEquals("study", sent("adall").last().getStringExtra("kind"))
+            compose.mainClock.advanceTimeBy(6500)
+
+            // 切换到「仅打工」→ kind=work
+            compose.onNodeWithText("仅打工").performClick()
+            compose.onNodeWithText("开始补领").performClick()
+            assertEquals("work", sent("adall").last().getStringExtra("kind"))
+        } finally {
+            live.stop()
+        }
+    }
 }

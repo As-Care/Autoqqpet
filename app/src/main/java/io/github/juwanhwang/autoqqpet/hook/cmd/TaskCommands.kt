@@ -43,16 +43,16 @@ object TaskCommands {
          * 批量补领历史结算广告奖励（正式包也注册）。默认**正常播放广告后上报**；
          * `--es background 1` 跳过播放直接上报完成 = 伪造广告曝光，可能触发账号风控/封禁，界面已注明风险，仅显式传参才走。
          */
-        CommandSpec("adall", Lane.IMMEDIATE, "批量补领历史结算广告 --ei max 500（0=不限）--es kind work|all --es background 1（默认 0=正常播放；1=跳过播放，伪造曝光有风控风险）") { c ->
+        CommandSpec("adall", Lane.IMMEDIATE, "批量补领历史结算广告 --ei max 500（0=不限）--es kind work|study|all --es background 1（默认 0=正常播放；1=跳过播放，伪造曝光有风控风险）") { c ->
             val max = c.int("max", 500)
             val maxScan = if (max <= 0) 0 else max.coerceIn(10, 2000)
-            val workOnly = c.str("kind", "work") != "all"
+            val scope = AdHistorySweeper.SweepScope.of(c.str("kind", "work"))
             val background = c.str("background") == "1"
             AdSweepHost.start { cancelled, progress ->
                 val s = c.service() ?: return@start
                 val ctx = HostRuntime.appContext() ?: return@start
                 val out = AdHistorySweeper(s, ctx, c::log, progress)
-                    .sweep(maxScan, workOnly, background, cancelled = cancelled)
+                    .sweep(maxScan = maxScan, scope = scope, background = background, cancelled = cancelled)
                 c.log("📺 adall " + out.describe())
             }
         },

@@ -36,12 +36,29 @@ class AdHistorySweeper internal constructor(
         onProgress: (AdSweepState.Progress) -> Unit = {},
     ) : this(context, log, onProgress, service::ensurePetId, service.story::history, service.rewardAd::watchStoryReward)
 
+    /** 历史广告补领范围：仅打工 / 仅新版学习 / 打工+学习全部。 */
+    enum class SweepScope(val key: String, val label: String) {
+        WORK("work", "打工"),
+        STUDY("study", "学习"),
+        ALL("all", "打工+学习"),
+        ;
+
+        companion object {
+            fun of(raw: String?): SweepScope = when (raw?.trim()?.lowercase()) {
+                STUDY.key -> STUDY
+                ALL.key -> ALL
+                else -> WORK
+            }
+        }
+    }
+
     companion object {
         private const val PREFS = "autoqqpet_ad_history"
         private const val KEY_DONE = "done_csv"
         private const val KEY_CURSOR = "scan_cursor_ms"
         private const val KEY_PENDING = "pending_csv"
         private const val KEY_SCAN_DONE = "scan_done"
+        private const val KEY_SCOPE = "scan_scope"
         private const val MAX_DONE = 1500
         private const val PAGE = 20
         private const val FAIL_STREAK_LIMIT = 4
@@ -49,18 +66,24 @@ class AdHistorySweeper internal constructor(
 
         /**
          * 判断某条出门记录是否具备结算激励广告资格（兼容 v2701 `_10_` 故事 ID）：
-         * - `workOnly = true`：仅补打工（`6400_*` / `6400_10_*` / `6500_*`）；
-         * - `workOnly = false`：打工（含 `_10_`）+ v2701 新版学习（`6100_10_*`）；
+         * - [SweepScope.WORK]：仅打工（`6400_*` / `6400_10_*` / `6500_*`，走 `rewardType=60`）；
+         * - [SweepScope.STUDY]：仅 v2701 新版学习（`6100_10_*`，走 `rewardType=63`）；
+         * - [SweepScope.ALL]：打工 + v2701 新版学习；
          *   自动跳过无结算广告的旧版学习（`6100_<uuid>`）、冒险（`6700_*`）与 PK（`6900_*`）。
          */
-        internal fun isEligibleStoryId(storyId: String, workOnly: Boolean): Boolean {
+        internal fun isEligibleStoryId(storyId: String, scope: SweepScope): Boolean {
             val id = storyId.trim()
             if (id.isEmpty()) return false
             val kind = OutingKind.ofStoryId(id)
-            if (kind == OutingKind.WORK) return true
-            if (workOnly) return false
-            return kind == OutingKind.STUDY && id.startsWith("6100_10_")
+            return when (scope) {
+                SweepScope.WORK -> kind == OutingKind.WORK
+                SweepScope.STUDY -> kind == OutingKind.STUDY && id.startsWith("6100_10_")
+                SweepScope.ALL -> kind == OutingKind.WORK || (kind == OutingKind.STUDY && id.startsWith("6100_10_"))
+            }
         }
+
+        internal fun isEligibleStoryId(storyId: String, workOnly: Boolean): Boolean =
+            isEligibleStoryId(storyId, if (workOnly) SweepScope.WORK else SweepScope.ALL)
 
         data class Outcome(
             val scanned: Int = 0,
@@ -71,9 +94,15 @@ class AdHistorySweeper internal constructor(
             val failed: Int = 0,
             val skippedDone: Int = 0,
             val stop: String = "",
+            val scope: SweepScope = SweepScope.WORK,
         ) {
             fun describe(): String = buildString {
-                append("扫描 $scanned 条，打工 $work 条，跳过已领 $skippedDone，")
+                val matchLabel = when (scope) {
+                    SweepScope.WORK -> "打工"
+                    SweepScope.STUDY -> "新版学习"
+                    SweepScope.ALL -> "打工/学习"
+                }
+                append("扫描 $scanned 条，$matchLabel $work 条，跳过已领 $skippedDone，")
                 append("尝试 $tried，成功 $ok，已领过/被拒 $refused，失败 $failed")
                 if (stop.isNotEmpty()) append("（$stop）")
             }
@@ -87,6 +116,20 @@ class AdHistorySweeper internal constructor(
         // 默认走正常播放再上报；background=true（跳过播放直接报完成）属于伪造曝光，只允许显式开启。
         background: Boolean = false,
         // 出门记录不设页数上限（2026-11-12 用户要求）：一直翻到空页/游标不前进为止。
+        maxPages: Int = Int.MAX_VALUE,
+        cancelled: () -> Boolean = { false },
+    ): Outcome = sweep(
+        maxScan = maxScan,
+        scope = if (workOnly) SweepScope.WORK else SweepScope.ALL,
+        background = background,
+        maxPages = maxPages,
+        cancelled = cancelled,
+    )
+
+    fun sweep(
+        maxScan: Int = DEFAULT_MAX_SCAN,
+        scope: SweepScope,
+        background: Boolean = false,
         maxPages: Int = Int.MAX_VALUE,
         cancelled: () -> Boolean = { false },
     ): Outcome {
@@ -126,9 +169,17 @@ class AdHistorySweeper internal constructor(
         }
 
         val done = doneSet().toMutableSet()
+        // 若补领范围发生变化（含旧版仅打工留下的未写 KEY_SCOPE 断点升级切到「仅学习/打工+学习」），
+        // 重置扫描游标与待补队列从最新记录扫起，防止漏掉近期学习记录；已领过的 done_csv 依然保留去重不重领。
+        val prevScope = savedScope() ?: if (savedCursor() > 0L || pendingIds().isNotEmpty()) SweepScope.WORK.key else null
+        val scopeChanged = prevScope != null && prevScope != scope.key
+        if (scopeChanged) {
+            log("📺 补领范围切换为「${scope.label}」，从最新《出门记录》重新扫描（已领过的记录仍自动跳过）")
+            saveCheckpoint(cursor = 0L, pending = emptySet(), scanComplete = false, scope = scope.key)
+        }
         // 已扫出来但还没补的条目。只有这一段扫描真的扫完了，才会拿它们去补；
         // 扫到一半取消的，下一轮先把这段扫完再一起补。
-        val pending = pendingIds().toMutableSet().apply { removeAll { it in done } }
+        val pending = pendingIds().filterTo(LinkedHashSet()) { it !in done && isEligibleStoryId(it, scope) }
         val seen = HashSet(pending)
         // 上次扫描中断时找到的条目也要进入本轮候选，交叠的页按 storyId 去重。
         val candidates = pending.mapTo(ArrayList()) { OutingRecord(it, it, 1, "") }
@@ -144,13 +195,13 @@ class AdHistorySweeper internal constructor(
         var reachedEnd = false
         var lastScannedAt = 0L
 
-        var scanComplete = scanDoneFlag() && pending.isNotEmpty()
+        var scanComplete = !scopeChanged && scanDoneFlag() && pending.isNotEmpty()
         if (scanComplete) {
-            log("📺 上一段已扫描完，接着补 ${pending.size} 条")
+            log("📺 上一段已扫描完（范围：${scope.label}），接着补 ${pending.size} 条")
         } else {
             if (pending.isNotEmpty()) log("📺 继续上次没扫完的那段（已有 ${pending.size} 条待补），扫完一起补")
             log(
-                "📺 扫描起点：" + if (resumedFrom > 0L) "接着上次的位置（${stamp(resumedFrom)} 之前的记录）"
+                "📺 扫描起点（范围：${scope.label}）：" + if (resumedFrom > 0L) "接着上次的位置（${stamp(resumedFrom)} 之前的记录）"
                 else "从最新记录开始",
             )
             scan@ while (pages < maxPages) {
@@ -165,7 +216,7 @@ class AdHistorySweeper internal constructor(
                     if (!seen.add(r.storyId)) continue
                     scanned++
                     if (r.atMs > 0) lastScannedAt = r.atMs
-                    if (!isEligibleStoryId(r.storyId, workOnly)) continue
+                    if (!isEligibleStoryId(r.storyId, scope)) continue
                     work++
                     if (r.result <= 0) continue
                     if (r.storyId in done) { skippedDone++; continue }
@@ -182,7 +233,7 @@ class AdHistorySweeper internal constructor(
                 val next = page.nextCursorMs
                 if (next <= 0L || (cursor > 0L && next >= cursor)) { reachedEnd = true; break }
                 cursor = next
-                saveCheckpoint(cursor, pending, scanComplete = false)
+                saveCheckpoint(cursor, pending, scanComplete = false, scope = scope.key)
             }
             if (hitScanLimit) {
                 stop = if (scanLimit == Int.MAX_VALUE) "" else "本次扫描条数已扫完"
@@ -190,14 +241,14 @@ class AdHistorySweeper internal constructor(
             }
             if (reachedEnd) cursor = 0L
             scanComplete = reachedEnd || hitScanLimit
-            saveCheckpoint(cursor, pending, scanComplete)
+            saveCheckpoint(cursor, pending, scanComplete, scope = scope.key)
         }
         if (!scanComplete || cancelled()) {
             if (cancelled()) stop = "已取消"
             if (stop.isBlank()) stop = "扫描未完成"
             report(running = false, scanned = scanned, skippedDone = skippedDone, pending = pending.size,
                 scanAt = lastScannedAt, stop = stop)
-            return Outcome(scanned = scanned, work = work, skippedDone = skippedDone, stop = stop)
+            return Outcome(scanned = scanned, work = work, skippedDone = skippedDone, stop = stop, scope = scope)
         }
 
         var tried = 0
@@ -216,23 +267,24 @@ class AdHistorySweeper internal constructor(
                 stop = "已取消"
                 break
             }
+            val kindTag = if (r.storyId.startsWith("6100_10_")) "学习" else "打工"
             when {
                 res.ok -> {
                     ok++; streak = 0; done += r.storyId; pending -= r.storyId
-                    log("📺 历史广告 ${r.title}（${r.storyId}）：已领")
+                    log("📺 历史广告($kindTag) ${r.title}（${r.storyId}）：已领")
                 }
                 res.remote.isNotEmpty() -> {
                     refused++; streak = 0; done += r.storyId; pending -= r.storyId
-                    log("📺 历史广告 ${r.title}（${r.storyId}）：${res.message}，记为已处理")
+                    log("📺 历史广告($kindTag) ${r.title}（${r.storyId}）：${res.message}，记为已处理")
                 }
                 else -> {
                     failed++; streak++
-                    log("📺 历史广告 ${r.title}（${r.storyId}）：${res.message}")
+                    log("📺 历史广告($kindTag) ${r.title}（${r.storyId}）：${res.message}")
                     if (res.message.contains("广告组件不可用")) { stop = "广告组件不可用"; break }
                     if (streak >= FAIL_STREAK_LIMIT) { stop = "连续 $FAIL_STREAK_LIMIT 条失败，停手"; break }
                 }
             }
-            saveCheckpoint(cursor, pending, scanComplete = true, done = done)
+            saveCheckpoint(cursor, pending, scanComplete = true, done = done, scope = scope.key)
             report(
                 scanned = scanned, total = candidates.size, done = tried, ok = ok,
                 refused = refused, failed = failed, skippedDone = skippedDone, pending = pending.size,
@@ -259,7 +311,7 @@ class AdHistorySweeper internal constructor(
             ok = ok, refused = refused, failed = failed, skippedDone = skippedDone,
             pending = pending.size, scanAt = lastScannedAt, stop = stop,
         )
-        return Outcome(scanned, work, tried, ok, refused, failed, skippedDone, stop)
+        return Outcome(scanned, work, tried, ok, refused, failed, skippedDone, stop, scope)
     }
 
     private fun doneSet(): Set<String> =
@@ -269,6 +321,9 @@ class AdHistorySweeper internal constructor(
 
     private fun savedCursor(): Long =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_CURSOR, 0L)
+
+    private fun savedScope(): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_SCOPE, null)
 
     private fun stamp(ms: Long): String =
         java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(ms))
@@ -282,11 +337,18 @@ class AdHistorySweeper internal constructor(
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SCAN_DONE, false)
 
     /** 游标与待处理条目一起提交，避免取消后只推进了游标。不限条数时也不能截掉队尾。 */
-    private fun saveCheckpoint(cursor: Long, pending: Set<String>, scanComplete: Boolean, done: Set<String>? = null) {
+    private fun saveCheckpoint(
+        cursor: Long,
+        pending: Set<String>,
+        scanComplete: Boolean,
+        done: Set<String>? = null,
+        scope: String? = null,
+    ) {
         val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putLong(KEY_CURSOR, cursor)
             .putString(KEY_PENDING, pending.joinToString(","))
             .putBoolean(KEY_SCAN_DONE, scanComplete && pending.isNotEmpty())
+        if (scope != null) edit.putString(KEY_SCOPE, scope)
         if (done != null) edit.putString(KEY_DONE, done.toList().takeLast(MAX_DONE).joinToString(","))
         edit.apply()
     }

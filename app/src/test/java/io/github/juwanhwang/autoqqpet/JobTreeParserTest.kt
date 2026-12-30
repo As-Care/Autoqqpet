@@ -4,7 +4,9 @@ import io.github.juwanhwang.autoqqpet.net.Commands
 import io.github.juwanhwang.autoqqpet.net.Proto
 import io.github.juwanhwang.autoqqpet.net.ProtoBuf
 import io.github.juwanhwang.autoqqpet.net.pb
+import io.github.juwanhwang.autoqqpet.pet.Attr
 import io.github.juwanhwang.autoqqpet.pet.CareerNode
+import io.github.juwanhwang.autoqqpet.pet.CareerRequiredCourse
 import io.github.juwanhwang.autoqqpet.pet.parse.JobTreeParser
 import io.github.juwanhwang.autoqqpet.pet.service.JobTreeApi
 import io.github.juwanhwang.autoqqpet.pet.PetResult
@@ -292,5 +294,123 @@ class JobTreeParserTest {
         assertTrue(JobTreeApi.decodeUnlockResult(pb { str(1, "损坏的返回码") }) is PetResult.Unverified)
         assertTrue(JobTreeApi.decodeUnlockResult(pb { num(1, 135099) }) is PetResult.Rejected)
         assertTrue(JobTreeApi.decodeUnlockResult(ByteArray(0)) is PetResult.Ok)
+    }
+
+    @Test
+    fun encodesV2701TreeReqAndParsesCareerUpDetailWithRequiredCourses() {
+        val v4Req = ProtoBuf.parseMessage(JobTreeParser.encodeTreeReq("pet_v4", Proto.OUTDOOR_V2701))
+        assertEquals("pet_v4", ProtoBuf.firstString(v4Req, 1))
+        assertEquals(Proto.OUTDOOR_V2701, ProtoBuf.firstVarint(v4Req, 100))
+
+        // 默认调用保持兼容旧版 f100=2
+        val v2Req = ProtoBuf.parseMessage(JobTreeParser.encodeTreeReq("pet_v2"))
+        assertEquals(Proto.OUTDOOR_V, ProtoBuf.firstVarint(v2Req, 100))
+
+        val body = pb {
+            str(1, "职业树")
+            msg(2) {
+                msg(1) { str(1, "力量"); num(3, 1079) }
+                msg(2) { str(1, "智力"); num(3, 18) }
+                msg(3) { str(1, "魅力"); num(3, 1) }
+            }
+            msg(3) {
+                num(1, 5)
+                str(3, "武术家")
+                msg(4) {
+                    str(1, "见习武者")
+                    num(3, 100)
+                    num(4, 0)
+                    num(6, 0)
+                    num(12, 0)
+                    num(13, 0) // 旧版费用为空，应由 detail.f8.f13 覆盖
+                    num(14, 1)
+                    msg(7) {
+                        str(1, "力量 1079/1000")
+                        msg(8) {
+                            str(10, "晋升条件")
+                            msg(11) {
+                                str(1, "属性要求")
+                                msg(2) {
+                                    str(1, "力量")
+                                    num(2, 1079)
+                                    num(3, 1000)
+                                    str(4, "1079/1000")
+                                    num(10, 1) // satisfied = true
+                                }
+                            }
+                            msg(12) {
+                                str(1, "工分要求")
+                                num(2, 3801)
+                                num(3, 4400)
+                                str(4, "3801/4400")
+                                num(10, 0)
+                            }
+                            msg(13) {
+                                num(1, 1) // needPay = true
+                                str(2, "晋升费用")
+                                num(3, 5000)
+                                str(4, "5000金币")
+                                num(10, 0)
+                            }
+                            msg(14) {
+                                str(1, "前置课程")
+                                str(2, "需刷出鎏金")
+                                msg(10) {
+                                    str(1, "站桩")
+                                    str(2, "初级学园 3年级")
+                                    str(4, "study_1_3_zhan")
+                                    str(5, "mqqapi://pet/study?school_stage=1&school_grade=3&event_id=study_1_3_zhan")
+                                    num(10, 0) // finished = false
+                                }
+                                msg(10) {
+                                    str(1, "基础冥想")
+                                    str(2, "高级学园 2年级")
+                                    str(4, "study_3_2_med")
+                                    num(10, 1) // finished = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val tree = JobTreeParser.parseTree(body)!!
+        val node = tree.findNode(5, 100)!!
+        assertEquals(5000L, node.unlockCost)
+        assertEquals("晋升条件", node.detail.upTitle)
+        assertEquals(1, node.detail.requiredAttrs.size)
+        assertEquals(Attr.STRENGTH, node.detail.requiredAttrs[0].attr)
+        assertEquals(1000L, node.detail.requiredAttrs[0].target)
+        assertTrue(node.detail.requiredAttrs[0].satisfied)
+        val credit = node.detail.requiredCredit!!
+        assertEquals(3801L, credit.current)
+        assertEquals(4400L, credit.target)
+        assertFalse(credit.satisfied)
+        val pay = node.detail.requiredPayment!!
+        assertEquals(5000L, pay.cost)
+        assertTrue(pay.needPay)
+        assertEquals(2, node.detail.requiredCourses.size)
+        assertEquals(1, node.detail.unfinishedRequiredCourses.size)
+
+        val zhan = node.detail.unfinishedRequiredCourses.single()
+        assertEquals("站桩", zhan.name)
+        assertEquals(1, zhan.schoolStage)
+        assertEquals(3, zhan.schoolGrade)
+        assertEquals("study_1_3_zhan", zhan.eventId)
+        assertFalse(zhan.finished)
+
+        val med = node.detail.requiredCourses[1]
+        assertEquals(3, med.schoolStage)
+        assertEquals(2, med.schoolGrade)
+        assertEquals("study_3_2_med", med.eventId)
+        assertTrue(med.finished)
+
+        // 中文简写兜底解析核验（对齐 JobCatalog.V2701Schools: 1初/2中/3高/4进修）
+        assertEquals(1 to 3, CareerRequiredCourse.parseSourceStageGrade("初三"))
+        assertEquals(2 to 2, CareerRequiredCourse.parseSourceStageGrade("中二"))
+        assertEquals(3 to 1, CareerRequiredCourse.parseSourceStageGrade("高一"))
+        assertEquals(4 to 2, CareerRequiredCourse.parseSourceStageGrade("进修学院 研修生Ⅱ"))
+        assertEquals(4 to 12, CareerRequiredCourse.parseSourceStageGrade("进修学院 12年级"))
     }
 }

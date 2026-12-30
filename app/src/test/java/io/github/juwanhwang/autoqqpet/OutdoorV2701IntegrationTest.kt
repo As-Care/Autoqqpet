@@ -483,8 +483,16 @@ class OutdoorV2701IntegrationTest {
         stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "burn_all"
         assertFalse(setting(SettingKeys.HOURGLASS_MIN_REMAIN_MIN.key).visible(env))
         assertTrue(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
+        assertTrue(setting(SettingKeys.HOURGLASS_MAX_PER_TASK.key).visible(env))
+        stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "full_45"
+        assertFalse(setting(SettingKeys.HOURGLASS_MIN_REMAIN_MIN.key).visible(env))
+        assertTrue(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
+        assertTrue(setting(SettingKeys.HOURGLASS_RESERVE.key).visible(env))
+        assertFalse("满45颗整批策略应隐藏单趟上限项防误截断", setting(SettingKeys.HOURGLASS_MAX_PER_TASK.key).visible(env))
+        assertTrue((setting(SettingKeys.HOURGLASS_ON.key) as Toggle).confirmOn!!(env).message.contains("45"))
         stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "anti_overflow"
         assertFalse(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
+        assertTrue(setting(SettingKeys.HOURGLASS_MAX_PER_TASK.key).visible(env))
         stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "rank_only"
         assertFalse(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
 
@@ -743,6 +751,144 @@ class OutdoorV2701IntegrationTest {
         assertTrue("after-hourglass 延迟应在 5 秒内，实际=${scheduled.last().first}", scheduled.last().first <= 5_000L)
         assertEquals("waiting", view.activity)
         assertTrue(view.activityText.contains("即将自动刷新并重开"))
+    }
+
+    @Test
+    fun startMainHourglassFull45WaitsUnder45DrainsAll45AcrossTasksAndStops() {
+        val scheduled = mutableListOf<Pair<Long, String>>()
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) {
+                scheduled += (wallMillis - System.currentTimeMillis()).coerceAtLeast(0L) to tag
+            }
+            override fun scheduleAfter(delayMillis: Long, tag: String) {
+                scheduled += delayMillis to tag
+            }
+        }
+        val ds = DailyStore(ctx)
+        val view = RunnerView()
+        var currentStock = 44L
+        var currentStoryId = "6400_10_hg45_r1"
+        var currentDurSec = 2700L
+        var currentRemainingSec = 2700L
+        var omitF16AfterFinish = false
+        val sentUseCounts = mutableListOf<Int>()
+
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "10045"
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "10045"); str(8, "pet_45") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb { msg(1) { num(1, 0); num(2, 0) } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name ->
+                    cb.onResult(0, pb {
+                        str(1, currentStoryId)
+                        msg(4) { num(1, 51); num(2, currentDurSec); num(3, currentDurSec); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_PROGRESS.name -> {
+                    val finishedNow = currentRemainingSec <= 0L
+                    cb.onResult(0, pb {
+                        if (!(finishedNow && omitF16AfterFinish) && currentStock > 0L) {
+                            msg(16) {
+                                msg(2) {
+                                    msg(1) { num(1, 7L); msg(2) { num(5, currentStock) }; str(7, "晨光沙漏") }
+                                    num(2, 1); num(4, 0); num(5, 0)
+                                    msg(6) { msg(3) { num(1, 60) } }
+                                    num(7, 357L)
+                                }
+                            }
+                        }
+                        msg(19) {
+                            num(12, (currentDurSec - currentRemainingSec).coerceAtLeast(0L))
+                            num(14, currentRemainingSec.coerceAtLeast(0L))
+                        }
+                    }, null)
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.ITEM_USE.name -> {
+                    val msg = ProtoBuf.parseMessage(body)
+                    val cnt = ProtoBuf.firstVarint(ProtoBuf.sub(msg, 4), 3).toInt()
+                    sentUseCounts += cnt
+                    currentStock = (currentStock - cnt).coerceAtLeast(0L)
+                    currentRemainingSec = (currentRemainingSec - cnt * 60L).coerceAtLeast(0L)
+                    cb.onResult(0, pb { num(1, 0); str(3, "ok") }, null)
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_SETTLE.name ->
+                    cb.onResult(0, pb { msg(1) { str(2, "打工") } }, null)
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val cfg = RunnerConfig(
+            workFirst = true, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, workItemOn = false, taskGapSec = 0,
+            hourglassOn = true, hourglassScope = "work", hourglassStrategy = "full_45",
+            hourglassFatigueMode = "allow", hourglassMaxPerTask = 10, // 默认 10 不可截断 full_45
+            settleClaimOn = true, settleViewOn = false,
+        )
+        val runner = AutoRunner(svc, ds, null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), view)
+        runner.v2701Sleep = {}
+
+        fun runJob(sid: String, durMin: Int): String {
+            currentStoryId = sid
+            currentDurSec = durMin * 60L
+            currentRemainingSec = currentDurSec
+            val rawJob = io.github.juwanhwang.autoqqpet.pet.SceneOption("打工-$durMin", 101L, true, duration = "${durMin}分钟")
+            val job = io.github.juwanhwang.autoqqpet.pet.JobInfo(
+                name = "打工-$durMin", careerType = 1L, subEventType = 101L,
+                income = 100, incomeKnown = true, points = 20, staminaCost = 5, cleanCost = 5,
+                durationMin = durMin, durationSec = currentDurSec, credit = 20, canDo = true,
+            )
+            val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+                gold = 2000, stamina = 90, clean = 90, fatigueMin = 0,
+                courses = emptyList(), jobs = listOf(job), biscuits = 10, soap = 10,
+                rawCourses = emptyList(), rawJobs = listOf(rawJob),
+            )
+            return runner.startMain(
+                io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, "打工-$durMin", "test", sub = 101L),
+                snap,
+            )
+        }
+
+        // 第 1 轮：只有 44 颗沙漏（不满 45 颗）→ 严格不消耗，不挂续批余量
+        assertTrue(runJob("6400_10_hg45_r1", 45).startsWith("started:work:"))
+        assertTrue("44 颗不满 45 颗不得消耗", sentUseCounts.isEmpty())
+        assertEquals(0, ds.hourglassFullBatchRemaining())
+        assertEquals(44L, currentStock)
+
+        // 模拟第 1 轮自然到期结算后，第 2 轮补到 45 颗、开 10 分钟短单，且秒结后 0x975f_1 省略 f16 → 用掉 10 颗秒结，必须准确记住余下 35 颗
+        ds.clearPending()
+        currentStock = 45L
+        omitF16AfterFinish = true
+        assertTrue(runJob("6400_10_hg45_r2", 10).startsWith("started:work:"))
+        assertEquals(listOf(10), sentUseCounts)
+        assertEquals(35L, currentStock)
+        assertEquals("秒结省略 f16 时不得误清续批余量", 35, ds.hourglassFullBatchRemaining())
+        assertTrue(ds.isSettled("6400_10_hg45_r2"))
+
+        // 第 3 轮：第 2 轮已秒结自动清 pending，下一趟 45 分钟单库存 35 颗且有续批余量 35 → 自动分片 10+10+10+5 续用完余下 35 颗（共 45 颗），余量归零
+        sentUseCounts.clear()
+        omitF16AfterFinish = false
+        assertTrue(runJob("6400_10_hg45_r3", 45).startsWith("started:work:"))
+        assertEquals(listOf(10, 10, 10, 5), sentUseCounts)
+        assertEquals(0L, currentStock)
+        assertEquals(0, ds.hourglassFullBatchRemaining())
+
+        // 模拟第 3 轮自然结单后，第 4 轮恢复 5 颗（<45）且续批已归零 → 严格不再消耗
+        ds.clearPending()
+        sentUseCounts.clear()
+        currentStock = 5L
+        assertTrue(runJob("6400_10_hg45_r4", 45).startsWith("started:work:"))
+        assertTrue("整批 45 颗用完后不满 45 颗不得再消耗", sentUseCounts.isEmpty())
+        assertEquals(5L, currentStock)
+        assertEquals(0, ds.hourglassFullBatchRemaining())
     }
 
     @Test

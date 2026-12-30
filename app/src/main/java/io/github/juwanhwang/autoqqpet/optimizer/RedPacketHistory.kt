@@ -334,3 +334,109 @@ object RedPacketHistory {
         }
     }
 }
+
+/**
+ * 单条抢红包独立运行日志（覆盖跳过原因、通知栏推送唤醒、后台/息屏保活、监听绑定与拆包全过程）。
+ */
+data class RedPacketLogEntry(
+    val atMs: Long,
+    val cat: String,
+    val source: String = SRC_QQ,
+    val text: String,
+) {
+    val catLabel: String
+        get() = when (cat) {
+            CAT_GRAB -> "拆包"
+            CAT_SKIP -> "跳过"
+            CAT_WAKE -> "唤醒/监听"
+            CAT_SWEEP -> "补领"
+            else -> "运行"
+        }
+
+    val sourceLabel: String get() = if (source == SRC_APP) "本机" else "QQ"
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("at", atMs)
+        .put("c", cat)
+        .put("s", source)
+        .put("t", text)
+
+    companion object {
+        const val CAT_GRAB = "grab"
+        const val CAT_SKIP = "skip"
+        const val CAT_WAKE = "wake"
+        const val CAT_SWEEP = "sweep"
+
+        const val SRC_QQ = "qq"
+        const val SRC_APP = "app"
+
+        fun fromJson(obj: JSONObject?): RedPacketLogEntry? {
+            if (obj == null) return null
+            val at = obj.optLong("at", 0L)
+            val text = obj.optString("t", "").trim()
+            if (at <= 0L || text.isEmpty()) return null
+            val cat = obj.optString("c", CAT_GRAB).trim().ifBlank { CAT_GRAB }
+            val src = obj.optString("s", SRC_QQ).trim().ifBlank { SRC_QQ }
+            return RedPacketLogEntry(atMs = at, cat = cat, source = src, text = text)
+        }
+    }
+}
+
+/** 抢红包独立滚动运行日志编解码、双端合并去重与复制格式化（纯函数，零 Android 依赖）。 */
+object RedPacketLogCodec {
+
+    const val MAX_ENTRIES = 240
+    private val SHORT_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss", Locale.US)
+
+    fun formatShortTime(atMs: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+        Instant.ofEpochMilli(atMs).atZone(zone).format(SHORT_TIME_FMT)
+
+    fun parseList(raw: String?): List<RedPacketLogEntry> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = ArrayList<RedPacketLogEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                RedPacketLogEntry.fromJson(arr.optJSONObject(i))?.let { out += it }
+            }
+            out.sortedByDescending { it.atMs }
+        }.getOrDefault(emptyList())
+    }
+
+    fun encodeList(entries: List<RedPacketLogEntry>): String = JSONArray().apply {
+        entries.forEach { put(it.toJson()) }
+    }.toString()
+
+    fun merge(
+        existing: List<RedPacketLogEntry>,
+        incoming: List<RedPacketLogEntry>,
+        clearedAtMs: Long = 0L,
+        cap: Int = MAX_ENTRIES,
+    ): List<RedPacketLogEntry> {
+        val seen = LinkedHashMap<String, RedPacketLogEntry>()
+        fun addOne(e: RedPacketLogEntry) {
+            if (clearedAtMs > 0L && e.atMs <= clearedAtMs) return
+            val key = "${e.atMs}|${e.source}|${e.cat}|${e.text}"
+            seen.putIfAbsent(key, e)
+        }
+        existing.forEach(::addOne)
+        incoming.forEach(::addOne)
+        return seen.values
+            .sortedWith(compareByDescending<RedPacketLogEntry> { it.atMs }.thenBy { it.source })
+            .take(cap.coerceAtLeast(1))
+    }
+
+    fun formatForCopy(
+        entries: List<RedPacketLogEntry>,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): String = buildString {
+        appendLine("【Autoqqpet 抢红包运行日志（共 ${entries.size} 条，最新在前）】")
+        if (entries.isEmpty()) {
+            appendLine("（暂无运行日志）")
+        } else {
+            entries.forEach { e ->
+                appendLine("[${formatShortTime(e.atMs, zone)}] [${e.sourceLabel}/${e.catLabel}] ${e.text}")
+            }
+        }
+    }
+}

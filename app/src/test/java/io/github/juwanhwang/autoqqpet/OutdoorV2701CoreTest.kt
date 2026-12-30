@@ -1143,6 +1143,161 @@ class OutdoorV2701CoreTest {
     }
 
     @Test
+    fun hourglassPolicyFull45TriggersAt45DrainsWholeBatchContinuesShortTasksAndBlocksFatigueNibble() {
+        // 默认 maxPerTask=10 绝不能把满45颗整批策略截断为 10 颗
+        val cfg = HourglassPolicy.Config(
+            enabled = true,
+            scope = HourglassPolicy.Scope.BOTH,
+            strategy = HourglassPolicy.Strategy.FULL_45,
+            reserve = 0,
+            maxPerTask = 10,
+            fatigueMode = HourglassPolicy.FatigueMode.ANTI_OVERFLOW,
+        )
+        val freshCtx = HourglassPolicy.TaskContext(
+            taskKind = "work", isMine = true, hiredNow = false, remainingSec = 2700L,
+            fatigueMinutesBeforeTask = 120, taskDurationMin = 45,
+        )
+
+        // 1) 不满 45 颗（44 颗 / 10 颗）：严格 0 消耗
+        val under44 = HourglassPolicy.plan(listOf(hourglass(count = 44L, speedupSec = 60)), cfg, freshCtx)
+        assertTrue(under44.isEmpty)
+        assertTrue(under44.skippedReason.contains("不满 45 颗"))
+        assertEquals(0, HourglassPolicy.planBatch(hourglass(count = 44L, speedupSec = 60), 2700L, 0, cfg, false))
+
+        // 2) 满 45 颗：45 分钟整单或刚开单剩 2695s（尾数 55s>=20s）一口气规划 45 颗，不受 maxPerTask=10 截断
+        val exact45 = HourglassPolicy.plan(listOf(hourglass(count = 45L, speedupSec = 60)), cfg, freshCtx)
+        assertEquals(45, exact45.totalCount)
+        assertEquals(45, exact45.fullBatchInitial)
+        val justStarted45 = HourglassPolicy.plan(
+            listOf(hourglass(count = 45L, speedupSec = 60)),
+            cfg,
+            freshCtx.copy(remainingSec = 2695L),
+        )
+        assertEquals(45, justStarted45.totalCount)
+        assertEquals(0, HourglassPolicy.nextFullBatchRemaining(cfg.strategy, justStarted45.fullBatchInitial, 0, 45, availAfter = 0L))
+
+        // 3) 超过 45 颗（50 颗 + 120 分钟长单）：一次只用完 45 颗，余 5 颗（<45）下轮停止
+        val over50 = HourglassPolicy.plan(
+            listOf(hourglass(count = 50L, speedupSec = 60)),
+            cfg,
+            freshCtx.copy(remainingSec = 7200L, taskDurationMin = 120),
+        )
+        assertEquals(45, over50.totalCount)
+        assertEquals(0, HourglassPolicy.nextFullBatchRemaining(cfg.strategy, over50.fullBatchInitial, 0, 45, availAfter = 5L))
+        val afterLeft5 = HourglassPolicy.plan(
+            listOf(hourglass(count = 5L, speedupSec = 60)),
+            cfg,
+            freshCtx.copy(remainingSec = 4500L),
+        )
+        assertTrue(afterLeft5.isEmpty)
+
+        // 4) 保留底线（reserve=10）：45 颗扣底线仅剩 35 颗不用；55 颗扣底线满 45 颗才用 45 颗留 10 颗
+        val reserveCfg = cfg.copy(reserve = 10)
+        assertTrue(HourglassPolicy.plan(listOf(hourglass(count = 45L, speedupSec = 60)), reserveCfg, freshCtx).isEmpty)
+        assertEquals(45, HourglassPolicy.plan(listOf(hourglass(count = 55L, speedupSec = 60)), reserveCfg, freshCtx).totalCount)
+
+        // 5) 尾数防浪费：剩 5 秒（<20s）不浪费用掉，留给下趟任务整批用 45 颗
+        val tinyTail = HourglassPolicy.plan(
+            listOf(hourglass(count = 45L, speedupSec = 60)),
+            cfg,
+            freshCtx.copy(remainingSec = 5L),
+        )
+        assertTrue(tinyTail.isEmpty)
+
+        // 6) 短单续批（10 分钟单剩 595s）：先用 10 颗秒结，余 35 颗记入 fullBatchRemaining；下趟 45m 单继续用完 35 颗归零
+        val shortFirst = HourglassPolicy.plan(
+            listOf(hourglass(count = 45L, speedupSec = 60)),
+            cfg,
+            freshCtx.copy(remainingSec = 595L, taskDurationMin = 10),
+        )
+        assertEquals(10, shortFirst.totalCount)
+        assertEquals(45, shortFirst.fullBatchInitial)
+        val remAfterFirst = HourglassPolicy.nextFullBatchRemaining(cfg.strategy, shortFirst.fullBatchInitial, 0, 10, availAfter = 35L)
+        assertEquals(35, remAfterFirst)
+
+        val secondTask = HourglassPolicy.plan(
+            listOf(hourglass(count = 35L, speedupSec = 60)),
+            cfg,
+            freshCtx.copy(remainingSec = 2695L, fullBatchRemaining = remAfterFirst),
+        )
+        assertEquals(35, secondTask.totalCount)
+        assertEquals(35, secondTask.fullBatchInitial)
+        assertEquals(0, HourglassPolicy.nextFullBatchRemaining(cfg.strategy, secondTask.fullBatchInitial, remAfterFirst, 35, availAfter = 0L))
+
+        // 7) 续批途中用户手动把库存花到仅剩 10 颗：用完 10 颗后可用库存归零，立即清零余量，后续恢复 1 颗不再误用
+        val midManualDrain = HourglassPolicy.plan(
+            listOf(hourglass(count = 10L, speedupSec = 60)),
+            cfg,
+            freshCtx.copy(remainingSec = 2695L, fullBatchRemaining = 35),
+        )
+        assertEquals(10, midManualDrain.totalCount)
+        assertEquals(10, midManualDrain.fullBatchInitial)
+        assertEquals(0, HourglassPolicy.nextFullBatchRemaining(cfg.strategy, midManualDrain.fullBatchInitial, 35, 10, availAfter = 0L))
+
+        // 8) 服务端单趟 useLimit=20：首趟先用 20 颗，余 25 颗下趟续用完
+        val serverLimited = HourglassPolicy.plan(
+            listOf(hourglass(count = 45L, speedupSec = 60, useLimit = 20L, usedCount = 0L)),
+            cfg,
+            freshCtx,
+        )
+        assertEquals(20, serverLimited.totalCount)
+        assertEquals(25, HourglassPolicy.nextFullBatchRemaining(cfg.strategy, serverLimited.fullBatchInitial, 0, 20, availAfter = 25L))
+
+        // 9) 疲劳期保护：FULL_45 绝不在 ANTI_OVERFLOW 默认模式下零散扣 1 颗（无论 10 颗还是 45 颗满仓）；
+        //    切为 ALLOW 或冲榜模式才照常整批用 45 颗
+        val fullMorning45 = V2701HourglassStock(
+            familyId = 357L, itemId = 7L, name = "晨光沙漏",
+            count = 45L, usable = true, speedupSec = 60,
+            hasRecover = false, recoverEndTsSec = 0L,
+        )
+        val fatiguedCtx = freshCtx.copy(fatigueMinutesBeforeTask = 500, serverFatigued = true)
+        val fatiguedDefault = HourglassPolicy.plan(listOf(fullMorning45), cfg, fatiguedCtx)
+        assertTrue("满45策略疲劳默认模式不得零散扣1颗", fatiguedDefault.isEmpty)
+        assertTrue(fatiguedDefault.blockedByFatigue)
+        assertFalse(fatiguedDefault.fatigueDowngraded)
+
+        val fatiguedSmall10 = HourglassPolicy.plan(listOf(fullMorning45.copy(count = 10L)), cfg, fatiguedCtx)
+        assertTrue("满45策略在10颗满仓时不得零散扣1颗", fatiguedSmall10.isEmpty)
+        assertTrue(fatiguedSmall10.blockedByFatigue)
+
+        val fatiguedAllow = HourglassPolicy.plan(
+            listOf(fullMorning45),
+            cfg.copy(fatigueMode = HourglassPolicy.FatigueMode.ALLOW),
+            fatiguedCtx,
+        )
+        assertEquals(45, fatiguedAllow.totalCount)
+
+        val fatiguedRank = HourglassPolicy.plan(
+            listOf(fullMorning45),
+            cfg.copy(fatigueMode = HourglassPolicy.FatigueMode.PAUSE),
+            fatiguedCtx.copy(inRankMode = true),
+        )
+        assertEquals(45, fatiguedRank.totalCount)
+
+        // 10) 执行 45 颗自动分片为 10+10+10+10+5，每包间隔 >= 600ms
+        var clk = 300_000L
+        val chunks = mutableListOf<Int>()
+        val times = mutableListOf<Long>()
+        val exec45 = HourglassPolicy.executeBatch(
+            stock = fullMorning45,
+            count = 45,
+            send = { _, _, n ->
+                chunks += n
+                times += clk
+                HourglassPolicy.UseOutcome.Ok
+            },
+            sleepMs = { ms -> clk += ms },
+            nowMs = { clk },
+            throttleMs = { 750L },
+        )
+        assertEquals(45, exec45.usedCount)
+        assertEquals(listOf(10, 10, 10, 10, 5), chunks)
+        for (i in 1 until times.size) {
+            assertTrue(times[i] - times[i - 1] >= HourglassPolicy.MIN_THROTTLE_MS)
+        }
+    }
+
+    @Test
     fun parsesStudyEventProcessCompletionAndSelectsUnfinishedBonusCourses() {
         val body = pb {
             msg(1) {

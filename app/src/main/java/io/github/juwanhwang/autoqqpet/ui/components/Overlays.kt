@@ -4,7 +4,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -30,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -168,6 +168,11 @@ fun AevumSheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // 静态屏幕高度封顶（替代 ModalBottomSheet 内的 BoxWithConstraints）：
+    // 彻底消除平板/横屏/长列表场景下面板测量高度与 AnchoredDraggable 锚点反复互抢导致的“反复横跳”抽搐；
+    // 常规手机/平板（≥700dp）按 84% 留足顶部状态栏与挖孔安全区，小屏/分屏（<700dp）放宽至 92% 避免挤压可滚列表与底部按钮。
+    val screenH = LocalConfiguration.current.screenHeightDp.dp
+    val maxSheetHeight = (if (screenH >= 700.dp) screenH * 0.84f else screenH * 0.92f).coerceAtLeast(280.dp)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = state,
@@ -175,42 +180,48 @@ fun AevumSheet(
         shape = RoundedCornerShape(topStart = Radius.sheet, topEnd = Radius.sheet),
         containerColor = Aevum.colors.surfaceRaised,
         scrimColor = Aevum.colors.scrim,
-        dragHandle = {
-            Box(
-                Modifier
-                    .padding(top = Space.md, bottom = Space.sm)
-                    .size(width = 36.dp, height = 4.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Aevum.colors.lineStrong),
-            )
-        },
-    ) {
-        // 高度口径必须确定：面板最高到可用高度的 92%，停靠锚点不随内容测量漂移。
-        // 抽搐史：内容含可滚动列表时，大力上滑顶到屏幕顶端后锚点反复重算、面板持续抽搐（2026-10-23
-        // 先以高度封顶 + 调用方把列表高度钉死处理）；真机上仍有残余——面板被拖/甩到顶锚点后，内层列表的
-        // 嵌套滚动继续喂位移、和锚点弹簧反复抢夺。2026-11-03 起名单类面板（内容是长列表）直接关面板手势
-        // （sheetGesturesEnabled=false）：面板纹丝不动、只有列表自己滚，关闭走遮罩/返回/按钮。
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = maxHeight * 0.92f)
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = Space.xl)
-                    .padding(bottom = Space.xl),
-                verticalArrangement = Arrangement.Top,
-            ) {
-                if (title != null) {
-                    Text(title, style = AevumType.headline, color = Aevum.colors.ink, modifier = Modifier.semantics { heading() })
-                    if (subtitle != null) {
-                        Spacer(Modifier.height(Space.xs))
-                        Text(subtitle, style = AevumType.caption, color = Aevum.colors.inkMuted)
-                    }
-                    Spacer(Modifier.height(Space.lg))
-                }
-                content()
+        dragHandle = if (sheetGesturesEnabled) {
+            {
+                Box(
+                    Modifier
+                        .padding(top = Space.md, bottom = Space.sm)
+                        .size(width = 36.dp, height = 4.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Aevum.colors.lineStrong),
+                )
             }
+        } else null,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = Space.xl)
+                .padding(top = if (sheetGesturesEnabled) 0.dp else Space.md, bottom = Space.xl),
+            verticalArrangement = Arrangement.Top,
+        ) {
+            if (title != null) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(title, style = AevumType.headline, color = Aevum.colors.ink, modifier = Modifier.semantics { heading() })
+                        if (subtitle != null) {
+                            Spacer(Modifier.height(Space.xs))
+                            Text(subtitle, style = AevumType.caption, color = Aevum.colors.inkMuted)
+                        }
+                    }
+                    if (!sheetGesturesEnabled) {
+                        Spacer(Modifier.width(Space.sm))
+                        IconButtonCircle(Glyphs.Close, "关闭面板", onDismiss, size = 32.dp)
+                    }
+                }
+                Spacer(Modifier.height(if (sheetGesturesEnabled) Space.lg else Space.md))
+            }
+            content()
         }
     }
 }

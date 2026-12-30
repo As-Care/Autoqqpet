@@ -7,6 +7,7 @@ import org.json.JSONObject
 enum class StepKind(val cn: String, val ledgerTag: String) {
     WORK("打工", "work"),
     STUDY("学习", "study"),
+    STUDY_UNFINISHED("补修未结课", "study"),
     ADVENTURE("冒险", "adventure"),
 }
 
@@ -20,7 +21,8 @@ enum class RuleWhen(val cn: String) {
     STAMINA_BELOW("体力低于"),
     CLEAN_BELOW("清洁低于"),
     STEP_UNAVAILABLE("这一步当前做不了"),
-    PAY_TIRED("今日已判疲劳"),
+    PAY_TIRED("到达 8h 疲劳线"),
+    HEAVY_TIRED("到达 12h 重度疲劳线"),
 }
 
 /** 例外规则的处理方式。 */
@@ -79,6 +81,7 @@ data class Step(
 ) {
     val hasPinnedSchool: Boolean get() = kind == StepKind.STUDY && (schoolStage > 0 || schoolGrade > 0)
     val hasPinnedCourse: Boolean get() = kind == StepKind.STUDY && eventId.isNotBlank()
+    val isStudyLike: Boolean get() = kind == StepKind.STUDY || kind == StepKind.STUDY_UNFINISHED
 
     /** 学园与年级的友好展示名（如 `进修学院 1年级`）。 */
     fun schoolDisplayLabel(): String {
@@ -95,9 +98,11 @@ data class Step(
                 val schText = if (hasPinnedSchool) schoolDisplayLabel() else ""
                 if (schText.isNotEmpty()) "$schText · $attrText" else attrText
             }
+            StepKind.STUDY_UNFINISHED -> attr.ifBlank { "全部属性" }
             StepKind.ADVENTURE -> "冒险"
         }
         val what = when {
+            kind == StepKind.STUDY_UNFINISHED -> "自动跨学园巡检"
             eventId.isNotBlank() && itemName.isNotBlank() && dur > 0 -> "$itemName ${dur}分钟"
             eventId.isNotBlank() && itemName.isNotBlank() -> itemName
             eventId.isNotBlank() -> eventId
@@ -181,7 +186,7 @@ data class Schedule(
             when {
                 forever -> s.copy(goal = GoalType.FOREVER, n = 0)
                 s.goal == GoalType.COUNT -> s.copy(n = s.n.coerceIn(1, 99))
-                s.goal == GoalType.MINUTES -> s.copy(n = s.n.coerceIn(5, 720))
+                s.goal == GoalType.MINUTES -> s.copy(n = s.n.coerceIn(5, 1440))
                 else -> s.copy(goal = GoalType.COUNT, n = 1)
             }
         }
@@ -463,6 +468,17 @@ data class Schedule(
          */
         fun templateSpecs(): List<TemplateSpec> =
             PRESET_OPTIONS.map { opt -> TemplateSpec(opt.label, opt.shortDesc, presetSchedule(opt.key)) } + listOf(
+                TemplateSpec(
+                    name = "学满 12 小时后补修未结课",
+                    desc = "先学满 12 小时主课，再自动跨学园巡检补修全部未结课课程拿结课奖励",
+                    schedule = Schedule(
+                        wrap = Wrap.STOP,
+                        steps = listOf(
+                            Step("t1", StepKind.STUDY, goal = GoalType.MINUTES, n = 720),
+                            Step("t2", StepKind.STUDY_UNFINISHED, goal = GoalType.FOREVER, n = 0),
+                        ),
+                    ),
+                ),
                 TemplateSpec(
                     name = "打工为主",
                     desc = "原有通用模板：6 次自动打工 + 2 次自动学习循环",

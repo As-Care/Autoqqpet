@@ -657,7 +657,8 @@ object RedPacketPolicy {
         val msgTimeSec: Long = 0L,
     )
 
-    private val PUSH_COUNT_SUFFIX_RE = Regex("""\s*[（(]\s*\d+\s*条(?:新)?消息?\s*[)）]\s*$""")
+    private val PUSH_COUNT_SUFFIX_RE = Regex("""\s*[（(]\s*\d+\s*条(?:(?:新)?消息)?\s*[)）]\s*$""")
+    private val PUSH_COUNT_PREFIX_RE = Regex("""^[\[【(（]\s*\d+\s*条(?:(?:新)?消息)?\s*[\]】)）]\s*""")
     private val PUSH_LINE_PREFIX_RE = Regex("""^([^:：]{1,40})[:：]\s*(.+)$""")
     private val GENERIC_QQ_TITLES = setOf("qq", "手机qq", "腾讯qq", "新消息", "qq消息")
 
@@ -665,8 +666,10 @@ object RedPacketPolicy {
      * 判定一条系统通知栏通知是否为 QQ / 厂商推送的红包通知（纯函数，零 Android 依赖）：
      * - 仅匹配 QQ 包名（`com.tencent.mobileqq`），绝不读取其他应用；
      * - 严格排除本模块自己发出的领取结果/语音提醒通知（渠道或 ID 段命中一律忽略防回环）；
-     * - 严格只匹配 QQ 红包占位符（`[QQ红包]` / `[红包]` / `[语音红包]` / `发来一个红包` / `发了一个红包` / `收到一个红包`），不误触发普通聊天；
-     * - 提取群名/好友名提示并去除末尾 `(N条新消息)` 合并后缀，供 QQ 侧精准拉取目标会话。
+     * - 同时扫描 `bigText`、`text`、`tickerText`、`subText` 与 InboxStyle/MessagingStyle 的 [extraLines]，
+     *   避免多条未读消息折叠后 `EXTRA_TEXT` 仅显示「3条新消息」而漏掉红包行；
+     * - 严格只匹配 QQ 红包占位符（`[QQ红包]` / `[红包]` / `[语音红包]` / `发来一个红包` / `发了一个红包` / `收到一个红包`）；
+     * - 提取群名/好友名提示并去除 `(N条新消息)` / `[N条]` 合并前缀后缀，供 QQ 侧精准拉取目标会话。
      */
     fun matchPushNotification(
         packageName: String?,
@@ -677,18 +680,20 @@ object RedPacketPolicy {
         bigText: String? = null,
         subText: String? = null,
         tickerText: String? = null,
+        extraLines: List<String> = emptyList(),
     ): PushWakeHint? {
         if (packageName?.trim() != "com.tencent.mobileqq") return null
         if (channelId == SELF_RESULT_CHANNEL_ID) return null
         if (notificationId in SELF_RESULT_NOTIF_ID_MIN until SELF_RESULT_NOTIF_ID_MAX) return null
 
         val rawTitle = title.orEmpty().trim()
-        val bodies = listOfNotNull(
-            bigText?.trim()?.takeIf { it.isNotEmpty() },
-            text?.trim()?.takeIf { it.isNotEmpty() },
-            tickerText?.trim()?.takeIf { it.isNotEmpty() },
-            subText?.trim()?.takeIf { it.isNotEmpty() },
-        )
+        val bodies = buildList {
+            extraLines.asReversed().forEach { line -> line.trim().takeIf { it.isNotEmpty() }?.let(::add) }
+            bigText?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            text?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            tickerText?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            subText?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+        }
         if (bodies.isEmpty() && rawTitle.isEmpty()) return null
 
         val matchedLine = bodies
@@ -698,17 +703,18 @@ object RedPacketPolicy {
             ?: return null
 
         val cleanedTitle = cleanPushTitle(rawTitle)
+        val cleanedMatchedLine = matchedLine.replace(PUSH_COUNT_PREFIX_RE, "").trim()
         val peerHint = when {
             cleanedTitle.isNotEmpty() && cleanedTitle.lowercase() !in GENERIC_QQ_TITLES -> cleanedTitle
             else -> {
-                val fromLine = PUSH_LINE_PREFIX_RE.find(matchedLine)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                val fromLine = PUSH_LINE_PREFIX_RE.find(cleanedMatchedLine)?.groupValues?.getOrNull(1)?.trim().orEmpty()
                 cleanPushTitle(fromLine).takeIf { it.lowercase() !in GENERIC_QQ_TITLES }.orEmpty()
             }
         }
         val isVoiceHint = matchedLine.contains("[语音红包]") || matchedLine.contains("语音红包")
         return PushWakeHint(
             peerHint = peerHint.take(48),
-            bodyHint = matchedLine.take(96),
+            bodyHint = cleanedMatchedLine.take(96),
             isVoiceHint = isVoiceHint,
         )
     }
@@ -722,7 +728,10 @@ object RedPacketPolicy {
             s.contains("收到一个红包")
 
     private fun cleanPushTitle(raw: String): String =
-        raw.trim().replace(PUSH_COUNT_SUFFIX_RE, "").trim()
+        raw.trim()
+            .replace(PUSH_COUNT_PREFIX_RE, "")
+            .replace(PUSH_COUNT_SUFFIX_RE, "")
+            .trim()
 
     /**
      * 根据推送通知里的会话名提示（[peerHint]）与用户黑白名单，精选最多 [maxTargets] 个待同步目标：

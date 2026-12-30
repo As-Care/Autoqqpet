@@ -36,6 +36,12 @@ class FriendPolicy(context: Context) {
         const val KEY_SPARK_LAST = "spark_last"
         /** 失败退避：`下次允许的毫秒;连续失败次数`。 */
         const val KEY_SPARK_BACKOFF = "spark_backoff"
+        /** 今日好友福袋已触发服务端开袋上限：`日号`（按账号隔离，跨天自动失效）。 */
+        const val KEY_COINBAG_FRIEND_CAPPED = "coinbag_friend_capped"
+        /** 今日自家福袋也已触发服务端开袋上限：`日号`（按账号隔离，跨天自动失效）。 */
+        const val KEY_COINBAG_OWN_CAPPED = "coinbag_own_capped"
+        /** 福袋风控/频控/瞬态连续失败退避：`日号;下次允许ms;连续次数`（按账号隔离，跨天自动失效）。 */
+        const val KEY_COINBAG_BACKOFF = "coinbag_backoff"
         const val KEY_ROSTER_AT = "roster_at"
         /** 全量好友名册（maxPages=200，覆盖上千好友）最近一次拉取时间戳，防止 20 页短池把 200+ 好友截断。 */
         const val KEY_ROSTER_FULL_AT = "roster_full_at"
@@ -243,6 +249,10 @@ class FriendPolicy(context: Context) {
     fun adoptFromStore(): Int {
         val json = SideStore.takePendingFriends() ?: return 0
         val obj = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return 0
+        return adoptFriends(obj)
+    }
+
+    internal fun adoptFriends(obj: org.json.JSONObject): Int {
         val ed = prefs.edit()
         var n = 0
         obj.keys().forEach { k ->
@@ -276,6 +286,28 @@ class FriendPolicy(context: Context) {
                 val lp = (prefs.getString(k, "") ?: "").split(";"); val bp = obj.optString(k, "").split(";")
                 if (lp.size == 2 && bp.size == 2 && lp[0] == bp[0]) {
                     ed.putString(k, "${lp[0]};${maxOf(lp[1].toIntOrNull() ?: 0, bp[1].toIntOrNull() ?: 0)}")
+                }
+            }
+            if ((k == KEY_COINBAG_FRIEND_CAPPED || k.startsWith("${KEY_COINBAG_FRIEND_CAPPED}_") ||
+                    k == KEY_COINBAG_OWN_CAPPED || k.startsWith("${KEY_COINBAG_OWN_CAPPED}_")) && obj.has(k)
+            ) {
+                val localDay = prefs.getString(k, "")?.toIntOrNull() ?: 0
+                val backupDay = obj.optString(k, "").toIntOrNull() ?: 0
+                if (localDay > backupDay) ed.putString(k, localDay.toString())
+            }
+            if ((k == KEY_COINBAG_BACKOFF || k.startsWith("${KEY_COINBAG_BACKOFF}_")) && obj.has(k)) {
+                val lp = (prefs.getString(k, "") ?: "").split(";")
+                val bp = obj.optString(k, "").split(";")
+                val ld = lp.getOrNull(0)?.toIntOrNull() ?: 0
+                val bd = bp.getOrNull(0)?.toIntOrNull() ?: 0
+                val lu = lp.getOrNull(1)?.toLongOrNull() ?: 0L
+                val bu = bp.getOrNull(1)?.toLongOrNull() ?: 0L
+                val lf = lp.getOrNull(2)?.toIntOrNull() ?: 0
+                val bf = bp.getOrNull(2)?.toIntOrNull() ?: 0
+                if (ld > bd) {
+                    ed.putString(k, prefs.getString(k, "") ?: "")
+                } else if (ld == bd && ld > 0) {
+                    ed.putString(k, "$ld;${maxOf(lu, bu)};${maxOf(lf, bf)}")
                 }
             }
         }
@@ -532,6 +564,95 @@ class FriendPolicy(context: Context) {
         val parts = (prefs.getString("bags_shared", "") ?: "").split(";")
         val kept = if (parts.firstOrNull() == today().toString()) parts.drop(1).filter { it.isNotEmpty() } else emptyList()
         prefs.edit().putString("bags_shared", (listOf(today().toString()) + (kept + bagId).takeLast(200)).joinToString(";")).apply()
+    }
+
+    // ---- 福袋服务端每日上限与风控退避（按账号隔离、跨天自动失效、同步主存） ----
+
+    private fun readScopedCoinBagKey(base: String, accountUin: String): String {
+        val acc = accountUin.trim()
+        return when {
+            acc.isEmpty() -> prefs.getString(base, "")
+            prefs.contains(scopedKey(base, acc)) -> prefs.getString(scopedKey(base, acc), "")
+            !hasScopedKey("${base}_") -> prefs.getString(base, "")
+            else -> ""
+        } ?: ""
+    }
+
+    fun isFriendCoinBagCappedToday(accountUin: String = ""): Boolean =
+        readScopedCoinBagKey(KEY_COINBAG_FRIEND_CAPPED, accountUin).toIntOrNull() == today()
+
+    fun markFriendCoinBagCapped(accountUin: String = "") {
+        val acc = accountUin.trim()
+        val key = scopedKey(KEY_COINBAG_FRIEND_CAPPED, acc)
+        prefs.edit().putString(key, today().toString()).apply()
+        syncUp()
+    }
+
+    fun isOwnCoinBagCappedToday(accountUin: String = ""): Boolean =
+        readScopedCoinBagKey(KEY_COINBAG_OWN_CAPPED, accountUin).toIntOrNull() == today()
+
+    fun markOwnCoinBagCapped(accountUin: String = "") {
+        val acc = accountUin.trim()
+        val t = today().toString()
+        prefs.edit()
+            .putString(scopedKey(KEY_COINBAG_OWN_CAPPED, acc), t)
+            .putString(scopedKey(KEY_COINBAG_FRIEND_CAPPED, acc), t)
+            .apply()
+        syncUp()
+    }
+
+    /** 福袋风控/频控冷却结束时间戳（0=未冷却或已跨天自动解封）。 */
+    fun coinBagBackoffUntil(accountUin: String = "", now: Long = System.currentTimeMillis()): Long {
+        val parts = readScopedCoinBagKey(KEY_COINBAG_BACKOFF, accountUin).split(";")
+        val day = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        if (day != Day.of(now)) return 0L
+        return parts.getOrNull(1)?.toLongOrNull() ?: 0L
+    }
+
+    /**
+     * 记录福袋风控/频控/连续瞬态失败并计算冷却时间：
+     *  - [severe]=true（安全/封控/验证/冻结）：首次直接冷却 2 小时；当日第 2 次直接触发当日停扫（返回 `Long.MAX_VALUE`）；
+     *  - [transientOnly]=true（连续瞬态抖动）：10 → 20 → 40 → 60 分钟退避；
+     *  - 普通频控（`severe=false, transientOnly=false`）：30 → 60 → 120 分钟退避；当日第 4 次触发当日停扫（返回 `Long.MAX_VALUE`）。
+     */
+    fun noteCoinBagBackoff(
+        now: Long = System.currentTimeMillis(),
+        accountUin: String = "",
+        severe: Boolean = false,
+        transientOnly: Boolean = false,
+    ): Long {
+        val acc = accountUin.trim()
+        val key = scopedKey(KEY_COINBAG_BACKOFF, acc)
+        val curDay = Day.of(now)
+        val parts = (prefs.getString(key, "") ?: "").split(";")
+        val prevDay = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        val prevFails = if (prevDay == curDay) parts.getOrNull(2)?.toIntOrNull() ?: 0 else 0
+        val fails = prevFails + 1
+        val capToday = (severe && fails >= 2) || (!severe && !transientOnly && fails >= 4)
+        if (capToday) {
+            markOwnCoinBagCapped(acc)
+            prefs.edit().putString(key, "$curDay;${Long.MAX_VALUE};$fails").apply()
+            syncUp()
+            return Long.MAX_VALUE
+        }
+        val waitMs = when {
+            severe -> 120 * 60_000L
+            transientOnly -> (10 * 60_000L shl (fails - 1).coerceAtMost(3)).coerceAtMost(60 * 60_000L)
+            else -> (30 * 60_000L shl (fails - 1).coerceAtMost(2)).coerceAtMost(120 * 60_000L)
+        }
+        prefs.edit().putString(key, "$curDay;${now + waitMs};$fails").apply()
+        syncUp()
+        return waitMs
+    }
+
+    fun clearCoinBagBackoff(accountUin: String = "") {
+        val acc = accountUin.trim()
+        val key = scopedKey(KEY_COINBAG_BACKOFF, acc)
+        val ed = prefs.edit()
+        var dirty = false
+        if (prefs.contains(key)) { ed.remove(key); dirty = true }
+        if (acc.isNotEmpty() && prefs.contains(KEY_COINBAG_BACKOFF)) { ed.remove(KEY_COINBAG_BACKOFF); dirty = true }
+        if (dirty) ed.apply()
     }
 
     // ---- 火花名单（默认黑名单模式：名单里的人不踩；白名单模式：只踩名单里的人）----

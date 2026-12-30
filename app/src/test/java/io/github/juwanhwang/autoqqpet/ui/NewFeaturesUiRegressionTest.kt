@@ -2,12 +2,18 @@ package io.github.juwanhwang.autoqqpet.ui
 
 import android.content.Context
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.keepalive.StatusStore
@@ -120,15 +126,74 @@ class NewFeaturesUiRegressionTest {
         compose.onNodeWithText(yestStr).assertExists()
         compose.onNodeWithText(twoDaysStr).assertExists()
 
-        // 切换近 30 天与不同指标芯片，确认无崩溃
+        // 点击中间柱子（昨天：gold_delta=+1200, 魅力=+350, 工分=+420, 学工=240m=4小时）→ 弹出悬浮定位卡片且图表位置零跳动
+        val chartTopBefore = compose.onNodeWithTag("trend_bar_chart").fetchSemanticsNode().boundsInRoot.top
+        compose.onNodeWithTag("trend_bar_chart").performTouchInput {
+            click(Offset(width * 0.5f, height * 0.72f))
+        }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag("trend_bar_callout") and hasText("金币 +1200")).assertExists()
+        val chartTopSelected = compose.onNodeWithTag("trend_bar_chart").fetchSemanticsNode().boundsInRoot.top
+        assertEquals("悬浮提示卡片脱离文档流，点击柱子后图表不得下移跳动", chartTopBefore, chartTopSelected, 0.5f)
+
+        // 切换近 30 天与不同指标芯片，单日提示同步切换为属性/工分/学工时长
         compose.onNodeWithText("近 30 天").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("三属性涨幅").performClick()
         compose.waitForIdle()
+        compose.onNode(hasTestTag("trend_bar_callout") and hasText("属性 +350（魅+350）")).assertExists()
         compose.onNodeWithText("工分").performClick()
         compose.waitForIdle()
+        compose.onNode(hasTestTag("trend_bar_callout") and hasText("工分 +420")).assertExists()
         compose.onNodeWithText("学工时长").performClick()
         compose.waitForIdle()
+        compose.onNode(hasTestTag("trend_bar_callout") and hasText("学工时长 4 小时")).assertExists()
+
+        // 再点同一柱子取消选中，图表位置依然保持零跳动
+        compose.onNodeWithTag("trend_bar_chart").performTouchInput {
+            click(Offset(width * 0.5f, height * 0.72f))
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("trend_bar_callout").assertDoesNotExist()
+        val chartTopAfter = compose.onNodeWithTag("trend_bar_chart").fetchSemanticsNode().boundsInRoot.top
+        assertEquals("取消选中后图表位置不得回弹跳动", chartTopBefore, chartTopAfter, 0.5f)
+    }
+
+    @Test
+    fun dailyStoreSeparatesHiredOutFromOwnFatigueAndAlignFatigueHealsLegacyHiredLines() {
+        val ds = DailyStore(ctx, accountUin = { "888889" })
+        val startOfToday = LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        // 三段互不重叠的今日任务（00:05 被雇 120m、03:00 自家打工 60m、05:00 被雇 240m）
+        val hired2Start = startOfToday + 5 * 60_000L
+        val ownStart = startOfToday + 180 * 60_000L
+        val hired1Start = startOfToday + 300 * 60_000L
+
+        assertTrue(ds.noteSettledUncounted("6400_hired_legacy_2", "work", hired2Start, 120 * 60L, hiredOut = false))
+        ds.markConfirmedHired("6400_hired_legacy_2", "小茶同学")
+
+        assertTrue(ds.noteSettledUncounted("6400_own_test", "work", ownStart, 60 * 60L, hiredOut = false))
+        ds.attachRewards("6400_own_test", listOf(io.github.juwanhwang.autoqqpet.pet.Reward("金币", 400), io.github.juwanhwang.autoqqpet.pet.Reward("工分", 50)))
+
+        assertTrue(ds.noteSettledUncounted("6400_hired_explicit", "work", hired1Start, 240 * 60L, hiredOut = true))
+        ds.attachRewards("6400_hired_explicit", listOf(io.github.juwanhwang.autoqqpet.pet.Reward("金币", 1967)))
+
+        // 自家疲劳必须只有 60 分钟，不包含 360 分钟被雇时长；被雇独立时长 = 360 分钟；金币总实收包含被雇 1967
+        assertEquals(60, ds.fatigueMinutes())
+        assertEquals(360, ds.hiredOutMinutes())
+        val rewards = ds.rewards()
+        assertEquals(2367, rewards["金币"])
+        assertEquals(50, rewards["工分"])
+
+        // 疲劳校准自动对齐：不把被雇时长加回自家疲劳，且自动给旧行补打 |被雇 标
+        val (before, after) = ds.alignFatigue(-1)
+        assertEquals(60, before)
+        assertEquals(60, after)
+        assertTrue("旧被雇行应自动补打 |被雇 标", ds.ledger().any { it.contains("6400_hired_legacy_2") && it.contains("|被雇") })
+
+        // 手动对齐自家疲劳为 180 分钟：不影响独立被雇时长
+        val (_, manualAfter) = ds.alignFatigue(180)
+        assertEquals(180, manualAfter)
+        assertEquals(360, ds.hiredOutMinutes())
     }
 
     @Test

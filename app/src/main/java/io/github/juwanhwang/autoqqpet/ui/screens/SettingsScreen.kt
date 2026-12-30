@@ -327,10 +327,12 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = 
             val t = env.today
             val planning = t?.planningStudyWorkMinutes?.takeIf { it >= 0 } ?: (t?.studyWorkMinutes ?: 0)
             val done = t?.studyWorkMinutes ?: 0
+            val hired = t?.hiredMinutes ?: 0
             AlignFatigueSheet(
                 planningMin = planning,
                 doneMin = done,
                 tired = t?.tired == true,
+                hiredMin = hired,
                 onDismiss = { close() },
                 onAutoAlign = {
                     close()

@@ -1,5 +1,8 @@
 package io.github.juwanhwang.autoqqpet.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +66,8 @@ import androidx.lifecycle.LifecycleOwner
 import io.github.juwanhwang.autoqqpet.keepalive.RedPacketPushListenerService
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketContactSnapshot
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketHistory
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogCodec
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketTarget
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
@@ -132,6 +137,7 @@ fun RedPacketScreen(
     var dialog by remember { mutableStateOf<DialogSpec?>(null) }
     var showTargetSheet by remember { mutableStateOf(false) }
     var showKeywordSheet by remember { mutableStateOf(false) }
+    var showLogSheet by remember { mutableStateOf(false) }
     var contactSnap by remember { mutableStateOf(backend.cachedRedPacketContacts()) }
 
     val enabled = backend.bool(SettingKeys.RED_PACKET_ON.key, false)
@@ -188,12 +194,14 @@ fun RedPacketScreen(
     var thanksDraft by remember(storedThanksText) { mutableStateOf(storedThanksText) }
 
     val records = remember(dataVersion) { backend.readRedPacketRecords() }
+    val runtimeLogs = remember(dataVersion) { backend.readRedPacketLogs() }
     val stats = remember(records, live.now / 60_000L) {
         RedPacketHistory.summarize(records, nowMs = live.now)
     }
 
     LaunchedEffect(Unit) {
         backend.syncRedPacketRecords()
+        backend.syncRedPacketLogs()
         backend.fetchRedPacketContacts { snap ->
             if (snap != null) contactSnap = snap
         }
@@ -293,6 +301,28 @@ fun RedPacketScreen(
                     ) {
                         Text("明细", style = AevumType.bodyStrong, color = c.ink, modifier = Modifier.weight(1f))
                         Text("点击查看全部记录", style = AevumType.body, color = c.inkMuted)
+                        Spacer(Modifier.width(Space.xs))
+                        Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
+                    }
+                    Hairline(inset = Space.lg)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable(onClickLabel = "查看抢红包运行日志") {
+                                haptics.tick()
+                                backend.syncRedPacketLogs()
+                                showLogSheet = true
+                            }
+                            .padding(horizontal = Space.lg, vertical = Space.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("运行日志", style = AevumType.bodyStrong, color = c.ink, modifier = Modifier.weight(1f))
+                        Text(
+                            if (runtimeLogs.isEmpty()) "跳过原因 / 唤醒 / 拆包过程" else "最近 ${runtimeLogs.size} 条 · 点击查看",
+                            style = AevumType.body,
+                            color = c.inkMuted,
+                        )
                         Spacer(Modifier.width(Space.xs))
                         Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
                     }
@@ -622,22 +652,22 @@ fun RedPacketScreen(
                 }
             }
 
-            // ── 3.9 息屏增强（长连接保活 + 通知栏厂商推送唤醒） ──
-            item(key = "screen_off_label") { SectionLabel("息屏增强（可选）") }
+            // ── 3.9 后台与息屏增强（长连接保活 + 通知栏厂商推送唤醒） ──
+            item(key = "screen_off_label") { SectionLabel("后台与息屏增强（可选）") }
             item(key = "screen_off_card") {
                 AevumCard(contentPadding = PaddingValues(0.dp)) {
                     ToggleItemRow(
-                        title = "息屏长连接保活",
+                        title = "后台与息屏长连接保活",
                         subtitle = if (keepAliveOn) {
-                            "息屏期间每 ${keepAliveIntervalMin} 分钟静默唤醒 QQ 并维护消息监听与 MSF 绑定，降低系统休眠/墓碑导致的延迟（略增耗电）。"
+                            "退后台及息屏期间每 ${keepAliveIntervalMin} 分钟静默唤醒 QQ 并维护消息监听与 MSF 绑定，缓解系统冻结/墓碑导致的收不到消息（略增耗电）。"
                         } else {
-                            "默认关闭。长时间息屏后部分系统会休眠 QQ 长连接，开启后可定期静默维护连接活跃。"
+                            "默认关闭。部分系统在 QQ 退后台或息屏后会冻结长连接，开启后可定期静默维护连接活跃。"
                         },
                         checked = keepAliveOn,
                         onToggle = { on ->
                             haptics.tick()
                             backend.setToggle(SettingKeys.RED_PACKET_KEEPALIVE_ON.key, on, Backend.SETOPT)
-                            toast.show(if (on) "已开启息屏长连接保活（每 ${keepAliveIntervalMin} 分钟）" else "已关闭息屏长连接保活")
+                            toast.show(if (on) "已开启后台与息屏保活（每 ${keepAliveIntervalMin} 分钟）" else "已关闭后台与息屏保活")
                         },
                     )
                     if (keepAliveOn) {
@@ -647,7 +677,7 @@ fun RedPacketScreen(
                                 .padding(start = Space.lg, end = Space.lg, bottom = Space.md),
                         ) {
                             Text(
-                                "息屏保活间隔",
+                                "保活探测间隔",
                                 style = AevumType.caption,
                                 color = c.inkMuted,
                             )
@@ -662,7 +692,7 @@ fun RedPacketScreen(
                                             Backend.SETOPT,
                                             null,
                                         )
-                                        toast.show("息屏保活间隔已设为 ${mins} 分钟")
+                                        toast.show("保活间隔已设为 ${mins} 分钟")
                                     }
                                 }
                             }
@@ -672,7 +702,7 @@ fun RedPacketScreen(
                     ToggleItemRow(
                         title = "通知栏 [QQ红包] 推送唤醒同步",
                         subtitle = if (pushWakeOn) {
-                            "息屏收到系统/厂商推送的 [QQ红包] 通知时，立即静默唤醒 QQ 并精准同步拉取对应会话未领红包（绝不读取其他应用）。"
+                            "后台或息屏收到系统/厂商推送的 [QQ红包] 通知时，立即静默唤醒 QQ 并精准同步对应会话未领红包（请保持 QQ 通知显示消息详情，绝不读取其他应用）。"
                         } else {
                             "默认关闭。开启需授予系统「通知使用权」，作为深度息屏断连时的兜底唤醒。"
                         },
@@ -932,6 +962,39 @@ fun RedPacketScreen(
                     else "已保存 ${nextList.size} 个过滤关键词",
                 )
             },
+        )
+    }
+
+    if (showLogSheet) {
+        RedPacketRuntimeLogSheet(
+            entries = runtimeLogs,
+            onRefresh = {
+                backend.syncRedPacketLogs {
+                    toast.show("已刷新运行日志")
+                }
+            },
+            onCopy = { list ->
+                val text = RedPacketLogCodec.formatForCopy(list)
+                runCatching {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("autoqqpet_red_packet_logs", text))
+                }
+                toast.show("已复制 ${list.size} 条抢红包运行日志")
+            },
+            onClear = {
+                dialog = DialogSpec(
+                    title = "清空抢红包运行日志？",
+                    message = "仅清空独立运行日志，不影响「领取统计」与金额明细。",
+                    confirm = "清空",
+                    dismiss = "取消",
+                    danger = true,
+                    onConfirm = {
+                        backend.clearRedPacketLogs()
+                        toast.show("已清空运行日志")
+                    },
+                )
+            },
+            onDismiss = { showLogSheet = false },
         )
     }
 }
@@ -1373,6 +1436,148 @@ private fun RedPacketKeywordFilterSheet(
                 },
                 tone = ButtonTone.PRIMARY,
                 modifier = Modifier.weight(1.2f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RedPacketRuntimeLogSheet(
+    entries: List<RedPacketLogEntry>,
+    onRefresh: () -> Unit,
+    onCopy: (List<RedPacketLogEntry>) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    var filter by remember { mutableStateOf("all") }
+    val filtered = remember(entries, filter) {
+        when (filter) {
+            RedPacketLogEntry.CAT_GRAB -> entries.filter { it.cat == RedPacketLogEntry.CAT_GRAB || it.cat == RedPacketLogEntry.CAT_SWEEP }
+            RedPacketLogEntry.CAT_SKIP -> entries.filter { it.cat == RedPacketLogEntry.CAT_SKIP }
+            RedPacketLogEntry.CAT_WAKE -> entries.filter { it.cat == RedPacketLogEntry.CAT_WAKE }
+            else -> entries
+        }
+    }
+
+    AevumSheet(
+        onDismiss = onDismiss,
+        sheetGesturesEnabled = false,
+        title = "抢红包运行日志",
+        subtitle = "独立滚动记录跳过原因、通知栏推送唤醒、保活探测与拆包过程（上限 ${RedPacketLogCodec.MAX_ENTRIES} 条，最新在前）",
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+        ) {
+            listOf(
+                "all" to "全部(${entries.size})",
+                RedPacketLogEntry.CAT_GRAB to "拆包",
+                RedPacketLogEntry.CAT_SKIP to "跳过",
+                RedPacketLogEntry.CAT_WAKE to "唤醒/监听",
+            ).forEach { (key, label) ->
+                PresetChip(label, selected = filter == key) {
+                    haptics.tick()
+                    filter = key
+                }
+            }
+        }
+        Spacer(Modifier.height(Space.sm))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .heightIn(min = 180.dp)
+                .clip(RoundedCornerShape(Radius.md))
+                .background(c.sunken),
+        ) {
+            if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = Space.xxl, horizontal = Space.lg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (entries.isEmpty()) "暂无抢红包运行日志。可点击下方「刷新」从 QQ 同步最新记录。" else "当前分类下暂无日志。",
+                        style = AevumType.caption,
+                        color = c.inkMuted,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(Space.md),
+                    verticalArrangement = Arrangement.spacedBy(Space.xs),
+                ) {
+                    items(filtered, key = { "${it.atMs}_${it.source}_${it.cat}_${it.text.hashCode()}" }) { item ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(Radius.sm))
+                                .background(c.surface)
+                                .padding(horizontal = Space.md, vertical = Space.sm),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                            ) {
+                                Text(
+                                    RedPacketLogCodec.formatShortTime(item.atMs),
+                                    style = AevumType.micro,
+                                    color = c.inkMuted,
+                                )
+                                Pill(
+                                    text = item.catLabel,
+                                    color = when (item.cat) {
+                                        RedPacketLogEntry.CAT_GRAB, RedPacketLogEntry.CAT_SWEEP -> c.accent
+                                        RedPacketLogEntry.CAT_SKIP -> c.care
+                                        else -> c.inkMuted
+                                    },
+                                )
+                                Text(
+                                    item.sourceLabel,
+                                    style = AevumType.micro,
+                                    color = c.inkFaint,
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                item.text,
+                                style = AevumType.caption,
+                                color = c.ink,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(Space.md))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+        ) {
+            AevumButton(
+                text = "刷新",
+                onClick = { haptics.tick(); onRefresh() },
+                tone = ButtonTone.SECONDARY,
+                modifier = Modifier.weight(1f),
+            )
+            AevumButton(
+                text = "复制",
+                onClick = { haptics.tick(); onCopy(filtered) },
+                tone = ButtonTone.PRIMARY,
+                enabled = filtered.isNotEmpty(),
+                modifier = Modifier.weight(1f),
+            )
+            AevumButton(
+                text = "清空",
+                onClick = { haptics.tick(); onClear() },
+                tone = ButtonTone.SECONDARY,
+                enabled = entries.isNotEmpty(),
+                modifier = Modifier.weight(0.9f),
             )
         }
     }

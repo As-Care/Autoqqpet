@@ -55,6 +55,11 @@ object V2701Proto {
     const val COLLECTION_TAB_JOB = 2
     const val COLLECTION_TAB_ACTIVITY = 3
 
+    /** 纪念册单卡类型（`pet_outdoor.apk` `o5/d.f2` / `j6/i.java:44-59` 实证）。 */
+    const val CARD_TYPE_COURSE_CERT = 1
+    const val CARD_TYPE_GRADUATION_CERT = 2
+    const val CARD_TYPE_WORK_CARD = 3
+
     fun qualityLabel(quality: Int): String = when (quality) {
         QUALITY_BLUE -> "蓝"
         QUALITY_PURPLE -> "紫"
@@ -118,16 +123,16 @@ data class V2701RewardItem(
 /**
  * v2701 单张打工委托的纪念卡收集进度（`0x9fc2_0` `detail.f17` = `z5/s2` `WorkEventCollect`）。
  *
- * QQ 9.3.95 `pet_outdoor.apk`（`d7/a.java:1024-1062`、`c7/v1.java:36-47`）实证：
- * - `f3[]`（`z5/u2` `WorkPostCard`）中 `u2.f2 == true` 表示未获得/锁定，`!u2.f2` 为已获得数（`f3` 空时回退 `f1`）；
- * - `f4`（[canCollect]）为反向布尔：`true` = 还可继续收集、`false` = 已集齐或不可收集；
- * - 官方集齐判定公式：`isCollected = (!canCollect) || (maxCount > 0 && collectedCount >= maxCount)`。
+ * QQ 9.3.95 `pet_outdoor.apk` `d7/a$i.smali`（字节码实锤，规避 JADX 反编译布尔反转）：
+ * - `f3[]`（`z5/u2` `WorkPostCard`）中 `u2.f2 == true`（`!= 0`）表示**已获得**，统计 `u2.f2 == true` 为已收集张数（`f3` 空时回退 `f1`）；
+ * - `f4`（[serverCollected]）为**已集齐标记**：`true` = 已集齐、`false` = 尚未集齐（再结合 `maxCount > 0 && collectedCount >= maxCount` 判定）；
+ * - 官方集齐判定公式：`isCollected = hasCards && (serverCollected || (maxCount > 0 && collectedCount >= maxCount))`。
  */
 data class V2701WorkCollect(
     val collectedCount: Int = 0,
     val maxCount: Int = 0,
-    /** `z5/s2.f4`：服务端是否允许继续收集（`false` 时直接显示「已集齐」）。 */
-    val canCollect: Boolean = false,
+    /** `z5/s2.f4`（`d7/a$i.smali` 实锤）：服务端已集齐标记（`true` = 已集齐，`false` = 未集齐）。 */
+    val serverCollected: Boolean = false,
     /** `z5/s2.f5`：点击「纪念卡 X/Y >」跳转图鉴详情的 URL，含 `album_id=...`。 */
     val jumpUrl: String = "",
     /** 是否在 `0x9fc2_0` 中实际解析到了 `detail.f17` 或「纪念卡 X/Y」文案。 */
@@ -138,16 +143,17 @@ data class V2701WorkCollect(
         get() = ALBUM_ID_RE.find(jumpUrl)?.groupValues?.getOrNull(1)?.trim().orEmpty()
 
     /** 该委托是否拥有纪念卡收集轨道。 */
-    val hasCards: Boolean get() = present && (maxCount > 0 || canCollect || jumpUrl.isNotEmpty())
+    val hasCards: Boolean
+        get() = present && (maxCount > 0 || collectedCount > 0 || serverCollected || jumpUrl.isNotEmpty())
 
-    /** 官方口径：是否已集齐（不硬编码 `/3`）。 */
+    /** 官方口径（`d7/a$i.smali`）：是否已集齐（无纪念卡轨道时为 `false`，避免误标「已齐」）。 */
     val isCollected: Boolean
-        get() = !hasCards || !canCollect || (maxCount > 0 && collectedCount >= maxCount)
+        get() = hasCards && (serverCollected || (maxCount > 0 && collectedCount >= maxCount))
 
     /** 是否尚未集齐、仍可通过做这趟委托概率抽到新卡。 */
     val needsCollect: Boolean get() = hasCards && !isCollected
 
-    /** 距离本委托集齐还差几张卡（已集齐返回 0）。 */
+    /** 距离本委托集齐还差几张卡（已集齐或无纪念卡轨道返回 0）。 */
     val missingCount: Int
         get() = when {
             !needsCollect -> 0
@@ -155,7 +161,7 @@ data class V2701WorkCollect(
             else -> 1
         }
 
-    /** 简短进度文案（如 `0/3`、`已集齐`）。 */
+    /** 简短进度文案（如 `0/3`、`1/3`、`已集齐`）。 */
     val shortLabel: String
         get() = when {
             !hasCards -> ""
@@ -277,8 +283,15 @@ data class V2701WorkCatalog(
     val refreshTicketFamily: Long = V2701Proto.REFRESH_TICKET_FAMILY,
     val refreshTicketItemId: Long = V2701Proto.REFRESH_TICKET_ITEM_ID,
 ) {
-    /** 本职业目录关联的成长图鉴 albumId（从任意委托的 `collect.jumpUrl` 提取）。 */
-    val albumId: String get() = offers.firstNotNullOfOrNull { it.albumId.takeIf(String::isNotEmpty) }.orEmpty()
+    /**
+     * 本职业目录关联的成长图鉴 albumId（从委托的 `collect.jumpUrl` 提取）：
+     * 高阶职业板面会混合出现低阶与高阶委托（如 L400 梦境旅人板面同时含 L100 与 L400 委托），
+     * 优先取其中最高阶数（`tierLevel` 最大）的 `albumId`，防止被低阶委托截断该职业线的可获取图鉴上限。
+     */
+    val albumId: String
+        get() = offers.mapNotNull { it.albumId.takeIf(String::isNotEmpty) }
+            .maxWithOrNull(compareBy<String> { V2701AlbumSummary.parseTierLevel(it) })
+            .orEmpty()
 
     /** 当前 4 张委托中尚未集齐纪念卡的张数。 */
     val uncollectedOfferCount: Int get() = offers.count { it.needsCardCollect }
@@ -292,18 +305,157 @@ data class V2701AlbumSummary(
     val albumId: String,
     val name: String,
     val unlocked: Boolean = false,
+    /** `o5/a.f6`：服务端总览已点亮组数（单卡精确张数以 `0x9fc0_0` 详情为准）。 */
     val collectedCount: Int = 0,
+    /** `o5/a.f7`：服务端总览卡片组数（职业图鉴每组 3 张单卡，如画师 4 阶 8+15+19+23=65 组 = 195 张）。 */
     val totalCount: Int = 0,
     val sectionName: String = "",
+    val sectionId: Int = 0,
 ) {
+    /** 解析 `rank_painter_400` 形式的职业线图鉴前缀（如 `rank_painter`），非标准阶号尾缀时为空。 */
+    val albumPrefix: String
+        get() = parseAlbumPrefix(albumId)
+
+    /** 解析 `rank_painter_400` 形式的职业阶数（`100/200/300/400/500`），未知返回 0。 */
+    val tierLevel: Int
+        get() = parseTierLevel(albumId)
+
     val isComplete: Boolean get() = totalCount > 0 && collectedCount >= totalCount
     val missingCount: Int get() = (totalCount - collectedCount).coerceAtLeast(0)
+
+    companion object {
+        const val DEFAULT_CARDS_PER_GROUP = 3
+        const val DEFAULT_STUDY_CARDS_PER_GROUP = 1
+        private val TIER_ID_RE = Regex("""^(.+)_(100|200|300|400|500)$""")
+
+        fun parseAlbumPrefix(albumId: String): String =
+            TIER_ID_RE.matchEntire(albumId.trim())?.groupValues?.getOrNull(1).orEmpty()
+
+        fun parseTierLevel(albumId: String): Int =
+            TIER_ID_RE.matchEntire(albumId.trim())?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+    }
+}
+
+/** 成长纪念册特殊证书/单卡（`0x9fbf_0` `o5/b.f6` 学园毕业证书 / `0x9fc0_0` `o5/f.f6`）。 */
+data class V2701AlbumSpecialCard(
+    val cardId: String = "",
+    val name: String = "",
+    val cardType: Int = 0,
+    val unlocked: Boolean = false,
+    val albumId: String = "",
+    val quality: Int = 0,
+) {
+    val isGraduationCert: Boolean
+        get() = cardType == V2701Proto.CARD_TYPE_GRADUATION_CERT || name.contains("毕业")
+}
+
+/** 成长纪念册分区（`0x9fbf_0` `o5/h.f1[]` = `o5/b`：学习页签每学园一个分区，含结课证书列表 `f3` 与毕业证书 `f6`）。 */
+data class V2701AlbumSection(
+    val name: String = "",
+    val sectionId: Int = 0,
+    val albums: List<V2701AlbumSummary> = emptyList(),
+    val specialCard: V2701AlbumSpecialCard? = null,
+) {
+    val collectedCount: Int get() = albums.sumOf { it.collectedCount.coerceAtLeast(0) }
+    val totalCount: Int get() = albums.sumOf { it.totalCount.coerceAtLeast(0) }
+    val hasDiploma: Boolean get() = specialCard != null
+    val diplomaUnlocked: Boolean get() = specialCard?.unlocked == true
+    val unlocked: Boolean get() = albums.any { it.unlocked } || diplomaUnlocked
+
+    /** 推导该分区对应的学园阶段号（`1=初级/2=中级/3=高级/4=进修`；无法由名称识别时回退 `sectionId` 或顺序号）。 */
+    fun resolveSchoolStage(fallbackIndex: Int = 0): Int = resolveSchoolStage(name, sectionId, fallbackIndex)
+
+    companion object {
+        fun resolveSchoolStage(sectionName: String, sectionId: Int = 0, fallbackIndex: Int = 0): Int {
+            val s = sectionName.trim()
+            return when {
+                s.contains("初级") || s.startsWith("初") -> 1
+                s.contains("中级") || s.startsWith("中") -> 2
+                s.contains("高级") || s.startsWith("高") -> 3
+                s.contains("进修") -> 4
+                s.contains("博士") -> 5
+                sectionId in 1..10 -> sectionId
+                fallbackIndex in 1..10 -> fallbackIndex
+                else -> 0
+            }
+        }
+    }
+}
+
+/** 单张图鉴卡片（`0x9fc0_0` `f7[].f5[]` = `o5/d` `CollectionCard`）。 */
+data class V2701AlbumCard(
+    val cardId: String = "",
+    val cardType: Int = 0,
+    val name: String = "",
+    val unlocked: Boolean = false,
+    val quality: Int = 0,
+    /** `o5/d.f7`（QQ 9.3.95 `b2/h.java:304` 实锤：置 `true` 时视为至少达到鎏金品质）。 */
+    val isGildedFlag: Boolean = false,
+    /** `o5/d.f10`（卡片关联的跳转链接或课程定位信息，可含 `school_stage/school_grade/event_id`）。 */
+    val jumpUrl: String = "",
+) {
+    /** 当前品质是否达到「鎏金」及以上（`3/1103` 鎏金、`4/1104` 闪耀、`5/1105` 璀璨，或 `isGildedFlag == true`）。 */
+    val isGildedOrHigher: Boolean
+        get() = isGildedFlag || quality in GILDED_OR_HIGHER_QUALITIES
+
+    companion object {
+        val GILDED_OR_HIGHER_QUALITIES: Set<Int> = setOf(3, 4, 5, 1103, 1104, 1105)
+    }
+}
+
+/** 成长图鉴单个卡组（`0x9fc0_0` `f7[]` = `o5/c` `CardGroup`，每门课或每项打工对应一组）。 */
+data class V2701AlbumCardGroup(
+    val title: String = "",
+    val subtitle: String = "",
+    val cards: List<V2701AlbumCard> = emptyList(),
+) {
+    /** 该卡组是否已获得鎏金及以上品质的单卡。 */
+    val hasUnlockedGilded: Boolean
+        get() = cards.any { it.unlocked && it.isGildedOrHigher }
+
+    /** 精确匹配卡组标题或任一单卡名（容忍首尾空白）。 */
+    fun matchesCourseName(courseName: String): Boolean {
+        val target = courseName.trim()
+        if (target.isEmpty()) return false
+        return title.trim() == target || cards.any { it.name.trim() == target }
+    }
+
+    /** 提取卡组内首条有效跳转链接（`o5/d.f10`）。 */
+    val firstJumpUrl: String
+        get() = cards.firstNotNullOfOrNull { it.jumpUrl.trim().takeIf { u -> u.isNotEmpty() } }.orEmpty()
+}
+
+/** 成长图鉴单册精确详情（`0x9fc0_0` `o5/f`：精确统计 `f7[].f5[]` 中 `o5/d.f5 == true` 的单卡张数）。 */
+data class V2701AlbumDetail(
+    val albumId: String,
+    val tab: Int = V2701Proto.COLLECTION_TAB_JOB,
+    val title: String = "",
+    val subtitle: String = "",
+    val rawCollected: Int = 0,
+    val rawTotal: Int = 0,
+    /** 精确已获得单卡数（统计 `f7[].f5[]` 中 `o5/d.f5 == true`）。 */
+    val collectedCards: Int = 0,
+    /** 精确单卡总数（统计 `f7[].f5[]` 总张数，如 23 组 × 3 = 69 张）。 */
+    val totalCards: Int = 0,
+    /** 卡组（工作委托项 / 学习课程）总数 `f7.size`。 */
+    val groupCount: Int = 0,
+    /** 至少点亮 1 张卡的卡组数。 */
+    val collectedGroups: Int = 0,
+    /** 单册顶部特殊证书（`o5/f.f6`，如学园毕业证书）。 */
+    val specialCard: V2701AlbumSpecialCard? = null,
+    /** 单册内全部卡组与单卡品质明细（`o5/f.f7[]`），供三隐藏鎏金必修课等精细检测使用。 */
+    val cardGroups: List<V2701AlbumCardGroup> = emptyList(),
+) {
+    val hasCardBreakdown: Boolean get() = totalCards > 0
+    val isComplete: Boolean get() = totalCards > 0 && collectedCards >= totalCards
+    val missingCards: Int get() = (totalCards - collectedCards).coerceAtLeast(0)
 }
 
 /** 成长图鉴总览回包（`0x9fbf_0` `o5/h`）。 */
 data class V2701AlbumList(
     val tab: Int = V2701Proto.COLLECTION_TAB_JOB,
     val albums: List<V2701AlbumSummary> = emptyList(),
+    val sections: List<V2701AlbumSection> = emptyList(),
 ) {
     val totalCollected: Int get() = albums.sumOf { it.collectedCount.coerceAtLeast(0) }
     val totalCards: Int get() = albums.sumOf { it.totalCount.coerceAtLeast(0) }
@@ -313,9 +465,27 @@ data class V2701AlbumList(
         name.trim().takeIf { it.isNotEmpty() }?.let { n ->
             albums.firstOrNull { it.name == n } ?: albums.firstOrNull { it.name.contains(n) || n.contains(it.name) }
         }
+    fun findByPrefix(prefix: String): List<V2701AlbumSummary> =
+        prefix.takeIf { it.isNotBlank() }?.let { p -> albums.filter { it.albumPrefix == p } }.orEmpty()
+    fun findBySectionName(name: String): List<V2701AlbumSummary> =
+        name.trim().takeIf { isSpecificCareerSection(it) }?.let { n ->
+            albums.filter { it.sectionName == n }.ifEmpty {
+                albums.filter { isSpecificCareerSection(it.sectionName) && (it.sectionName.contains(n) || n.contains(it.sectionName)) }
+            }
+        }.orEmpty()
+
+    companion object {
+        private val GENERIC_SECTION_NAMES = setOf("基础职业", "普通职业", "隐藏职业", "全部职业", "职业", "未分类")
+
+        /** 判断 `o5/b.f1` 分区名是否为具体大类职业名（排除通用分类桶名）。 */
+        fun isSpecificCareerSection(sectionName: String): Boolean {
+            val s = sectionName.trim()
+            return s.isNotEmpty() && s !in GENERIC_SECTION_NAMES
+        }
+    }
 }
 
-/** 结算掉落的新纪念卡（`0x9760_1` `body.f1.f19` `w5/b0.f11/f12` `p5/a` `CollectionCard`）。 */
+/** 结算掉落的新纪念卡/证书（`0x9760_1` `body.f1.f19` `w5/b0.f11/f12` `o5/d` `CollectionCard`）。 */
 data class V2701DroppedCard(
     val albumId: String = "",
     val cardId: String = "",
@@ -324,9 +494,15 @@ data class V2701DroppedCard(
     val cardType: Int = 0,
 ) {
     val qualityLabel: String get() = V2701Proto.cardQualityLabel(quality)
+    val kindLabel: String
+        get() = when (cardType) {
+            V2701Proto.CARD_TYPE_COURSE_CERT -> "结课证书"
+            V2701Proto.CARD_TYPE_GRADUATION_CERT -> "毕业证书"
+            else -> "纪念卡"
+        }
     val displayText: String
         get() = buildString {
-            append(name.ifBlank { "纪念卡" })
+            append(name.ifBlank { kindLabel })
             qualityLabel.takeIf { it.isNotEmpty() }?.let { append("（$it）") }
         }
 }
@@ -534,6 +710,8 @@ data class V2701StudyOffer(
             v2701EventId = eventId,
             credit = studyCredit.toInt(),
             ownerNeedCare = ownerNeedCare,
+            hasCompletionBonus = hasCompletionBonusRemaining,
+            remainingLessons = remainingLessons,
         )
     }
 }

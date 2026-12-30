@@ -269,6 +269,10 @@ class DailyStore(
         const val COUNT_HOURGLASS_USED = "hourglass_used"
         const val COUNT_HOURGLASS_SAVED_SEC = "hourglass_saved_sec"
         const val COUNT_CARD_DROP = "card_drop"
+        /** 今日好友福袋已触发服务端每日开袋上限（如 code=135098），置 1 后当日停止扫好友福袋、跨天自动清零。 */
+        const val COUNT_COINBAG_FRIEND_CAPPED = "coinbag_friend_capped"
+        /** 今日自家福袋也触发服务端每日开袋上限，置 1 后当日停止一切拆袋请求、跨天自动清零。 */
+        const val COUNT_COINBAG_OWN_CAPPED = "coinbag_own_capped"
         private const val KEY_LEGACY_MIGRATED = "__migrated_to_scoped"
         private const val KEY_LEGACY_MIGRATED_UIN = "__migrated_uin"
         private const val UNLOCK_PREFIX = JobUnlockBackup.PREFIX
@@ -395,19 +399,37 @@ class DailyStore(
             return out.joinToString("|")
         }
 
-        /** 按台账行 + 人工偏移计算规划口径的当日学工疲劳分钟（供 DailyStore 与 UI 降级解析共用）。 */
+        /** 按台账行 + 人工偏移计算规划口径的当日自家学工疲劳分钟（自动排除被雇佣行，供 DailyStore 与 UI 降级解析共用）。 */
         internal fun fatigueMinutesFromLines(
             lines: List<String>,
             offset: Int,
             day: java.time.LocalDate = java.time.LocalDate.ofEpochDay(Day.today().toLong()),
+            confirmedHiredIds: Set<String> = emptySet(),
         ): Int {
             var sum = 0
             for (e in TodayTally.dedupe(lines.mapNotNull { TodayTally.parse(it, day) })) {
-                if (e.tag == "study" || e.tag == "work") {
+                val hired = e.hiredOut || (e.storyId.isNotEmpty() && e.storyId in confirmedHiredIds)
+                if ((e.tag == "study" || e.tag == "work") && !hired) {
                     sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
                 }
             }
             return (sum + offset).coerceAtLeast(0)
+        }
+
+        /** 按台账行计算今日被雇佣独立疲劳/时长分钟（与自家 8h/12h 学工疲劳完全分开，上限 4h = 240 分钟）。 */
+        internal fun hiredOutMinutesFromLines(
+            lines: List<String>,
+            day: java.time.LocalDate = java.time.LocalDate.ofEpochDay(Day.today().toLong()),
+            confirmedHiredIds: Set<String> = emptySet(),
+        ): Int {
+            var sum = 0
+            for (e in TodayTally.dedupe(lines.mapNotNull { TodayTally.parse(it, day) })) {
+                val hired = e.hiredOut || (e.storyId.isNotEmpty() && e.storyId in confirmedHiredIds)
+                if (e.tag == "work" && hired && !e.rejected) {
+                    sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
+                }
+            }
+            return sum.coerceAtLeast(0)
         }
 
         /**
@@ -582,6 +604,25 @@ class DailyStore(
     fun lastCardDropText(): String = prefs.getString("last_card_drop_text", "").orEmpty()
 
     fun lastCardDropAt(): Long = prefs.getLong("last_card_drop_at", 0L)
+
+    /** 今日好友开福袋是否已触发服务端每日上限（跨天自动清零，按账号隔离）。 */
+    fun isFriendCoinBagCappedToday(): Boolean = count(COUNT_COINBAG_FRIEND_CAPPED) > 0
+
+    /** 今日自家福袋是否也已触发服务端每日上限（跨天自动清零，按账号隔离）。 */
+    fun isOwnCoinBagCappedToday(): Boolean = count(COUNT_COINBAG_OWN_CAPPED) > 0
+
+    /** 标记今日好友开福袋已达服务端上限，立即同步主存，当日不再扫好友福袋。 */
+    fun markFriendCoinBagCappedToday() {
+        setCount(COUNT_COINBAG_FRIEND_CAPPED, 1)
+        syncUpNow()
+    }
+
+    /** 标记今日自家与好友开福袋均已达服务端上限，立即同步主存，当日停止全部拆袋请求。 */
+    fun markOwnCoinBagCappedToday() {
+        setCount(COUNT_COINBAG_OWN_CAPPED, 1)
+        setCount(COUNT_COINBAG_FRIEND_CAPPED, 1)
+        syncUpNow()
+    }
 
     /**
      * 直接设某个计数值（0 即删除）。只有 [increment] 不够：照顾失败次数在成功一次后必须归零，
@@ -773,18 +814,28 @@ class DailyStore(
 
     // ---- 疲劳时长累计：只统计【学习+打工】（跨天清零）----
     // ---- 统一账本（2.1.13）：台账是唯一账本，计数/步进度/实收/疲劳都从它现算 ----
+    /** 今日已确认被雇佣的 storyId 集合（与台账 `|被雇` 标记双保险）。 */
+    internal fun confirmedHiredIdsSet(): Set<String> =
+        (prefs.getString("confirmed_hired_ids", "") ?: "").split(',').filter { it.isNotEmpty() }.toSet()
+
     /**
      * 今天台账的条目（已去重）。纯读 prefs、不触发 rollDay——rollDay 自己也要在清账前用它数昨天的趟数。
      * [day] 缺省今天；rollDay 结算昨天种子时传存量日。
      */
-    internal fun journalEntries(day: Int = today()): List<TodayTally.Entry> =
-        TodayTally.dedupe(ledger().mapNotNull {
-            TodayTally.parse(it, java.time.LocalDate.ofEpochDay(day.toLong()))
-        })
+    internal fun journalEntries(day: Int = today()): List<TodayTally.Entry> {
+        val hiredIds = confirmedHiredIdsSet()
+        return TodayTally.dedupe(
+            ledger().mapNotNull {
+                TodayTally.parse(it, java.time.LocalDate.ofEpochDay(day.toLong()))
+            }.map { e ->
+                if (!e.hiredOut && e.storyId.isNotEmpty() && e.storyId in hiredIds) e.copy(hiredOut = true) else e
+            },
+        )
+    }
 
-    /** 今日已开工某类任务的趟数（结算被拒或手动提前召回的不算——它们没有真正完成开工）。 */
+    /** 今日已开工某类任务的趟数（结算被拒、手动提前召回、以及被好友雇佣的打工不计入自家开工）。 */
     internal fun journalStarted(tag: String, day: Int = today()): Int =
-        journalEntries(day).count { it.tag == tag && !it.rejected && !it.earlyRecalled }
+        journalEntries(day).count { it.tag == tag && !it.rejected && !it.earlyRecalled && !(tag == "work" && it.hiredOut) }
 
     /** 台账里全部条目的实收汇总（名称在写入时已归一）。[lines] 缺省今天台账；归档昨日报告时传昨日行。 */
     internal fun journalRewards(lines: List<String> = ledger()): Map<String, Int> {
@@ -824,6 +875,16 @@ class DailyStore(
     fun markLedgerRejected(storyId: String) {
         rollDayIfNeeded()
         rewriteLedgerLine(storyId) { f -> if (f.none { it == "被拒" }) f += "被拒" }
+    }
+
+    /** 标记指定台账行为「被雇」（被好友雇佣出去打工：独立 4 小时疲劳上限，不计入自家学工次数/时长与 8h/12h 疲劳）。 */
+    fun markLedgerHired(storyId: String): Boolean {
+        rollDayIfNeeded()
+        if (storyId.isEmpty()) return false
+        markConfirmedHired(storyId)
+        val ok = rewriteLedgerLine(storyId) { f -> if (f.none { it == "被雇" }) f += "被雇" }
+        if (ok) syncUpNow()
+        return ok
     }
 
     /**
@@ -898,8 +959,8 @@ class DailyStore(
     }
 
     /**
-     * 学工累计分钟（规划口径）：台账里学习+打工各行的时长之和（含进行中、含被拒——墙钟实打实占了）。
-     * 冒险不计入——否则“满 8 小时后只能冒险”会被冒险自己堵死。
+     * 自家学工累计分钟（规划口径）：台账里非被雇的学习+打工各行时长之和（含进行中、含被拒——墙钟实打实占了）。
+     * 冒险与被好友雇佣出去的打工（独立 4 小时不疲劳上限）均不计入自家 8h/12h 学工疲劳。
      * prefs 的 fatigue 键自统一账本起只存人工修正偏移（[setFatigue]/[addFatigue] 写它），正常恒为 0。
      */
     fun fatigueMinutes(): Int {
@@ -908,7 +969,7 @@ class DailyStore(
         // 正常/进行中/满时被拒行按开工时的分钟口径向上取整（与旧版一致：90 秒的一趟记 2 分钟）；
         // 提前召回行已改写为实际耗时，按整分钟向下取整（<60s 秒撤计 0 分钟，绝不把 4h 标称时长虚算进疲劳）。
         for (e in journalEntries()) {
-            if (e.tag == "study" || e.tag == "work") {
+            if ((e.tag == "study" || e.tag == "work") && !e.hiredOut) {
                 sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
             }
         }
@@ -916,19 +977,31 @@ class DailyStore(
     }
 
     /**
-     * 学工累计分钟（排除指定正在进行的 [storyId]）：用于判断该趟任务开工前是否已达 8 小时疲劳线，
-     * 避免将本趟标称时长算进自身起算疲劳而误拦截未疲劳满档加速。
+     * 自家学工累计分钟（排除指定正在进行的 [storyId]）：用于判断该趟任务开工前是否已达 8 小时疲劳线，
+     * 避免将本趟标称时长算进自身起算疲劳而误拦截未疲劳满档加速；同样自动排除被雇佣行。
      */
     fun fatigueMinutesExcluding(storyId: String): Int {
         rollDayIfNeeded()
         var sum = 0
         for (e in journalEntries()) {
             if (storyId.isNotEmpty() && e.storyId == storyId) continue
-            if (e.tag == "study" || e.tag == "work") {
+            if ((e.tag == "study" || e.tag == "work") && !e.hiredOut) {
                 sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
             }
         }
         return (sum + prefs.getInt("fatigue", 0)).coerceAtLeast(0)
+    }
+
+    /** 今日被雇佣独立累计时长（分钟，与自家 8h/12h 学工疲劳分开计算，QQ 宠物被雇不疲劳上限为独立 4 小时 = 240 分钟）。 */
+    fun hiredOutMinutes(): Int {
+        rollDayIfNeeded()
+        var sum = 0
+        for (e in journalEntries()) {
+            if (e.tag == "work" && e.hiredOut && !e.rejected) {
+                sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
+            }
+        }
+        return sum.coerceAtLeast(0)
     }
 
     fun addFatigue(min: Int) {
@@ -956,16 +1029,26 @@ class DailyStore(
         rollDayIfNeeded()
         val before = fatigueMinutes()
         val lines = ledger().toMutableList()
+        val hiredIds = confirmedHiredIdsSet()
         var changed = false
         for (i in lines.indices) {
             val f = lines[i].split('|').toMutableList()
             if (f.size < 4) continue
             val tag = f[1].trim()
             if (tag != "study" && tag != "work") continue
+            val sid = f[3].trim()
             val marks = f.drop(4).map { it.trim() }
+            var lineDirty = false
             if ("被拒" in marks && "提前召回" !in marks) {
                 f[2] = "1s"
                 f += "提前召回"
+                lineDirty = true
+            }
+            if (tag == "work" && sid in hiredIds && "被雇" !in marks) {
+                f += "被雇"
+                lineDirty = true
+            }
+            if (lineDirty) {
                 lines[i] = f.joinToString("|")
                 changed = true
             }
@@ -1036,7 +1119,7 @@ class DailyStore(
      * 若与台账里已有条目重叠，哪怕种类不同也必是同一趟出门（真机案例：详情串条把打工的
      * 07:44:59/45m 借给一条学习记录，旧去重只认同种类，于是“一学一工同时记上”）。
      */
-    fun appendReconciled(storyId: String, tag: String, startMs: Long, seconds: Long): Boolean {
+    fun appendReconciled(storyId: String, tag: String, startMs: Long, seconds: Long, hiredOut: Boolean = false): Boolean {
         rollDayIfNeeded()
         if (storyId.isEmpty() || startMs <= 0 || Day.of(startMs) != today()) return false
         if (ledgerIds().contains(storyId)) return false
@@ -1047,7 +1130,9 @@ class DailyStore(
         if (seconds > 0 && existing.any { startMs < it.endMs && it.startMs < endMs }) return false
         val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date(startMs))
         val dur = if (seconds > 0 && seconds % 60 != 0L) "${seconds}s" else "${seconds.coerceAtLeast(0) / 60}m"
-        val line = "$t|$tag|$dur|$storyId|补记|结"
+        val isHired = tag == "work" && (hiredOut || isConfirmedHired(storyId))
+        var line = "$t|$tag|$dur|$storyId|补记|结"
+        if (isHired) line += "|被雇"
         prefs.edit().putString("ledger", (ledger() + line).takeLast(LEDGER_CAP).joinToString("\n"))
             .putString("ledger_ids", (ledgerIds() + storyId).distinct().takeLast(LEDGER_CAP).joinToString(",")).commit()
         syncUpNow()
@@ -1084,14 +1169,16 @@ class DailyStore(
      * 疲劳少算 45 分钟、台账缺行，之后还逼得对账去“借”别条记录的时间补记。
      * 在结算当口用状态里的真实 startedAt 补上，三处一起堵死。已在台账里就跳过（防与开工进账重复）。
      */
-    fun noteSettledUncounted(storyId: String, tag: String, startMs: Long, seconds: Long, stepId: String = "", stepRound: Int = -1): Boolean {
+    fun noteSettledUncounted(storyId: String, tag: String, startMs: Long, seconds: Long, stepId: String = "", stepRound: Int = -1, hiredOut: Boolean = false): Boolean {
         if (storyId.isEmpty() || tag.isEmpty() || startMs <= 0 || seconds <= 0) return false
         rollDayIfNeeded()
         if (Day.of(startMs) != today() || ledgerIds().contains(storyId)) return false
         val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date(startMs))
         val dur = if (seconds % 60 != 0L) "${seconds}s" else "${seconds / 60}m"
+        val isHired = tag == "work" && (hiredOut || isConfirmedHired(storyId))
         var line = "$t|$tag|$dur|$storyId|结算补记|结"
-        if (stepId.isNotEmpty()) line += "|步=$stepId@${if (stepRound >= 0) stepRound else scheduleRound()}"
+        if (isHired) line += "|被雇"
+        if (stepId.isNotEmpty() && !isHired) line += "|步=$stepId@${if (stepRound >= 0) stepRound else scheduleRound()}"
         drainRewardBuffer(storyId)?.takeIf { it.isNotEmpty() }?.let { line += "|赏=$it" }
         prefs.edit().putString("ledger", (ledger() + line).takeLast(LEDGER_CAP).joinToString("\n"))
             .putString("ledger_ids", (ledgerIds() + storyId).distinct().takeLast(LEDGER_CAP).joinToString(",")).commit()
@@ -1295,9 +1382,13 @@ class DailyStore(
         val group = when (st.kind) {
             StepKind.WORK -> st.groupName.ifBlank { if (st.career > 0) "type=${st.career}" else "任意职业" }
             StepKind.STUDY -> st.attr.ifBlank { "任意属性" }
+            StepKind.STUDY_UNFINISHED -> st.attr.ifBlank { "全部属性" }
             StepKind.ADVENTURE -> "冒险"
         }
-        val what = st.itemName.ifBlank { if (st.sub > 0) "#${st.sub}" else "自动" }
+        val what = when {
+            st.kind == StepKind.STUDY_UNFINISHED -> "自动跨学园巡检"
+            else -> st.itemName.ifBlank { if (st.sub > 0) "#${st.sub}" else "自动" }
+        }
         return "排班 第${idx + 1}/${steps.size}步 ${st.kind.cn}「$group」· $what 已 ${st.progressText(c, m)}（第 ${scheduleRound() + 1} 轮）"
     }
 
@@ -1914,10 +2005,15 @@ class DailyStore(
         return attachOutcome(storyId, seconds)
     }
 
-    /** 「今天」次数与时长的唯一口径：台账去重、只算已完成（见 [TodayTally]）。 */
+    /** 「今天」次数与时长的唯一口径：台账去重、只算已完成，自动排除被雇佣打工（见 [TodayTally]）。 */
     fun doneTally(now: Long = System.currentTimeMillis()): TodayTally.Tally {
         rollDayIfNeeded()
-        return TodayTally.tally(ledger(), now, java.time.LocalDate.ofEpochDay(today().toLong()))
+        return TodayTally.tally(
+            ledger(),
+            now,
+            java.time.LocalDate.ofEpochDay(today().toLong()),
+            confirmedHiredIds = confirmedHiredIdsSet(),
+        )
     }
 
     fun counts(): Map<String, Int> {
@@ -1964,8 +2060,13 @@ class DailyStore(
         // 归档前先按被归档那天的日志做一次实收对账（与 rewards() 同一套自愈）：
         // 免得白天没读过快照、丢掉的脏名工分就这么进了昨日报告。这里不走 rewards()——它会回调 rollDayIfNeeded 造成递归。
         mergeLedgerRewards(eventsOf(java.time.LocalDate.ofEpochDay(day.toLong())))
-        // 昨日报告与「今天」同一口径：台账去重、只算已完成（归档时一天已过完，now 取无穷大 = 全部已结束）
-        val t = TodayTally.tally(ledger(), Long.MAX_VALUE, java.time.LocalDate.ofEpochDay(day.toLong()))
+        // 昨日报告与「今天」同一口径：台账去重、只算已完成（归档时一天已过完，now 取无穷大 = 全部已结束；自动排除被雇佣时长）
+        val t = TodayTally.tally(
+            ledger(),
+            Long.MAX_VALUE,
+            java.time.LocalDate.ofEpochDay(day.toLong()),
+            confirmedHiredIds = confirmedHiredIdsSet(),
+        )
         // done_* 自统一账本起不再单独存（counts() 是现算覆盖，但它会回调 rollDay、归档中不能用）——在这里就地覆盖
         val yCounts = parseCounts()
         yCounts[DoneLedger.K_STUDY] = t.study; yCounts[DoneLedger.K_WORK] = t.work; yCounts[DoneLedger.K_ADV] = t.adventure
@@ -2342,5 +2443,21 @@ class DailyStore(
             if (id > 0L) out += fam to id
         }
         return out
+    }
+
+    /** `full_45` 策略当前尚未用完的整批沙漏余量（按账号隔离、跨重启保留；`0` 表示未在续批中）。 */
+    fun hourglassFullBatchRemaining(): Int = prefs.getInt("hg_full_batch_rem", 0).coerceAtLeast(0)
+
+    fun setHourglassFullBatchRemaining(remaining: Int) {
+        val clamped = remaining.coerceAtLeast(0)
+        val cur = prefs.getInt("hg_full_batch_rem", 0)
+        if (cur == clamped) return
+        val ed = prefs.edit()
+        if (clamped <= 0) ed.remove("hg_full_batch_rem") else ed.putInt("hg_full_batch_rem", clamped)
+        ed.commit()
+    }
+
+    fun clearHourglassFullBatchRemaining() {
+        setHourglassFullBatchRemaining(0)
     }
 }

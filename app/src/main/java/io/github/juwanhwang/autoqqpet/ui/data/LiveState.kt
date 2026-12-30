@@ -130,7 +130,8 @@ class LiveState(context: Context) {
         backend.send("snapshot") {
             when {
                 backend.mode == "career" -> putExtra("op", "career_preview")
-                backend.mode == "card" || backend.fatigueAction == "collect_cards" -> putExtra("op", "card_preview")
+                backend.mode == "card" || backend.fatigueAction == "collect_cards" || backend.heavyFatigueAction == "collect_cards" ->
+                    putExtra("op", "card_preview")
             }
         }
         main.post(ticker)
@@ -172,12 +173,17 @@ class LiveState(context: Context) {
         val careerTarget = backend.careerTarget
         val rankTrack = backend.rankTrack
         val rankTargetWeek = backend.rankTargetWeek
+        val cardTrack = backend.cardTrack
         val cardCareer = backend.cardCareer
+        val cardSchoolStage = backend.cardSchoolStage
+        val fatigueAction = backend.fatigueAction
+        val heavyFatigueAction = backend.heavyFatigueAction
         val full = fullSnapshot()?.let {
-            when (mode) {
-                "career" -> it.forCareerTarget(careerTarget)
-                "rank" -> it.forRankTrack(rankTrack, rankTargetWeek, now)
-                "card" -> it.forCardCareer(cardCareer)
+            when {
+                mode == "career" -> it.forCareerTarget(careerTarget)
+                mode == "rank" -> it.forRankTrack(rankTrack, rankTargetWeek, now)
+                mode == "card" || fatigueAction == "collect_cards" || heavyFatigueAction == "collect_cards" ->
+                    it.forCardConfig(cardTrack, cardCareer, cardSchoolStage)
                 else -> it
             }
         }
@@ -277,10 +283,15 @@ class LiveState(context: Context) {
             modeReturnAt = backend.modeReturnAt,
             modeReturnTo = backend.modeReturnTo,
             modeReturnFrom = backend.modeReturnFrom,
-            fatigueAction = backend.fatigueAction,
+            fatigueAction = fatigueAction,
+            heavyFatigueAction = heavyFatigueAction,
             fatigueStudyAttr = backend.fatigueStudyAttr,
             card = full?.card,
+            cardTrack = cardTrack,
             cardCareer = cardCareer,
+            cardSchoolStage = cardSchoolStage,
+            cardStudyAttr = backend.cardStudyAttr,
+            cardStudyGraduateOn = backend.cardStudyGraduateOn,
             cardStrategy = backend.cardStrategy,
             cardFreeRefresh = backend.cardFreeRefresh,
             cardTicketRefresh = backend.cardTicketRefresh,
@@ -356,6 +367,9 @@ class LiveState(context: Context) {
             studyWorkSec = t.studyWorkSec,
             adventureSec = t.adventureSec,
             planningStudyWorkMinutes = t.planningStudyWorkMin,
+            hiredWork = t.hiredWork,
+            hiredSec = t.hiredSec,
+            hiredPlanningMinutes = t.hiredPlanningMin,
         )
     }
 
@@ -414,9 +428,12 @@ class LiveState(context: Context) {
             val kv = it.split(':')
             if (kv.size == 2) kv[0].trim() to (kv[1].trim().toIntOrNull() ?: 0) else null
         }.toMap()
-        // “今天”唯一口径（v2.1.1）：与时间线同一份台账，去重、只算已完成（TodayTally）
+        // “今天”唯一口径（v2.1.1）：与时间线同一份台账，去重、只算已完成（TodayTally），自动剥离被雇佣打工
         val ledger = o.optString("ledger").split('\n').filter { it.isNotBlank() }
-        val t = io.github.juwanhwang.autoqqpet.pet.TodayTally.tally(ledger, System.currentTimeMillis(), LocalDate.now())
+        val confirmedHired = o.optString("confirmed_hired_ids").split(',').filter { it.isNotBlank() }.toSet()
+        val t = io.github.juwanhwang.autoqqpet.pet.TodayTally.tally(
+            ledger, System.currentTimeMillis(), LocalDate.now(), confirmedHiredIds = confirmedHired,
+        )
         val today = TodayStats(
             study = t.study,
             work = t.work,
@@ -425,7 +442,12 @@ class LiveState(context: Context) {
             adventureMinutes = t.adventureMin,
             studyWorkSec = t.studyWorkSec, adventureSec = t.adventureSec,
             planningStudyWorkMinutes = io.github.juwanhwang.autoqqpet.pet.DailyStore.fatigueMinutesFromLines(
-                ledger, o.optInt("fatigue", 0), LocalDate.now(),
+                ledger, o.optInt("fatigue", 0), LocalDate.now(), confirmedHiredIds = confirmedHired,
+            ),
+            hiredWork = t.hiredOutWork,
+            hiredSec = t.hiredOutSec,
+            hiredPlanningMinutes = io.github.juwanhwang.autoqqpet.pet.DailyStore.hiredOutMinutesFromLines(
+                ledger, LocalDate.now(), confirmedHiredIds = confirmedHired,
             ),
             recalls = counts["recall"] ?: 0,
             tired = (counts["pay-tired"] ?: 0) > 0,

@@ -346,6 +346,20 @@ object CoreCommands {
         CommandSpec("red_packet_records_clear", Lane.CMD, "清空 QQ 本地抢红包记录缓冲") { _ ->
             io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.clearLocalRecords()
         },
+        CommandSpec("red_packet_logs_sync", Lane.CMD, "回传 QQ 本地缓冲的独立抢红包滚动运行日志") { c ->
+            @Suppress("DEPRECATION")
+            val receiver = c.intent.getParcelableExtra<android.os.Messenger>("reply")
+            val payload = io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.readLocalLogsJson()
+            runCatching {
+                receiver?.send(android.os.Message.obtain().apply {
+                    arg1 = 1
+                    data = android.os.Bundle().apply { putString("payload", payload) }
+                })
+            }
+        },
+        CommandSpec("red_packet_logs_clear", Lane.CMD, "清空 QQ 本地独立抢红包运行日志缓冲") { _ ->
+            io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.clearLocalLogs()
+        },
         CommandSpec("red_packet_keepalive", Lane.IMMEDIATE, "息屏长连接保活探测（仅在开启息屏保活时维护 QQNT 监听与 MSF 绑定）") { _ ->
             io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.onKeepAlivePing()
         },
@@ -408,9 +422,11 @@ object CoreCommands {
             daily.setCount(io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.KEY_PAY_TIRED_NOW, if (tired) 1 else 0)
             daily.setSchedule(0, 0)
             daily.syncUpNow()
+            val hiredMin = daily.hiredOutMinutes()
             fun fmtMin(m: Int): String = if (m >= 60) "${m / 60}小时${if (m % 60 > 0) "${m % 60}分" else ""}" else "${m}分"
             val modeText = if (targetMin < 0) "按今日实际自动对齐" else "手动校准"
-            val msg = "已$modeText：${fmtMin(before)} → ${fmtMin(after)}" + if (tired) "（已达 8h 疲劳线）" else "（未疲劳）"
+            val hiredNote = if (hiredMin > 0) " · 被雇 ${fmtMin(hiredMin)}/4h 已独立剔除" else ""
+            val msg = "已$modeText：${fmtMin(before)} → ${fmtMin(after)}" + (if (tired) "（已达 8h 疲劳线）" else "（未疲劳）") + hiredNote
             c.log("🧭 当日疲劳值$msg")
             HostRuntime.sendStatus(HostRuntime.lastState)
             HostRuntime.rearmSoon("对齐疲劳")

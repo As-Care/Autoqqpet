@@ -45,6 +45,10 @@ object OptimalPlanner {
     data class CourseIn(
         val name: String, val sub: Long, val targetGain: Double,
         val fee: Int, val staminaCost: Int, val cleanCost: Int, val durationMin: Int,
+        /** v2701 该课是否尚未结课（学完可解锁后续课程并拿结课奖励）；默认 false 兼容旧版与单测。 */
+        val hasCompletionBonus: Boolean = false,
+        /** v2701 距离结课还差几节（正数越小越优先结课解锁下一门）。 */
+        val remainingLessons: Int = 0,
     )
 
     data class JobIn(
@@ -164,6 +168,8 @@ object OptimalPlanner {
         val t: Double, val fatigue: Int, val gold: Double, val stamina: Int, val clean: Int,
         val pool: Double, val points: Double, val attr: Double,
         val first: Act?, val studies: Int, val works: Int, val advs: Int, val feeds: Int, val baths: Int,
+        val firstUnfinished: Boolean = false,
+        val firstRemLessons: Int = Int.MAX_VALUE,
     )
 
     /** 单动作补给折算成本（金币）：体力按饼干单价、清洁按香皂单价折算。 */
@@ -173,7 +179,8 @@ object OptimalPlanner {
     /**
      * 输入课程同档预剪枝（仅属性优先需要课程）：
      *  - 剔除无效时长或 0 目标属性收益的课程（在属性优先下只烧钱/烧疲劳、零增益）；
-     *  - 同 durationMin 内被其他课程在「收益≥、学费≤、耗体≤、耗洁≤」上全面支配的课程直接剔除。
+     *  - 同 durationMin 内被其他课程在「收益≥、学费≤、耗体≤、耗洁≤」上全面支配的课程直接剔除；
+     *  - **已结课课程绝不支配未结课课程**，同参数时未结课支配已结课（同未结课则剩余课时更少优先），确保学完一门自动顺延学下一门。
      */
     private fun pruneCourses(goal: AutoGoal, courses: List<CourseIn>): List<CourseIn> {
         if (goal != AutoGoal.ATTR) return emptyList()
@@ -184,12 +191,20 @@ object OptimalPlanner {
             val dominated = valid.indices.any { j ->
                 if (i == j) return@any false
                 val a = valid[j]
+                val aRem = if (a.hasCompletionBonus && a.remainingLessons > 0) a.remainingLessons else Int.MAX_VALUE
+                val bRem = if (b.hasCompletionBonus && b.remainingLessons > 0) b.remainingLessons else Int.MAX_VALUE
+                val bonusCovers = (a.hasCompletionBonus || !b.hasCompletionBonus) &&
+                    (!a.hasCompletionBonus || !b.hasCompletionBonus || aRem <= bRem)
+                val bonusStrict = (a.hasCompletionBonus && !b.hasCompletionBonus) ||
+                    (a.hasCompletionBonus && b.hasCompletionBonus && aRem < bRem)
                 a.durationMin == b.durationMin &&
+                    bonusCovers &&
                     a.targetGain >= b.targetGain - 1e-9 &&
                     a.fee <= b.fee &&
                     a.staminaCost <= b.staminaCost &&
                     a.cleanCost <= b.cleanCost &&
-                    (a.targetGain > b.targetGain + 1e-9 || a.fee < b.fee || a.staminaCost < b.staminaCost || a.cleanCost < b.cleanCost || j < i)
+                    (a.targetGain > b.targetGain + 1e-9 || a.fee < b.fee || a.staminaCost < b.staminaCost ||
+                        a.cleanCost < b.cleanCost || bonusStrict || j < i)
             }
             if (!dominated) out += b
         }
@@ -314,12 +329,12 @@ object OptimalPlanner {
         fun cappedGold(s: State): Double =
             if (inp.goal == AutoGoal.GOLD) s.gold else min(s.gold, goldCapGlobal)
 
-        /** A 在每个当前目标关心的维度都不差于 B 且时间/疲劳不更多 → B 没必要再展开。金币按封顶口径比（见上）。 */
+        /** A 在每个当前目标关心的维度都不差于 B 且时间/疲劳不更多 → B 没必要再展开。金币按封顶口径比（见上）；属性优先下已结课首步不支配未结课首步。 */
         fun dominates(a: State, b: State): Boolean =
             a.t <= b.t && a.fatigue <= b.fatigue && cappedGold(a) >= cappedGold(b) && a.stamina >= b.stamina &&
                 a.clean >= b.clean && a.pool >= b.pool &&
                 (inp.goal == AutoGoal.ATTR || a.points >= b.points) &&
-                (inp.goal != AutoGoal.ATTR || a.attr >= b.attr)
+                (inp.goal != AutoGoal.ATTR || (a.attr >= b.attr && (a.firstUnfinished || !b.firstUnfinished)))
 
         // 先手偏好：学/工是正事，冒险是填充。排名里排在金币之前（见 rank）——
         // 只在终局完全同分时才比先手的话，「先冒险后打工」的计划工分不减、
@@ -340,8 +355,13 @@ object OptimalPlanner {
                 ActKind.ADVENTURE -> 1
                 else -> 0
             }
+        /** 首步学习偏好：同等总属性下优先未结课课程，同未结课优先剩余课时更少（更快结课解锁下一门）。 */
+        fun studyFirstTieRank(s: State): Double =
+            if (inp.goal == AutoGoal.ATTR && s.first?.kind == ActKind.STUDY && s.firstUnfinished) {
+                10_000.0 - s.firstRemLessons.coerceIn(0, 9_999).toDouble()
+            } else 0.0
         // 终局排名：先比可行性（POINTS/ATTR 的期末基线，用真实金币判），再比目标，
-        // 然后比先手（正事先行），最后才比金币（先封顶、后真实）；不可行时仍按
+        // 然后比先手（正事先行；属性优先同分时首步优先未结课课程），最后才比金币（先封顶、后真实）；不可行时仍按
         // 真实金币比回血进度，次序不变。
         fun rank(s: State): DoubleArray {
             val feasible = if (inp.goal == AutoGoal.GOLD) 1.0 else if (s.gold >= floorGold - 1e-9) 1.0 else 0.0
@@ -349,8 +369,8 @@ object OptimalPlanner {
                 AutoGoal.GOLD -> doubleArrayOf(1.0, s.gold, s.attr, s.points)
                 AutoGoal.POINTS -> if (feasible > 0) doubleArrayOf(feasible, s.points, firstPref(s).toDouble(), cappedGold(s), s.gold)
                     else doubleArrayOf(feasible, s.gold, s.points, s.attr, s.attr)
-                AutoGoal.ATTR -> if (feasible > 0) doubleArrayOf(feasible, s.attr, firstPref(s).toDouble(), cappedGold(s), s.gold)
-                    else doubleArrayOf(feasible, s.gold, s.attr, s.points, s.points)
+                AutoGoal.ATTR -> if (feasible > 0) doubleArrayOf(feasible, s.attr, firstPref(s).toDouble(), studyFirstTieRank(s), cappedGold(s), s.gold)
+                    else doubleArrayOf(feasible, s.gold, s.attr, s.points, s.points, 0.0)
             }
         }
         fun better(a: State, b: State): Boolean {
@@ -359,7 +379,8 @@ object OptimalPlanner {
                 if (ra[i] > rb[i] + 1e-9) return true
                 if (rb[i] > ra[i] + 1e-9) return false
             }
-            return firstPref(a) > firstPref(b)
+            if (firstPref(a) != firstPref(b)) return firstPref(a) > firstPref(b)
+            return studyFirstTieRank(a) > studyFirstTieRank(b) + 1e-9
         }
 
         var best: State = start
@@ -466,7 +487,11 @@ object OptimalPlanner {
             if (tailed !== ns && better(tailed, best)) best = tailed
             val set = layers.getOrPut(ns.fatigue) { ArrayList() }
             for (e in set) if (dominates(e, ns)) {
-                if (dominates(ns, e) && firstPref(ns) > firstPref(e)) {
+                val replaceTie = dominates(ns, e) && (
+                    firstPref(ns) > firstPref(e) ||
+                        (firstPref(ns) == firstPref(e) && studyFirstTieRank(ns) > studyFirstTieRank(e) + 1e-9)
+                )
+                if (replaceTie) {
                     set.remove(e); set += ns
                     pending.getOrPut(ns.fatigue) { java.util.ArrayDeque() } += ns
                 }
@@ -490,19 +515,31 @@ object OptimalPlanner {
             while (guard++ < 20000) {
                 var next: State? = null
                 var bestRate = 0.0
+                var bestUnfinished = false
+                var bestRemLessons = Int.MAX_VALUE
                 if (inp.goal == AutoGoal.ATTR) for (c in courses) {
                     if (s.t + c.durationMin > horizon) continue
                     val tf = tierFactor(s.fatigue, c.durationMin)
                     if (tf < inp.studyMinFactor - 1e-9) continue
                     val rate = c.targetGain * tf / c.durationMin
-                    if (rate <= bestRate) continue
+                    val cRem = if (c.hasCompletionBonus && c.remainingLessons > 0) c.remainingLessons else Int.MAX_VALUE
+                    val beatsRate = rate > bestRate + 1e-9
+                    val tiesRateWithBetterBonus = kotlin.math.abs(rate - bestRate) <= 1e-9 && bestRate > 0.0 && (
+                        (c.hasCompletionBonus && !bestUnfinished) ||
+                            (c.hasCompletionBonus && bestUnfinished && cRem < bestRemLessons)
+                    )
+                    if (!beatsRate && !tiesRateWithBetterBonus) continue
                     val base = withSupplies(s, c.staminaCost, c.cleanCost, c.fee) ?: continue
                     bestRate = rate
+                    bestUnfinished = c.hasCompletionBonus
+                    bestRemLessons = cRem
                     next = base.copy(
                         t = s.t + c.durationMin, fatigue = s.fatigue + c.durationMin,
                         stamina = base.stamina - c.staminaCost, clean = base.clean - c.cleanCost,
                         attr = s.attr + c.targetGain * tf,
                         first = s.first ?: Act(ActKind.STUDY, c.sub, c.name), studies = s.studies + 1,
+                        firstUnfinished = if (s.first == null) c.hasCompletionBonus else s.firstUnfinished,
+                        firstRemLessons = if (s.first == null) cRem else s.firstRemLessons,
                     )
                 }
                 for (j in jobs) {
@@ -594,11 +631,14 @@ object OptimalPlanner {
                     if (f < inp.studyMinFactor - 1e-9) continue
                     val base = withSupplies(s, c.staminaCost, c.cleanCost, c.fee) ?: continue
                     expandedCourse = true
+                    val cRem = if (c.hasCompletionBonus && c.remainingLessons > 0) c.remainingLessons else Int.MAX_VALUE
                     insert(base.copy(
                         t = s.t + c.durationMin, fatigue = s.fatigue + c.durationMin,
                         stamina = base.stamina - c.staminaCost, clean = base.clean - c.cleanCost,
                         attr = s.attr + c.targetGain * f,
                         first = s.first ?: Act(ActKind.STUDY, c.sub, c.name), studies = s.studies + 1,
+                        firstUnfinished = if (s.first == null) c.hasCompletionBonus else s.firstUnfinished,
+                        firstRemLessons = if (s.first == null) cRem else s.firstRemLessons,
                     ))
                 }
                 // —— 打工（属性优先且金币已足够覆蓋全天开销且有课可上时，跳过无意义的打工分支）——

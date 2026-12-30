@@ -5,14 +5,17 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.log.PLog
+import io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry
 import io.github.juwanhwang.autoqqpet.optimizer.RedPacketPolicy
 import io.github.juwanhwang.autoqqpet.store.SettingKeys
+import io.github.juwanhwang.autoqqpet.store.Store
 import java.util.Collections
 import java.util.concurrent.Executors
 
@@ -47,6 +50,8 @@ class RedPacketPushListenerService : NotificationListenerService() {
         @Volatile private var lastWakeAtMs = 0L
         @Volatile private var lastHintKey = ""
         @Volatile private var lastHintAtMs = 0L
+        @Volatile private var lastHiddenContentLogAtMs = 0L
+        private const val HIDDEN_CONTENT_LOG_GAP_MS = 10L * 60_000L
 
         /** 检查当前是否已在系统设置授予「通知使用权」。 */
         fun isPermissionGranted(context: Context): Boolean = runCatching {
@@ -109,6 +114,20 @@ class RedPacketPushListenerService : NotificationListenerService() {
         val bigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
         val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
         val ticker = n.tickerText?.toString()
+        val extraLines = buildList {
+            extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.forEach { cs ->
+                cs?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            }
+            @Suppress("DEPRECATION")
+            extras?.getParcelableArray(Notification.EXTRA_MESSAGES)?.forEach { item ->
+                val b = item as? Bundle ?: return@forEach
+                val sender = b.getCharSequence("sender")?.toString()?.trim().orEmpty()
+                val msgText = b.getCharSequence("text")?.toString()?.trim().orEmpty()
+                if (msgText.isNotEmpty()) {
+                    add(if (sender.isNotEmpty()) "$sender: $msgText" else msgText)
+                }
+            }
+        }
 
         val hint = RedPacketPolicy.matchPushNotification(
             packageName = sbn.packageName,
@@ -119,7 +138,29 @@ class RedPacketPushListenerService : NotificationListenerService() {
             bigText = bigText,
             subText = subText,
             tickerText = ticker,
-        ) ?: return
+            extraLines = extraLines,
+        )
+        if (hint == null) {
+            // 若 QQ 通知被锁屏隐私/系统折叠成「你收到了一条新消息」，节流记一条提示便于用户定位
+            val joined = listOfNotNull(title, text, bigText).joinToString(" ")
+            val isSelfNotif = channelId == RedPacketPolicy.SELF_RESULT_CHANNEL_ID ||
+                sbn.id in RedPacketPolicy.SELF_RESULT_NOTIF_ID_MIN until RedPacketPolicy.SELF_RESULT_NOTIF_ID_MAX
+            if (!isSelfNotif && (joined.contains("新消息") || joined.contains("条消息"))) {
+                val nowLog = System.currentTimeMillis()
+                if (nowLog - lastHiddenContentLogAtMs >= HIDDEN_CONTENT_LOG_GAP_MS) {
+                    lastHiddenContentLogAtMs = nowLog
+                    runCatching {
+                        Store.appendRedPacketLog(
+                            applicationContext,
+                            RedPacketLogEntry.CAT_SKIP,
+                            "收到 QQ 通知未含 [QQ红包] 标记（${joined.take(48)}）；若开了锁屏/通知隐藏详情，推送唤醒无法识别红包",
+                            RedPacketLogEntry.SRC_APP,
+                        )
+                    }
+                }
+            }
+            return
+        }
 
         val eventKey = "${sbn.key}|${sbn.postTime}|${hint.bodyHint}"
         if (!seenEvents.add(eventKey)) return
@@ -142,6 +183,14 @@ class RedPacketPushListenerService : NotificationListenerService() {
         }.getOrNull()
 
         PLog.i(TAG, "🔔 捕获通知栏 QQ 红包推送（会话提示=${hint.peerHint.ifBlank { "未命名" }}），立即静默唤醒 QQ 同步")
+        runCatching {
+            Store.appendRedPacketLog(
+                appCtx,
+                RedPacketLogEntry.CAT_WAKE,
+                "🔔 捕获通知栏红包推送（会话=${hint.peerHint.ifBlank { "未命名" }}，文案=${hint.bodyHint.take(44)}），正在静默唤醒 QQ",
+                RedPacketLogEntry.SRC_APP,
+            )
+        }
         worker.execute {
             try {
                 // 1) 静默查询 QQ OpenApiProvider 解除 ColorOS/MIUI 后台冻结（绝不拉前台）

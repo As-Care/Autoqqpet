@@ -39,13 +39,25 @@ object TodayTally {
         val finished: Boolean = false,
         /** 远早于预期到期时间结束（如用户手动召回 4h 打工）：不计完成、不计步进度，时长已改写为实际耗时。 */
         val earlyRecalled: Boolean = false,
+        /** 被好友雇佣出去的打工（独立 4 小时不疲劳上限）：金币照常计入收益，但不计入自家学工次数、自家学工时长与自家 8h/12h 疲劳。 */
+        val hiredOut: Boolean = false,
     ) {
         val endMs: Long get() = startMs + seconds * 1000L
     }
 
-    data class Tally(val study: Int = 0, val work: Int = 0, val adventure: Int = 0, val studyWorkSec: Int = 0, val adventureSec: Int = 0) {
+    data class Tally(
+        val study: Int = 0,
+        val work: Int = 0,
+        val adventure: Int = 0,
+        val studyWorkSec: Int = 0,
+        val adventureSec: Int = 0,
+        /** 今日已完成的被雇佣打工次数与总秒数（独立统计，不混入自家学工）。 */
+        val hiredOutWork: Int = 0,
+        val hiredOutSec: Int = 0,
+    ) {
         val studyWorkMin: Int get() = studyWorkSec / 60
         val adventureMin: Int get() = adventureSec / 60
+        val hiredOutMin: Int get() = hiredOutSec / 60
         /** 报告/快照的计数表：study/work/adventure 换成本口径，其余原样。 */
         fun into(counts: Map<String, Int>): Map<String, Int> = counts + mapOf("study" to study, "work" to work, "adventure" to adventure)
     }
@@ -59,7 +71,7 @@ object TodayTally {
         val seconds = if (dur.endsWith("s")) dur.removeSuffix("s").toLongOrNull() ?: 0L else (dur.removeSuffix("m").toLongOrNull() ?: 0L) * 60L
         var stepId = ""; var stepRound = -1
         var rewards: Map<String, Int> = emptyMap()
-        var rejected = false; var finished = false; var earlyRecalled = false
+        var rejected = false; var finished = false; var earlyRecalled = false; var hiredOut = false
         for (mark in f.drop(4)) {
             val m = mark.trim()
             when {
@@ -80,6 +92,7 @@ object TodayTally {
                 m == "被拒" -> rejected = true
                 m == "结" -> finished = true
                 m == "提前召回" -> earlyRecalled = true
+                m == "被雇" -> hiredOut = true
             }
         }
         return Entry(
@@ -89,6 +102,7 @@ object TodayTally {
             duplicate = f.drop(4).any { it.contains("重复") },
             stepId = stepId, stepRound = stepRound, rewards = rewards,
             rejected = rejected, finished = finished, earlyRecalled = earlyRecalled,
+            hiredOut = hiredOut,
         )
     }
 
@@ -105,20 +119,43 @@ object TodayTally {
         return kept
     }
 
-    fun tally(lines: List<String>, now: Long, day: LocalDate, zone: ZoneId = ZoneId.systemDefault()): Tally =
-        tallyEntries(lines.mapNotNull { parse(it, day, zone) }, now)
+    fun tally(
+        lines: List<String>,
+        now: Long,
+        day: LocalDate,
+        zone: ZoneId = ZoneId.systemDefault(),
+        confirmedHiredIds: Set<String> = emptySet(),
+    ): Tally = tallyEntries(
+        lines.mapNotNull { parse(it, day, zone) }.map { e ->
+            if (!e.hiredOut && e.storyId.isNotEmpty() && e.storyId in confirmedHiredIds) e.copy(hiredOut = true) else e
+        },
+        now,
+    )
 
     fun tallyEntries(entries: List<Entry>, now: Long): Tally {
         var st = 0; var wk = 0; var adv = 0; var sw = 0L; var advSec = 0L
+        var hiredWk = 0; var hiredSec = 0L
         for (e in dedupe(entries)) {
             if (e.rejected || e.earlyRecalled) continue     // 结算被拒或手动提前召回 = 没完成，不计入今日完成次数与时长
             if (e.endMs > now) continue   // 进行中不算（用户规则：「今天」只算已完成）
             when (e.tag) {
                 "study" -> { st++; sw += e.seconds }
-                "work" -> { wk++; sw += e.seconds }
+                "work" -> if (e.hiredOut) {
+                    hiredWk++; hiredSec += e.seconds
+                } else {
+                    wk++; sw += e.seconds
+                }
                 "adventure" -> { adv++; advSec += e.seconds }
             }
         }
-        return Tally(st, wk, adv, sw.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), advSec.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+        return Tally(
+            study = st,
+            work = wk,
+            adventure = adv,
+            studyWorkSec = sw.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            adventureSec = advSec.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            hiredOutWork = hiredWk,
+            hiredOutSec = hiredSec.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        )
     }
 }

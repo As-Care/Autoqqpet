@@ -100,15 +100,15 @@ fun SpecialFeaturesScreen(
         if (voiceOn) add("语音提醒")
     }.ifEmpty { listOf("未选类型") }.joinToString("/")
     val screenOffDesc = when {
-        keepAliveOn && pushWakeOn -> " · 息屏保活+推送唤醒"
-        keepAliveOn -> " · 息屏保活"
+        keepAliveOn && pushWakeOn -> " · 后台/息屏保活+推送唤醒"
+        keepAliveOn -> " · 后台/息屏保活"
         pushWakeOn -> " · 推送唤醒"
         else -> ""
     }
     val summaryText = if (enabled) {
         "${listMode.label}（${groupCount}群/${friendCount}友）· $typeDesc · $delayDesc · 通知${if (notifyOn) "开" else "关"} · 感谢${if (thanksOn) "开" else "关"}$screenOffDesc"
     } else {
-        "支持普通及拼手气、口令自动拆包与语音红包直达提醒，支持息屏保活与推送唤醒 · 点击进入配置"
+        "支持普通及拼手气、口令自动拆包与语音红包直达提醒，支持后台/息屏保活与推送唤醒 · 点击进入配置"
     }
 
     fun requestToggle(next: Boolean) {

@@ -707,6 +707,7 @@ internal fun AlignFatigueSheet(
     planningMin: Int,
     doneMin: Int,
     tired: Boolean,
+    hiredMin: Int = 0,
     onDismiss: () -> Unit,
     onAutoAlign: () -> Unit,
     onSetExact: (Int) -> Unit,
@@ -719,10 +720,15 @@ internal fun AlignFatigueSheet(
     val parsedM = minText.toIntOrNull()?.coerceIn(0, 59)
     val customTotal = if (parsedH != null && parsedM != null) (parsedH * 60 + parsedM).coerceIn(0, 24 * 60) else null
 
+    val hiredSubtitle = if (hiredMin > 0) {
+        "\n今日被雇时长：${fmtFatigueMin(hiredMin)} / 4小时（独立不疲劳上限，不计入自家疲劳）"
+    } else {
+        "\n被雇佣享有独立 4 小时不疲劳上限，已与自家学工疲劳分开计算。"
+    }
     AevumSheet(
         onDismiss = onDismiss,
         title = "对齐当日疲劳值",
-        subtitle = "当前规划疲劳：${fmtFatigueMin(planningMin)}${if (tired) "（已触发 8h 疲劳线）" else ""} · 已完成学工：${fmtFatigueMin(doneMin)}",
+        subtitle = "自家规划疲劳：${fmtFatigueMin(planningMin)}${if (tired) "（已达 8h 疲劳线）" else ""} · 已完成学工：${fmtFatigueMin(doneMin)}$hiredSubtitle",
     ) {
         AevumButton(
             "按今日实际自动对齐",
@@ -734,7 +740,7 @@ internal fun AlignFatigueSheet(
         )
         Spacer(Modifier.height(Space.xs))
         Text(
-            "自动清理历史被拒/提前召回的虚算时长，归零人工偏移，并立即刷新疲劳状态与最优排班进度。",
+            "自动清理历史被拒/提前召回的虚算时长、剔除被雇佣时长、归零人工偏移，并立即刷新自家疲劳状态与排班进度。",
             style = AevumType.caption,
             color = c.inkMuted,
         )

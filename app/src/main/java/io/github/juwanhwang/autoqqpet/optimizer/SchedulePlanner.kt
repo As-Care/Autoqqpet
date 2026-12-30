@@ -47,14 +47,21 @@ class SchedulePlanner(private val auto: DayPlanner) {
         val redirected: Boolean = false,
     )
 
+    /** 排班「补修未结课」步骤的跨学园动态解析结果（由 AutoRunner 注入低包耗全学园扫描回调）。 */
+    sealed class UnfinishedResolve {
+        data class Picked(val decision: Decision) : UnfinishedResolve()
+        data class Blocked(val reason: BlockReason = BlockReason.NOT_DOABLE, val detail: String = "") : UnfinishedResolve()
+    }
+
     fun decide(
         sch: Schedule,
         fromCursor: Int,
         progressOf: (Step) -> Pair<Int, Int>,
         s: Snapshot,
         maxDurationMin: Int = Int.MAX_VALUE,
+        resolveUnfinishedStudy: ((Step, Int) -> UnfinishedResolve)? = null,
     ): Result {
-        val r = decideInner(sch, fromCursor, progressOf, s, maxDurationMin)
+        val r = decideInner(sch, fromCursor, progressOf, s, maxDurationMin, resolveUnfinishedStudy)
         if (!r.wrapped) return r
         val incomplete = sch.steps.filter { st ->
             if (!st.enabled) false
@@ -69,6 +76,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
         progressOf: (Step) -> Pair<Int, Int>,
         s: Snapshot,
         maxDurationMin: Int,
+        resolveUnfinishedStudy: ((Step, Int) -> UnfinishedResolve)?,
     ): Result {
         val steps = sch.steps
         if (steps.isEmpty()) return Result(Decision(Kind.IDLE, "", "排班没有步骤"), 0, null)
@@ -118,24 +126,34 @@ class SchedulePlanner(private val auto: DayPlanner) {
                 idx = 0; wrapped = true
                 continue
             }
-            val tiredBlock = s.studyWorkTired && st.kind != StepKind.ADVENTURE &&
+            // 冒险与「补修未结课」本身就是疲劳后仍可收割结课奖励的步骤，不被 8h / 12h 疲劳规则拦走
+            val heavyTiredBlock = s.fatigueMin >= HEAVY_FATIGUE_CAP_MIN &&
+                st.kind != StepKind.ADVENTURE &&
+                st.kind != StepKind.STUDY_UNFINISHED &&
+                sch.rules.any { it.cond == RuleWhen.HEAVY_TIRED }
+            val tiredBlock = !heavyTiredBlock &&
+                s.studyWorkTired &&
+                st.kind != StepKind.ADVENTURE &&
+                st.kind != StepKind.STUDY_UNFINISHED &&
                 sch.rules.any { it.cond == RuleWhen.PAY_TIRED }
-            val goldGuardRule = if (!tiredBlock && st.kind == StepKind.STUDY) {
+            val goldGuardRule = if (!heavyTiredBlock && !tiredBlock && st.isStudyLike) {
                 sch.rules.firstOrNull { it.cond == RuleWhen.GOLD_BELOW && s.gold < it.value }
             } else null
-            val pick = if (tiredBlock || goldGuardRule != null) null else entryFor(st, s, maxDurationMin)
+            val pick = if (heavyTiredBlock || tiredBlock || goldGuardRule != null) null else entryFor(st, s, maxDurationMin, resolveUnfinishedStudy)
             if (pick != null) {
                 val (c, m) = progressOf(st)
                 val tag = "排班 第${idx + 1}/${steps.size}步（${st.summary()}，已 ${st.progressText(c, m)}）"
                 return Result(pick.decision.copy(reason = pick.decision.reason + " ｜ " + tag), idx, st, wrapped, blocked = blocked)
             }
             val why = when {
-                tiredBlock -> BlockReason.PAY_TIRED
+                heavyTiredBlock || tiredBlock -> BlockReason.PAY_TIRED
                 goldGuardRule != null -> BlockReason.NO_MONEY
                 else -> lastBlock
             }
             blocked = why
-            val rule = goldGuardRule ?: sch.rules.firstOrNull { fires(it, st, s, why) }
+            val rule = goldGuardRule
+                ?: (if (heavyTiredBlock) sch.rules.firstOrNull { it.cond == RuleWhen.HEAVY_TIRED } else null)
+                ?: sch.rules.firstOrNull { fires(it, st, s, why) }
             val then = rule?.then ?: RuleThen.SKIP_STEP     // 没写规则时的默认：跳过，绝不空转
             when (then) {
                 RuleThen.PAUSE -> return Result(
@@ -149,7 +167,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
                         return Result(Decision(Kind.BATH, "soap", "规则·先照顾（清洁${s.clean}）"), idx, st, wrapped, blocked = blocked)
                 }
                 RuleThen.WORK, RuleThen.STUDY, RuleThen.ADVENTURE -> {
-                    val alt = entryFor(Step("alt", kindOf(then)), s, maxDurationMin)
+                    val alt = entryFor(Step("alt", kindOf(then)), s, maxDurationMin, resolveUnfinishedStudy)
                     if (alt != null) {
                         blocked = why     // 改做了别的，但“那一步做不了”仍要报给上层（学费不够要提醒用户）
                         return Result(
@@ -232,9 +250,67 @@ class SchedulePlanner(private val auto: DayPlanner) {
      * 最后在本轮实时读数里选最划算的一条；自动步就是整组里选最划算的一条。
      * 返回 null 表示做不了，原因写在 [lastBlock]。
      */
-    private fun entryFor(st: Step, s: Snapshot, maxDurationMin: Int = Int.MAX_VALUE): Pick? {
+    private fun entryFor(
+        st: Step,
+        s: Snapshot,
+        maxDurationMin: Int = Int.MAX_VALUE,
+        resolveUnfinishedStudy: ((Step, Int) -> UnfinishedResolve)? = null,
+    ): Pick? {
         // 不看 s.penalizedSubs：降效是自动模式的取舍依据；排班里用户点名要做的档，降效了也做。
         return when (st.kind) {
+            StepKind.STUDY_UNFINISHED -> {
+                if (resolveUnfinishedStudy != null) {
+                    return when (val res = resolveUnfinishedStudy(st, maxDurationMin)) {
+                        is UnfinishedResolve.Picked -> Pick(res.decision)
+                        is UnfinishedResolve.Blocked -> block(res.reason)
+                    }
+                }
+                // 无跨学园扫描回调时（纯单测 / dryRun）回退扫描快照中已读到的 v2701 课程
+                val topCat = s.v2701StudyCatalog
+                val topStage = topCat?.stage ?: 0
+                val topGrade = topCat?.currentGrade?.grade ?: 0
+                val scoped = s.v2701StudyOffers.values.map { o ->
+                    StudyOfferPolicy.ScopedStudyOffer(
+                        stage = topStage,
+                        grade = topGrade,
+                        schoolName = topCat?.schoolName.orEmpty(),
+                        gradeName = topCat?.currentGrade?.name.orEmpty(),
+                        offer = o,
+                    )
+                }
+                val ctx = StudyOfferPolicy.UnfinishedBonusContext(
+                    attrFilter = st.attr.ifBlank { "auto" },
+                    goldAvailable = (s.gold - auto.goldReserve).coerceAtLeast(0),
+                    maxDurationSec = if (maxDurationMin in 1 until Int.MAX_VALUE) maxDurationMin * 60L else 0L,
+                )
+                val sel = StudyOfferPolicy.selectUnfinishedBonus(scoped, ctx)
+                val picked = sel.target
+                if (picked != null) {
+                    val o = picked.offer
+                    val targetAttr = when (StudyOfferPolicy.primaryAttrOf(o)) {
+                        "力量" -> io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH
+                        "智力" -> io.github.juwanhwang.autoqqpet.pet.Attr.INTEL
+                        "魅力" -> io.github.juwanhwang.autoqqpet.pet.Attr.CHARM
+                        else -> null
+                    }
+                    Pick(
+                        Decision(
+                            kind = Kind.STUDY,
+                            detail = o.name,
+                            reason = "排班补修未结课：${sel.reason}",
+                            sub = 0L,
+                            cause = "排班·补修未结课",
+                            targetAttr = targetAttr,
+                            v2701EventId = o.eventId,
+                            schoolStage = picked.stage,
+                            schoolGrade = picked.grade,
+                            preResolvedV2701Study = o,
+                        ),
+                    )
+                } else {
+                    block(if (sel.reason.contains("金币")) BlockReason.NO_MONEY else BlockReason.NOT_DOABLE)
+                }
+            }
             StepKind.STUDY -> {
                 // v2701 自定义排班钉住学院/年级或精确课程 eventId：该课程可能不在宠物当前最高年级快照中，
                 // 优先尝试在当前快照中校验学费/时长，若跨学园/跨年级则直接透传给 AutoRunner.resolveV2701StudyOffer 按指定学院/年级现读。
@@ -303,8 +379,12 @@ class SchedulePlanner(private val auto: DayPlanner) {
                 val canPay = tiered.filter { s.gold - it.fee >= auto.goldReserve }
                 if (canPay.isEmpty()) return block(BlockReason.NO_MONEY)
                 // rate 只排序不拦步：疲劳后读数变低、甚至 rate ≤ 0，用户排的课照上
-                // （与 v2.1.1 冒险“目录写属性+0 不等于白跑”的口径一致）
-                val best = canPay.maxByOrNull { auto.courseRate(it) } ?: return block(BlockReason.NOT_DOABLE)
+                // （与 v2.1.1 冒险“目录写属性+0 不等于白跑”的口径一致）；未钉具体课名时同口径优先未结课课程
+                val best = if (st.itemName.isBlank()) {
+                    auto.pickBestStudyCourse(canPay)
+                } else {
+                    canPay.maxByOrNull { auto.courseRate(it) }
+                } ?: return block(BlockReason.NOT_DOABLE)
                 val explicitAttr = when (st.attr) {
                     "力量" -> io.github.juwanhwang.autoqqpet.pet.Attr.STRENGTH
                     "智力" -> io.github.juwanhwang.autoqqpet.pet.Attr.INTEL
@@ -377,8 +457,9 @@ class SchedulePlanner(private val auto: DayPlanner) {
         RuleWhen.STAMINA_BELOW -> s.stamina < r.value
         RuleWhen.CLEAN_BELOW -> s.clean < r.value
         RuleWhen.PAY_TIRED -> s.studyWorkTired
+        RuleWhen.HEAVY_TIRED -> s.fatigueMin >= HEAVY_FATIGUE_CAP_MIN
         RuleWhen.STEP_UNAVAILABLE -> why != BlockReason.NONE
-        RuleWhen.STUDY_FEE_UNAFFORDABLE -> st.kind == StepKind.STUDY && why == BlockReason.NO_MONEY
+        RuleWhen.STUDY_FEE_UNAFFORDABLE -> st.isStudyLike && why == BlockReason.NO_MONEY
     }
 
     /** 界面与日志共用的“这一步在做什么”的一行说明。 */
@@ -387,6 +468,7 @@ class SchedulePlanner(private val auto: DayPlanner) {
             when (kind) {
                 StepKind.WORK -> groupName.ifBlank { if (career > 0) "type=$career" else "任意职业" }
                 StepKind.STUDY -> attr.ifBlank { "任意属性" }
+                StepKind.STUDY_UNFINISHED -> attr.ifBlank { "全部属性" }
                 StepKind.ADVENTURE -> "冒险"
             }
         }
