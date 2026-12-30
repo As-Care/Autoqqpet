@@ -2444,20 +2444,4 @@ class DailyStore(
         }
         return out
     }
-
-    /** `full_45` 策略当前尚未用完的整批沙漏余量（按账号隔离、跨重启保留；`0` 表示未在续批中）。 */
-    fun hourglassFullBatchRemaining(): Int = prefs.getInt("hg_full_batch_rem", 0).coerceAtLeast(0)
-
-    fun setHourglassFullBatchRemaining(remaining: Int) {
-        val clamped = remaining.coerceAtLeast(0)
-        val cur = prefs.getInt("hg_full_batch_rem", 0)
-        if (cur == clamped) return
-        val ed = prefs.edit()
-        if (clamped <= 0) ed.remove("hg_full_batch_rem") else ed.putInt("hg_full_batch_rem", clamped)
-        ed.commit()
-    }
-
-    fun clearHourglassFullBatchRemaining() {
-        setHourglassFullBatchRemaining(0)
-    }
 }

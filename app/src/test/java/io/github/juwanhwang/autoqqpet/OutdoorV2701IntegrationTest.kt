@@ -484,12 +484,15 @@ class OutdoorV2701IntegrationTest {
         assertFalse(setting(SettingKeys.HOURGLASS_MIN_REMAIN_MIN.key).visible(env))
         assertTrue(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
         assertTrue(setting(SettingKeys.HOURGLASS_MAX_PER_TASK.key).visible(env))
-        stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "full_45"
+        stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "fill_task"
         assertFalse(setting(SettingKeys.HOURGLASS_MIN_REMAIN_MIN.key).visible(env))
         assertTrue(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
         assertTrue(setting(SettingKeys.HOURGLASS_RESERVE.key).visible(env))
-        assertFalse("满45颗整批策略应隐藏单趟上限项防误截断", setting(SettingKeys.HOURGLASS_MAX_PER_TASK.key).visible(env))
-        assertTrue((setting(SettingKeys.HOURGLASS_ON.key) as Toggle).confirmOn!!(env).message.contains("45"))
+        assertFalse("能堆满才秒结策略应隐藏单趟上限项防误截断", setting(SettingKeys.HOURGLASS_MAX_PER_TASK.key).visible(env))
+        assertTrue((setting(SettingKeys.HOURGLASS_ON.key) as Toggle).confirmOn!!(env).message.contains("堆满"))
+        // 向下兼容旧版 full_45 配置值在 UI 显隐层亦表现一致
+        stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "full_45"
+        assertFalse(setting(SettingKeys.HOURGLASS_MAX_PER_TASK.key).visible(env))
         stateStrings[SettingKeys.HOURGLASS_STRATEGY.key] = "anti_overflow"
         assertFalse(setting(SettingKeys.HOURGLASS_FATIGUE_MODE.key).visible(env))
         assertTrue(setting(SettingKeys.HOURGLASS_MAX_PER_TASK.key).visible(env))
@@ -754,7 +757,7 @@ class OutdoorV2701IntegrationTest {
     }
 
     @Test
-    fun startMainHourglassFull45WaitsUnder45DrainsAll45AcrossTasksAndStops() {
+    fun startMainHourglassFillTaskInstantCompletesOnlyWhenProjectCanBeFilled() {
         val scheduled = mutableListOf<Pair<Long, String>>()
         val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
             override fun scheduleAt(wallMillis: Long, tag: String) {
@@ -767,10 +770,9 @@ class OutdoorV2701IntegrationTest {
         val ds = DailyStore(ctx)
         val view = RunnerView()
         var currentStock = 44L
-        var currentStoryId = "6400_10_hg45_r1"
+        var currentStoryId = "6400_10_hgfill_r1"
         var currentDurSec = 2700L
         var currentRemainingSec = 2700L
-        var omitF16AfterFinish = false
         val sentUseCounts = mutableListOf<Int>()
 
         val loader = object : ClassLoader(javaClass.classLoader) {
@@ -793,9 +795,8 @@ class OutdoorV2701IntegrationTest {
                         msg(4) { num(1, 51); num(2, currentDurSec); num(3, currentDurSec); num(4, System.currentTimeMillis() / 1000L) }
                     }, null)
                 io.github.juwanhwang.autoqqpet.net.Commands.STORY_PROGRESS.name -> {
-                    val finishedNow = currentRemainingSec <= 0L
                     cb.onResult(0, pb {
-                        if (!(finishedNow && omitF16AfterFinish) && currentStock > 0L) {
+                        if (currentStock > 0L) {
                             msg(16) {
                                 msg(2) {
                                     msg(1) { num(1, 7L); msg(2) { num(5, currentStock) }; str(7, "晨光沙漏") }
@@ -829,8 +830,8 @@ class OutdoorV2701IntegrationTest {
         val cfg = RunnerConfig(
             workFirst = true, pkOn = false, sparkOn = false, sparkTonightOn = false,
             coinBagOn = false, encourageTimes = 0, workItemOn = false, taskGapSec = 0,
-            hourglassOn = true, hourglassScope = "work", hourglassStrategy = "full_45",
-            hourglassFatigueMode = "allow", hourglassMaxPerTask = 10, // 默认 10 不可截断 full_45
+            hourglassOn = true, hourglassScope = "work", hourglassStrategy = "fill_task",
+            hourglassFatigueMode = "allow", hourglassMaxPerTask = 10, // 默认 10 不可截断 fill_task
             settleClaimOn = true, settleViewOn = false,
         )
         val runner = AutoRunner(svc, ds, null, null, sched, cfg, {}, io.github.juwanhwang.autoqqpet.optimizer.Alerts(), view)
@@ -857,38 +858,38 @@ class OutdoorV2701IntegrationTest {
             )
         }
 
-        // 第 1 轮：只有 44 颗沙漏（不满 45 颗）→ 严格不消耗，不挂续批余量
-        assertTrue(runJob("6400_10_hg45_r1", 45).startsWith("started:work:"))
-        assertTrue("44 颗不满 45 颗不得消耗", sentUseCounts.isEmpty())
-        assertEquals(0, ds.hourglassFullBatchRemaining())
+        // 第 1 轮：45 分钟单只有 44 颗（堆不满）→ 严格 0 消耗
+        assertTrue(runJob("6400_10_hgfill_r1", 45).startsWith("started:work:"))
+        assertTrue("44 颗堆不满 45 分钟单不得消耗", sentUseCounts.isEmpty())
         assertEquals(44L, currentStock)
 
-        // 模拟第 1 轮自然到期结算后，第 2 轮补到 45 颗、开 10 分钟短单，且秒结后 0x975f_1 省略 f16 → 用掉 10 颗秒结，必须准确记住余下 35 颗
+        // 第 2 轮：135 分钟长单有 45 颗（堆不满）→ 严格 0 消耗
         ds.clearPending()
         currentStock = 45L
-        omitF16AfterFinish = true
-        assertTrue(runJob("6400_10_hg45_r2", 10).startsWith("started:work:"))
+        assertTrue(runJob("6400_10_hgfill_r2", 135).startsWith("started:work:"))
+        assertTrue("45 颗堆不满 135 分钟长单不得消耗", sentUseCounts.isEmpty())
+        assertEquals(45L, currentStock)
+
+        // 第 3 轮：10 分钟短单有 45 颗（能直接堆满）→ 精准消耗 10 颗直接秒结，剩 35 颗
+        ds.clearPending()
+        assertTrue(runJob("6400_10_hgfill_r3", 10).startsWith("started:work:"))
         assertEquals(listOf(10), sentUseCounts)
         assertEquals(35L, currentStock)
-        assertEquals("秒结省略 f16 时不得误清续批余量", 35, ds.hourglassFullBatchRemaining())
-        assertTrue(ds.isSettled("6400_10_hg45_r2"))
+        assertTrue(ds.isSettled("6400_10_hgfill_r3"))
 
-        // 第 3 轮：第 2 轮已秒结自动清 pending，下一趟 45 分钟单库存 35 颗且有续批余量 35 → 自动分片 10+10+10+5 续用完余下 35 颗（共 45 颗），余量归零
+        // 第 4 轮：45 分钟单库存仅剩 35 颗（堆不满）→ 严格 0 消耗（绝不续用这 35 颗）
         sentUseCounts.clear()
-        omitF16AfterFinish = false
-        assertTrue(runJob("6400_10_hg45_r3", 45).startsWith("started:work:"))
-        assertEquals(listOf(10, 10, 10, 5), sentUseCounts)
-        assertEquals(0L, currentStock)
-        assertEquals(0, ds.hourglassFullBatchRemaining())
+        assertTrue(runJob("6400_10_hgfill_r4", 45).startsWith("started:work:"))
+        assertTrue("35 颗堆不满 45 分钟单不得半途消耗", sentUseCounts.isEmpty())
+        assertEquals(35L, currentStock)
 
-        // 模拟第 3 轮自然结单后，第 4 轮恢复 5 颗（<45）且续批已归零 → 严格不再消耗
+        // 第 5 轮：45 分钟单攒够 45 颗（能直接堆满）→ 自动分片 10+10+10+10+5 一口气秒结，库存归零
         ds.clearPending()
-        sentUseCounts.clear()
-        currentStock = 5L
-        assertTrue(runJob("6400_10_hg45_r4", 45).startsWith("started:work:"))
-        assertTrue("整批 45 颗用完后不满 45 颗不得再消耗", sentUseCounts.isEmpty())
-        assertEquals(5L, currentStock)
-        assertEquals(0, ds.hourglassFullBatchRemaining())
+        currentStock = 45L
+        assertTrue(runJob("6400_10_hgfill_r5", 45).startsWith("started:work:"))
+        assertEquals(listOf(10, 10, 10, 10, 5), sentUseCounts)
+        assertEquals(0L, currentStock)
+        assertTrue(ds.isSettled("6400_10_hgfill_r5"))
     }
 
     @Test

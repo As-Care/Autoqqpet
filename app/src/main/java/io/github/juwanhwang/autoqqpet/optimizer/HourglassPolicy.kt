@@ -10,9 +10,9 @@ import kotlin.random.Random
  * 硬性安全约束：
  * 1. 仅限自家开启且未被好友雇佣的打工/学习任务（冒险/PK、外部任务、被雇打工一律硬拒）；
  * 2. 绝不硬编码 itemId，动态按 `speedupSec > 0` 降序规划并规避尾部浪费；
- * 3. 五种策略：`anti_overflow` / `min_remain` / `rank_only` / `burn_all` / `full_45`（满 45 颗触发一次整批用完 45 颗，不满 45 颗不用），严格遵守保留底线、单趟上限与服务端 `useLimit`；
+ * 3. 五种策略：`anti_overflow` / `min_remain` / `rank_only` / `burn_all` / `fill_task`（能堆满才秒结：可用沙漏能一口气把当前项目堆满秒结才用，堆不满则不用），严格遵守保留底线、单趟上限与服务端 `useLimit`；
  * 4. 疲劳期收益保护（`FatigueMode`）：默认 `anti_overflow`（未疲劳前 8 小时 100% 满收益期全力加速；进入疲劳期后停止批量消耗，
- *    常规策略在可恢复沙漏满仓暂停时用 1 颗重启倒计时，`full_45` 策略不零散扣 1 颗而是整批留给满档期；冲榜模式与 `anti_overflow`/`rank_only` 策略自动豁免）；
+ *    常规策略在可恢复沙漏满仓暂停时用 1 颗重启倒计时，`fill_task` 策略不零散扣 1 颗而是整批留给满档期；冲榜模式与 `anti_overflow`/`rank_only` 策略自动豁免）；
  * 5. 发包节流严格 `>= 600ms`（默认 `750..1150ms`），遇 `135105` / `133111` 指数退避 `1500ms -> 3000ms` 最多重试 2 次，
  *    且与普通加成道具熔断桶严格隔离（绝不污染 `item_reject_$family`）。
  */
@@ -37,9 +37,6 @@ object HourglassPolicy {
 
     /** 单包 `0x9d9e_0` 批量消耗稳妥上限（实机已验证 10 颗稳定通过，超过时自动分片发送防大包被拒）。 */
     const val MAX_SINGLE_USE_BATCH = 10
-
-    /** `full_45` 策略触发门槛与单批消耗目标颗数（满 45 颗用一次、一次用完 45 颗，不满 45 颗不用）。 */
-    const val FULL_BATCH_TARGET = 45
 
     /** 疲劳期门限（分钟：每日累计 8 小时满档上线）。 */
     const val FATIGUE_MINUTES_THRESHOLD = WorkOfferPolicy.FATIGUE_MINUTES_THRESHOLD
@@ -88,7 +85,7 @@ object HourglassPolicy {
         MIN_REMAIN("min_remain", "按剩余时长"),
         RANK_ONLY("rank_only", "仅冲榜模式"),
         BURN_ALL("burn_all", "有库存就用"),
-        FULL_45("full_45", "满45颗整批用"),
+        FILL_TASK("fill_task", "能堆满才秒结"),
         ;
 
         companion object {
@@ -96,7 +93,7 @@ object HourglassPolicy {
                 ANTI_OVERFLOW.key -> ANTI_OVERFLOW
                 RANK_ONLY.key -> RANK_ONLY
                 BURN_ALL.key -> BURN_ALL
-                FULL_45.key -> FULL_45
+                FILL_TASK.key, "full_45" -> FILL_TASK
                 else -> MIN_REMAIN
             }
         }
@@ -131,8 +128,6 @@ object HourglassPolicy {
         val nowSec: Long = 0L,
         /** 本号历史曾观察到自动恢复倒计时的沙漏 `(familyId, itemId)` 集合，用于准确识别满仓暂停恢复。 */
         val knownRecoverableKeys: Set<Pair<Long, Long>> = emptySet(),
-        /** `full_45` 策略当前尚未用完的整批余量（`> 0` 表示前趟短单/限额未耗尽 45 颗，本趟自动续用）。 */
-        val fullBatchRemaining: Int = 0,
     )
 
     data class PlanStep(
@@ -148,8 +143,6 @@ object HourglassPolicy {
         val fatigueDowngraded: Boolean = false,
         val blockedByFatigue: Boolean = false,
         val downgradeLabel: String = "",
-        /** `full_45` 本轮规划启动时的批次预算（新触发为 45，续批为余量与当前可用库存的较小值；其余策略为 0）。 */
-        val fullBatchInitial: Int = 0,
     ) {
         val totalCount: Int get() = steps.sumOf { it.count }
         val totalSavedSec: Long get() = steps.sumOf { it.expectedSavedSec }
@@ -189,44 +182,26 @@ object HourglassPolicy {
         else -> null
     }
 
-    /** 统计当前可用沙漏在扣除每档保留底线 [reserve] 后的总可用颗数。 */
-    fun totalAvailableCount(stocks: List<V2701HourglassStock>, reserve: Int): Long {
+    /** 统计当前可用沙漏在扣除保留底线 [reserve] 并遵守服务端单趟 `remainingUseLimit` 后的最大可加速总秒数。 */
+    fun totalCapacitySec(stocks: List<V2701HourglassStock>, reserve: Int): Long {
         val keep = reserve.coerceAtLeast(0).toLong()
-        return stocks.asSequence()
-            .filter { it.canUseNow }
-            .sumOf { (it.count - keep).coerceAtLeast(0L) }
-    }
-
-    /**
-     * 计算 `full_45` 策略执行完本轮后的「本批剩余待续颗数」：
-     * - 非 `full_45` 策略恒返回 `0`；
-     * - 执行后可用库存已耗尽（`availAfter <= 0`）立即归零，避免后续自动恢复 1 颗被误消耗；
-     * - 本轮实际消耗 `usedCount <= 0` 时不凭空启动新批次，仅按可用库存钳位旧余量。
-     */
-    fun nextFullBatchRemaining(
-        strategy: Strategy,
-        planInitialBudget: Int,
-        previousRemaining: Int,
-        usedCount: Int,
-        availAfter: Long,
-    ): Int {
-        if (strategy != Strategy.FULL_45) return 0
-        if (availAfter <= 0L) return 0
-        if (usedCount <= 0) {
-            return minOf(previousRemaining.coerceAtLeast(0).toLong(), availAfter)
-                .coerceAtMost(FULL_BATCH_TARGET.toLong())
-                .toInt()
+        var total = 0L
+        for (st in stocks) {
+            if (!st.canUseNow) continue
+            val avail = (st.count - keep).coerceAtLeast(0L)
+            val cap = minOf(avail, st.remainingUseLimit)
+            if (cap <= 0L) continue
+            val sp = st.speedupSec.toLong()
+            val add = if (cap > Long.MAX_VALUE / sp) Long.MAX_VALUE else cap * sp
+            total = if (total > Long.MAX_VALUE - add) Long.MAX_VALUE else total + add
         }
-        val base = if (planInitialBudget > 0) planInitialBudget else previousRemaining.coerceAtLeast(0)
-        val left = (base - usedCount).coerceAtLeast(0).toLong()
-        return minOf(left, availAfter).coerceAtMost(FULL_BATCH_TARGET.toLong()).toInt()
+        return total
     }
 
     /**
      * 计算单种沙漏的本次建议消耗个数（纯函数）。
      *
-     * @param thresholdAlreadyMet 多档位联合规划时，外层已通过初始 `remainingSec` / 库存门限时传 `true`。
-     * @param fullBatchBudget `full_45` 策略当前剩余可分配批次预算（`> 0` 时按此上限分配，不受 `maxPerTask` 截断）。
+     * @param thresholdAlreadyMet 多档位联合规划时，外层已通过初始 `remainingSec` / 堆满门限时传 `true`。
      */
     fun planBatch(
         stock: V2701HourglassStock,
@@ -237,7 +212,6 @@ object HourglassPolicy {
         thresholdAlreadyMet: Boolean = false,
         knownRecoverable: Boolean = false,
         nowSec: Long = 0L,
-        fullBatchBudget: Int = 0,
     ): Int {
         if (!stock.canUseNow || remainingSec <= 0L) return 0
         val avail = (stock.count - cfg.reserve.coerceAtLeast(0).toLong()).coerceAtLeast(0L)
@@ -246,8 +220,8 @@ object HourglassPolicy {
         val limitLeft = stock.remainingUseLimit
         if (limitLeft <= 0L) return 0
 
-        val taskBudget = if (cfg.strategy == Strategy.FULL_45) {
-            if (fullBatchBudget > 0) fullBatchBudget.toLong() else FULL_BATCH_TARGET.toLong()
+        val taskBudget = if (cfg.strategy == Strategy.FILL_TASK) {
+            avail
         } else if (cfg.maxPerTask > 0) {
             (cfg.maxPerTask - usedInTask.coerceAtLeast(0)).coerceAtLeast(0).toLong()
         } else {
@@ -286,16 +260,15 @@ object HourglassPolicy {
                 val addTail = rem > BURN_ALL_TAIL_MIN_SEC && rem >= (sp / 3L).coerceAtLeast(1L)
                 if (addTail) floor + 1L else floor
             }
-            Strategy.FULL_45 -> {
-                val ready = thresholdAlreadyMet || fullBatchBudget > 0 || avail >= FULL_BATCH_TARGET.toLong()
-                if (!ready) {
+            Strategy.FILL_TASK -> {
+                val minUseful = (sp / 3L).coerceAtLeast(10L)
+                if (remainingSec < minUseful) {
+                    0L
+                } else if (!thresholdAlreadyMet && cap * sp < remainingSec) {
                     0L
                 } else {
-                    // 刚开工的 45 分钟任务剩余常为 2695~2699s，余数 >= 1/3 颗（60s 沙漏为 20s）补齐最后一颗秒结；
-                    // 若只剩寥寥几秒则不浪费整颗沙漏，留给下趟任务。
                     val floor = remainingSec / sp
                     val rem = remainingSec % sp
-                    val minUseful = (sp / 3L).coerceAtLeast(10L)
                     if (rem >= minUseful) floor + 1L else floor
                 }
             }
@@ -351,10 +324,9 @@ object HourglassPolicy {
             cfg.strategy != Strategy.RANK_ONLY &&
             cfg.fatigueMode != FatigueMode.ALLOW
 
-        if (fatigueApplies && (cfg.fatigueMode == FatigueMode.PAUSE || cfg.strategy == Strategy.FULL_45)) {
-            val reason = if (cfg.strategy == Strategy.FULL_45) {
-                val suffix = if (ctx.fullBatchRemaining > 0) "（本批余 ${ctx.fullBatchRemaining} 颗待续）" else ""
-                "当前处于疲劳期（收益折损），满 ${FULL_BATCH_TARGET} 颗整批策略不零散扣 1 颗，已暂存留给未疲劳满档期$suffix"
+        if (fatigueApplies && (cfg.fatigueMode == FatigueMode.PAUSE || cfg.strategy == Strategy.FILL_TASK)) {
+            val reason = if (cfg.strategy == Strategy.FILL_TASK) {
+                "当前处于疲劳期（收益折损），能堆满才秒结策略不零散扣 1 颗，已暂存留给未疲劳满档期"
             } else {
                 "当前处于疲劳期（收益折损），按策略停用沙漏以留给未疲劳满档期"
             }
@@ -374,33 +346,8 @@ object HourglassPolicy {
             return PlanResult(emptyList(), "剩余时长(${ctx.remainingSec}s)未达触发阈值(${effectiveCfg.minRemainMin}分钟)")
         }
 
-        var fullBatchInitial = 0
-        var fullBatchBudget = 0
-        if (effectiveCfg.strategy == Strategy.FULL_45) {
-            val reserve = effectiveCfg.reserve.coerceAtLeast(0).toLong()
-            val totalAvail = totalAvailableCount(usable, effectiveCfg.reserve)
-            val activeBurst = ctx.fullBatchRemaining.coerceAtLeast(0)
-            if (activeBurst > 0) {
-                fullBatchInitial = minOf(activeBurst.toLong(), totalAvail)
-                    .coerceAtMost(FULL_BATCH_TARGET.toLong())
-                    .toInt()
-                fullBatchBudget = fullBatchInitial
-            } else if (totalAvail >= FULL_BATCH_TARGET.toLong()) {
-                fullBatchInitial = FULL_BATCH_TARGET
-                fullBatchBudget = FULL_BATCH_TARGET
-            } else {
-                val reserveHint = if (reserve > 0L) "（扣保留底线 ${reserve} 颗后）" else ""
-                return PlanResult(
-                    steps = emptyList(),
-                    skippedReason = "当前可用沙漏 ${totalAvail} 颗${reserveHint}，不满 $FULL_BATCH_TARGET 颗，按策略暂不使用",
-                )
-            }
-            if (fullBatchBudget <= 0) {
-                return PlanResult(
-                    steps = emptyList(),
-                    skippedReason = "当前可用沙漏不足，按策略暂不使用",
-                )
-            }
+        if (effectiveCfg.strategy == Strategy.FILL_TASK) {
+            return planFillTask(usable, effectiveCfg, ctx)
         }
 
         val steps = ArrayList<PlanStep>()
@@ -409,7 +356,6 @@ object HourglassPolicy {
 
         for (stock in usable) {
             if (remSec <= 0L) break
-            if (effectiveCfg.strategy == Strategy.FULL_45 && fullBatchBudget <= 0) break
             val knownRec = (stock.familyId to stock.itemId) in ctx.knownRecoverableKeys
             val count = planBatch(
                 stock = stock,
@@ -417,10 +363,9 @@ object HourglassPolicy {
                 usedInTask = usedSoFar,
                 cfg = effectiveCfg,
                 inRankMode = ctx.inRankMode,
-                thresholdAlreadyMet = minRemainThresholdMet || effectiveCfg.strategy == Strategy.FULL_45,
+                thresholdAlreadyMet = minRemainThresholdMet,
                 knownRecoverable = knownRec,
                 nowSec = ctx.nowSec,
-                fullBatchBudget = fullBatchBudget,
             )
             if (count <= 0) continue
 
@@ -437,9 +382,6 @@ object HourglassPolicy {
             )
             remSec = (remSec - rawSaved).coerceAtLeast(0L)
             usedSoFar += count
-            if (effectiveCfg.strategy == Strategy.FULL_45) {
-                fullBatchBudget = (fullBatchBudget - count).coerceAtLeast(0)
-            }
 
             // anti_overflow 每次只需消耗 1 颗重启自动恢复计时
             if (effectiveCfg.strategy == Strategy.ANTI_OVERFLOW) break
@@ -456,8 +398,122 @@ object HourglassPolicy {
             fatigueDowngraded = fatigueDowngraded,
             blockedByFatigue = steps.isEmpty() && fatigueDowngraded,
             downgradeLabel = downgradeLabel,
-            fullBatchInitial = if (steps.isNotEmpty()) fullBatchInitial else 0,
         )
+    }
+
+    /**
+     * `fill_task`（能堆满才秒结）规划：
+     * - 校验当前可用沙漏（扣保留底线且遵守服务端单趟 `remainingUseLimit`）能否把当前整个项目直接堆满秒结；
+     *   - 首次触发（`usedInTask == 0`）按项目完整时长 `max(taskDurationSec, remainingSec)` 判断，避免长单剩最后几分钟时把少量库存偷花掉；
+     *   - 若本趟中途已成功消耗过部分沙漏（`usedInTask > 0`，如分片发包遇瞬态异常中断），按 `remainingSec` 收尾秒结；
+     * - 分配时先大档消化主体，再由最小档补齐尾数（`rem >= sp / 3`），防大沙漏浪费在短尾数上；
+     * - 无法堆满则严格返回空计划（0 消耗）。
+     */
+    private fun planFillTask(
+        usable: List<V2701HourglassStock>,
+        cfg: Config,
+        ctx: TaskContext,
+    ): PlanResult {
+        val smallestSp = usable.minOf { it.speedupSec.toLong() }
+        val smallestMinUseful = (smallestSp / 3L).coerceAtLeast(10L)
+        if (ctx.remainingSec < smallestMinUseful) {
+            return PlanResult(emptyList(), "任务仅剩 ${ctx.remainingSec}s，即将自然结束，不浪费沙漏")
+        }
+
+        val keep = cfg.reserve.coerceAtLeast(0).toLong()
+        val taskTotalSec = if (ctx.taskDurationMin > 0) ctx.taskDurationMin.toLong() * 60L else 0L
+        val requiredFullSec = if (ctx.usedInTask > 0 || taskTotalSec <= 0L) {
+            ctx.remainingSec
+        } else {
+            maxOf(taskTotalSec, ctx.remainingSec)
+        }
+        val capSec = totalCapacitySec(usable, cfg.reserve)
+        if (capSec < requiredFullSec) {
+            val reserveHint = if (keep > 0L) "（扣保留底线 ${keep} 颗后）" else ""
+            val capText = formatSecCompact(capSec)
+            val needText = formatSecCompact(requiredFullSec)
+            return PlanResult(
+                emptyList(),
+                "当前可用沙漏${reserveHint}最多加速 ${capText}，无法堆满当前 ${needText} 项目，暂不使用",
+            )
+        }
+
+        val caps = LongArray(usable.size) { i ->
+            val st = usable[i]
+            val avail = (st.count - keep).coerceAtLeast(0L)
+            minOf(avail, st.remainingUseLimit)
+        }
+        val taken = LongArray(usable.size)
+        var remSec = ctx.remainingSec
+
+        // 第一轮：按 speedupSec 降序整除消化主体
+        for (i in usable.indices) {
+            if (remSec <= 0L) break
+            val sp = usable[i].speedupSec.toLong()
+            val take = minOf(caps[i], remSec / sp)
+            if (take > 0L) {
+                taken[i] = take
+                remSec -= take * sp
+            }
+        }
+
+        // 第二轮：如有剩余尾数，优先用最小档沙漏补齐秒结（避免大沙漏浪费在短尾数上）
+        if (remSec > 0L) {
+            for (i in usable.indices.reversed()) {
+                if (remSec <= 0L) break
+                val leftCap = caps[i] - taken[i]
+                if (leftCap <= 0L) continue
+                val sp = usable[i].speedupSec.toLong()
+                val minUseful = (sp / 3L).coerceAtLeast(10L)
+                if (remSec < minUseful) continue
+                val need = (remSec + sp - 1L) / sp
+                val add = minOf(leftCap, need)
+                if (add > 0L) {
+                    taken[i] += add
+                    remSec = (remSec - add * sp).coerceAtLeast(0L)
+                }
+            }
+        }
+
+        // 二次核验：确保确实能完成秒结（剩余不超过最小档容忍尾数，且至少消耗 1 颗）
+        val totalTaken = taken.sum()
+        if (totalTaken <= 0L || remSec >= smallestMinUseful) {
+            return PlanResult(
+                emptyList(),
+                "当前可用沙漏组合无法无浪费堆满当前项目，暂不使用",
+            )
+        }
+
+        val steps = ArrayList<PlanStep>()
+        var simRem = ctx.remainingSec
+        for (i in usable.indices) {
+            val cnt = taken[i].coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            if (cnt <= 0) continue
+            val st = usable[i]
+            val rawSaved = cnt.toLong() * st.speedupSec.toLong()
+            val effectiveSaved = minOf(simRem, rawSaved)
+            steps.add(
+                PlanStep(
+                    stock = st,
+                    count = cnt,
+                    expectedSavedSec = effectiveSaved,
+                    reason = "${Strategy.FILL_TASK.label}：使用「${st.name.ifEmpty { "沙漏" }}」×$cnt（预计省${effectiveSaved}s）",
+                ),
+            )
+            simRem = (simRem - rawSaved).coerceAtLeast(0L)
+        }
+        return PlanResult(steps = steps)
+    }
+
+    private fun formatSecCompact(sec: Long): String {
+        if (sec <= 0L) return "0秒"
+        val min = sec / 60L
+        val rem = sec % 60L
+        return when {
+            min <= 0L -> "${rem}秒"
+            rem == 0L -> "${min}分钟"
+            else -> "${min}分${rem}秒"
+        }
     }
 
     // ———————————————— 节流、退避与批量/降级执行 ————————————————

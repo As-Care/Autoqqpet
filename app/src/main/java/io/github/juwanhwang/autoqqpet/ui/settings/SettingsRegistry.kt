@@ -422,7 +422,7 @@ object SettingsRegistry {
                 val cap = env.int(K.HOURGLASS_MAX_PER_TASK.key, id(K.HOURGLASS_MAX_PER_TASK))
                 val strategy = env.string(K.HOURGLASS_STRATEGY.key, sd(K.HOURGLASS_STRATEGY))
                 val capDesc = when {
-                    strategy == "full_45" -> "满 45 颗整批用完"
+                    strategy == "fill_task" || strategy == "full_45" -> "能直接堆满当前项目时一次性秒结"
                     cap <= 0 -> "单趟上限（不限）"
                     else -> "单趟上限（$cap 颗）"
                 }
@@ -452,7 +452,7 @@ object SettingsRegistry {
                 Option("min_remain", "按剩余时长触发", "剩余时长达到下方门槛时批量加速，防尾部浪费"),
                 Option("rank_only", "仅冲榜模式使用", "只在冲榜周冲刺期间自动加速"),
                 Option("burn_all", "有库存就用", "按背包可用库存尽量加速，仍保留底线并防尾部浪费"),
-                Option("full_45", "满45颗整批用", "可用沙漏满 45 颗时触发一次并整批用完 45 颗，不满 45 颗暂不用；单趟时长不足会自动续用到下趟用完"),
+                Option("fill_task", "能堆满才秒结", "判断当前可用沙漏能否直接把当前项目一口气堆满秒结：能堆满就一次用完所需沙漏秒结，堆不满则一颗不用"),
             ),
             default = sd(K.HOURGLASS_STRATEGY), action = Backend.SETOPT,
             visible = { env -> env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) },
@@ -460,7 +460,7 @@ object SettingsRegistry {
         Choice(
             K.HOURGLASS_FATIGUE_MODE.key, Group.PLAN, "疲劳期沙漏策略", Glyphs.Shield,
             options = listOf(
-                Option("anti_overflow", "仅防满仓溢出（推荐）", "未疲劳满档期全力加速；疲劳期停用批量消耗（常规策略满仓用 1 颗防溢出，满 45 颗策略不零散扣 1 颗，冲榜豁免）"),
+                Option("anti_overflow", "仅防满仓溢出（推荐）", "未疲劳满档期全力加速；疲劳期停用批量消耗（常规策略满仓用 1 颗防溢出，能堆满才秒结策略不零散扣 1 颗，冲榜豁免）"),
                 Option("pause", "疲劳期完全停用", "进入疲劳期后停止消耗沙漏，全部留给次日未疲劳满档期（冲榜豁免）"),
                 Option("allow", "疲劳期照常使用", "不区分是否疲劳，始终按上方沙漏策略消耗"),
             ),
@@ -497,7 +497,9 @@ object SettingsRegistry {
             sheetNote = "防止单趟异常清空背包；设不限时仍受服务端单趟上限约束。",
             visible = { env ->
                 env.bool(K.HOURGLASS_ON.key, bd(K.HOURGLASS_ON)) &&
-                    env.string(K.HOURGLASS_STRATEGY.key, sd(K.HOURGLASS_STRATEGY)) != "full_45"
+                    env.string(K.HOURGLASS_STRATEGY.key, sd(K.HOURGLASS_STRATEGY)).let {
+                        it != "fill_task" && it != "full_45"
+                    }
             },
         ),
         // ── 疲劳后动作（8h 疲劳线与 12h 重度疲劳线双档接管，优先级仅低于冲榜与手动纪念册模式） ──

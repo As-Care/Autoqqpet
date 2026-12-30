@@ -348,8 +348,8 @@ object SettingKeys {
     )
     val HOURGLASS_STRATEGY = Def(
         "hourglass_strategy", Type.STRING, "min_remain", "沙漏使用策略",
-        "anti_overflow=防恢复溢出（满仓暂停恢复时用 1 颗重启倒计时）；min_remain=剩余达指定时长时用；rank_only=仅冲榜模式用；burn_all=有库存就用（防尾部浪费）；full_45=满45颗整批用（满45颗触发一次用完45颗，不满45颗不用）",
-        choices = listOf("anti_overflow", "min_remain", "rank_only", "burn_all", "full_45"),
+        "anti_overflow=防恢复溢出（满仓暂停恢复时用 1 颗重启倒计时）；min_remain=剩余达指定时长时用；rank_only=仅冲榜模式用；burn_all=有库存就用（防尾部浪费）；fill_task=能堆满才秒结（可用沙漏能直接把当前项目一口气堆满秒结才用，堆不满则不用）",
+        choices = listOf("anti_overflow", "min_remain", "rank_only", "burn_all", "fill_task"),
     )
     val HOURGLASS_FATIGUE_MODE = Def(
         "hourglass_fatigue_mode", Type.STRING, "anti_overflow", "疲劳期沙漏策略",
@@ -597,7 +597,11 @@ object SettingKeys {
             val v = when (raw) { is Number -> raw.toLong(); is String -> raw.trim().toLongOrNull(); else -> null }
             v?.takeIf { d.range == null || it in d.range }?.let { if (d.type == Type.INT) it.toInt() else it }
         }
-        Type.STRING -> (raw as? String ?: raw?.toString())?.takeIf { d.choices.isEmpty() || it in d.choices }
+        Type.STRING -> {
+            val rawStr = raw as? String ?: raw?.toString()
+            val normalized = if (d === HOURGLASS_STRATEGY && rawStr == "full_45") "fill_task" else rawStr
+            normalized?.takeIf { d.choices.isEmpty() || it in d.choices }
+        }
     }
 
     /** 按登记类型写入；返回是否真的写了。 */
@@ -628,6 +632,7 @@ object SettingKeys {
         }
         if (all.containsKey("adv_on")) { ed.remove("adv_on"); n++ }
         if (all[ADV_MODE.key] == "off") { ed.putString(ADV_MODE.key, "mix"); n++ }
+        if (all[HOURGLASS_STRATEGY.key] == "full_45") { ed.putString(HOURGLASS_STRATEGY.key, "fill_task"); n++ }
         for (d in ALL) {
             val v = all[d.key] ?: continue
             val okType = when (d.type) {

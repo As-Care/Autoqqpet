@@ -6725,9 +6725,6 @@ class AutoRunner(
     ): HourglassRunResult? {
         if (sid.isEmpty() || (tag != "work" && tag != "study")) return null
         val hgCfg = config.hourglassConfig
-        if (!config.hourglassOn || hgCfg.strategy != HourglassPolicy.Strategy.FULL_45) {
-            daily.clearHourglassFullBatchRemaining()
-        }
         val familyHint = if (tag == "study") ItemFamily.STUDY else ItemFamily.WORK
         val raw = initialProgressRaw ?: run {
             if (!config.hourglassOn) return null
@@ -6745,9 +6742,6 @@ class AutoRunner(
         }
         if (!config.hourglassOn) return null
         if (stocks.isEmpty()) {
-            if (hgCfg.strategy == HourglassPolicy.Strategy.FULL_45) {
-                daily.clearHourglassFullBatchRemaining()
-            }
             val skipKey = "$sid:empty"
             if (lastHourglassSkipLogKey != skipKey) {
                 lastHourglassSkipLogKey = skipKey
@@ -6755,14 +6749,6 @@ class AutoRunner(
             }
             return null
         }
-
-        val usableAvailBefore = HourglassPolicy.totalAvailableCount(stocks, hgCfg.reserve)
-        if (hgCfg.strategy == HourglassPolicy.Strategy.FULL_45 && usableAvailBefore <= 0L) {
-            daily.clearHourglassFullBatchRemaining()
-        }
-        val prevFullBatchRem = if (hgCfg.strategy == HourglassPolicy.Strategy.FULL_45) {
-            daily.hourglassFullBatchRemaining()
-        } else 0
 
         val now0 = System.currentTimeMillis()
         val timing0 = OutdoorV2701Parser.progressTiming(raw)
@@ -6789,7 +6775,6 @@ class AutoRunner(
             taskDurationMin = taskDurMin,
             nowSec = now0 / 1000L,
             knownRecoverableKeys = daily.knownRecoverableHourglasses(),
-            fullBatchRemaining = prevFullBatchRem,
         )
         val plan = HourglassPolicy.plan(stocks, hgCfg, ctx)
         if (plan.isEmpty) {
@@ -6842,27 +6827,6 @@ class AutoRunner(
         } else emptyList()
         if (afterStocks.isNotEmpty()) {
             view.noteV2701Hourglasses(afterStocks)
-        }
-        if (hgCfg.strategy == HourglassPolicy.Strategy.FULL_45) {
-            // 已秒结的故事进度回包可能不再携带 f16 道具栏，空列表时按「前值 - 实耗」推算剩余可用库存
-            val availAfter = if (afterStocks.isNotEmpty()) {
-                HourglassPolicy.totalAvailableCount(afterStocks, hgCfg.reserve)
-            } else {
-                (usableAvailBefore - totalUsed.toLong()).coerceAtLeast(0L)
-            }
-            val nextBatchRem = HourglassPolicy.nextFullBatchRemaining(
-                strategy = hgCfg.strategy,
-                planInitialBudget = plan.fullBatchInitial,
-                previousRemaining = prevFullBatchRem,
-                usedCount = totalUsed,
-                availAfter = availAfter,
-            )
-            daily.setHourglassFullBatchRemaining(nextBatchRem)
-            if (nextBatchRem > 0) {
-                log("⏳ 满 ${HourglassPolicy.FULL_BATCH_TARGET} 颗整批沙漏：本趟已用 ${totalUsed} 颗，余下 ${nextBatchRem} 颗将在下趟自动续用完")
-            } else {
-                log("⏳ 满 ${HourglassPolicy.FULL_BATCH_TARGET} 颗整批沙漏：本批已全部用完（本趟 ${totalUsed} 颗），下次满 ${HourglassPolicy.FULL_BATCH_TARGET} 颗再触发")
-            }
         }
         val now1 = System.currentTimeMillis()
         val afterTiming = afterRaw?.let { OutdoorV2701Parser.progressTiming(it) }
