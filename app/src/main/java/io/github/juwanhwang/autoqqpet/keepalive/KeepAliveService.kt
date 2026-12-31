@@ -383,6 +383,10 @@ class KeepAliveService : Service() {
     }.getOrDefault(true)
 
     private var lastRpKeepAliveLogAt = 0L
+    private var lastRpKeepAliveLogScreenOn: Boolean? = null
+    private val rpWakeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Autoqqpet-RpKeepAlive").apply { isDaemon = true }
+    }
 
     private fun rpKeepAlivePendingIntent(): PendingIntent =
         PendingIntent.getService(
@@ -430,26 +434,56 @@ class KeepAliveService : Service() {
         if (now - lastRpKeepAliveAt < (intervalMs - 10_000L).coerceAtLeast(30_000L)) return
         lastRpKeepAliveAt = now
         if (!wakeLock.isHeld) wakeLock.acquire(10 * 60 * 1000L)
-        wakeQqSilently()
-        sendBroadcast(
-            Intent(ACTION_CMD)
-                .setPackage(QQ)
-                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                .putExtra("action", "red_packet_keepalive"),
-        )
-        val screenTag = if (isScreenInteractive()) "亮屏" else "息屏"
-        if (now - lastRpKeepAliveLogAt >= 5L * 60_000L) {
+        val screenOn = isScreenInteractive()
+        val screenTag = if (screenOn) "亮屏" else "熄屏"
+        val shouldLog = lastRpKeepAliveLogScreenOn != screenOn || now - lastRpKeepAliveLogAt >= 5L * 60_000L
+        if (shouldLog) {
             lastRpKeepAliveLogAt = now
-            runCatching {
-                io.github.juwanhwang.autoqqpet.store.Store.appendRedPacketLog(
-                    applicationContext,
-                    io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.CAT_WAKE,
-                    "🔋 后台/息屏保活已发送静默探测（${screenTag}·每 ${intervalMin} 分钟）",
-                    io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.SRC_APP,
+            lastRpKeepAliveLogScreenOn = screenOn
+        }
+        val appCtx = applicationContext
+        val stepLock = runCatching {
+            (appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "autoqqpet:rp_keepalive_send")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire(15_000L)
+                }
+        }.getOrNull()
+        // 串行先查 OpenApiProvider 解除 QQ 墓碑/冻结，再下发探测广播，避免冻结态下广播先到先丢
+        rpWakeExecutor.execute {
+            try {
+                val woke = runCatching {
+                    appCtx.contentResolver.query(Uri.parse("content://$QQ.openapi.provider"), null, null, null)?.close()
+                    true
+                }.getOrDefault(false)
+                if (woke) {
+                    runCatching { Thread.sleep(150L) }
+                }
+                appCtx.sendBroadcast(
+                    Intent(ACTION_CMD)
+                        .setPackage(QQ)
+                        .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                        .putExtra("action", "red_packet_keepalive")
+                        .putExtra("src", if (fromAlarm) "app_alarm" else "app_tick"),
                 )
+                if (shouldLog) {
+                    runCatching {
+                        io.github.juwanhwang.autoqqpet.store.Store.appendRedPacketLog(
+                            appCtx,
+                            io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.CAT_WAKE,
+                            "🔋 后台/息屏保活已发送静默探测（${screenTag}·每 ${intervalMin} 分钟·provider=${if (woke) "ok" else "fail"}）",
+                            io.github.juwanhwang.autoqqpet.optimizer.RedPacketLogEntry.SRC_APP,
+                        )
+                    }
+                }
+                PLog.d(TAG, "🔋 后台/息屏长连接保活：已串行解冻 QQ(provider=$woke) 并发送探测（${screenTag}·间隔 ${intervalMin} 分钟）")
+            } catch (t: Throwable) {
+                PLog.w(TAG, "后台/息屏保活探测发送失败：${t.message}")
+            } finally {
+                runCatching { if (stepLock != null && stepLock.isHeld) stepLock.release() }
             }
         }
-        PLog.d(TAG, "🔋 后台/息屏长连接保活：已静默唤醒 QQ 并发送连接维护探测（${screenTag}·间隔 ${intervalMin} 分钟）")
     }
 
     /**

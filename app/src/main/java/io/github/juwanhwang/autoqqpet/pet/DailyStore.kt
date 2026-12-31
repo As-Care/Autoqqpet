@@ -88,16 +88,16 @@ class DailyStore(
 
     private fun openPrefsFor(uin: String): SharedPreferences {
         if (uin.isEmpty()) {
-            return appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+            return io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(appCtx, LEGACY_PREFS_NAME)
         }
-        val scoped = appCtx.getSharedPreferences("${LEGACY_PREFS_NAME}_$uin", Context.MODE_PRIVATE)
+        val scoped = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(appCtx, "${LEGACY_PREFS_NAME}_$uin")
         migrateLegacyIfNeeded(scoped, uin)
         return scoped
     }
 
     private fun migrateLegacyIfNeeded(scoped: SharedPreferences, uin: String) {
         if (scoped.contains("day") || scoped.all.isNotEmpty()) return
-        val legacy = appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+        val legacy = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(appCtx, LEGACY_PREFS_NAME)
         if (legacy.getBoolean(KEY_LEGACY_MIGRATED, false)) return
         val all = legacy.all
         if (all.isEmpty()) return
@@ -269,6 +269,8 @@ class DailyStore(
         const val COUNT_HOURGLASS_USED = "hourglass_used"
         const val COUNT_HOURGLASS_SAVED_SEC = "hourglass_saved_sec"
         const val COUNT_CARD_DROP = "card_drop"
+        const val COUNT_CARD_DROP_STUDY = "card_drop_study"
+        const val COUNT_CARD_DROP_WORK = "card_drop_work"
         /** 今日好友福袋已触发服务端每日开袋上限（如 code=135098），置 1 后当日停止扫好友福袋、跨天自动清零。 */
         const val COUNT_COINBAG_FRIEND_CAPPED = "coinbag_friend_capped"
         /** 今日自家福袋也触发服务端每日开袋上限，置 1 后当日停止一切拆袋请求、跨天自动清零。 */
@@ -590,9 +592,13 @@ class DailyStore(
         if (savedSec > 0L) addCount(COUNT_HOURGLASS_SAVED_SEC, savedSec.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
     }
 
-    /** 记录一次结算掉落纪念卡（今日掉落数 + 最近一次掉落文案，跨重启可恢复展示）。 */
-    fun noteCardDrop(displayText: String, atMs: Long = System.currentTimeMillis()) {
+    /** 记录一次结算掉落纪念卡（今日总掉落数 + 按学习/打工分类计数 + 最近一次掉落文案，跨重启可恢复展示）。 */
+    fun noteCardDrop(displayText: String, kind: String = "", atMs: Long = System.currentTimeMillis()) {
         addCount(COUNT_CARD_DROP, 1)
+        when (kind.trim().lowercase()) {
+            "study" -> addCount(COUNT_CARD_DROP_STUDY, 1)
+            "work" -> addCount(COUNT_CARD_DROP_WORK, 1)
+        }
         if (displayText.isNotBlank()) {
             prefs.edit()
                 .putString("last_card_drop_text", displayText)
@@ -1452,7 +1458,7 @@ class DailyStore(
     }
 
     private fun logKeepDays(): Int = runCatching {
-        val sp = appCtx.getSharedPreferences("autoqqpet_settings", android.content.Context.MODE_PRIVATE)
+        val sp = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(appCtx, "autoqqpet_settings")
         io.github.juwanhwang.autoqqpet.store.SettingKeys.int(sp, io.github.juwanhwang.autoqqpet.store.SettingKeys.LOG_KEEP_DAYS)
     }.getOrDefault(3).coerceIn(1, 14)
 

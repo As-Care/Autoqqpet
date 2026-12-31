@@ -93,4 +93,40 @@ class IndependentFriendListsTest {
         assertTrue(policy.hireReuseAllowed("333", "100"))
         assertFalse(policy.isHireEligible("444", "100"))
     }
+
+    @Test
+    fun coinBagBlacklistAndWhitelistAreIndependentFromPkCareHire() {
+        policy.migrateFriendLists()
+        policy.setPkList(listOf("111"))
+        policy.setPkListMode(FriendPolicy.MODE_BL)
+        policy.setCareList(listOf("111"))
+        policy.setCareListMode(FriendPolicy.MODE_BL)
+
+        // 默认空名单：不受 PK/照顾名单影响，全部放行
+        assertFalse(policy.bagBlocked("111"))
+        assertFalse(policy.bagBlocked("222"))
+
+        // 福袋黑名单：选中的好友不抢，未选中的照常抢
+        policy.setCoinBagListMode(FriendPolicy.MODE_BL)
+        policy.setCoinBagList(listOf("222"))
+        assertTrue(policy.bagBlocked("222"))
+        assertFalse(policy.bagBlocked("111"))
+        assertFalse(policy.bagBlocked("333"))
+
+        // 福袋白名单：只抢选中的好友，未选中的不抢
+        policy.setCoinBagListMode(FriendPolicy.MODE_WL)
+        policy.setCoinBagList(listOf("111", "333"))
+        assertFalse(policy.bagBlocked("111"))
+        assertFalse(policy.bagBlocked("333"))
+        assertTrue(policy.bagBlocked("222"))
+        assertTrue(policy.bagBlocked("444"))
+
+        // 福袋白名单不影响 PK / 照顾 / 雇佣
+        assertFalse(policy.isPkEligible("111", "100"))
+        assertTrue(policy.isCareEligible("222", "100"))
+
+        // 清空名单恢复不限
+        policy.setCoinBagList(emptyList())
+        assertFalse(policy.bagBlocked("222"))
+    }
 }

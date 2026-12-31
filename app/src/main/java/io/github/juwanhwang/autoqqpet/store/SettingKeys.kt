@@ -392,7 +392,7 @@ object SettingKeys {
     // —— 纪念册收集模式（支持打工职业纪念卡 / 学习成长纪念册 / 全部双轨切换） ——
     val CARD_TRACK = Def(
         "card_track", Type.STRING, "work", "纪念册收集类型",
-        "work=打工职业纪念卡；study=学习成长纪念册（结课证书与毕业证书）；both=全部双轨（先清学习纪念册，再刷职业纪念卡）",
+        "work=打工职业纪念卡；study=学习成长纪念册（每门课纪念/珍藏/鎏金三档 0/3 与毕业证书）；both=全部双轨（先清学习纪念册，再刷职业纪念卡）",
         choices = listOf("work", "study", "both"),
     )
     val CARD_CAREER = Def(
@@ -405,14 +405,19 @@ object SettingKeys {
         "0=不指定学园（自动巡检全部已解锁学园）；1=初级学园、2=中级学园、3=高级学园、4=进修学院",
         0L..10L,
     )
+    val CARD_SCHOOL_GRADE = i(
+        "card_school_grade", 0, "学习纪念册目标年级",
+        "0=不指定年级（自动巡检所选学园全部已解锁年级）；1..16=仅收集指定年级（如一年级、二年级）",
+        0L..16L,
+    )
     val CARD_STUDY_ATTR = Def(
         "card_study_attr", Type.STRING, "auto", "学习纪念册属性筛选",
-        "auto=全部属性自动收集；力量/智力/魅力=仅收集对应属性的未结课课程结课证书",
+        "auto=全部属性自动收集；力量/智力/魅力=仅收集对应属性课程的三档纪念卡（纪念/珍藏/鎏金）",
         choices = listOf("auto", "力量", "智力", "魅力"),
     )
     val CARD_STUDY_GRADUATE_ON = b(
         "card_study_graduate_on", true, "未毕业继续修学分冲毕业证",
-        "当学园年级课程全结课但尚未毕业时，自动修最高学分课拿毕业证书并解锁下一年级/学园；关闭则只补结课证书",
+        "当学园年级课程三档纪念卡均已集齐但尚未毕业时，自动修最高学分课拿毕业证书并解锁下一年级/学园；关闭则只收集课程纪念卡",
     )
     val CARD_STRATEGY = Def(
         "card_strategy", Type.STRING, "shortest", "职业纪念卡选单策略",
@@ -557,7 +562,7 @@ object SettingKeys {
         HOURGLASS_ON, HOURGLASS_SCOPE, HOURGLASS_STRATEGY, HOURGLASS_FATIGUE_MODE,
         HOURGLASS_MIN_REMAIN_MIN, HOURGLASS_RESERVE, HOURGLASS_MAX_PER_TASK,
         FATIGUE_ACTION, HEAVY_FATIGUE_ACTION, FATIGUE_STUDY_ATTR,
-        CARD_TRACK, CARD_CAREER, CARD_SCHOOL_STAGE, CARD_STUDY_ATTR, CARD_STUDY_GRADUATE_ON,
+        CARD_TRACK, CARD_CAREER, CARD_SCHOOL_STAGE, CARD_SCHOOL_GRADE, CARD_STUDY_ATTR, CARD_STUDY_GRADUATE_ON,
         CARD_STRATEGY, CARD_FREE_REFRESH, CARD_TICKET_REFRESH, CARD_AFTER_DONE, CARD_PREV_MODE,
         RED_PACKET_ON, RED_PACKET_LIST_MODE, RED_PACKET_GROUPS, RED_PACKET_FRIENDS,
         RED_PACKET_SKIP_SELF, RED_PACKET_NORMAL_ON, RED_PACKET_PASSWORD_ON, RED_PACKET_VOICE_ON,
@@ -576,11 +581,11 @@ object SettingKeys {
     const val SCHEMA_KEY = "settings_schema"
     const val SCHEMA = 4
 
-    // —— 读：统一带默认值，不让各处各写一份默认 ——
-    fun bool(sp: SharedPreferences, d: Def): Boolean = sp.getBoolean(d.key, d.default as Boolean)
-    fun int(sp: SharedPreferences, d: Def): Int = sp.getInt(d.key, d.default as Int)
-    fun long(sp: SharedPreferences, d: Def): Long = sp.getLong(d.key, d.default as Long)
-    fun string(sp: SharedPreferences, d: Def): String = sp.getString(d.key, d.default as String) ?: (d.default as String)
+    // —— 读：统一带默认值与 ClassCastException 容错（防 QQ 9.5.0 SharedPreferencesProxy 把小 Long 存成 Int） ——
+    fun bool(sp: SharedPreferences, d: Def): Boolean = SafeSharedPreferences.wrap(sp).getBoolean(d.key, d.default as Boolean)
+    fun int(sp: SharedPreferences, d: Def): Int = SafeSharedPreferences.wrap(sp).getInt(d.key, d.default as Int)
+    fun long(sp: SharedPreferences, d: Def): Long = SafeSharedPreferences.wrap(sp).getLong(d.key, d.default as Long)
+    fun string(sp: SharedPreferences, d: Def): String = SafeSharedPreferences.wrap(sp).getString(d.key, d.default as String) ?: (d.default as String)
 
     /**
      * 文本 → 规范化的值（`setopt` 与主存回灌共用）。不合法返回 null 并且**不写**：

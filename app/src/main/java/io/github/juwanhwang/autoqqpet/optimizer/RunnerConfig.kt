@@ -208,6 +208,7 @@ data class RunnerConfig(
     val cardTrack: String = CardCollectPolicy.Track.WORK.key,
     val cardCareer: Long = 0L,
     val cardSchoolStage: Int = 0,
+    val cardSchoolGrade: Int = 0,
     val cardStudyAttr: String = FATIGUE_ATTR_AUTO,
     val cardStudyGraduateOn: Boolean = true,
     val cardStrategy: String = CardCollectPolicy.Strategy.SHORTEST.key,
@@ -337,6 +338,7 @@ data class RunnerConfig(
             track = CardCollectPolicy.Track.of(cardTrack),
             targetCareerType = cardCareer.coerceAtLeast(0L),
             targetSchoolStage = cardSchoolStage.coerceAtLeast(0),
+            targetSchoolGrade = if (cardSchoolStage > 0) cardSchoolGrade.coerceAtLeast(0) else 0,
             studyAttr = cardStudyAttr.ifBlank { FATIGUE_ATTR_AUTO },
             studyGraduateOn = cardStudyGraduateOn,
             strategy = CardCollectPolicy.Strategy.of(cardStrategy),
@@ -537,6 +539,7 @@ data class RunnerConfig(
                 cardTrack = K.string(sp, K.CARD_TRACK),
                 cardCareer = K.long(sp, K.CARD_CAREER),
                 cardSchoolStage = K.int(sp, K.CARD_SCHOOL_STAGE),
+                cardSchoolGrade = K.int(sp, K.CARD_SCHOOL_GRADE),
                 cardStudyAttr = K.string(sp, K.CARD_STUDY_ATTR),
                 cardStudyGraduateOn = K.bool(sp, K.CARD_STUDY_GRADUATE_ON),
                 cardStrategy = K.string(sp, K.CARD_STRATEGY),
@@ -557,7 +560,7 @@ data class RunnerConfig(
             "雇佣喂食=${hireFeed.summary()} " +
             "开职业=${careerTarget.key}/${careerAfterDone}/${careerPrevMode}${if (careerHiddenPushTired) "/疲惫强推" else ""} " +
             "冲榜=${rankTrack.key}/${rankAfterDone}/${rankPrevMode}${if (rankPkOn) "/带PK" else ""}${if (rankTurboOn) "/极致" else ""}${if (rankTargetWeekMonday > 0) "/周=$rankTargetWeekMonday" else ""} " +
-            "纪念册=${cardTrack}/${if (cardCareer > 0) "职业=$cardCareer" else "职业自动"}/${if (cardSchoolStage > 0) "学园=$cardSchoolStage" else "学园自动"}/$cardStudyAttr/冲毕业=$cardStudyGraduateOn/$cardStrategy/免费刷=$cardFreeRefresh/券刷=$cardTicketRefresh/$cardAfterDone " +
+            "纪念册=${cardTrack}/${if (cardCareer > 0) "职业=$cardCareer" else "职业自动"}/${if (cardSchoolStage > 0) "学园=$cardSchoolStage${if (cardSchoolGrade > 0) "-${cardSchoolGrade}年级" else ""}" else "学园自动"}/$cardStudyAttr/冲毕业=$cardStudyGraduateOn/$cardStrategy/免费刷=$cardFreeRefresh/券刷=$cardTicketRefresh/$cardAfterDone " +
             "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"} " +
             "大小号联动=${if (!linkOn) "关" else when (linkConfig.normalizedRole) {
                 AccountLinkPolicy.ROLE_MAIN -> "开(大号 伙伴=${linkConfig.partnerUinSet().size}/$linkPartnerRecallMode)"

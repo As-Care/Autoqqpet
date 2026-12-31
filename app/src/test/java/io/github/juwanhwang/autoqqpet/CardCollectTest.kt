@@ -846,6 +846,7 @@ class CardCollectTest {
             .putString(SettingKeys.CARD_TRACK.key, "both")
             .putLong(SettingKeys.CARD_CAREER.key, 6L)
             .putInt(SettingKeys.CARD_SCHOOL_STAGE.key, 3)
+            .putInt(SettingKeys.CARD_SCHOOL_GRADE.key, 2)
             .putString(SettingKeys.CARD_STUDY_ATTR.key, "智力")
             .putBoolean(SettingKeys.CARD_STUDY_GRADUATE_ON.key, false)
             .putString(SettingKeys.CARD_STRATEGY.key, "most_missing")
@@ -862,6 +863,8 @@ class CardCollectTest {
         assertEquals(CardCollectPolicy.Track.BOTH, cfg.cardCollectConfig.track)
         assertEquals(6L, cfg.cardCareer)
         assertEquals(3, cfg.cardSchoolStage)
+        assertEquals(2, cfg.cardSchoolGrade)
+        assertEquals(2, cfg.cardCollectConfig.targetSchoolGrade)
         assertEquals("智力", cfg.cardStudyAttr)
         assertFalse(cfg.cardStudyGraduateOn)
         assertEquals("most_missing", cfg.cardStrategy)
@@ -896,19 +899,47 @@ class CardCollectTest {
                 totalGroups = 140,
                 track = "both",
                 targetSchoolStage = 3,
+                targetSchoolGrade = 2,
                 activeSchoolStage = 3,
+                activeSchoolGrade = 2,
                 activeSchoolName = "高级学园",
-                activeGradeName = "2年级",
+                activeGradeName = "二年级",
                 studyAlbumCollected = 14,
-                studyAlbumTotal = 20,
+                studyAlbumTotal = 18,
                 studyTotalCollected = 42,
                 studyTotalCards = 80,
                 studyDiplomasCollected = 2,
                 studyDiplomasTotal = 4,
-                studyOffers = listOf(CardCollectPolicy.OfferCardBrief("逻辑推演", 15, 1, 2, false)),
+                studyOffers = listOf(CardCollectPolicy.OfferCardBrief("逻辑推演", 15, 2, 3, false)),
                 studySchools = listOf(
-                    CardCollectPolicy.StudySchoolProgress(1, "初级学园", 20, 20, diplomaUnlocked = true, hasDiploma = true, unlocked = true),
-                    CardCollectPolicy.StudySchoolProgress(3, "高级学园", 14, 20, diplomaUnlocked = false, hasDiploma = true, unlocked = true),
+                    CardCollectPolicy.StudySchoolProgress(
+                        stage = 1,
+                        schoolName = "初级学园",
+                        collected = 20,
+                        total = 20,
+                        diplomaUnlocked = true,
+                        hasDiploma = true,
+                        unlocked = true,
+                        exact = true,
+                        totalGroups = 7,
+                        grades = listOf(
+                            CardCollectPolicy.StudyGradeProgress(1, "一年级", "st_1_1", 9, 9, 3, exact = true, unlocked = true),
+                        ),
+                    ),
+                    CardCollectPolicy.StudySchoolProgress(
+                        stage = 3,
+                        schoolName = "高级学园",
+                        collected = 14,
+                        total = 20,
+                        diplomaUnlocked = false,
+                        hasDiploma = true,
+                        unlocked = true,
+                        exact = true,
+                        totalGroups = 7,
+                        grades = listOf(
+                            CardCollectPolicy.StudyGradeProgress(2, "二年级", "st_3_2", 14, 18, 6, exact = true, unlocked = true),
+                        ),
+                    ),
                 ),
             )
         }
@@ -930,20 +961,28 @@ class CardCollectTest {
         assertEquals(23, cs.albumTotal)
         assertEquals(140, cs.totalGroups)
         assertEquals(3, cs.targetSchool)
+        assertEquals(2, cs.targetSchoolGrade)
         assertEquals(3, cs.activeSchool)
+        assertEquals(2, cs.activeSchoolGrade)
         assertEquals("高级学园", cs.activeSchoolName)
-        assertEquals("2年级", cs.activeGradeName)
+        assertEquals("二年级", cs.activeGradeName)
         assertEquals(14, cs.studyAlbumCollected)
-        assertEquals(20, cs.studyAlbumTotal)
+        assertEquals(18, cs.studyAlbumTotal)
         assertEquals(42, cs.studyTotalCollected)
         assertEquals(80, cs.studyTotalCards)
         assertEquals(2, cs.studyDiplomasCollected)
         assertEquals(4, cs.studyDiplomasTotal)
         assertEquals(1, cs.studyOffers.size)
         assertEquals("逻辑推演", cs.studyOffers.single().name)
+        assertEquals(2, cs.studyOffers.single().collected)
+        assertEquals(3, cs.studyOffers.single().maxCount)
         assertEquals(2, cs.studySchools.size)
         assertTrue(cs.studySchools[0].isComplete)
+        assertEquals(1, cs.studySchools[0].grades.size)
+        assertTrue(cs.studySchools[0].gradeProgress(1)?.isComplete == true)
         assertFalse(cs.studySchools[1].isComplete)
+        assertEquals(14, cs.studySchools[1].gradeProgress(2)?.collected)
+        assertEquals(18, cs.studySchools[1].gradeProgress(2)?.total)
         assertEquals(1, cs.todayDrops)
         assertEquals("缝补帆布包（鎏金）", cs.lastDropText)
         assertEquals(1, cs.offers.size)
@@ -958,13 +997,13 @@ class CardCollectTest {
 
     @Test
     fun parseStudyCollectionListAndDetailWithGraduationDiploma() {
-        // 模拟 QQ 9.3.95 0x9fbf_0(tab=1) 回包：含分区毕业证书 f6(o5/d) 与各年级结课证书 f3[](o5/a)
+        // 模拟 QQ 9.3.95+ 0x9fbf_0(tab=1) 回包：含分区毕业证书 f6(o5/d) 与各年级课程组数 f3[](o5/a)，每门课 3 张单卡（纪念/珍藏/鎏金）
         val studyListPb = pb {
             msg(1) {
                 str(1, "初级学园")
                 num(2, 1)
-                msg(3) { str(1, "study_1_1"); str(2, "1年级"); num(4, 1); num(6, 5); num(7, 5) }
-                msg(3) { str(1, "study_1_2"); str(2, "2年级"); num(4, 1); num(6, 6); num(7, 6) }
+                msg(3) { str(1, "study_1_1"); str(2, "一年级"); num(4, 1); num(6, 3); num(7, 3) }
+                msg(3) { str(1, "study_1_2"); str(2, "二年级"); num(4, 1); num(6, 0); num(7, 6) }
                 msg(6) {
                     str(1, "dip_1")
                     num(2, V2701Proto.CARD_TYPE_GRADUATION_CERT.toLong())
@@ -976,7 +1015,7 @@ class CardCollectTest {
             msg(1) {
                 str(1, "中级学园")
                 num(2, 2)
-                msg(3) { str(1, "study_2_1"); str(2, "1年级"); num(4, 1); num(6, 3); num(7, 8) }
+                msg(3) { str(1, "study_2_1"); str(2, "1年级"); num(4, 1); num(6, 2); num(7, 2) }
                 msg(6) {
                     str(1, "dip_2")
                     num(2, V2701Proto.CARD_TYPE_GRADUATION_CERT.toLong())
@@ -994,32 +1033,32 @@ class CardCollectTest {
         assertFalse(list.sections[1].diplomaUnlocked)
         assertEquals("初级学园毕业证书", list.sections[0].specialCard?.name)
 
-        // 学习页签每门课对应 1 张结课证书，绝不得乘以 3
-        assertEquals(1, CardCollectPolicy.resolveCardsPerGroup(list, emptyMap()))
-        val schools = CardCollectPolicy.aggregateStudySchools(list)
-        assertEquals(2, schools.size)
-        assertEquals(1, schools[0].stage)
-        assertEquals(11, schools[0].collected)
-        assertEquals(11, schools[0].total)
-        assertTrue(schools[0].isComplete)
-        assertEquals(2, schools[1].stage)
-        assertEquals(3, schools[1].collected)
-        assertEquals(8, schools[1].total)
-        assertFalse(schools[1].isComplete)
+        // 学习页签默认每门课 3 张单卡（纪念/珍藏/鎏金）：未拉取 0x9fc0_0 详情前，有收集的年级标记 exact=false，绝不把 3/3 组误判为 9/9 单卡已齐
+        assertEquals(3, CardCollectPolicy.resolveCardsPerGroup(list, emptyMap()))
+        val unverified = CardCollectPolicy.aggregateStudySchools(list)
+        assertEquals(2, unverified.size)
+        assertEquals(1, unverified[0].stage)
+        assertEquals(27, unverified[0].total) // (3 + 6) × 3
+        assertFalse("未拉取 0x9fc0_0 单卡明细前不得误判学园集齐", unverified[0].isComplete)
+        assertFalse(unverified[0].gradeProgress(1)!!.exact)
+        assertTrue("0 收集年级零发包直接精确 0/18", unverified[0].gradeProgress(2)!!.exact)
+        assertEquals(0, unverified[0].gradeProgress(2)!!.collected)
+        assertEquals(18, unverified[0].gradeProgress(2)!!.total)
 
-        val totals = CardCollectPolicy.aggregateStudyAll(schools)
-        assertEquals(14, totals.collected)
-        assertEquals(19, totals.total)
-        assertEquals(1, totals.diplomasCollected)
-        assertEquals(2, totals.diplomasTotal)
-        assertFalse(totals.isComplete)
-
-        // 0x9fc0_0 单册详情同步解析 f6 特殊证书
-        val detailPb = pb {
+        // 0x9fc0_0 单册详情：每门课 3 张单卡（纪念/珍藏/鎏金），含 f6 毕业证书
+        val grade1DetailPb = studyAlbumDetailPb(
+            title = "一年级",
+            courses = listOf(
+                Triple("基础跨栏", 3, ""),
+                Triple("图形分类", 3, ""),
+                Triple("色彩搭配", 2, ""), // 纪念✓ 珍藏✓ 鎏金✗
+            ),
+        )
+        val grade21DetailPb = pb {
             num(1, V2701Proto.COLLECTION_TAB_STUDY.toLong())
             str(2, "中级学园")
-            num(4, 3)
-            num(5, 8)
+            num(4, 2)
+            num(5, 2)
             msg(6) {
                 str(1, "dip_2")
                 num(2, V2701Proto.CARD_TYPE_GRADUATION_CERT.toLong())
@@ -1027,20 +1066,54 @@ class CardCollectTest {
                 num(5, 0)
             }
             msg(7) {
-                str(1, "c1")
-                msg(5) { str(1, "cert_1"); num(2, 1); str(3, "基础格斗"); num(5, 1) }
+                str(1, "基础格斗")
+                msg(5) { str(1, "c1_1"); num(2, 1); str(3, "基础格斗"); num(5, 1); num(6, 1101) }
+                msg(5) { str(1, "c1_2"); num(2, 1); str(3, "基础格斗"); num(5, 1); num(6, 1102) }
+                msg(5) { str(1, "c1_3"); num(2, 1); str(3, "基础格斗"); num(5, 1); num(6, 1103) }
             }
             msg(7) {
-                str(1, "c2")
-                msg(5) { str(1, "cert_2"); num(2, 1); str(3, "进阶拳法"); num(5, 0) }
+                str(1, "进阶拳法")
+                msg(5) { str(1, "c2_1"); num(2, 1); str(3, "进阶拳法"); num(5, 1); num(6, 1101) }
+                msg(5) { str(1, "c2_2"); num(2, 1); str(3, "进阶拳法"); num(5, 0); num(6, 1102) }
+                msg(5) { str(1, "c2_3"); num(2, 1); str(3, "进阶拳法"); num(5, 0); num(6, 1103) }
             }
         }
-        val det = OutdoorV2701Parser.collectionDetail(detailPb, "study_2_1")
-        assertNotNull(det)
-        assertEquals(1, det!!.collectedCards)
-        assertEquals(2, det.totalCards)
-        assertEquals("中级学园毕业证书", det.specialCard?.name)
-        assertTrue(det.specialCard?.isGraduationCert == true)
+        val det1 = OutdoorV2701Parser.collectionDetail(grade1DetailPb, "study_1_1")!!
+        val det2 = OutdoorV2701Parser.collectionDetail(grade21DetailPb, "study_2_1")!!
+        assertEquals(8, det1.collectedCards)
+        assertEquals(9, det1.totalCards)
+        assertEquals(listOf("鎏金"), det1.findCourseGroup("色彩搭配")!!.missingQualityLabels())
+        assertEquals(4, det2.collectedCards)
+        assertEquals(6, det2.totalCards)
+        assertEquals("中级学园毕业证书", det2.specialCard?.name)
+        assertTrue(det2.specialCard?.isGraduationCert == true)
+
+        val exactSchools = CardCollectPolicy.aggregateStudySchools(list, mapOf("study_1_1" to det1, "study_2_1" to det2))
+        assertEquals(8, exactSchools[0].collected)
+        assertEquals(27, exactSchools[0].total)
+        assertTrue(exactSchools[0].exact)
+        assertEquals(8, exactSchools[0].gradeProgress(1)!!.collected)
+        assertEquals(9, exactSchools[0].gradeProgress(1)!!.total)
+        assertFalse(exactSchools[0].gradeProgress(1)!!.isComplete)
+        assertEquals(4, exactSchools[1].collected)
+        assertEquals(6, exactSchools[1].total)
+        assertTrue(exactSchools[1].exact)
+
+        val totals = CardCollectPolicy.aggregateStudyAll(exactSchools)
+        assertEquals(12, totals.collected)
+        assertEquals(33, totals.total)
+        assertEquals(1, totals.diplomasCollected)
+        assertEquals(2, totals.diplomasTotal)
+        assertTrue(totals.exact)
+        assertFalse(totals.isComplete)
+
+        // 年级名解析覆盖中文（一年级..十六年级）、阿拉伯数字与 albumId 尾缀
+        assertEquals(1, V2701AlbumSummary.parseStudyGrade("一年级"))
+        assertEquals(5, V2701AlbumSummary.parseStudyGrade("五年级"))
+        assertEquals(10, V2701AlbumSummary.parseStudyGrade("十年级"))
+        assertEquals(16, V2701AlbumSummary.parseStudyGrade("十六年级"))
+        assertEquals(3, V2701AlbumSummary.parseStudyGrade("3年级"))
+        assertEquals(4, V2701AlbumSummary.parseStudyGrade("", "study_1_4"))
 
         // 结算掉落证书类型文案区分结课证书 / 毕业证书
         val dropCourse = V2701DroppedCard("study_2_1", "cert_2", "", 0, V2701Proto.CARD_TYPE_COURSE_CERT)
@@ -1050,37 +1123,46 @@ class CardCollectTest {
     }
 
     @Test
-    fun studyAlbumCollectionUnfinishedThenGraduationThenComplete() {
+    fun studyAlbumCollectionUnfinishedThenThreeTierCardsThenGraduationThenComplete() {
         val started = mutableListOf<String>()
         var allCoursesFinished = false
+        var basicCardCount = 1 // 基础体能已解锁卡数（0..3）
+        var creditCardCount = 3 // 强化特训已解锁卡数（0..3）
         var gradeGraduated = false
 
         val studyListPb = pb {
             msg(1) {
                 str(1, "初级学园")
                 num(2, 1)
-                msg(3) { str(1, "st_1_1"); str(2, "1年级"); num(4, 1); num(6, 1); num(7, 2) }
+                msg(3) { str(1, "st_1_1"); str(2, "一年级"); num(4, 1); num(6, 2); num(7, 2) }
                 msg(6) { str(1, "dip_1"); num(2, 2); str(3, "初级学园毕业证书"); num(5, 0) }
             }
         }
 
-        val svc = createMockService("98801", "pet_98801", started) { cmd, body ->
+        val svc = createMockService("98801", "pet_98801", started) { cmd, _ ->
             when (cmd) {
                 Commands.COLLECTION_V2701_LIST.name -> studyListPb
+                Commands.COLLECTION_V2701_DETAIL.name -> studyAlbumDetailPb(
+                    title = "一年级",
+                    courses = listOf(
+                        Triple("基础体能", basicCardCount, ""),
+                        Triple("强化特训", creditCardCount, ""),
+                    ),
+                )
                 Commands.STUDY_V2701_CATALOG.name -> pb {
                     msg(1) {
                         str(1, "初级学园")
                         num(6, 1)
                         msg(2) {
-                            str(1, "1年级"); num(2, 0); num(3, if (gradeGraduated) 1 else 0)
+                            str(1, "一年级"); num(2, 0); num(3, if (gradeGraduated) 1 else 0)
                             num(4, if (gradeGraduated) 100 else 60); num(5, 100); num(6, 1)
                         }
                         msg(3) {
-                            str(1, "1年级"); num(2, 0); num(3, if (gradeGraduated) 1 else 0)
+                            str(1, "一年级"); num(2, 0); num(3, if (gradeGraduated) 1 else 0)
                             num(4, if (gradeGraduated) 100 else 60); num(5, 100); num(6, 1)
                         }
                     }
-                    // 课程 A：未结课（1/2，差 1 节拿结课证书，15 分钟）
+                    // 课程 A：初始未结课（1/2，15 分钟）
                     msg(10) {
                         str(1, "基础体能")
                         str(3, "ev_course_unfinished")
@@ -1098,7 +1180,7 @@ class CardCollectTest {
                             msg(30) { num(22, 1); str(24, if (allCoursesFinished) "进阶学习" else "去学习") }
                         }
                     }
-                    // 课程 B：已结课但学分时薪最高（45 分钟 +90 学分 = 120/h，冲毕业证书首选）
+                    // 课程 B：已结课且 3/3 已集齐，学分时薪最高（45 分钟 +90 学分 = 120/h，冲毕业证书首选）
                     msg(10) {
                         str(1, "强化特训")
                         str(3, "ev_course_credit")
@@ -1123,7 +1205,7 @@ class CardCollectTest {
             override fun scheduleAfter(delayMillis: Long, tag: String) {}
         }
 
-        // 1) 有未结课课程 → 优先选「基础体能」拿结课证书
+        // 1) 有未结课课程 → 优先选「基础体能」拿首张纪念卡并解锁后续课程
         val view1 = RunnerView().apply { v2701Enabled = true }
         val r1 = AutoRunner(
             svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
@@ -1136,9 +1218,26 @@ class CardCollectTest {
         assertEquals("study", view1.cardSnapshot?.track)
         assertEquals("初级学园", view1.cardSnapshot?.activeSchoolName)
         assertEquals(2, view1.cardSnapshot?.studyOffers?.size)
+        assertEquals(1, view1.cardSnapshot?.studyOffers?.first { it.name == "基础体能" }?.collected)
+        assertEquals(3, view1.cardSnapshot?.studyOffers?.first { it.name == "基础体能" }?.maxCount)
 
-        // 2) 全部课程已结课，但尚未毕业且开启冲毕业 → 改选最高学分时薪课程「强化特训」冲毕业证书
+        // 2) 全部课程已结课，但「基础体能」仅 2/3（缺鎏金）→ Phase 1.5 必须继续进阶学习「基础体能」，绝不能跳过或提前冲毕业！
         allCoursesFinished = true
+        basicCardCount = 2
+        val view15 = RunnerView().apply { v2701Enabled = true }
+        val r15 = AutoRunner(
+            svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
+            RunnerConfig(cardMode = true, cardTrack = "study", cardSchoolStage = 1, cardStudyGraduateOn = false),
+            {}, Alerts(), view15,
+        )
+        val st15 = r15.runCardCollectTick(snap, minuteOfDayOverride = 600)
+        assertEquals("started:study:基础体能", st15)
+        assertEquals("已结课但仅 2/3（缺鎏金）时必须继续进阶复学补齐三档卡", "ev_course_unfinished", started.lastOrNull())
+        assertTrue(view15.cardSnapshot?.reason.orEmpty().contains("2/3"))
+        assertTrue(view15.cardSnapshot?.reason.orEmpty().contains("缺鎏金"))
+
+        // 3) 全部课程三档纪念卡均已 3/3，但尚未毕业且开启冲毕业 → 改选最高学分时薪课程「强化特训」冲毕业证书
+        basicCardCount = 3
         val r2 = AutoRunner(
             svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
             RunnerConfig(cardMode = true, cardTrack = "study", cardSchoolStage = 1, cardStudyGraduateOn = true),
@@ -1146,9 +1245,9 @@ class CardCollectTest {
         )
         val st2 = r2.runCardCollectTick(snap, minuteOfDayOverride = 600)
         assertEquals("started:study:强化特训", st2)
-        assertEquals("课程全结课但未毕业时应修最高学分课冲毕业证", "ev_course_credit", started.lastOrNull())
+        assertEquals("课程三档卡全齐但未毕业时应修最高学分课冲毕业证", "ev_course_credit", started.lastOrNull())
 
-        // 3) 关闭「未毕业继续修学分冲毕业证」且全部课程已结课 → 立即判定完成并自动切回原模式
+        // 4) 关闭「未毕业继续修学分冲毕业证」且全部课程已 3/3 → 立即判定完成并自动切回原模式
         var switchedTo = ""
         val r3 = AutoRunner(
             svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
@@ -1163,7 +1262,7 @@ class CardCollectTest {
         assertEquals("card-switched:preset", st3)
         assertEquals("preset", switchedTo)
 
-        // 4) 指定尚未解锁的高级学园（stage=3，当前最高仅 stage=1）→ 优雅暂缓并给出明确原因，不崩不误判集齐
+        // 5) 指定尚未解锁的高级学园（stage=3，当前最高仅 stage=1）→ 优雅暂缓并给出明确原因，不崩不误判集齐
         val view4 = RunnerView().apply { v2701Enabled = true }
         val r4 = AutoRunner(
             svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
@@ -1203,7 +1302,16 @@ class CardCollectTest {
                     val tab = ProtoBuf.firstVarint(ProtoBuf.parseMessage(body), 2, 2L).toInt()
                     if (tab == V2701Proto.COLLECTION_TAB_STUDY) studyListPb else workListPb
                 }
-                Commands.COLLECTION_V2701_DETAIL.name -> if (workDone) workDetailFullPb else workDetailPartialPb
+                Commands.COLLECTION_V2701_DETAIL.name -> {
+                    val albumId = ProtoBuf.firstString(ProtoBuf.parseMessage(body), 2).trim()
+                    if (albumId == "st_1") {
+                        studyAlbumDetailPb("1年级", listOf(Triple("色彩启蒙", if (studyDone) 3 else 0, "")))
+                    } else if (workDone) {
+                        workDetailFullPb
+                    } else {
+                        workDetailPartialPb
+                    }
+                }
                 Commands.STUDY_V2701_CATALOG.name -> pb {
                     msg(1) {
                         str(1, "初级学园"); num(6, 1)
@@ -1544,6 +1652,10 @@ class CardCollectTest {
         val svc = createMockService("98811", "pet_98811", started) { cmd, _ ->
             when (cmd) {
                 Commands.COLLECTION_V2701_LIST.name -> studyListWithoutDiploma
+                Commands.COLLECTION_V2701_DETAIL.name -> studyAlbumDetailPb(
+                    title = "1年级",
+                    courses = listOf(Triple("高分冲刺课", 3, "")),
+                )
                 Commands.STUDY_V2701_CATALOG.name -> studyCatalogUngraduated
                 else -> ByteArray(0)
             }
@@ -1678,6 +1790,211 @@ class CardCollectTest {
     // =========================================================================
     // Helpers
     // =========================================================================
+
+    @Test
+    fun studyThreeTierCardsAndSpecificGradeSelectorEndToEnd() {
+        val started = mutableListOf<String>()
+        var colorCards = 2 // 色彩搭配：纪念✓ 珍藏✓ 鎏金✗（已结课进阶学习）
+
+        val studyListPb = pb {
+            msg(1) {
+                str(1, "初级学园"); num(2, 1)
+                msg(3) { str(1, "st_1_1"); str(2, "一年级"); num(4, 1); num(6, 3); num(7, 3) }
+                msg(3) { str(1, "st_1_2"); str(2, "二年级"); num(4, 1); num(6, 1); num(7, 2) }
+                msg(3) { str(1, "st_1_5"); str(2, "五年级"); num(4, 0); num(6, 0); num(7, 15) }
+            }
+        }
+        val grade1CatalogPb = pb {
+            msg(1) {
+                str(1, "初级学园"); num(6, 1)
+                msg(2) { str(1, "一年级"); num(2, 0); num(3, 1); num(4, 100); num(5, 100); num(6, 1) }
+                msg(2) { str(1, "二年级"); num(2, 0); num(3, 0); num(4, 20); num(5, 100); num(6, 2) }
+                msg(2) { str(1, "五年级"); num(2, 1); num(3, 0); num(4, 0); num(5, 100); num(6, 5) }
+                msg(3) { str(1, "一年级"); num(2, 0); num(3, 1); num(4, 100); num(5, 100); num(6, 1) }
+            }
+            // 三门课全部已结课，基础跨栏/图形分类 3/3 已齐，色彩搭配 2/3 缺鎏金
+            msg(10) {
+                str(1, "基础跨栏"); str(3, "ev_g1_hurdle"); num(4, 0); num(5, 2)
+                msg(10) {
+                    str(13, "10分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, 20) } }
+                    msg(14) { num(1, 2); num(2, 2); num(4, 1) }
+                    msg(30) { num(22, 1); str(24, "进阶学习") }
+                }
+            }
+            msg(10) {
+                str(1, "图形分类"); str(3, "ev_g1_shape"); num(4, 0); num(5, 1)
+                msg(10) {
+                    str(13, "10分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, 20) } }
+                    msg(14) { num(1, 2); num(2, 2); num(4, 1) }
+                    msg(30) { num(22, 1); str(24, "进阶学习") }
+                }
+            }
+            msg(10) {
+                str(1, "色彩搭配"); str(3, "ev_g1_color"); num(4, 0); num(5, 3)
+                msg(10) {
+                    str(13, "10分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, 20) } }
+                    msg(14) { num(1, 2); num(2, 2); num(4, 1) }
+                    msg(30) { num(22, 1); str(24, "进阶学习") }
+                }
+            }
+        }
+        val grade2CatalogPb = pb {
+            msg(1) {
+                str(1, "初级学园"); num(6, 1)
+                msg(2) { str(1, "一年级"); num(2, 0); num(3, 1); num(4, 100); num(5, 100); num(6, 1) }
+                msg(2) { str(1, "二年级"); num(2, 0); num(3, 0); num(4, 20); num(5, 100); num(6, 2) }
+                msg(2) { str(1, "五年级"); num(2, 1); num(3, 0); num(4, 0); num(5, 100); num(6, 5) }
+                msg(3) { str(1, "二年级"); num(2, 0); num(3, 0); num(4, 20); num(5, 100); num(6, 2) }
+            }
+            msg(10) {
+                str(1, "礼盒包装"); str(3, "ev_g2_gift"); num(4, 0); num(5, 3)
+                msg(10) {
+                    str(13, "30分钟")
+                    msg(11) { msg(2) { str(1, "金币"); num(3, 40) } }
+                    msg(14) { num(1, 0); num(2, 2); num(4, 0) }
+                    msg(30) { num(22, 1); str(24, "去学习") }
+                }
+            }
+        }
+
+        val svc = createMockService("98815", "pet_98815", started) { cmd, body ->
+            when (cmd) {
+                Commands.COLLECTION_V2701_LIST.name -> studyListPb
+                Commands.COLLECTION_V2701_DETAIL.name -> {
+                    val albId = ProtoBuf.firstString(ProtoBuf.parseMessage(body), 2).trim()
+                    when (albId) {
+                        "st_1_1" -> studyAlbumDetailPb(
+                            title = "一年级",
+                            courses = listOf(
+                                Triple("基础跨栏", 3, ""),
+                                Triple("图形分类", 3, ""),
+                                Triple("色彩搭配", colorCards, ""),
+                            ),
+                        )
+                        "st_1_2" -> studyAlbumDetailPb(
+                            title = "二年级",
+                            courses = listOf(
+                                Triple("礼盒包装", 0, ""),
+                                Triple("盆栽种植", 1, ""),
+                            ),
+                        )
+                        else -> ByteArray(0)
+                    }
+                }
+                Commands.STUDY_V2701_CATALOG.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    val forceHighest = ProtoBuf.firstVarint(req, 13, 0L) != 0L
+                    val grade = ProtoBuf.firstVarint(req, 12, 0L).toInt()
+                    when {
+                        forceHighest -> grade2CatalogPb
+                        grade == 1 -> grade1CatalogPb
+                        grade == 2 || grade == 0 -> grade2CatalogPb
+                        else -> ByteArray(0) // 五年级未解锁
+                    }
+                }
+                else -> ByteArray(0)
+            }
+        }
+        val sched = object : Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) {}
+            override fun scheduleAfter(delayMillis: Long, tag: String) {}
+        }
+        val snap = Snapshot(2000, 100, 100, 0, emptyList(), emptyList(), 10, 10)
+
+        // 1) 预览指定「初级学园 · 一年级」：展示精确单卡 8/9 及 3 门课的 0/3 进度芯片（色彩搭配 2/3、另两门已齐）
+        val prevView = RunnerView().apply { v2701Enabled = true }
+        val rPrev = AutoRunner(
+            svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
+            RunnerConfig(cardMode = true, cardTrack = "study", cardSchoolStage = 1, cardSchoolGrade = 1),
+            {}, Alerts(), prevView,
+        )
+        assertTrue(rPrev.refreshCardPreviewNow(forceFetch = true))
+        val ps = prevView.cardSnapshot!!
+        assertEquals(1, ps.targetSchoolStage)
+        assertEquals(1, ps.targetSchoolGrade)
+        assertEquals(1, ps.activeSchoolGrade)
+        assertEquals("一年级", ps.activeGradeName)
+        assertEquals(8, ps.studyAlbumCollected)
+        assertEquals(9, ps.studyAlbumTotal)
+        assertEquals("collecting", ps.phase)
+        assertEquals(3, ps.studyOffers.size)
+        val colorBrief = ps.studyOffers.first { it.name == "色彩搭配" }
+        assertEquals(2, colorBrief.collected)
+        assertEquals(3, colorBrief.maxCount)
+        assertFalse(colorBrief.isCollected)
+        assertTrue(ps.studyOffers.first { it.name == "基础跨栏" }.isCollected)
+
+        // 2) 执行「初级学园 · 一年级」：即便二年级还有未结课的礼盒包装，也严格只在一年级内挑「色彩搭配（2/3 缺鎏金）」进阶复学！
+        val rRun = AutoRunner(
+            svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
+            RunnerConfig(cardMode = true, cardTrack = "study", cardSchoolStage = 1, cardSchoolGrade = 1),
+            {}, Alerts(), RunnerView().apply { v2701Enabled = true },
+        )
+        val stRun = rRun.runCardCollectTick(snap, minuteOfDayOverride = 600)
+        assertEquals("started:study:色彩搭配", stRun)
+        assertEquals("ev_g1_color", started.lastOrNull())
+
+        // 3) 色彩搭配集齐 3/3（9/9）且一年级已毕业 → 立即判定一年级已全部集齐并切回原模式（不越界跑二年级）
+        colorCards = 3
+        var switched = ""
+        val rDone = AutoRunner(
+            svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
+            RunnerConfig(
+                cardMode = true, cardTrack = "study", cardSchoolStage = 1, cardSchoolGrade = 1,
+                cardAfterDone = "prev", cardPrevMode = "preset",
+            ),
+            {}, Alerts(), RunnerView().apply { v2701Enabled = true },
+            onCardDone = { target, _, _ -> switched = target; true },
+        )
+        val stDone = rDone.runCardCollectTick(snap, minuteOfDayOverride = 600)
+        assertEquals("card-switched:preset", stDone)
+        assertEquals("preset", switched)
+
+        // 4) 指定尚未解锁的「初级学园 · 五年级」：预览与运行都严格暂缓并提示尚未解锁，绝不静默回退到一年级
+        val lockView = RunnerView().apply { v2701Enabled = true }
+        val rLock = AutoRunner(
+            svc, DailyStore(ctx).also { it.clearPending() }, null, null, sched,
+            RunnerConfig(cardMode = true, cardTrack = "study", cardSchoolStage = 1, cardSchoolGrade = 5),
+            {}, Alerts(), lockView,
+        )
+        assertTrue(rLock.refreshCardPreviewNow(forceFetch = true))
+        assertEquals("blocked", lockView.cardSnapshot?.phase)
+        assertTrue(lockView.cardSnapshot?.reason.orEmpty().contains("尚未解锁"))
+        assertTrue(lockView.cardSnapshot?.reason.orEmpty().contains("五年级"))
+        val stLock = rLock.runCardCollectTick(snap, minuteOfDayOverride = 600)
+        assertTrue("未解锁年级应暂缓，实际=$stLock", stLock.startsWith("card-blocked:"))
+        assertTrue(stLock.contains("五年级"))
+    }
+
+    private fun studyAlbumDetailPb(
+        title: String,
+        courses: List<Triple<String, Int, String>>,
+    ): ByteArray = pb {
+        num(1, V2701Proto.COLLECTION_TAB_STUDY.toLong())
+        str(2, title)
+        num(4, courses.count { it.second > 0 }.toLong())
+        num(5, courses.size.toLong())
+        val qualities = listOf(1101L, 1102L, 1103L)
+        courses.forEachIndexed { idx, (name, unlocked, jumpUrl) ->
+            msg(7) {
+                str(1, name)
+                for (qIdx in 0 until 3) {
+                    msg(5) {
+                        str(1, "study_card_${idx}_$qIdx")
+                        num(2, V2701Proto.CARD_TYPE_COURSE_CERT.toLong())
+                        str(3, name)
+                        num(5, if (qIdx < unlocked) 1 else 0)
+                        num(6, qualities[qIdx])
+                        if (qIdx == 2 && unlocked >= 3) num(7, 1)
+                        if (jumpUrl.isNotEmpty()) str(10, jumpUrl)
+                    }
+                }
+            }
+        }
+    }
 
     private fun offer(
         id: String,

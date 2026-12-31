@@ -100,6 +100,40 @@ class RedPacketPushListenerService : NotificationListenerService() {
         }
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        if (!sp.getBoolean(SettingKeys.RED_PACKET_ON.key, false) ||
+            !sp.getBoolean(SettingKeys.RED_PACKET_PUSH_WAKE_ON.key, false)
+        ) return
+        PLog.i(TAG, "🔔 系统通知栏监听服务已连接（推送唤醒就绪）")
+        runCatching {
+            Store.appendRedPacketLog(
+                applicationContext,
+                RedPacketLogEntry.CAT_WAKE,
+                "🔔 通知栏推送监听服务已连接就绪（息屏收到 [QQ红包] 通知将即时静默唤醒 QQ）",
+                RedPacketLogEntry.SRC_APP,
+            )
+        }
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        if (!sp.getBoolean(SettingKeys.RED_PACKET_ON.key, false) ||
+            !sp.getBoolean(SettingKeys.RED_PACKET_PUSH_WAKE_ON.key, false)
+        ) return
+        PLog.w(TAG, "⚠️ 系统通知栏监听服务已断开（息屏推送唤醒将暂失效，请在系统通知使用权中复查）")
+        runCatching {
+            Store.appendRedPacketLog(
+                applicationContext,
+                RedPacketLogEntry.CAT_WAKE,
+                "⚠️ 通知栏推送监听服务已断开（可能是系统回收或权限被撤，请复查系统「通知使用权」）",
+                RedPacketLogEntry.SRC_APP,
+            )
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null || sbn.packageName != QQ_PKG) return
         val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
@@ -141,11 +175,17 @@ class RedPacketPushListenerService : NotificationListenerService() {
             extraLines = extraLines,
         )
         if (hint == null) {
-            // 若 QQ 通知被锁屏隐私/系统折叠成「你收到了一条新消息」，节流记一条提示便于用户定位
-            val joined = listOfNotNull(title, text, bigText).joinToString(" ")
+            // 若 QQ 通知被锁屏隐私/系统折叠成「你收到了一条新消息」「内容已隐藏」或纯标题无正文，节流记一条提示便于用户定位
+            val bodyJoined = listOfNotNull(text, bigText, subText).joinToString(" ").trim()
+            val joined = listOfNotNull(title, bodyJoined.takeIf { it.isNotEmpty() }).joinToString(" ").trim()
             val isSelfNotif = channelId == RedPacketPolicy.SELF_RESULT_CHANNEL_ID ||
                 sbn.id in RedPacketPolicy.SELF_RESULT_NOTIF_ID_MIN until RedPacketPolicy.SELF_RESULT_NOTIF_ID_MAX
-            if (!isSelfNotif && (joined.contains("新消息") || joined.contains("条消息"))) {
+            val looksFoldedOrHidden = joined.contains("新消息") ||
+                joined.contains("条消息") ||
+                joined.contains("隐藏") ||
+                joined.contains("锁屏") ||
+                (bodyJoined.isEmpty() && joined.isNotEmpty())
+            if (!isSelfNotif && looksFoldedOrHidden) {
                 val nowLog = System.currentTimeMillis()
                 if (nowLog - lastHiddenContentLogAtMs >= HIDDEN_CONTENT_LOG_GAP_MS) {
                     lastHiddenContentLogAtMs = nowLog
@@ -153,7 +193,7 @@ class RedPacketPushListenerService : NotificationListenerService() {
                         Store.appendRedPacketLog(
                             applicationContext,
                             RedPacketLogEntry.CAT_SKIP,
-                            "收到 QQ 通知未含 [QQ红包] 标记（${joined.take(48)}）；若开了锁屏/通知隐藏详情，推送唤醒无法识别红包",
+                            "收到 QQ 通知未含 [QQ红包] 标记（${joined.take(48)}）；若开了锁屏隐藏详情或群免打扰，推送唤醒无法识别红包",
                             RedPacketLogEntry.SRC_APP,
                         )
                     }

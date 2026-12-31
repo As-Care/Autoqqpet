@@ -34,6 +34,14 @@ object FriendCommands {
                 c.log("照顾名单=$next 模式=${p.careListMode()}")
             }
         },
+        CommandSpec("coinbaglist", Lane.CMD, "好友福袋名单 op=set|add|rm --es uins a,b --es mode wl|bl（空=不限）") { c ->
+            HostRuntime.policy?.let { p ->
+                val next = when (c.op) { "add" -> p.coinBagList() + c.uins; "rm" -> p.coinBagList() - c.uins.toSet(); else -> c.uins.toSet() }
+                p.setCoinBagList(next)
+                c.str("mode").takeIf { it.isNotEmpty() }?.let { p.setCoinBagListMode(it) }
+                c.log("好友福袋名单=$next 模式=${p.coinBagListMode()}")
+            }
+        },
         CommandSpec("friend", Lane.CMD, "（兼容旧命令）同时更新互动/PK/照顾名单 op=set|add|rm --es uins a,b --es mode wl|bl") { c ->
             HostRuntime.policy?.let { p ->
                 val next = when (c.op) { "add" -> p.friendList() + c.uins; "rm" -> p.friendList() - c.uins.toSet(); else -> c.uins.toSet() }
@@ -97,7 +105,7 @@ object FriendCommands {
             HostRuntime.sendStatus(HostRuntime.lastState, heartbeat = true)
             c.log("👣 本轮踩了 $n 人")
         },
-        CommandSpec("lists", Lane.CMD, "打印各名单与模式") { c -> HostRuntime.policy?.let { c.log("PK名单=${it.pkList()}（${it.pkListMode()}） 照顾名单=${it.careList()}（${it.careListMode()}） 雇佣名单=${it.hireList()}（${it.hireListMode()}） 火花名单=${it.sparkBlacklist()}（${it.sparkListMode()}）") } },
+        CommandSpec("lists", Lane.CMD, "打印各名单与模式") { c -> HostRuntime.policy?.let { c.log("PK名单=${it.pkList()}（${it.pkListMode()}） 照顾名单=${it.careList()}（${it.careListMode()}） 福袋名单=${it.coinBagList()}（${it.coinBagListMode()}） 雇佣名单=${it.hireList()}（${it.hireListMode()}） 火花名单=${it.sparkBlacklist()}（${it.sparkListMode()}）") } },
         CommandSpec("friendpet", Lane.CMD, "好友三属性（f1=好友 petId）--es pet") { c ->
             val s = c.service() ?: return@CommandSpec
             if (c.pet.isEmpty()) { c.log("friendpet 需要 --es pet <好友petId>"); return@CommandSpec }

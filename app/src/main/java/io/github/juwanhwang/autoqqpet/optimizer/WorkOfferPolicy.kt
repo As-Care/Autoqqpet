@@ -212,6 +212,20 @@ object WorkOfferPolicy {
             durPool to false
         }
 
+        // 开启委托自动刷新且设置了品质阈值（如「仅红色」「金色及以上」）时：
+        // 若当前板面已有达标品质的单（如红 4h），优先在达标品质池里按所选策略择优，
+        // 避免短紫/短蓝单因“净时薪更高”把已出的红单盖过，导致误判未达标继续把红单刷飞或兜底跳过红单。
+        val activePool = if (cfg.refreshEnabled &&
+            cfg.minQuality.level > V2701Proto.QUALITY_ANY &&
+            !ctx.inRankMode &&
+            !ctx.crossMidnight
+        ) {
+            val qualityMet = moodPool.filter { it.quality >= cfg.minQuality.level }
+            if (qualityMet.isNotEmpty()) qualityMet else moodPool
+        } else {
+            moodPool
+        }
+
         val strategy = effectiveStrategy(cfg, ctx)
         val comparator = Comparator<V2701WorkOffer> { a, b ->
             if (ctx.crossMidnight || ctx.preferLongest) {
@@ -233,7 +247,7 @@ object WorkOfferPolicy {
             a.eventId.compareTo(b.eventId)
         }
 
-        val best = moodPool.sortedWith(comparator).first()
+        val best = activePool.sortedWith(comparator).first()
         val bestScore = score(best, strategy, cfg, ctx.withHire)
         val reason = buildString {
             if (ctx.crossMidnight) append("跨零点最长")

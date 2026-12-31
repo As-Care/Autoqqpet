@@ -465,28 +465,209 @@ class RedPacketApi(
     /** 返回当前 QQNT `IKernelMsgService` 实例（供运行时检测重连/切号后的服务重建）。 */
     fun currentKernelMsgService(): Any? = kernelMsgService()
 
+    /** MSF 进程探测与保活结果（纯数据，便于单测与诊断日志展示）。 */
+    data class MsfProbeResult(
+        val ok: Boolean,
+        val pingOk: Boolean,
+        val bindInvoked: String = "",
+        val detail: String = "",
+    )
+
     /**
      * 轻量级零 Hook 连接保活探针（不发多余红包查询包）：
      *  1. 校验登录态与 `IKernelMsgService` 可用性；
-     *  2. 尝试通过 `MsfServiceSdk.get().bindMsfService()` 确保 `com.tencent.mobileqq:MSF` 进程绑定活跃、解冻心跳；
+     *  2. 沿 `MsfServiceSdk` 继承链与内部 proxy 反射获取远程 `IBinder` 执行 `pingBinder()`（跨进程同步 IPC 直接解冻 `com.tencent.mobileqq:MSF`），
+     *     若未连接或 ping 失败则沿父类链（含 `protected` 方法）调用 `bindMsfService` / `bindBaseService` / `startBaseService` 重绑；
      *  3. 轻量触碰 `IKernelRecentContactService` 维持 QQNT C++ 内核消息管线唤醒。
      */
     fun keepAliveKernelAndMsf(): String {
         if (!isLoggedIn()) return "not_logged_in"
         val msgOk = kernelMsgService() != null
-        val msfBound = runCatching {
+        val msfRes = runCatching {
             val sdkCls = loader.loadClass("com.tencent.mobileqq.msf.sdk.MsfServiceSdk")
-            val sdk = sdkCls.getMethod("get").invoke(null) ?: return@runCatching false
-            val bind = sdk.javaClass.methods.firstOrNull { it.name == "bindMsfService" && it.parameterTypes.isEmpty() }
-            if (bind != null) {
-                bind.invoke(sdk)
-                true
-            } else {
-                false
-            }
-        }.getOrDefault(false)
+            val sdk = sdkCls.getMethod("get").invoke(null)
+                ?: return@runCatching MsfProbeResult(ok = false, pingOk = false, detail = "sdk=null")
+            probeMsfSdk(sdk, context)
+        }.getOrElse { t ->
+            MsfProbeResult(ok = false, pingOk = false, detail = "err=${t.javaClass.simpleName}")
+        }
         val recentCount = runCatching { fetchRecentChats(withinSec = 3600L).size }.getOrDefault(-1)
-        return "msgOk=$msgOk msfBind=$msfBound recent=$recentCount"
+        val msfDesc = if (msfRes.detail.isNotEmpty()) "${msfRes.ok}(${msfRes.detail})" else "${msfRes.ok}"
+        return "msgOk=$msgOk msfBind=$msfDesc recent=$recentCount"
+    }
+
+    /**
+     * 跨 QQ 9.x 版本的 `:MSF` 进程解冻与绑定探针（支持 `protected` 父类方法与内部 `proxy` 字段）：
+     *  1. 收集 `sdk` 自身及其 `proxy` / `mProxy` / `msfServiceProxy` 候选对象；
+     *  2. 先提取底层 `IBinder`（`IBinder` / `IInterface.asBinder()`）调 `pingBinder()`：只要 `:MSF` 存活，该同步 Binder IPC 会立即将其从系统墓碑解冻；
+     *  3. 若尚未绑定或 `pingBinder()` 返回 `false`，再沿父类继承链查找 `bindMsfService` / `bindBaseService` / `startBaseService`（含无参及 `(Context)` 签名）触发重绑，
+     *     并在重绑后短等复查 `pingBinder()`。
+     */
+    internal fun probeMsfSdk(sdk: Any, ctx: Context? = null): MsfProbeResult {
+        val targets = collectMsfTargets(sdk)
+        var pingOk = pingMsfBinder(targets)
+        if (pingOk) {
+            return MsfProbeResult(ok = true, pingOk = true, detail = "ping")
+        }
+        val bindMethodNames = listOf("bindMsfService", "bindBaseService", "startBaseService", "initMsfService")
+        var invokedName = ""
+        for (target in targets) {
+            val invoked = invokeDeclaredNoArgOrContext(target, bindMethodNames, ctx)
+            if (invoked != null) {
+                invokedName = invoked
+                break
+            }
+        }
+        if (invokedName.isNotEmpty()) {
+            runCatching { Thread.sleep(150L) }
+            pingOk = pingMsfBinder(collectMsfTargets(sdk))
+            val detail = if (pingOk) "$invokedName+ping" else invokedName
+            return MsfProbeResult(ok = true, pingOk = pingOk, bindInvoked = invokedName, detail = detail)
+        }
+        // 兜底：若已连接但未暴露标准 IBinder 字段，检查 isConnected() / isServiceConnected()
+        for (target in targets) {
+            val connected = invokeDeclaredBoolean(target, listOf("isConnected", "isServiceConnected"))
+            if (connected == true) {
+                return MsfProbeResult(ok = true, pingOk = false, detail = "connected")
+            }
+        }
+        val clsNames = targets.joinToString(",") { it.javaClass.simpleName }.take(48)
+        return MsfProbeResult(ok = false, pingOk = false, detail = "no_api:$clsNames")
+    }
+
+    private fun collectMsfTargets(sdk: Any): List<Any> {
+        val list = ArrayList<Any>(4)
+        fun addUnique(obj: Any?) {
+            if (obj != null && list.none { it === obj }) list += obj
+        }
+        addUnique(sdk)
+        val proxyGetterNames = listOf("getMsfServiceProxy", "getProxy", "getServiceProxy")
+        for (name in proxyGetterNames) {
+            val v = invokeDeclaredNoArg(sdk, name)
+            addUnique(v)
+        }
+        val proxyFieldNames = listOf("proxy", "mProxy", "msfServiceProxy", "serviceProxy")
+        for (name in proxyFieldNames) {
+            addUnique(readDeclaredField(sdk, name))
+        }
+        return list
+    }
+
+    private fun pingMsfBinder(targets: List<Any>): Boolean {
+        val svcMethodNames = listOf("getService", "getBaseService", "getMsfService")
+        val svcFieldNames = listOf("baseService", "mService", "service", "iBaseService", "msfService")
+        for (target in targets) {
+            for (m in svcMethodNames) {
+                val binder = extractBinder(invokeDeclaredNoArg(target, m))
+                if (binder != null && runCatching { binder.pingBinder() }.getOrDefault(false)) return true
+            }
+            for (f in svcFieldNames) {
+                val binder = extractBinder(readDeclaredField(target, f))
+                if (binder != null && runCatching { binder.pingBinder() }.getOrDefault(false)) return true
+            }
+            // 扫描字段类型为 IInterface / IBinder 的首个非空成员（兼容混淆字段名）
+            var c: Class<*>? = target.javaClass
+            while (c != null && c != Any::class.java) {
+                for (field in runCatching { c.declaredFields }.getOrDefault(emptyArray())) {
+                    if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                    val ft = field.type
+                    if (android.os.IBinder::class.java.isAssignableFrom(ft) ||
+                        android.os.IInterface::class.java.isAssignableFrom(ft)
+                    ) {
+                        val v = runCatching {
+                            field.isAccessible = true
+                            field.get(target)
+                        }.getOrNull()
+                        val binder = extractBinder(v)
+                        if (binder != null && runCatching { binder.pingBinder() }.getOrDefault(false)) return true
+                    }
+                }
+                c = c.superclass
+            }
+        }
+        return false
+    }
+
+    private fun extractBinder(obj: Any?): android.os.IBinder? = when (obj) {
+        null -> null
+        is android.os.IBinder -> obj
+        is android.os.IInterface -> runCatching { obj.asBinder() }.getOrNull()
+        else -> runCatching {
+            val m = obj.javaClass.methods.firstOrNull { it.name == "asBinder" && it.parameterTypes.isEmpty() }
+            m?.invoke(obj) as? android.os.IBinder
+        }.getOrNull()
+    }
+
+    private fun invokeDeclaredNoArg(target: Any, methodName: String): Any? {
+        var c: Class<*>? = target.javaClass
+        while (c != null && c != Any::class.java) {
+            val m = runCatching { c.getDeclaredMethod(methodName) }.getOrNull()
+            if (m != null) {
+                return runCatching {
+                    m.isAccessible = true
+                    m.invoke(target)
+                }.getOrNull()
+            }
+            c = c.superclass
+        }
+        return null
+    }
+
+    private fun invokeDeclaredBoolean(target: Any, names: List<String>): Boolean? {
+        for (n in names) {
+            val v = invokeDeclaredNoArg(target, n)
+            if (v is Boolean) return v
+        }
+        return null
+    }
+
+    private fun invokeDeclaredNoArgOrContext(target: Any, names: List<String>, ctx: Context?): String? {
+        for (name in names) {
+            var c: Class<*>? = target.javaClass
+            while (c != null && c != Any::class.java) {
+                val noArg = runCatching { c.getDeclaredMethod(name) }.getOrNull()
+                if (noArg != null) {
+                    val ok = runCatching {
+                        noArg.isAccessible = true
+                        noArg.invoke(target)
+                        true
+                    }.getOrDefault(false)
+                    if (ok) return name
+                }
+                if (ctx != null) {
+                    val withCtx = runCatching {
+                        c.declaredMethods.firstOrNull { m ->
+                            m.name == name && m.parameterTypes.size == 1 && m.parameterTypes[0].isAssignableFrom(ctx.javaClass)
+                        }
+                    }.getOrNull()
+                    if (withCtx != null) {
+                        val ok = runCatching {
+                            withCtx.isAccessible = true
+                            withCtx.invoke(target, ctx)
+                            true
+                        }.getOrDefault(false)
+                        if (ok) return name
+                    }
+                }
+                c = c.superclass
+            }
+        }
+        return null
+    }
+
+    private fun readDeclaredField(target: Any, fieldName: String): Any? {
+        var c: Class<*>? = target.javaClass
+        while (c != null && c != Any::class.java) {
+            val f = runCatching { c.getDeclaredField(fieldName) }.getOrNull()
+            if (f != null) {
+                return runCatching {
+                    f.isAccessible = true
+                    f.get(target)
+                }.getOrNull()
+            }
+            c = c.superclass
+        }
+        return null
     }
 
     private fun kernelMsgService(): Any? {

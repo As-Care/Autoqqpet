@@ -176,6 +176,7 @@ class LiveState(context: Context) {
         val cardTrack = backend.cardTrack
         val cardCareer = backend.cardCareer
         val cardSchoolStage = backend.cardSchoolStage
+        val cardSchoolGrade = if (cardSchoolStage > 0) backend.cardSchoolGrade else 0
         val fatigueAction = backend.fatigueAction
         val heavyFatigueAction = backend.heavyFatigueAction
         val full = fullSnapshot()?.let {
@@ -183,7 +184,7 @@ class LiveState(context: Context) {
                 mode == "career" -> it.forCareerTarget(careerTarget)
                 mode == "rank" -> it.forRankTrack(rankTrack, rankTargetWeek, now)
                 mode == "card" || fatigueAction == "collect_cards" || heavyFatigueAction == "collect_cards" ->
-                    it.forCardConfig(cardTrack, cardCareer, cardSchoolStage)
+                    it.forCardConfig(cardTrack, cardCareer, cardSchoolStage, cardSchoolGrade)
                 else -> it
             }
         }
@@ -290,6 +291,7 @@ class LiveState(context: Context) {
             cardTrack = cardTrack,
             cardCareer = cardCareer,
             cardSchoolStage = cardSchoolStage,
+            cardSchoolGrade = cardSchoolGrade,
             cardStudyAttr = backend.cardStudyAttr,
             cardStudyGraduateOn = backend.cardStudyGraduateOn,
             cardStrategy = backend.cardStrategy,

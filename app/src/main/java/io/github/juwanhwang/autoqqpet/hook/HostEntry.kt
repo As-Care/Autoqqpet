@@ -123,7 +123,7 @@ object HostEntry {
         runCatching { onLoaderReady(loader) }.onFailure { PLog.w(TAG, "抓包 hook 安装失败：${it.message}") }
 
         val ctx = HostRuntime.appContext() ?: run { PLog.w(TAG, "拿不到 Application context"); return }
-        val settings = ctx.getSharedPreferences(HostRuntime.SETTINGS, Context.MODE_PRIVATE)
+        val settings = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(ctx, HostRuntime.SETTINGS)
         // 先恢复再建对象：配置与当日进度的主存在模块自有目录（QQ 重装/清数据不会连带丢）；拿不到就用本地值。
         SideStore.install(ctx)
         SideStore.onRestored = {

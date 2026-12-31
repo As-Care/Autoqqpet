@@ -721,8 +721,11 @@ object RedPacketPolicy {
 
     private fun containsRedPacketPushMarker(s: String): Boolean =
         s.contains("[QQ红包]", ignoreCase = true) ||
+            s.contains("【QQ红包】", ignoreCase = true) ||
             s.contains("[红包]") ||
+            s.contains("【红包】") ||
             s.contains("[语音红包]") ||
+            s.contains("【语音红包】") ||
             s.contains("发来一个红包") ||
             s.contains("发了一个红包") ||
             s.contains("收到一个红包")

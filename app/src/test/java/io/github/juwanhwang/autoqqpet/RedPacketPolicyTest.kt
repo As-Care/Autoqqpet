@@ -860,4 +860,28 @@ class RedPacketPolicyTest {
         assertTrue(copied.contains("[QQ/跳过] 跳过群「测试群」：命中关键词「挂」"))
         assertTrue(copied.contains("[本机/唤醒/监听] 通知栏捕获 QQ 红包推送（测试群）"))
     }
+
+    @Test
+    fun pushNotificationMatchesFullWidthChineseBrackets() {
+        val fullWidth = RedPacketPolicy.matchPushNotification(
+            packageName = "com.tencent.mobileqq",
+            channelId = "CHANNEL_ID_OTHER",
+            notificationId = 150,
+            title = "测试",
+            text = "张三: 【QQ红包】恭喜发财",
+        )
+        assertNotNull(fullWidth)
+        assertEquals("测试", fullWidth!!.peerHint)
+        assertFalse(fullWidth.isVoiceHint)
+
+        val fullWidthVoice = RedPacketPolicy.matchPushNotification(
+            packageName = "com.tencent.mobileqq",
+            channelId = "CHANNEL_ID_OTHER",
+            notificationId = 151,
+            title = "测试",
+            text = "张三: 【语音红包】新年快乐",
+        )
+        assertNotNull(fullWidthVoice)
+        assertTrue(fullWidthVoice!!.isVoiceHint)
+    }
 }

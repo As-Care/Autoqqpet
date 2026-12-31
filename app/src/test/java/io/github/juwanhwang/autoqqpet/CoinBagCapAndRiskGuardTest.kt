@@ -325,6 +325,26 @@ class CoinBagCapAndRiskGuardTest {
             FriendManager.classifyPokeRejection(10099, "账号异常暂被封控"),
         )
     }
+
+    @Test
+    fun coinBagBlacklistSkipsSelectedFriendsAndWhitelistClaimsOnlySelectedFriends() {
+        // 1) 黑名单模式：选中的 20001 / 20003 不抢，其余好友与自己名下的福袋照常领
+        ownBagIds = listOf("6400-bag-own")
+        policy.setCoinBagListMode(FriendPolicy.MODE_BL)
+        policy.setCoinBagList(listOf("20001", "20003"))
+        val openedBl = friends.coinBagRound(cap = -1, perRound = 8)
+        assertEquals(3, openedBl)
+        assertEquals(listOf("6400-bag-own", "6400-bag-b", "6400-bag-d"), snatchCalls)
+
+        // 2) 白名单模式：只抢选中的 20001 / 20003，未选中的不抢（自己名下的新福袋仍照常领）
+        snatchCalls.clear()
+        ownBagIds = listOf("6400-bag-own-2")
+        policy.setCoinBagListMode(FriendPolicy.MODE_WL)
+        policy.setCoinBagList(listOf("20001", "20003"))
+        val openedWl = friends.coinBagRound(cap = -1, perRound = 8)
+        assertEquals(3, openedWl)
+        assertEquals(listOf("6400-bag-own-2", "6400-bag-a", "6400-bag-c"), snatchCalls)
+    }
 }
 
 private fun SideTasks.Companion.resetForTestHelper() {

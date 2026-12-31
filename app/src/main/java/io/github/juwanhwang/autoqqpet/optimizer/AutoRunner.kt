@@ -1381,8 +1381,16 @@ class AutoRunner(
             daily.markConfirmedHired(target)
         }
         pre?.droppedCard?.let { card ->
+            val dropKind = when {
+                card.cardType == V2701Proto.CARD_TYPE_COURSE_CERT ||
+                    card.cardType == V2701Proto.CARD_TYPE_GRADUATION_CERT -> "study"
+                card.cardType == V2701Proto.CARD_TYPE_WORK_CARD -> "work"
+                tag == "study" -> "study"
+                tag == "work" -> "work"
+                else -> ""
+            }
             log("🎴 结算获得${card.kindLabel}：${card.displayText}")
-            daily.noteCardDrop(card.displayText)
+            daily.noteCardDrop(card.displayText, kind = dropKind)
             view.noteCardDrop(card)
             fatigueCardAllClearUntilMs = 0L
         }
@@ -5040,6 +5048,7 @@ class AutoRunner(
         data class Started(val state: String) : StudyCardStepOutcome
         data class AllComplete(
             val stage: Int,
+            val grade: Int = 0,
             val schoolName: String,
             val gradeName: String,
             val catalog: V2701StudyCatalog?,
@@ -5047,6 +5056,7 @@ class AutoRunner(
         ) : StudyCardStepOutcome
         data class Blocked(
             val stage: Int,
+            val grade: Int = 0,
             val schoolName: String,
             val gradeName: String,
             val catalog: V2701StudyCatalog?,
@@ -5131,6 +5141,95 @@ class AutoRunner(
             }
         }
         return result
+    }
+
+    /**
+     * 按需拉取 `0x9fc0_0` 学习纪念册单册精确三档卡明细（纪念/珍藏/鎏金，10 分钟内且总览点亮数未变时复用缓存；`collectedCount == 0` 跳过零发包）。
+     * 优先拉取 [priorityAlbumIds] 对应的当前目标学园/年级分册，单轮最多拉取 32 册（覆盖全部 4 所学园 31 个年级）。
+     */
+    private fun loadStudyAlbumDetails(
+        albumList: V2701AlbumList?,
+        priorityAlbumIds: Collection<String> = emptyList(),
+        force: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ): MutableMap<String, V2701AlbumDetail> {
+        if (albumList == null || albumList.albums.isEmpty()) return LinkedHashMap()
+        val priorityOrder = LinkedHashMap<String, Int>()
+        priorityAlbumIds.filter { it.isNotBlank() }.forEachIndexed { idx, id ->
+            priorityOrder.putIfAbsent(id, idx)
+        }
+        val candidates = albumList.albums
+            .filter { it.albumId.isNotBlank() && it.collectedCount > 0 }
+            .sortedBy { priorityOrder[it.albumId] ?: Int.MAX_VALUE }
+        val result = LinkedHashMap<String, V2701AlbumDetail>()
+        var fetched = 0
+        for (alb in candidates) {
+            val cached = view.studyAlbumDetails[alb.albumId]
+            val fresh = !force && cached != null &&
+                (nowMs - cached.atMs) in 0L until 10 * 60_000L &&
+                cached.summaryCollected == alb.collectedCount
+            if (fresh) {
+                result[alb.albumId] = cached.detail
+                continue
+            }
+            if (fetched < 32) {
+                fetched++
+                val detail = PetResult.read { service.outdoorV2701.collectionDetail(alb.albumId) }.getOrNull()
+                if (detail != null) {
+                    view.studyAlbumDetails[alb.albumId] = RunnerView.CachedAlbumDetail(detail, nowMs, alb.collectedCount)
+                    result[alb.albumId] = detail
+                    continue
+                }
+            }
+            if (cached != null) {
+                result[alb.albumId] = cached.detail
+            }
+        }
+        return result
+    }
+
+    /** 按目标学园/年级排好优先拉取 `0x9fc0_0` 的学习单册 ID（目标年级最先，其次目标学园其余年级）。 */
+    private fun priorityStudyAlbumIds(albumList: V2701AlbumList?, stage: Int, grade: Int): List<String> {
+        if (albumList == null || stage <= 0) return emptyList()
+        val exactMatch = ArrayList<String>()
+        val sameStage = ArrayList<String>()
+        fun collect(albums: List<V2701AlbumSummary>) {
+            albums.forEachIndexed { idx, alb ->
+                if (alb.albumId.isBlank()) return@forEachIndexed
+                val g = V2701AlbumSummary.parseStudyGrade(alb.name, alb.albumId, fallbackIndex = idx + 1)
+                if (grade > 0 && g == grade) exactMatch += alb.albumId else sameStage += alb.albumId
+            }
+        }
+        if (albumList.sections.isNotEmpty()) {
+            albumList.sections.forEachIndexed { idx, sec ->
+                if (sec.resolveSchoolStage(fallbackIndex = idx + 1) == stage) collect(sec.albums)
+            }
+        } else {
+            val grouped = albumList.albums.filter {
+                io.github.juwanhwang.autoqqpet.pet.V2701AlbumSection.resolveSchoolStage(it.sectionName, it.sectionId) == stage
+            }
+            collect(grouped)
+        }
+        return exactMatch + sameStage
+    }
+
+    /** 在 `0x9fbf_0(tab=1)` 中定位 `(stage, grade)` 对应的年级分册总览。 */
+    private fun resolveStudyGradeAlbum(albumList: V2701AlbumList?, stage: Int, grade: Int): V2701AlbumSummary? {
+        if (albumList == null || stage <= 0 || grade <= 0) return null
+        if (albumList.sections.isNotEmpty()) {
+            val sec = albumList.sections.withIndex().firstOrNull { (idx, s) ->
+                s.resolveSchoolStage(fallbackIndex = idx + 1) == stage
+            }?.value ?: return null
+            return sec.albums.withIndex().firstOrNull { (idx, alb) ->
+                V2701AlbumSummary.parseStudyGrade(alb.name, alb.albumId, fallbackIndex = idx + 1) == grade
+            }?.value
+        }
+        val list = albumList.albums.filter {
+            io.github.juwanhwang.autoqqpet.pet.V2701AlbumSection.resolveSchoolStage(it.sectionName, it.sectionId) == stage
+        }
+        return list.withIndex().firstOrNull { (idx, alb) ->
+            V2701AlbumSummary.parseStudyGrade(alb.name, alb.albumId, fallbackIndex = idx + 1) == grade
+        }?.value
     }
 
     /** 记录某职业观测到的图鉴 ID：同职业线优先保留更高阶数，避免高阶板面混出低阶委托时倒退覆盖。 */
@@ -5275,7 +5374,9 @@ class AutoRunner(
         albumDetails: Map<String, V2701AlbumDetail> = emptyMap(),
         observedCatalogs: Map<Long, V2701WorkCatalog> = emptyMap(),
         studyAlbumList: V2701AlbumList? = view.studyAlbumList,
+        studyAlbumDetails: Map<String, V2701AlbumDetail> = view.studyAlbumDetails.mapValues { it.value.detail },
         activeSchoolStage: Int = 0,
+        activeSchoolGrade: Int = 0,
         activeSchoolName: String = "",
         activeGradeName: String = "",
         activeStudyCatalog: V2701StudyCatalog? = null,
@@ -5332,40 +5433,72 @@ class AutoRunner(
 
         val studySchools = CardCollectPolicy.aggregateStudySchools(
             albumList = studyAlbumList,
-            albumDetails = view.studyAlbumDetails.mapValues { it.value.detail },
+            albumDetails = studyAlbumDetails,
         )
         val studyAll = CardCollectPolicy.aggregateStudyAll(studySchools)
+        val effectiveTargetGrade = if (config.cardSchoolStage > 0) config.cardSchoolGrade.coerceAtLeast(0) else 0
         val resolvedSchoolStage = activeSchoolStage.takeIf { it > 0 }
             ?: activeStudyCatalog?.stage?.takeIf { it > 0 }
             ?: config.cardSchoolStage
+        val resolvedSchoolGrade = activeSchoolGrade.takeIf { it > 0 }
+            ?: activeStudyCatalog?.currentGrade?.grade?.takeIf { it > 0 }
+            ?: if (resolvedSchoolStage == config.cardSchoolStage) effectiveTargetGrade else 0
         val focusSchoolRow = if (resolvedSchoolStage > 0) {
             studySchools.firstOrNull { it.stage == resolvedSchoolStage }
         } else null
+        val focusGradeRow = focusSchoolRow?.gradeProgress(resolvedSchoolGrade)
         val resolvedSchoolName = activeSchoolName.ifBlank {
             activeStudyCatalog?.schoolName?.ifBlank { focusSchoolRow?.displayTitle.orEmpty() }.orEmpty()
         }.ifBlank {
             if (resolvedSchoolStage > 0) JobCatalog.V2701Schools.nameOf(resolvedSchoolStage) else ""
         }
         val resolvedGradeName = activeGradeName.ifBlank {
-            activeStudyCatalog?.currentGrade?.name.orEmpty()
+            activeStudyCatalog?.currentGrade?.name?.ifBlank { focusGradeRow?.displayTitle.orEmpty() }.orEmpty()
+        }.ifBlank {
+            if (resolvedSchoolGrade > 0) JobCatalog.V2701Schools.chineseGradeName(resolvedSchoolGrade) else ""
         }
+        val activeGradeDetail = focusGradeRow?.albumId?.takeIf { it.isNotBlank() }?.let { studyAlbumDetails[it] }
         val studyOffersBrief = activeStudyCatalog?.offers
             ?.filter { it.eventId.isNotBlank() }
-            ?.sortedWith(
-                compareBy<V2701StudyOffer> { it.effectiveIsCompleted }
-                    .thenBy { it.locked || it.buttonText == "未解锁" }
-                    .thenBy { it.remainingLessons.takeIf { r -> r > 0 } ?: Int.MAX_VALUE }
-                    .thenBy { it.durationSec.takeIf { d -> d > 0L } ?: Long.MAX_VALUE },
-            )
             ?.map { o ->
-                CardCollectPolicy.OfferCardBrief(
-                    name = o.name,
-                    durationMin = o.durationMin,
-                    collected = o.effectiveCompletedLessons,
-                    maxCount = o.effectiveTotalLessons,
-                    isCollected = o.effectiveIsCompleted,
-                )
-            }.orEmpty()
+                val group = activeGradeDetail?.findCourseGroup(o.name, o.eventId)
+                val col: Int
+                val maxC: Int
+                val done: Boolean
+                if (group != null && group.totalCardCount > 0) {
+                    col = group.collectedCardCount
+                    maxC = group.totalCardCount
+                    done = group.isAllCollected
+                } else if (activeGradeDetail == null) {
+                    maxC = V2701AlbumSummary.DEFAULT_STUDY_CARDS_PER_GROUP
+                    col = if (o.effectiveIsCompleted) 1 else 0
+                    done = false
+                } else {
+                    col = o.effectiveCompletedLessons
+                    maxC = o.effectiveTotalLessons
+                    done = o.effectiveIsCompleted
+                }
+                Triple(o, CardCollectPolicy.OfferCardBrief(o.name, o.durationMin, col, maxC, done), done)
+            }
+            ?.sortedWith(
+                compareBy<Triple<V2701StudyOffer, CardCollectPolicy.OfferCardBrief, Boolean>> { it.third }
+                    .thenBy { it.first.locked || it.first.buttonText == "未解锁" }
+                    .thenBy { it.second.collected }
+                    .thenBy { it.first.durationSec.takeIf { d -> d > 0L } ?: Long.MAX_VALUE },
+            )
+            ?.map { it.second }
+            .orEmpty()
+
+        val studyScopeCollected = if (config.cardSchoolStage > 0 && effectiveTargetGrade > 0 && focusGradeRow != null) {
+            focusGradeRow.collected
+        } else {
+            focusSchoolRow?.collected ?: -1
+        }
+        val studyScopeTotal = if (config.cardSchoolStage > 0 && effectiveTargetGrade > 0 && focusGradeRow != null) {
+            focusGradeRow.total
+        } else {
+            focusSchoolRow?.total ?: -1
+        }
 
         return CardCollectPolicy.CardProgressSnapshot(
             at = nowMs,
@@ -5386,11 +5519,13 @@ class AutoRunner(
             totalGroups = allAgg.totalGroups,
             track = CardCollectPolicy.Track.of(config.cardTrack).key,
             targetSchoolStage = config.cardSchoolStage,
+            targetSchoolGrade = effectiveTargetGrade,
             activeSchoolStage = resolvedSchoolStage,
+            activeSchoolGrade = resolvedSchoolGrade,
             activeSchoolName = resolvedSchoolName,
             activeGradeName = resolvedGradeName,
-            studyAlbumCollected = focusSchoolRow?.collected ?: -1,
-            studyAlbumTotal = focusSchoolRow?.total ?: -1,
+            studyAlbumCollected = studyScopeCollected,
+            studyAlbumTotal = studyScopeTotal,
             studyTotalCollected = studyAll.collected,
             studyTotalCards = studyAll.total,
             studyDiplomasCollected = studyAll.diplomasCollected,
@@ -5400,8 +5535,12 @@ class AutoRunner(
         )
     }
 
-    /** 只读拉取目标学园的 `0x9fc1_0` 目录（优先复用指定 stage/grade，兼容省略 grade 时服务端忽略 stage 的兜底）。 */
-    private fun fetchStudyCatalogForStage(stage: Int, grade: Int = 0): V2701StudyCatalog? {
+    /** 只读拉取目标学园的 `0x9fc1_0` 目录（`grade > 0` 时严格核对目标年级且绝不静默回退到 1 年级）。 */
+    private fun fetchStudyCatalogForStage(
+        stage: Int,
+        grade: Int = 0,
+        allowGrade1Fallback: Boolean = grade <= 0,
+    ): V2701StudyCatalog? {
         if (stage <= 0) {
             return PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
         }
@@ -5409,9 +5548,12 @@ class AutoRunner(
             service.outdoorV2701.studyCatalog(stage = stage, grade = grade, forceHighest = false)
         }.getOrNull()
         if (first != null && first.offers.isNotEmpty() && (first.stage == stage || first.stage <= 0)) {
-            return first
+            if (grade <= 0 || first.currentGrade == null || first.currentGrade.grade <= 0 || first.currentGrade.grade == grade) {
+                return first
+            }
+            return null
         }
-        if (grade != 1) {
+        if (allowGrade1Fallback && grade != 1) {
             return PetResult.read {
                 service.outdoorV2701.studyCatalog(stage = stage, grade = 1, forceHighest = false)
             }.getOrNull()?.takeIf { it.offers.isNotEmpty() && (it.stage == stage || it.stage <= 0) }
@@ -5419,38 +5561,70 @@ class AutoRunner(
         return null
     }
 
-    /** 只读刷新纪念册进度预览（零写包，支持打工职业 / 学习学园 / 双轨全部切换）。 */
+    /** 只读刷新纪念册进度预览（零写包，支持打工职业 / 学习学园与指定年级 / 双轨全部切换）。 */
     internal fun refreshCardPreviewNow(forceFetch: Boolean = false): Boolean {
         ensureCardStickyOwner()
         val nowMs = System.currentTimeMillis()
         val track = CardCollectPolicy.Track.of(config.cardTrack)
         val studyAlbumList = if (track.includesStudy) loadStudyAlbums(force = forceFetch, nowMs = nowMs) else view.studyAlbumList
         val workAlbumList = if (track.includesWork) loadCardAlbums(force = forceFetch, nowMs = nowMs) else view.cardAlbumList
+        val targetGrade = if (config.cardSchoolStage > 0) config.cardSchoolGrade.coerceAtLeast(0) else 0
 
-        // —— 1) 学习纪念册预览（仅在 track 含学习时拉 1 包目录） ——
+        // —— 1) 学习纪念册预览（仅在 track 含学习时拉单册 0x9fc0_0 精确三档卡明细与 1 包目录） ——
+        var studyAlbumDetails: Map<String, V2701AlbumDetail> = view.studyAlbumDetails.mapValues { it.value.detail }
         var focusStudyCat: V2701StudyCatalog? = null
         var focusSchoolStage = config.cardSchoolStage
+        var focusSchoolGrade = targetGrade
         var focusSchoolName = if (focusSchoolStage > 0) JobCatalog.V2701Schools.nameOf(focusSchoolStage) else ""
-        var focusGradeName = ""
+        var focusGradeName = if (focusSchoolGrade > 0) JobCatalog.V2701Schools.chineseGradeName(focusSchoolGrade) else ""
         var studyDone = false
         var studyLockedBlocked = false
+        var studyCardMissingCount = 0
         val studyAttrFilter = config.cardStudyAttr.trim().ifBlank { RunnerConfig.FATIGUE_ATTR_AUTO }
         if (track.includesStudy) {
+            val priorityStudyIds = priorityStudyAlbumIds(
+                albumList = studyAlbumList,
+                stage = config.cardSchoolStage.takeIf { it > 0 } ?: (cardLastStudyTarget?.first ?: 0),
+                grade = targetGrade.takeIf { it > 0 } ?: (cardLastStudyTarget?.second ?: 0),
+            )
+            studyAlbumDetails = loadStudyAlbumDetails(
+                albumList = studyAlbumList,
+                priorityAlbumIds = priorityStudyIds,
+                force = forceFetch,
+                nowMs = nowMs,
+            )
+            val schools = CardCollectPolicy.aggregateStudySchools(studyAlbumList, studyAlbumDetails)
             val rawStudyCat = when {
-                config.cardSchoolStage > 0 -> fetchStudyCatalogForStage(config.cardSchoolStage, grade = 0)
+                config.cardSchoolStage > 0 && targetGrade > 0 ->
+                    fetchStudyCatalogForStage(config.cardSchoolStage, grade = targetGrade, allowGrade1Fallback = false)
+                config.cardSchoolStage > 0 ->
+                    fetchStudyCatalogForStage(config.cardSchoolStage, grade = 0, allowGrade1Fallback = true)
                 cardLastStudyTarget != null -> {
                     val (st, gr) = cardLastStudyTarget!!
-                    fetchStudyCatalogForStage(st, gr) ?: fetchStudyCatalogForStage(0)
+                    fetchStudyCatalogForStage(st, gr, allowGrade1Fallback = false) ?: fetchStudyCatalogForStage(0)
                 }
                 else -> fetchStudyCatalogForStage(0)
             }
-            val schools = CardCollectPolicy.aggregateStudySchools(studyAlbumList)
+            val gradeLockedInCat = targetGrade > 0 && rawStudyCat != null && (
+                rawStudyCat.currentGrade?.let { it.locked || (it.grade > 0 && it.grade != targetGrade) } == true ||
+                    rawStudyCat.grades.firstOrNull { it.grade == targetGrade }?.locked == true
+                )
+            val schoolRowForTarget = if (config.cardSchoolStage > 0) schools.firstOrNull { it.stage == config.cardSchoolStage } else null
+            val gradeRowForTarget = schoolRowForTarget?.gradeProgress(targetGrade)
             if (config.cardSchoolStage > 0 && rawStudyCat != null && rawStudyCat.stage > 0 && rawStudyCat.stage != config.cardSchoolStage) {
                 // 指定了尚未解锁的学园，服务端回退返回了其他学园：绝不张冠李戴，直接标暂缓提示尚未解锁
                 studyLockedBlocked = true
                 focusStudyCat = null
-            } else if (config.cardSchoolStage > 0 && rawStudyCat == null && schools.isNotEmpty() &&
-                schools.firstOrNull { it.stage == config.cardSchoolStage }?.let { it.unlocked || it.collected > 0 } != true
+            } else if (gradeLockedInCat) {
+                studyLockedBlocked = true
+                focusStudyCat = null
+            } else if (config.cardSchoolStage > 0 && targetGrade > 0 && rawStudyCat == null &&
+                gradeRowForTarget?.unlocked != true
+            ) {
+                studyLockedBlocked = true
+                focusStudyCat = null
+            } else if (config.cardSchoolStage > 0 && targetGrade == 0 && rawStudyCat == null && schools.isNotEmpty() &&
+                schoolRowForTarget?.let { it.unlocked || it.collected > 0 } != true
             ) {
                 studyLockedBlocked = true
                 focusStudyCat = null
@@ -5461,18 +5635,36 @@ class AutoRunner(
                 view.v2701Enabled = true
                 if (focusStudyCat.stage > 0) focusSchoolStage = focusStudyCat.stage
                 if (focusStudyCat.schoolName.isNotBlank()) focusSchoolName = focusStudyCat.schoolName
-                focusGradeName = focusStudyCat.currentGrade?.name.orEmpty()
+                focusStudyCat.currentGrade?.grade?.takeIf { it > 0 }?.let { focusSchoolGrade = it }
+                focusGradeName = focusStudyCat.currentGrade?.name?.ifBlank {
+                    if (focusSchoolGrade > 0) JobCatalog.V2701Schools.chineseGradeName(focusSchoolGrade) else ""
+                }.orEmpty()
+            } else if (gradeRowForTarget != null) {
+                focusGradeName = gradeRowForTarget.displayTitle
             }
+            val activeGradeAlbum = resolveStudyGradeAlbum(studyAlbumList, focusSchoolStage, focusSchoolGrade)
+            val activeGradeDetail = activeGradeAlbum?.albumId?.takeIf { it.isNotBlank() }?.let { studyAlbumDetails[it] }
             val catHasUnfinished = focusStudyCat?.offers?.any { o ->
                 o.eventId.isNotBlank() && !o.locked && o.buttonText != "未解锁" && o.hasCompletionBonusRemaining &&
                     (studyAttrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true) || StudyOfferPolicy.matchesAttr(o, studyAttrFilter))
             } == true
+            studyCardMissingCount = if (focusStudyCat != null && activeGradeDetail != null) {
+                focusStudyCat.offers.count { o ->
+                    if (o.eventId.isBlank() || o.locked || o.buttonText == "未解锁") return@count false
+                    if (!studyAttrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true) && !StudyOfferPolicy.matchesAttr(o, studyAttrFilter)) return@count false
+                    if (o.hasCompletionBonusRemaining) return@count false
+                    val grp = activeGradeDetail.findCourseGroup(o.name, o.eventId)
+                    grp != null && grp.totalCardCount > 0 && !grp.isAllCollected
+                }
+            } else 0
             val catNeedGrad = config.cardStudyGraduateOn && focusStudyCat?.currentGrade?.let { g ->
                 !g.locked && !g.graduated && g.targetCredit > 0L && g.currentCredit < g.targetCredit
             } == true
             studyDone = when {
-                studyLockedBlocked || catHasUnfinished || catNeedGrad -> false
-                config.cardSchoolStage > 0 -> schools.firstOrNull { it.stage == config.cardSchoolStage }?.let { row ->
+                studyLockedBlocked || catHasUnfinished || studyCardMissingCount > 0 || catNeedGrad -> false
+                config.cardSchoolStage > 0 && targetGrade > 0 ->
+                    gradeRowForTarget?.isComplete == true
+                config.cardSchoolStage > 0 -> schoolRowForTarget?.let { row ->
                     if (config.cardStudyGraduateOn) row.isComplete else row.isCoursesComplete
                 } == true
                 schools.isNotEmpty() -> {
@@ -5554,6 +5746,11 @@ class AutoRunner(
                 (studyAttrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true) || StudyOfferPolicy.matchesAttr(o, studyAttrFilter))
         } ?: 0
 
+        val targetLocLabel = listOf(
+            focusSchoolName.ifBlank { if (config.cardSchoolStage > 0) JobCatalog.V2701Schools.nameOf(config.cardSchoolStage) else "" },
+            if (targetGrade > 0) focusGradeName.ifBlank { JobCatalog.V2701Schools.chineseGradeName(targetGrade) } else "",
+        ).filter { it.isNotBlank() }.joinToString(" · ")
+
         val phase: String
         val reason: String
         when (track) {
@@ -5565,10 +5762,13 @@ class AutoRunner(
                     else -> "collecting"
                 }
                 reason = when {
-                    studyLockedBlocked ->
-                        "尚未解锁「${focusSchoolName.ifBlank { JobCatalog.V2701Schools.nameOf(config.cardSchoolStage) }}」，请先完成前置学园毕业或改为「不指定学园」"
+                    studyLockedBlocked -> if (targetGrade > 0) {
+                        "尚未解锁「$targetLocLabel」，请先完成前置年级毕业或改为「不指定年级」"
+                    } else {
+                        "尚未解锁「${targetLocLabel.ifBlank { JobCatalog.V2701Schools.nameOf(config.cardSchoolStage) }}」，请先完成前置学园毕业或改为「不指定学园」"
+                    }
                     phase == "done" -> if (config.cardSchoolStage > 0) {
-                        "「${focusSchoolName.ifBlank { JobCatalog.V2701Schools.nameOf(config.cardSchoolStage) }}」学习纪念册已全部集齐"
+                        "「$targetLocLabel」学习纪念册已全部集齐"
                     } else {
                         "已解锁学园学习纪念册已全部集齐"
                     }
@@ -5577,11 +5777,15 @@ class AutoRunner(
                         val loc = listOf(focusSchoolName, focusGradeName).filter { it.isNotBlank() }.joinToString(" · ")
                         val attrTag = if (studyAttrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true)) "" else studyAttrFilter
                         when {
+                            focusStudyCat != null && studyUnfinishedCount > 0 && studyCardMissingCount > 0 ->
+                                "「${loc.ifBlank { "当前学园" }}」还有 $studyUnfinishedCount 门未结课、$studyCardMissingCount 门待补三档${attrTag}纪念卡"
                             focusStudyCat != null && studyUnfinishedCount > 0 ->
-                                "「${loc.ifBlank { "当前学园" }}」还有 $studyUnfinishedCount 门未结课${attrTag}课程可拿结课证书"
+                                "「${loc.ifBlank { "当前学园" }}」还有 $studyUnfinishedCount 门未结课${attrTag}课程待收集三档纪念卡"
+                            focusStudyCat != null && studyCardMissingCount > 0 ->
+                                "「${loc.ifBlank { "当前学园" }}」还有 $studyCardMissingCount 门已结课${attrTag}课程未集齐 3/3（纪念/珍藏/鎏金）"
                             focusStudyCat?.currentGrade?.let { !it.graduated && it.targetCredit > 0L && it.currentCredit < it.targetCredit } == true && config.cardStudyGraduateOn ->
-                                "「${loc.ifBlank { "当前学园" }}」课程已结课，待修学分冲毕业证书"
-                            else -> "学习纪念册已同步，待下次调度自动巡检未结课课程与毕业证书"
+                                "「${loc.ifBlank { "当前学园" }}」课程三档卡已齐，待修学分冲毕业证书"
+                            else -> "学习纪念册已同步，待下次调度自动收集各课程三档纪念卡（0/3）与毕业证书"
                         }
                     }
                 }
@@ -5620,8 +5824,9 @@ class AutoRunner(
                     "rotating" -> "学习纪念册已集齐；当前职业 4 单全齐，开工时将自动换池"
                     else -> if (!studyDone) {
                         val loc = listOf(focusSchoolName, focusGradeName).filter { it.isNotBlank() }.joinToString(" · ")
-                        if (studyUnfinishedCount > 0) {
-                            "优先清学习纪念册：「${loc.ifBlank { "当前学园" }}」还有 $studyUnfinishedCount 门未结课"
+                        val pendingTotal = studyUnfinishedCount + studyCardMissingCount
+                        if (pendingTotal > 0) {
+                            "优先清学习纪念册：「${loc.ifBlank { "当前学园" }}」还有 $pendingTotal 门课程未集齐 3/3"
                         } else {
                             "双轨收集已同步：先清学习纪念册，再刷职业纪念卡"
                         }
@@ -5646,7 +5851,9 @@ class AutoRunner(
             albumDetails = albumDetails,
             observedCatalogs = observed,
             studyAlbumList = studyAlbumList,
+            studyAlbumDetails = studyAlbumDetails,
             activeSchoolStage = focusSchoolStage,
+            activeSchoolGrade = focusSchoolGrade,
             activeSchoolName = focusSchoolName,
             activeGradeName = focusGradeName,
             activeStudyCatalog = focusStudyCat,
@@ -5669,7 +5876,7 @@ class AutoRunner(
         minuteOfDayOverride: Int = -1,
         nowMs: Long = System.currentTimeMillis(),
     ): String? {
-        val scopeKey = "${currentOwnerKey()}|${java.time.LocalDate.now()}|${config.fatigueAction}|${config.heavyFatigueAction}|${config.cardTrack}|${config.cardCareer}|${config.cardSchoolStage}|${config.cardStudyAttr}|${config.cardStudyGraduateOn}"
+        val scopeKey = "${currentOwnerKey()}|${java.time.LocalDate.now()}|${config.fatigueAction}|${config.heavyFatigueAction}|${config.cardTrack}|${config.cardCareer}|${config.cardSchoolStage}|${config.cardSchoolGrade}|${config.cardStudyAttr}|${config.cardStudyGraduateOn}"
         if (fatigueCardCacheScope != scopeKey) {
             fatigueCardCacheScope = scopeKey
             fatigueCardAllClearUntilMs = 0L
@@ -5679,11 +5886,12 @@ class AutoRunner(
     }
 
     /**
-     * 学习成长纪念册收集单步执行器（结课证书 + 可选毕业证书冲学分）：
-     * - 优先在目标学园/全已解锁学园中找「未结课课程」（拿结课证书，同时自然涨学分）；
-     * - 若目标范围内所有已解锁课程均已结课，且开启了「未毕业继续修学分冲毕业证」，
-     *   自动挑未毕业年级学分时薪最高的课程继续冲学分拿毕业证书并解锁下一年级/学园；
-     * - 自动遵守金币预留底线、午夜不跨 0 点与开课前自动照顾补给。
+     * 学习成长纪念册收集单步执行器（每门课纪念/珍藏/鎏金三档 0/3 → 3/3 + 可选指定年级 + 可选毕业证书冲学分）：
+     * - Phase 1：优先在目标范围内找「未结课课程」（解锁后续前置课并拿首张纪念卡）；
+     * - Phase 1.5：结合 `0x9fc0_0` 单册明细，找出已结课（进阶学习）但尚未集齐 3/3（纪念/珍藏/鎏金）的课程继续精准复学；
+     * - Phase 2：若目标范围内所有已解锁课程三档卡均已集齐，且开启了「未毕业继续修学分冲毕业证」，
+     *   自动挑未毕业年级学分时薪最高的课程继续修学分冲毕业并解锁下一年级/学园；
+     * - 自动遵守指定学园/年级边界、金币预留底线、午夜不跨 0 点与开课前自动照顾补给。
      */
     private fun runStudyCardCollectStep(
         snap: Snapshot,
@@ -5695,13 +5903,15 @@ class AutoRunner(
         careers: Map<Long, CardCareerMeta>,
         albumDetails: Map<String, V2701AlbumDetail>,
     ): StudyCardStepOutcome {
+        val targetGrade = if (config.cardSchoolStage > 0) config.cardSchoolGrade.coerceAtLeast(0) else 0
         val top = snap.v2701StudyCatalog?.takeIf { it.offers.isNotEmpty() && it.stage > 0 }
             ?: PetResult.read { service.outdoorV2701.studyCatalog(forceHighest = true) }.getOrNull()
         if (top == null || top.offers.isEmpty()) {
             return StudyCardStepOutcome.Blocked(
                 stage = config.cardSchoolStage,
+                grade = targetGrade,
                 schoolName = if (config.cardSchoolStage > 0) JobCatalog.V2701Schools.nameOf(config.cardSchoolStage) else "",
-                gradeName = "",
+                gradeName = if (targetGrade > 0) JobCatalog.V2701Schools.chineseGradeName(targetGrade) else "",
                 catalog = null,
                 reason = "未读到新版学园课程目录（v2701），稍后重试",
             )
@@ -5710,19 +5920,34 @@ class AutoRunner(
         val maxStage = top.stage.takeIf { it > 0 } ?: 1
         if (config.cardSchoolStage > 0 && config.cardSchoolStage > maxStage) {
             val wantedName = JobCatalog.V2701Schools.nameOf(config.cardSchoolStage)
+            val wantedGrade = if (targetGrade > 0) JobCatalog.V2701Schools.chineseGradeName(targetGrade) else ""
+            val loc = listOf(wantedName, wantedGrade).filter { it.isNotBlank() }.joinToString(" · ")
             return StudyCardStepOutcome.Blocked(
                 stage = config.cardSchoolStage,
+                grade = targetGrade,
                 schoolName = wantedName,
-                gradeName = "",
+                gradeName = wantedGrade,
                 catalog = top,
-                reason = "尚未解锁「$wantedName」，请先完成前置学园毕业或改为「不指定学园」",
+                reason = "尚未解锁「$loc」，请先完成前置学园毕业或改为「不指定学园」",
             )
         }
 
+        val priorityStudyIds = priorityStudyAlbumIds(
+            albumList = studyAlbumList,
+            stage = config.cardSchoolStage.takeIf { it > 0 } ?: (cardLastStudyTarget?.first ?: maxStage),
+            grade = targetGrade.takeIf { it > 0 } ?: (cardLastStudyTarget?.second ?: 0),
+        )
+        val studyAlbumDetails = loadStudyAlbumDetails(
+            albumList = studyAlbumList,
+            priorityAlbumIds = priorityStudyIds,
+            force = false,
+            nowMs = nowMs,
+        )
         val stagesToScan = if (config.cardSchoolStage > 0) listOf(config.cardSchoolStage) else (maxStage downTo 1).toList()
-        val studySchools = CardCollectPolicy.aggregateStudySchools(studyAlbumList)
-        val schoolRowByStage = studySchools.associateBy { it.stage }
+        var studySchools = CardCollectPolicy.aggregateStudySchools(studyAlbumList, studyAlbumDetails)
+        var schoolRowByStage = studySchools.associateBy { it.stage }
         val attrFilter = config.cardStudyAttr.trim().ifBlank { RunnerConfig.FATIGUE_ATTR_AUTO }
+        val cardStrategy = CardCollectPolicy.Strategy.of(config.cardStrategy)
         val goldNow = view.values?.gold?.toInt() ?: snap.gold
         val goldBudget = (goldNow - config.goldReserve).coerceAtLeast(0)
         val unfinishedCtx = StudyOfferPolicy.UnfinishedBonusContext(
@@ -5733,15 +5958,37 @@ class AutoRunner(
 
         val visited = HashSet<Pair<Int, Int>>()
         var pickedUnfinished: Pair<V2701StudyCatalog, StudyOfferPolicy.ScopedStudyOffer>? = null
+        var pickedCardCourse: Triple<V2701StudyCatalog, StudyOfferPolicy.ScopedStudyOffer, CardCollectPolicy.StudyCardCourseSelection>? = null
         var gradCandidate: Pair<V2701StudyCatalog, StudyOfferPolicy.ScopedStudyOffer>? = null
         var lastSeenCat: V2701StudyCatalog? = null
         var firstBlockedCat: V2701StudyCatalog? = null
         var sawUnfinished = false
+        var sawCardMissing = false
         var sawUngraduated = false
+        var sawMissingAlbumDetail = false
         var unfinishedBlockedReason = ""
         var unfinishedGoldShortage = false
+        var cardBlockedReason = ""
+        var cardGoldShortage = false
         var gradBlockedReason = ""
         var gradGoldShortage = false
+
+        fun ensureGradeDetail(st: Int, gr: Int): V2701AlbumDetail? {
+            val sum = resolveStudyGradeAlbum(studyAlbumList, st, gr) ?: return null
+            if (sum.albumId.isBlank()) return null
+            studyAlbumDetails[sum.albumId]?.let { return it }
+            if (sum.collectedCount <= 0) return null
+            val fetched = PetResult.read { service.outdoorV2701.collectionDetail(sum.albumId) }.getOrNull()
+            if (fetched != null) {
+                view.studyAlbumDetails[sum.albumId] = RunnerView.CachedAlbumDetail(fetched, nowMs, sum.collectedCount)
+                studyAlbumDetails[sum.albumId] = fetched
+                studySchools = CardCollectPolicy.aggregateStudySchools(studyAlbumList, studyAlbumDetails)
+                schoolRowByStage = studySchools.associateBy { it.stage }
+                return fetched
+            }
+            sawMissingAlbumDetail = true
+            return null
+        }
 
         fun inspectGrade(cat: V2701StudyCatalog, reqStage: Int, reqGrade: Int): Boolean {
             if (cat.offers.isEmpty()) return false
@@ -5752,7 +5999,7 @@ class AutoRunner(
             lastSeenCat = cat
             var curCat = cat
 
-            // Phase 1: 结课证书（未结课课程）
+            // Phase 1: 未结课课程（优先解锁后续前置课并拿首张纪念卡）
             val hasUnlockedUnfinished = curCat.offers.any { o ->
                 o.eventId.isNotBlank() && !o.locked && o.buttonText != "未解锁" && o.hasCompletionBonusRemaining &&
                     (attrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true) || StudyOfferPolicy.matchesAttr(o, attrFilter))
@@ -5778,7 +6025,7 @@ class AutoRunner(
                         currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                         currentClean = view.values?.clean?.toInt() ?: snap.clean,
                     )
-                    fetchStudyCatalogForStage(st, gr)?.let { reread ->
+                    fetchStudyCatalogForStage(st, gr, allowGrade1Fallback = false)?.let { reread ->
                         curCat = reread
                         lastSeenCat = reread
                         sel = StudyOfferPolicy.selectUnfinishedBonus(toScoped(curCat), unfinishedCtx)
@@ -5792,6 +6039,61 @@ class AutoRunner(
                     unfinishedBlockedReason = sel.reason
                     unfinishedGoldShortage = sel.reason.contains("金币")
                     if (firstBlockedCat == null) firstBlockedCat = curCat
+                }
+            }
+
+            // Phase 1.5: 已结课（进阶学习）但尚未集齐纪念/珍藏/鎏金 3/3 的课程
+            val gradeDetail = ensureGradeDetail(st, gr)
+            if (gradeDetail != null) {
+                val sName = curCat.schoolName.ifBlank { JobCatalog.V2701Schools.nameOf(st) }
+                val gName = curCat.currentGrade?.name.orEmpty().ifBlank { JobCatalog.V2701Schools.chineseGradeName(gr) }
+                var csel = CardCollectPolicy.selectStudyCardCourse(
+                    offers = curCat.offers,
+                    albumDetail = gradeDetail,
+                    stage = st,
+                    grade = gr,
+                    schoolName = sName,
+                    gradeName = gName,
+                    attrFilter = attrFilter,
+                    strategy = cardStrategy,
+                    goldAvailable = goldBudget,
+                    maxDurationSec = maxDurSec,
+                )
+                if (csel.target == null && csel.ownerNeedCare && (csel.needStamina > 0 || csel.needClean > 0)) {
+                    ensurePreTaskCare(
+                        taskName = "学习纪念卡课程",
+                        snap = snap,
+                        estStaminaCost = csel.needStamina,
+                        estCleanCost = csel.needClean,
+                        currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                        currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                    )
+                    fetchStudyCatalogForStage(st, gr, allowGrade1Fallback = false)?.let { reread ->
+                        curCat = reread
+                        lastSeenCat = reread
+                        csel = CardCollectPolicy.selectStudyCardCourse(
+                            offers = curCat.offers,
+                            albumDetail = gradeDetail,
+                            stage = st,
+                            grade = gr,
+                            schoolName = sName,
+                            gradeName = gName,
+                            attrFilter = attrFilter,
+                            strategy = cardStrategy,
+                            goldAvailable = goldBudget,
+                            maxDurationSec = maxDurSec,
+                        )
+                    }
+                }
+                if (csel.hasUncollectedCourses) {
+                    sawCardMissing = true
+                    if (csel.target != null && pickedCardCourse == null) {
+                        pickedCardCourse = Triple(curCat, csel.target, csel)
+                    } else if (csel.target == null && cardBlockedReason.isEmpty()) {
+                        cardBlockedReason = csel.reason
+                        cardGoldShortage = csel.reason.contains("金币")
+                        if (firstBlockedCat == null) firstBlockedCat = curCat
+                    }
                 }
             }
 
@@ -5825,7 +6127,7 @@ class AutoRunner(
                                 currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                                 currentClean = view.values?.clean?.toInt() ?: snap.clean,
                             )
-                            fetchStudyCatalogForStage(st, gr)?.let { reread ->
+                            fetchStudyCatalogForStage(st, gr, allowGrade1Fallback = false)?.let { reread ->
                                 curCat = reread
                                 lastSeenCat = reread
                                 gsel = CardCollectPolicy.selectStudyGraduationCourse(
@@ -5855,71 +6157,143 @@ class AutoRunner(
             return false
         }
 
-        // 1) 粘性优先复查上次正在清的 (stage, grade)，连贯完成 0/2 → 1/2 → 2/2 拿结课证
-        //    注意：服务端常省略 o5/b.f6 毕业证字段（hasDiploma=false），最高已解锁学园（stage == maxStage）开启冲毕业证时不可仅凭结课满就跳过。
-        fun isSchoolConfirmedFull(stage: Int, row: CardCollectPolicy.StudySchoolProgress?): Boolean {
-            if (row == null || row.total <= 0) return false
-            if (!config.cardStudyGraduateOn) return row.isCoursesComplete
-            return row.isComplete && (row.hasDiploma || stage < maxStage)
-        }
-        val sticky = cardLastStudyTarget
-        if (sticky != null && sticky.first in stagesToScan && sticky.second > 0) {
-            val stickyRow = schoolRowByStage[sticky.first]
-            if (!isSchoolConfirmedFull(sticky.first, stickyRow)) {
-                fetchStudyCatalogForStage(sticky.first, sticky.second)?.let { cat ->
-                    inspectGrade(cat, sticky.first, sticky.second)
+        // 指定学园 + 指定年级：严格只扫描该 (stage, grade)，未解锁明确暂缓，绝不串年级
+        if (config.cardSchoolStage > 0 && targetGrade > 0) {
+            val wantedSchool = JobCatalog.V2701Schools.nameOf(config.cardSchoolStage)
+            val wantedGradeName = schoolRowByStage[config.cardSchoolStage]?.gradeProgress(targetGrade)?.displayTitle
+                ?: JobCatalog.V2701Schools.chineseGradeName(targetGrade)
+            val targetCat = if (top.stage == config.cardSchoolStage && top.currentGrade?.grade == targetGrade) {
+                top
+            } else {
+                val gradeKnownLocked = top.stage == config.cardSchoolStage &&
+                    top.grades.firstOrNull { it.grade == targetGrade }?.locked == true
+                if (gradeKnownLocked) null else fetchStudyCatalogForStage(config.cardSchoolStage, targetGrade, allowGrade1Fallback = false)
+            }
+            val gradeLocked = targetCat == null ||
+                (targetCat.stage > 0 && targetCat.stage != config.cardSchoolStage) ||
+                targetCat.currentGrade?.let { it.locked || (it.grade > 0 && it.grade != targetGrade) } == true ||
+                targetCat.grades.firstOrNull { it.grade == targetGrade }?.locked == true
+            if (gradeLocked) {
+                return StudyCardStepOutcome.Blocked(
+                    stage = config.cardSchoolStage,
+                    grade = targetGrade,
+                    schoolName = wantedSchool,
+                    gradeName = wantedGradeName,
+                    catalog = null,
+                    reason = "尚未解锁「$wantedSchool · $wantedGradeName」，请先完成前置年级毕业或改为「不指定年级」",
+                )
+            }
+            inspectGrade(targetCat, config.cardSchoolStage, targetGrade)
+        } else {
+            // 1) 粘性优先复查上次正在清的 (stage, grade)，连贯完成单门课结课与 0/3 → 3/3 收集
+            //    注意：服务端常省略 o5/b.f6 毕业证字段（hasDiploma=false），最高已解锁学园（stage == maxStage）开启冲毕业证时不可仅凭三档卡满就跳过。
+            fun isSchoolConfirmedFull(stage: Int, row: CardCollectPolicy.StudySchoolProgress?): Boolean {
+                if (row == null || row.total <= 0 || !row.exact) return false
+                if (!config.cardStudyGraduateOn) return row.isCoursesComplete
+                return row.isComplete && (row.hasDiploma || stage < maxStage)
+            }
+            val sticky = cardLastStudyTarget
+            if (sticky != null && sticky.first in stagesToScan && sticky.second > 0) {
+                val stickyRow = schoolRowByStage[sticky.first]
+                if (!isSchoolConfirmedFull(sticky.first, stickyRow)) {
+                    fetchStudyCatalogForStage(sticky.first, sticky.second, allowGrade1Fallback = false)?.let { cat ->
+                        inspectGrade(cat, sticky.first, sticky.second)
+                    }
+                }
+            }
+
+            // 2) 按目标学园由高到低、年级由高到低巡检；已由 0x9fbf_0 + 0x9fc0_0 精确核实 100% 满且毕业的学园/年级直接跳过零读包
+            if (pickedUnfinished == null) {
+                outer@ for (stage in stagesToScan) {
+                    val row = schoolRowByStage[stage]
+                    val albumConfirmedDone = config.cardSchoolStage == 0 && isSchoolConfirmedFull(stage, row)
+                    if (albumConfirmedDone) continue
+
+                    val stageRoot = if (stage == top.stage) top else fetchStudyCatalogForStage(stage, grade = 0, allowGrade1Fallback = true) ?: continue
+                    val rootGrade = stageRoot.currentGrade?.grade ?: 0
+                    if ((stage to rootGrade) !in visited) {
+                        if (inspectGrade(stageRoot, stage, rootGrade)) break@outer
+                    }
+                    val unlockedGrades = stageRoot.grades
+                        .filter { !it.locked && it.grade > 0 }
+                        .map { it.grade }
+                        .distinct()
+                        .sortedDescending()
+                        .ifEmpty { if (rootGrade > 1) ((rootGrade - 1) downTo 1).toList() else emptyList() }
+                    for (g in unlockedGrades) {
+                        if ((stage to g) in visited) continue
+                        val gRow = schoolRowByStage[stage]?.gradeProgress(g)
+                        val gInfo = stageRoot.grades.firstOrNull { it.grade == g }
+                        if (gRow?.isComplete == true && (!config.cardStudyGraduateOn || gInfo?.graduated == true)) {
+                            continue
+                        }
+                        val gCat = fetchStudyCatalogForStage(stage, g, allowGrade1Fallback = false) ?: continue
+                        if (inspectGrade(gCat, stage, g)) break@outer
+                    }
                 }
             }
         }
 
-        // 2) 按目标学园由高到低、年级由高到低巡检；已由 0x9fbf_0(tab=1) 确认 100% 满且毕业的学园直接跳过零读包
-        if (pickedUnfinished == null) {
-            outer@ for (stage in stagesToScan) {
-                val row = schoolRowByStage[stage]
-                val albumConfirmedDone = config.cardSchoolStage == 0 && isSchoolConfirmedFull(stage, row)
-                if (albumConfirmedDone) continue
-
-                val stageRoot = if (stage == top.stage) top else fetchStudyCatalogForStage(stage, grade = 0) ?: continue
-                val rootGrade = stageRoot.currentGrade?.grade ?: 0
-                if ((stage to rootGrade) !in visited) {
-                    if (inspectGrade(stageRoot, stage, rootGrade)) break@outer
-                }
-                val unlockedGrades = stageRoot.grades
-                    .filter { !it.locked && it.grade > 0 }
-                    .map { it.grade }
-                    .distinct()
-                    .sortedDescending()
-                    .ifEmpty { if (rootGrade > 1) ((rootGrade - 1) downTo 1).toList() else emptyList() }
-                for (g in unlockedGrades) {
-                    if ((stage to g) in visited) continue
-                    val gCat = fetchStudyCatalogForStage(stage, g) ?: continue
-                    if (inspectGrade(gCat, stage, g)) break@outer
-                }
+        val pickedUnf = pickedUnfinished
+        val pickedCard = pickedCardCourse
+        val pickedGrad = gradCandidate
+        val chosenCat: V2701StudyCatalog?
+        val chosenScoped: StudyOfferPolicy.ScopedStudyOffer?
+        val chosenCardSel: CardCollectPolicy.StudyCardCourseSelection?
+        val isGraduationPush: Boolean
+        when {
+            pickedUnf != null -> {
+                chosenCat = pickedUnf.first
+                chosenScoped = pickedUnf.second
+                chosenCardSel = null
+                isGraduationPush = false
+            }
+            pickedCard != null -> {
+                chosenCat = pickedCard.first
+                chosenScoped = pickedCard.second
+                chosenCardSel = pickedCard.third
+                isGraduationPush = false
+            }
+            pickedGrad != null -> {
+                chosenCat = pickedGrad.first
+                chosenScoped = pickedGrad.second
+                chosenCardSel = null
+                isGraduationPush = true
+            }
+            else -> {
+                chosenCat = null
+                chosenScoped = null
+                chosenCardSel = null
+                isGraduationPush = false
             }
         }
 
-        val chosenPair = pickedUnfinished ?: gradCandidate
-        val isGraduationPush = pickedUnfinished == null && gradCandidate != null
-        if (chosenPair != null) {
-            val (chosenCat, scoped) = chosenPair
-            val offer = scoped.offer
-            cardLastStudyTarget = scoped.stage to scoped.grade
+        if (chosenCat != null && chosenScoped != null) {
+            val offer = chosenScoped.offer
+            cardLastStudyTarget = chosenScoped.stage to chosenScoped.grade
             if (offer.remainingLessons <= 1) {
                 fatigueStudyLockedOnlyGrades.clear()
                 fatigueStudyAllClearUntilMs = 0L
             }
-            val schoolLabel = scoped.schoolName.ifBlank { JobCatalog.V2701Schools.nameOf(scoped.stage) }
-            val gradeLabel = scoped.gradeName.ifBlank { JobCatalog.V2701Schools.defaultGradeName(scoped.stage, scoped.grade) }
+            val schoolLabel = chosenScoped.schoolName.ifBlank { JobCatalog.V2701Schools.nameOf(chosenScoped.stage) }
+            val gradeLabel = chosenScoped.gradeName.ifBlank { JobCatalog.V2701Schools.chineseGradeName(chosenScoped.grade) }
             val loc = listOf(schoolLabel, gradeLabel).filter { it.isNotBlank() }.joinToString(" · ")
             val prefix = if (fromFatigue) "疲劳后刷纪念册" else "纪念册模式"
-            val reason = if (isGraduationPush) {
-                val gradeInfo = chosenCat.currentGrade?.takeIf { it.grade == scoped.grade }
-                    ?: chosenCat.grades.firstOrNull { it.grade == scoped.grade }
-                val creditProg = gradeInfo?.let { "${it.currentCredit}/${it.targetCredit}学分" }.orEmpty()
-                "$prefix[$loc]：课程已结课，选「${offer.name}」（+${offer.studyCredit}学分 · ${offer.durationMin}分 · 冲毕业 $creditProg）"
-            } else {
-                val prog = "${offer.effectiveCompletedLessons}/${offer.effectiveTotalLessons}"
-                "$prefix[$loc]：补修未结课「${offer.name}」（$prog · 差${offer.remainingLessons}节拿结课证书 · ${offer.durationMin}分/学费${offer.goldCost}）"
+            val reason = when {
+                chosenCardSel != null -> {
+                    val missHint = chosenCardSel.missingLabels.takeIf { it.isNotEmpty() }?.joinToString("/")?.let { " · 缺$it" }.orEmpty()
+                    "$prefix[$loc]：进阶收集「${offer.name}」（${chosenCardSel.collectedCards}/${chosenCardSel.totalCards}$missHint · ${offer.durationMin}分/学费${offer.goldCost}）"
+                }
+                isGraduationPush -> {
+                    val gradeInfo = chosenCat.currentGrade?.takeIf { it.grade == chosenScoped.grade }
+                        ?: chosenCat.grades.firstOrNull { it.grade == chosenScoped.grade }
+                    val creditProg = gradeInfo?.let { "${it.currentCredit}/${it.targetCredit}学分" }.orEmpty()
+                    "$prefix[$loc]：课程三档卡已齐，选「${offer.name}」（+${offer.studyCredit}学分 · ${offer.durationMin}分 · 冲毕业 $creditProg）"
+                }
+                else -> {
+                    val prog = "${offer.effectiveCompletedLessons}/${offer.effectiveTotalLessons}"
+                    "$prefix[$loc]：补修未结课「${offer.name}」（$prog · 差${offer.remainingLessons}节拿纪念卡 · ${offer.durationMin}分/学费${offer.goldCost}）"
+                }
             }
             view.cardSnapshot = buildCardProgressSnapshot(
                 nowMs = nowMs,
@@ -5932,7 +6306,9 @@ class AutoRunner(
                 careers = careers,
                 albumDetails = albumDetails,
                 studyAlbumList = studyAlbumList,
-                activeSchoolStage = scoped.stage,
+                studyAlbumDetails = studyAlbumDetails,
+                activeSchoolStage = chosenScoped.stage,
+                activeSchoolGrade = chosenScoped.grade,
                 activeSchoolName = schoolLabel,
                 activeGradeName = gradeLabel,
                 activeStudyCatalog = chosenCat,
@@ -5951,8 +6327,9 @@ class AutoRunner(
                 cause = if (fromFatigue) "疲劳纪念册·学习" else "纪念册·学习",
                 targetAttr = targetAttr,
                 v2701EventId = offer.eventId,
-                schoolStage = scoped.stage,
-                schoolGrade = scoped.grade,
+                schoolStage = chosenScoped.stage,
+                schoolGrade = chosenScoped.grade,
+                pinExactEvent = true,
                 preResolvedV2701Study = offer,
             )
             activeStep = null
@@ -5967,18 +6344,29 @@ class AutoRunner(
             return StudyCardStepOutcome.Started(state)
         }
 
-        val reportCat = if (sawUnfinished || sawUngraduated) (firstBlockedCat ?: lastSeenCat) else lastSeenCat
+        val reportCat = if (sawUnfinished || sawCardMissing || sawUngraduated) (firstBlockedCat ?: lastSeenCat) else lastSeenCat
         val lastStage = reportCat?.stage?.takeIf { it > 0 } ?: config.cardSchoolStage
+        val lastGradeNum = reportCat?.currentGrade?.grade?.takeIf { it > 0 } ?: targetGrade
         val lastSchool = reportCat?.schoolName?.ifBlank {
             if (lastStage > 0) JobCatalog.V2701Schools.nameOf(lastStage) else ""
         }.orEmpty()
-        val lastGrade = reportCat?.currentGrade?.name.orEmpty()
+        val lastGrade = reportCat?.currentGrade?.name?.ifBlank {
+            if (lastGradeNum > 0) JobCatalog.V2701Schools.chineseGradeName(lastGradeNum) else ""
+        }.orEmpty()
 
-        if (sawUnfinished || sawUngraduated) {
-            val why = unfinishedBlockedReason.ifBlank { gradBlockedReason }.ifBlank { "当前暂无满足条件的学习纪念册课程" }
-            val goldShort = if (unfinishedBlockedReason.isNotEmpty()) unfinishedGoldShortage else gradGoldShortage
+        if (sawUnfinished || sawCardMissing || sawUngraduated) {
+            val why = unfinishedBlockedReason
+                .ifBlank { cardBlockedReason }
+                .ifBlank { gradBlockedReason }
+                .ifBlank { "当前暂无满足条件的学习纪念册课程" }
+            val goldShort = when {
+                unfinishedBlockedReason.isNotEmpty() -> unfinishedGoldShortage
+                cardBlockedReason.isNotEmpty() -> cardGoldShortage
+                else -> gradGoldShortage
+            }
             return StudyCardStepOutcome.Blocked(
                 stage = lastStage,
+                grade = lastGradeNum,
                 schoolName = lastSchool,
                 gradeName = lastGrade,
                 catalog = reportCat,
@@ -5987,19 +6375,48 @@ class AutoRunner(
             )
         }
 
+        if (sawMissingAlbumDetail) {
+            return StudyCardStepOutcome.Blocked(
+                stage = lastStage,
+                grade = lastGradeNum,
+                schoolName = lastSchool,
+                gradeName = lastGrade,
+                catalog = lastSeenCat,
+                reason = "学习纪念册单册详情暂未拉取成功，稍后重试核对三档纪念卡进度",
+            )
+        }
+
         val attrDesc = if (attrFilter.equals(RunnerConfig.FATIGUE_ATTR_AUTO, ignoreCase = true)) "" else "（${attrFilter}属性）"
         val totals = CardCollectPolicy.aggregateStudyAll(studySchools)
-        val statNote = if (totals.total > 0) {
-            val dip = if (totals.diplomasTotal > 0) "、毕业证 ${totals.diplomasCollected}/${totals.diplomasTotal}" else ""
-            "（结课证 ${totals.collected}/${totals.total}$dip）"
-        } else ""
-        val doneMsg = if (config.cardSchoolStage > 0) {
-            "「${JobCatalog.V2701Schools.nameOf(config.cardSchoolStage)}」学习纪念册${attrDesc}已全部集齐$statNote"
-        } else {
-            "全部已解锁学园学习纪念册${attrDesc}已全部集齐$statNote"
+        val statNote = when {
+            config.cardSchoolStage > 0 && targetGrade > 0 -> {
+                val gRow = schoolRowByStage[config.cardSchoolStage]?.gradeProgress(targetGrade)
+                if (gRow != null && gRow.total > 0) "（${gRow.collected}/${gRow.total}）" else ""
+            }
+            config.cardSchoolStage > 0 -> {
+                val sRow = schoolRowByStage[config.cardSchoolStage]
+                if (sRow != null && sRow.total > 0) "（${sRow.collected}/${sRow.total}）" else ""
+            }
+            totals.total > 0 -> {
+                val dip = if (totals.diplomasTotal > 0) "、毕业证 ${totals.diplomasCollected}/${totals.diplomasTotal}" else ""
+                "（纪念卡 ${totals.collected}/${totals.total}$dip）"
+            }
+            else -> ""
+        }
+        val doneMsg = when {
+            config.cardSchoolStage > 0 && targetGrade > 0 -> {
+                val sName = JobCatalog.V2701Schools.nameOf(config.cardSchoolStage)
+                val gName = lastGrade.ifBlank { JobCatalog.V2701Schools.chineseGradeName(targetGrade) }
+                "「$sName · $gName」学习纪念册${attrDesc}已全部集齐$statNote"
+            }
+            config.cardSchoolStage > 0 ->
+                "「${JobCatalog.V2701Schools.nameOf(config.cardSchoolStage)}」学习纪念册${attrDesc}已全部集齐$statNote"
+            else ->
+                "全部已解锁学园学习纪念册${attrDesc}已全部集齐$statNote"
         }
         return StudyCardStepOutcome.AllComplete(
             stage = lastStage,
+            grade = lastGradeNum,
             schoolName = lastSchool,
             gradeName = lastGrade,
             catalog = lastSeenCat,
@@ -6081,6 +6498,7 @@ class AutoRunner(
             reason: String,
             observed: Map<Long, V2701WorkCatalog> = emptyMap(),
             activeSchoolStage: Int = 0,
+            activeSchoolGrade: Int = 0,
             activeSchoolName: String = "",
             activeGradeName: String = "",
             activeStudyCat: V2701StudyCatalog? = null,
@@ -6098,6 +6516,7 @@ class AutoRunner(
                 observedCatalogs = observed,
                 studyAlbumList = studyAlbumList,
                 activeSchoolStage = activeSchoolStage,
+                activeSchoolGrade = activeSchoolGrade,
                 activeSchoolName = activeSchoolName,
                 activeGradeName = activeGradeName,
                 activeStudyCatalog = activeStudyCat,
@@ -6111,7 +6530,7 @@ class AutoRunner(
             if (targetMode != "notify") {
                 if (onCardDone(targetMode, modeEpoch, reason)) return "card-switched:$targetMode"
             }
-            val incident = "done_${track.key}_${config.cardCareer}_${config.cardSchoolStage}"
+            val incident = "done_${track.key}_${config.cardCareer}_${config.cardSchoolStage}_${config.cardSchoolGrade}"
             alerts.set(Alerts.CARD_DONE, "$reason（已保持当前状态，可切回日常模式或更换目标继续收集）", Alerts.Level.INFO, incident = incident)
             log("🎉 纪念册模式：$reason")
             view.noteActivity("idle", reason)
@@ -6144,6 +6563,7 @@ class AutoRunner(
                             activeCat = null,
                             reason = out.reason,
                             activeSchoolStage = out.stage,
+                            activeSchoolGrade = out.grade,
                             activeSchoolName = out.schoolName,
                             activeGradeName = out.gradeName,
                             activeStudyCat = out.catalog,
@@ -6165,6 +6585,7 @@ class AutoRunner(
                             albumDetails = albumDetails,
                             studyAlbumList = studyAlbumList,
                             activeSchoolStage = out.stage,
+                            activeSchoolGrade = out.grade,
                             activeSchoolName = out.schoolName,
                             activeGradeName = out.gradeName,
                             activeStudyCatalog = out.catalog,
@@ -6301,6 +6722,7 @@ class AutoRunner(
                     observedCatalogs = observed,
                     studyAlbumList = studyAlbumList,
                     activeSchoolStage = studyBlk.stage,
+                    activeSchoolGrade = studyBlk.grade,
                     activeSchoolName = studyBlk.schoolName,
                     activeGradeName = studyBlk.gradeName,
                     activeStudyCatalog = studyBlk.catalog,
@@ -6324,6 +6746,7 @@ class AutoRunner(
                 reason = finalMsg,
                 observed = observed,
                 activeSchoolStage = studyDone?.stage ?: 0,
+                activeSchoolGrade = studyDone?.grade ?: 0,
                 activeSchoolName = studyDone?.schoolName.orEmpty(),
                 activeGradeName = studyDone?.gradeName.orEmpty(),
                 activeStudyCat = studyDone?.catalog,
@@ -6688,12 +7111,23 @@ class AutoRunner(
             } else {
                 "按${strategyLabel}择优 → "
             }
+            val actionReason = when (val act = session.action) {
+                is WorkOfferPolicy.StepAction.Pick -> act.reason
+                is WorkOfferPolicy.StepAction.NeedCare -> act.reason
+                is WorkOfferPolicy.StepAction.NoneAvailable -> act.reason
+                else -> ""
+            }
+            val stopDetail = when {
+                session.refreshFailed -> "（${session.failureReason}）"
+                actionReason.isNotEmpty() -> " · $actionReason"
+                else -> ""
+            }
             log(
                 "🔄 v2701 委托选单：$refreshNote" +
                     (session.chosen?.let {
                         "选中「${it.name}」（${it.qualityLabel}/${it.durationMin}分/金${if (ctx.withHire) it.goldTotal else it.goldBase}/工分${it.workCredit}）"
                     } ?: "无可选单") +
-                    if (session.refreshFailed) "（${session.failureReason}）" else "",
+                    stopDetail,
             )
         }
         val chosen = session.chosen ?: return V2701ResolveResult.Blocked(

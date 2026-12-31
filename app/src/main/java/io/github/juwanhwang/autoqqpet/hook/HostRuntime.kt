@@ -98,6 +98,7 @@ object HostRuntime {
         SettingKeys.CARD_TRACK.key,
         SettingKeys.CARD_CAREER.key,
         SettingKeys.CARD_SCHOOL_STAGE.key,
+        SettingKeys.CARD_SCHOOL_GRADE.key,
         SettingKeys.CARD_STUDY_ATTR.key,
         SettingKeys.CARD_STUDY_GRADUATE_ON.key,
         SettingKeys.CARD_STRATEGY.key,
@@ -358,7 +359,7 @@ object HostRuntime {
      * 旧版把 0x9c11 的“带附件邮件数”当可领数挂提醒（真机 6 封全是领完的历史邮件），新版只认 0x9c19 的结果。
      */
     fun installAlerts(ctx: Context) {
-        val sp = ctx.getSharedPreferences(ALERT_PREFS, Context.MODE_PRIVATE)
+        val sp = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(ctx, ALERT_PREFS)
         alerts.loadDismissed(Alerts.decode(sp.getString(KEY_DISMISSED, "")))
         alerts.persist = { m -> sp.edit().putString(KEY_DISMISSED, Alerts.encode(m)).apply() }
         if (!sp.getBoolean(KEY_MAIL_RESET, false)) {
@@ -414,7 +415,9 @@ object HostRuntime {
         Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as? Context
     } catch (_: Throwable) { null }
 
-    fun settings(): SharedPreferences? = appContext()?.getSharedPreferences(SETTINGS, Context.MODE_PRIVATE)
+    fun settings(): SharedPreferences? = appContext()?.let {
+        io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(it, SETTINGS)
+    }
 
     /** 屏幕是否亮着（息屏暂停读它，在 QQ 进程侧查 PowerManager）；查不到按亮着算，宁可不停也不能误停。 */
     fun screenOn(): Boolean = runCatching {
@@ -455,6 +458,7 @@ object HostRuntime {
                     it.cardTrack != cfg.cardTrack ||
                         it.cardCareer != cfg.cardCareer ||
                         it.cardSchoolStage != cfg.cardSchoolStage ||
+                        it.cardSchoolGrade != cfg.cardSchoolGrade ||
                         it.cardStudyAttr != cfg.cardStudyAttr ||
                         it.cardStudyGraduateOn != cfg.cardStudyGraduateOn
                     )
@@ -502,7 +506,9 @@ object HostRuntime {
      * 冷启动时模块 App 那份 `work_catalog`（joblist 全量）会随主存回信灌进来（只补缺的职业，不覆盖新读数）。
      */
     val jobCache = object : CatalogReader.JobCache {
-        private fun sp() = appContext()?.getSharedPreferences(CATALOG_PREFS, Context.MODE_PRIVATE)
+        private fun sp() = appContext()?.let {
+            io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(it, CATALOG_PREFS)
+        }
         override fun load(): String = sp()?.getString("jobs", "") ?: ""
         override fun save(json: String) { sp()?.edit()?.putString("jobs", json)?.apply() }
     }
@@ -792,12 +798,14 @@ object HostRuntime {
         val track = io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.Track.of(cfg.cardTrack)
         val workMissing = track.includesWork && (view.cardAlbumList == null || (now - view.cardAlbumListAt) > CAREER_PREVIEW_STALE_MS)
         val studyMissing = track.includesStudy && (view.studyAlbumList == null || (now - view.studyAlbumListAt) > CAREER_PREVIEW_STALE_MS)
-        val fetchScope = "${cfg.cardTrack}|${cfg.cardCareer}|${cfg.cardSchoolStage}|${cfg.cardStudyAttr}|${cfg.cardStudyGraduateOn}"
+        val effectiveTargetGrade = if (cfg.cardSchoolStage > 0) cfg.cardSchoolGrade.coerceAtLeast(0) else 0
+        val fetchScope = "${cfg.cardTrack}|${cfg.cardCareer}|${cfg.cardSchoolStage}|$effectiveTargetGrade|${cfg.cardStudyAttr}|${cfg.cardStudyGraduateOn}"
         val stale = workMissing || studyMissing ||
             view.cardSnapshot == null ||
             view.cardSnapshot?.track != cfg.cardTrack ||
             view.cardSnapshot?.targetCareerType != cfg.cardCareer ||
             view.cardSnapshot?.targetSchoolStage != cfg.cardSchoolStage ||
+            view.cardSnapshot?.targetSchoolGrade != effectiveTargetGrade ||
             (lastCardPreviewFetchScope.isNotEmpty() && lastCardPreviewFetchScope != fetchScope)
         if (!forceFetch && !stale) return true
         val throttledSameScope = (owner.isEmpty() || owner == lastCardPreviewFetchOwner) &&

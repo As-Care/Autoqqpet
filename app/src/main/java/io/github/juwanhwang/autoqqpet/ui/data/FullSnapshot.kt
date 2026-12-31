@@ -157,6 +157,9 @@ data class FullSnapshot(
         val goldExternalOut: Long = 0L,
     ) {
         fun count(k: String): Int = counts[k] ?: 0
+        val cardDropStudy: Int get() = count(io.github.juwanhwang.autoqqpet.pet.DailyStore.COUNT_CARD_DROP_STUDY).coerceAtLeast(0)
+        val cardDropWork: Int get() = count(io.github.juwanhwang.autoqqpet.pet.DailyStore.COUNT_CARD_DROP_WORK).coerceAtLeast(0)
+        val cardDropTotal: Int get() = maxOf(count(io.github.juwanhwang.autoqqpet.pet.DailyStore.COUNT_CARD_DROP).coerceAtLeast(0), cardDropStudy + cardDropWork)
     }
 
     @Immutable
@@ -178,7 +181,12 @@ data class FullSnapshot(
         val rewards: List<Pair<String, Long>>,
         /** 当日累计场外/活动支出（已从收益口径剔除）。 */
         val goldExternalOut: Long = 0L,
+        /** 当日掉落纪念卡总数与学习/打工分项数（旧归档默认 0）。 */
+        val cardDrop: Int = 0,
+        val cardDropStudy: Int = 0,
+        val cardDropWork: Int = 0,
     ) {
+        val effectiveCardDropTotal: Int get() = maxOf(cardDrop.coerceAtLeast(0), cardDropStudy.coerceAtLeast(0) + cardDropWork.coerceAtLeast(0))
         fun rewardGain(name: String): Long =
             rewards.filter { io.github.juwanhwang.autoqqpet.pet.parse.Parsers.cleanRewardName(it.first) == name }
                 .sumOf { it.second }
@@ -256,10 +264,20 @@ data class FullSnapshot(
         )
     }
 
-    /** 切换纪念册收集类型、目标职业或目标学园时不误展示旧目标的完成提醒。 */
-    fun forCardConfig(track: String, targetCareer: Long, targetSchool: Int): FullSnapshot {
+    /** 切换纪念册收集类型、目标职业、目标学园或目标年级时不误展示旧目标的完成提醒。 */
+    fun forCardConfig(
+        track: String,
+        targetCareer: Long,
+        targetSchool: Int,
+        targetSchoolGrade: Int = 0,
+    ): FullSnapshot {
         val previous = card ?: return this
-        if (previous.track == track && previous.targetCareer == targetCareer && previous.targetSchool == targetSchool) {
+        val effGrade = if (targetSchool > 0) targetSchoolGrade.coerceAtLeast(0) else 0
+        if (previous.track == track &&
+            previous.targetCareer == targetCareer &&
+            previous.targetSchool == targetSchool &&
+            previous.targetSchoolGrade == effGrade
+        ) {
             return this
         }
         return copy(
@@ -267,6 +285,7 @@ data class FullSnapshot(
                 track = track,
                 targetCareer = targetCareer,
                 targetSchool = targetSchool,
+                targetSchoolGrade = effGrade,
                 phase = "syncing",
                 reason = "正在同步纪念册进度…",
             ),
@@ -276,7 +295,7 @@ data class FullSnapshot(
 
     /** 兼容旧调用：切换纪念册目标职业时不误展示旧目标的完成提醒。 */
     fun forCardCareer(targetCareer: Long): FullSnapshot =
-        forCardConfig(card?.track ?: "work", targetCareer, card?.targetSchool ?: 0)
+        forCardConfig(card?.track ?: "work", targetCareer, card?.targetSchool ?: 0, card?.targetSchoolGrade ?: 0)
 
     companion object {
         /** 解析失败返回 null（交给旧数据源兜底），绝不抛。 */
@@ -426,6 +445,22 @@ data class FullSnapshot(
                 val stage = x.optInt("stage", 0)
                 val name = x.strOrEmpty("name")
                 if (stage <= 0 && name.isEmpty()) return@mapNotNull null
+                val gradesArr = x.optJSONArray("grades")
+                val grades = if (gradesArr == null) emptyList() else (0 until gradesArr.length()).mapNotNull { j ->
+                    val g = gradesArr.optJSONObject(j) ?: return@mapNotNull null
+                    val gr = g.optInt("grade", 0)
+                    if (gr <= 0) return@mapNotNull null
+                    CardGradeSnap(
+                        grade = gr,
+                        gradeName = g.strOrEmpty("name"),
+                        albumId = g.strOrEmpty("album_id"),
+                        collected = g.optInt("collected", 0),
+                        total = g.optInt("total", 0),
+                        totalGroups = g.optInt("total_groups", 0),
+                        exact = g.optBoolean("exact", true),
+                        unlocked = g.optBoolean("unlocked", false),
+                    )
+                }
                 CardSchoolSnap(
                     stage = stage,
                     schoolName = name,
@@ -434,6 +469,9 @@ data class FullSnapshot(
                     diplomaUnlocked = x.optBoolean("diploma", false),
                     hasDiploma = x.optBoolean("has_diploma", false),
                     unlocked = x.optBoolean("unlocked", false),
+                    exact = x.optBoolean("exact", true),
+                    totalGroups = x.optInt("total_groups", 0),
+                    grades = grades,
                 )
             }
             CardSnap(
@@ -455,7 +493,9 @@ data class FullSnapshot(
                 careers = careers,
                 track = o.strOrEmpty("track").ifEmpty { "work" },
                 targetSchool = o.optInt("target_school", 0),
+                targetSchoolGrade = o.optInt("target_school_grade", 0),
                 activeSchool = o.optInt("active_school", 0),
+                activeSchoolGrade = o.optInt("active_school_grade", 0),
                 activeSchoolName = o.strOrEmpty("active_school_name"),
                 activeGradeName = o.strOrEmpty("active_grade_name"),
                 studyAlbumCollected = o.optInt("study_album_collected", -1),
@@ -643,6 +683,9 @@ data class FullSnapshot(
             goldEnd = o.optLong("gold_end", -1).takeIf { it >= 0 },
             rewards = rewards(o.optJSONObject("rewards")),
             goldExternalOut = o.optLong("gold_external_out", 0L).coerceAtLeast(0L),
+            cardDrop = o.optInt("card_drop", 0).coerceAtLeast(0),
+            cardDropStudy = o.optInt("card_drop_study", 0).coerceAtLeast(0),
+            cardDropWork = o.optInt("card_drop_work", 0).coerceAtLeast(0),
         )
 
         private fun alerts(a: JSONArray): List<SnapAlert> = (0 until a.length()).mapNotNull { i ->

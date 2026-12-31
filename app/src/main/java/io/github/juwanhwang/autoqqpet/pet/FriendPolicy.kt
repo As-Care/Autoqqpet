@@ -15,7 +15,7 @@ import io.github.juwanhwang.autoqqpet.log.PLog
  */
 class FriendPolicy(context: Context) {
 
-    private val prefs = context.applicationContext.getSharedPreferences("autoqqpet_friends", Context.MODE_PRIVATE)
+    private val prefs = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(context, "autoqqpet_friends")
 
     companion object {
         private const val TAG = "FriendPolicy"
@@ -62,6 +62,8 @@ class FriendPolicy(context: Context) {
         const val KEY_PK_LIST_MODE = "pk_list_mode"
         const val KEY_CARE_LIST = "care_list"
         const val KEY_CARE_LIST_MODE = "care_list_mode"
+        const val KEY_COINBAG_LIST = "coinbag_list"
+        const val KEY_COINBAG_LIST_MODE = "coinbag_list_mode"
         const val KEY_HIRE_LIST_MODE = "hire_list_mode"
         const val KEY_SPARK_LIST_MODE = "spark_list_mode"
 
@@ -206,8 +208,25 @@ class FriendPolicy(context: Context) {
         }
     }
 
-    /** 福袋排除口径：保持独立，仅排除连续失败自动拉黑，不再受 PK/照顾名单牵连。 */
-    fun bagBlocked(uin: String): Boolean = isAutoBlacklisted(uin)
+    /** 好友福袋名单（完全独立，默认黑名单空=不限；白名单非空=只抢名单内，黑名单非空=不抢名单内）。 */
+    fun coinBagList(): Set<String> = csv(prefs.getString(KEY_COINBAG_LIST, "") ?: "")
+    fun coinBagListMode(): String =
+        prefs.getString(KEY_COINBAG_LIST_MODE, "")?.takeIf { it == MODE_WL || it == MODE_BL } ?: MODE_BL
+    fun setCoinBagList(uins: Collection<String>) {
+        val ed = prefs.edit().putString(KEY_COINBAG_LIST, uins.joinToString(","))
+        if (!prefs.contains(KEY_COINBAG_LIST_MODE)) ed.putString(KEY_COINBAG_LIST_MODE, coinBagListMode())
+        ed.apply(); syncUp()
+    }
+    fun setCoinBagListMode(mode: String) {
+        if (mode != MODE_WL && mode != MODE_BL) return
+        val ed = prefs.edit().putString(KEY_COINBAG_LIST_MODE, mode)
+        if (!prefs.contains(KEY_COINBAG_LIST)) ed.putString(KEY_COINBAG_LIST, coinBagList().joinToString(","))
+        ed.apply(); syncUp()
+    }
+
+    /** 福袋排除口径：按独立好友福袋白/黑名单与连续失败自动拉黑判定，不受 PK/照顾/雇佣名单牵连。 */
+    fun bagBlocked(uin: String): Boolean =
+        isAutoBlacklisted(uin) || !listAllows(coinBagListMode(), coinBagList(), uin)
 
     /** 互动名单迁移（幂等：先迁旧 wl/bl → friend_list，再拆分为独立 pk_list / care_list）。@return 改动键数。 */
     fun migrateFriendLists(): Int {

@@ -320,19 +320,57 @@ data class V2701AlbumSummary(
     val tierLevel: Int
         get() = parseTierLevel(albumId)
 
+    /** 解析学习纪念册子册对应的年级号（如「一年级」→1、「二年级」→2、「十六年级」→16、「study_1_3」→3），未知返回 0。 */
+    val studyGrade: Int
+        get() = parseStudyGrade(name, albumId)
+
     val isComplete: Boolean get() = totalCount > 0 && collectedCount >= totalCount
     val missingCount: Int get() = (totalCount - collectedCount).coerceAtLeast(0)
 
     companion object {
         const val DEFAULT_CARDS_PER_GROUP = 3
-        const val DEFAULT_STUDY_CARDS_PER_GROUP = 1
+        /** 学习纪念册每门课程同样包含「纪念 / 珍藏 / 鎏金」3 张单卡（QQ 实包 `0x9fc0_0` 实证）。 */
+        const val DEFAULT_STUDY_CARDS_PER_GROUP = 3
         private val TIER_ID_RE = Regex("""^(.+)_(100|200|300|400|500)$""")
+        private val ARABIC_GRADE_RE = Regex("""(\d+)\s*年级""")
+        private val CN_GRADE_RE = Regex("""([一二三四五六七八九十]+)\s*年级""")
+        private val ALBUM_ID_GRADE_SUFFIX_RE = Regex("""_(\d+)$""")
 
         fun parseAlbumPrefix(albumId: String): String =
             TIER_ID_RE.matchEntire(albumId.trim())?.groupValues?.getOrNull(1).orEmpty()
 
         fun parseTierLevel(albumId: String): Int =
             TIER_ID_RE.matchEntire(albumId.trim())?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+
+        /** 解析学习子册的年级序号（优先阿拉伯/中文年级名，次选 albumId 尾缀 `1..20`，兜底使用分区内顺序号）。 */
+        fun parseStudyGrade(name: String, albumId: String = "", fallbackIndex: Int = 0): Int {
+            val cleanName = name.trim()
+            ARABIC_GRADE_RE.find(cleanName)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it in 1..20 }?.let { return it }
+            CN_GRADE_RE.find(cleanName)?.groupValues?.getOrNull(1)?.let { cn ->
+                parseChineseGradeNum(cn)?.takeIf { it in 1..20 }?.let { return it }
+            }
+            ALBUM_ID_GRADE_SUFFIX_RE.find(albumId.trim())?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it in 1..20 }?.let { return it }
+            return fallbackIndex.takeIf { it in 1..20 } ?: 0
+        }
+
+        private fun parseChineseGradeNum(raw: String): Int? {
+            val s = raw.trim()
+            if (s.isEmpty()) return null
+            val digitMap = mapOf(
+                '一' to 1, '二' to 2, '三' to 3, '四' to 4, '五' to 5,
+                '六' to 6, '七' to 7, '八' to 8, '九' to 9,
+            )
+            if (s.length == 1) {
+                return if (s[0] == '十') 10 else digitMap[s[0]]
+            }
+            val tenIdx = s.indexOf('十')
+            if (tenIdx < 0) return null
+            val tens = if (tenIdx == 0) 1 else digitMap[s[0]] ?: return null
+            val ones = if (tenIdx == s.lastIndex) 0 else digitMap[s[tenIdx + 1]] ?: return null
+            return tens * 10 + ones
+        }
     }
 }
 
@@ -403,12 +441,43 @@ data class V2701AlbumCard(
     }
 }
 
-/** 成长图鉴单个卡组（`0x9fc0_0` `f7[]` = `o5/c` `CardGroup`，每门课或每项打工对应一组）。 */
+/** 成长图鉴单个卡组（`0x9fc0_0` `f7[]` = `o5/c` `CardGroup`，每门课或每项打工对应一组，通常含纪念/珍藏/鎏金 3 张单卡）。 */
 data class V2701AlbumCardGroup(
     val title: String = "",
     val subtitle: String = "",
     val cards: List<V2701AlbumCard> = emptyList(),
 ) {
+    /** 该卡组已解锁的单卡数量（如 0/3、1/3、2/3、3/3）。 */
+    val collectedCardCount: Int
+        get() = cards.count { it.unlocked }
+
+    /** 该卡组总单卡数（如 3）。 */
+    val totalCardCount: Int
+        get() = cards.size
+
+    /** 该卡组是否已集齐全部单卡（如纪念/珍藏/鎏金 3/3 全解锁）。 */
+    val isAllCollected: Boolean
+        get() = cards.isNotEmpty() && cards.all { it.unlocked }
+
+    /** 距离集齐本卡组还差几张单卡。 */
+    val missingCardCount: Int
+        get() = (totalCardCount - collectedCardCount).coerceAtLeast(0)
+
+    /** 尚未解锁的单卡品级标签（如 `["鎏金"]` 或 `["珍藏", "鎏金"]`）。 */
+    fun missingQualityLabels(): List<String> = cards.mapIndexedNotNull { idx, card ->
+        if (card.unlocked) return@mapIndexedNotNull null
+        val lbl = V2701Proto.cardQualityLabel(card.quality)
+        when {
+            lbl.isNotEmpty() -> lbl
+            cards.size == 3 -> when (idx) {
+                0 -> "纪念"
+                1 -> "珍藏"
+                else -> "鎏金"
+            }
+            else -> null
+        }
+    }.distinct()
+
     /** 该卡组是否已获得鎏金及以上品质的单卡。 */
     val hasUnlockedGilded: Boolean
         get() = cards.any { it.unlocked && it.isGildedOrHigher }
@@ -420,9 +489,29 @@ data class V2701AlbumCardGroup(
         return title.trim() == target || cards.any { it.name.trim() == target }
     }
 
+    /** 匹配学习课程条目（优先匹配卡片跳转链接中的精确 `event_id`/`course_id`，其次精确匹配课程名）。 */
+    fun matchesOffer(courseName: String, eventId: String = ""): Boolean {
+        val eid = eventId.trim()
+        if (eid.isNotEmpty()) {
+            val matchedByUrl = cards.any { card ->
+                val url = card.jumpUrl
+                if (url.isBlank()) false else {
+                    val m = EVENT_ID_IN_URL_RE.find(url)?.groupValues?.getOrNull(1)?.trim()
+                    m == eid
+                }
+            }
+            if (matchedByUrl) return true
+        }
+        return matchesCourseName(courseName)
+    }
+
     /** 提取卡组内首条有效跳转链接（`o5/d.f10`）。 */
     val firstJumpUrl: String
         get() = cards.firstNotNullOfOrNull { it.jumpUrl.trim().takeIf { u -> u.isNotEmpty() } }.orEmpty()
+
+    companion object {
+        private val EVENT_ID_IN_URL_RE = Regex("""(?:event_id|course_id)=([^&#\s]+)""")
+    }
 }
 
 /** 成长图鉴单册精确详情（`0x9fc0_0` `o5/f`：精确统计 `f7[].f5[]` 中 `o5/d.f5 == true` 的单卡张数）。 */
@@ -443,12 +532,16 @@ data class V2701AlbumDetail(
     val collectedGroups: Int = 0,
     /** 单册顶部特殊证书（`o5/f.f6`，如学园毕业证书）。 */
     val specialCard: V2701AlbumSpecialCard? = null,
-    /** 单册内全部卡组与单卡品质明细（`o5/f.f7[]`），供三隐藏鎏金必修课等精细检测使用。 */
+    /** 单册内全部卡组与单卡品质明细（`o5/f.f7[]`），供三隐藏鎏金必修课与学习 0/3 集卡检测使用。 */
     val cardGroups: List<V2701AlbumCardGroup> = emptyList(),
 ) {
     val hasCardBreakdown: Boolean get() = totalCards > 0
     val isComplete: Boolean get() = totalCards > 0 && collectedCards >= totalCards
     val missingCards: Int get() = (totalCards - collectedCards).coerceAtLeast(0)
+
+    /** 按课程名或 `eventId` 定位单册内对应的课程卡组（每门课 3 张：纪念/珍藏/鎏金）。 */
+    fun findCourseGroup(courseName: String, eventId: String = ""): V2701AlbumCardGroup? =
+        cardGroups.firstOrNull { it.matchesOffer(courseName, eventId) }
 }
 
 /** 成长图鉴总览回包（`0x9fbf_0` `o5/h`）。 */

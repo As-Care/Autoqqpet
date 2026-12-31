@@ -360,8 +360,8 @@ object CoreCommands {
         CommandSpec("red_packet_logs_clear", Lane.CMD, "清空 QQ 本地独立抢红包运行日志缓冲") { _ ->
             io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.clearLocalLogs()
         },
-        CommandSpec("red_packet_keepalive", Lane.IMMEDIATE, "息屏长连接保活探测（仅在开启息屏保活时维护 QQNT 监听与 MSF 绑定）") { _ ->
-            io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.onKeepAlivePing()
+        CommandSpec("red_packet_keepalive", Lane.IMMEDIATE, "息屏长连接保活探测（仅在开启息屏保活时维护 QQNT 监听与 MSF 绑定）") { c ->
+            io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.onKeepAlivePing(source = c.str("src", "app"))
         },
         CommandSpec("red_packet_push_wake", Lane.IMMEDIATE, "通知栏收到 [QQ红包] 推送后静默唤醒 QQ 并精准同步未领红包") { c ->
             io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.onPushWakeSync(
@@ -479,7 +479,7 @@ object CoreCommands {
             if (key == SettingKeys.QQ_QUICK_ENTRY_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.QQQuickEntry.refreshAll()
             }
-            if (key.startsWith("red_packet_")) {
+            if (key.startsWith("red_packet_") || key == SettingKeys.ALARM_CLOCK_ON.key) {
                 io.github.juwanhwang.autoqqpet.hook.RedPacketRuntime.sync()
             }
             HostRuntime.sendStatus(HostRuntime.lastState)

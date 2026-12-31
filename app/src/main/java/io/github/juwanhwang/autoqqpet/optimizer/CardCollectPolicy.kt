@@ -72,6 +72,8 @@ object CardCollectPolicy {
         val track: Track = Track.WORK,
         /** 学习纪念册目标学园（0 = 不指定自动巡检全部已解锁学园；1..4 = 初级/中级/高级/进修）。 */
         val targetSchoolStage: Int = 0,
+        /** 学习纪念册目标年级（仅在 `targetSchoolStage > 0` 时生效；0 = 全部年级；1..16 = 指定年级）。 */
+        val targetSchoolGrade: Int = 0,
         /** 学习纪念册属性过滤（`auto` 全部属性 / `力量` / `智力` / `魅力`）。 */
         val studyAttr: String = "auto",
         /** 学园年级课程全结课但尚未毕业时，是否继续修学分冲毕业证书与解锁下一年级/学园。 */
@@ -168,7 +170,23 @@ object CardCollectPolicy {
         val missingCount: Int get() = if (total > 0) (total - collected).coerceAtLeast(0) else 0
     }
 
-    /** 单个学园的学习成长纪念册进度预览（`0x9fbf_0(tab=1)`，含结课证书统计与学园毕业证书状态）。 */
+    /** 单个年级的学习成长纪念册进度（每门课含纪念/珍藏/鎏金 3 档单卡，如一年级 3 课 = 9 张卡）。 */
+    data class StudyGradeProgress(
+        val grade: Int,
+        val gradeName: String,
+        val albumId: String = "",
+        val collected: Int = 0,
+        val total: Int = 0,
+        val totalGroups: Int = 0,
+        val exact: Boolean = false,
+        val unlocked: Boolean = false,
+    ) {
+        val isComplete: Boolean get() = total > 0 && exact && collected >= total
+        val displayTitle: String
+            get() = gradeName.ifBlank { JobCatalog.V2701Schools.chineseGradeName(grade) }.ifBlank { "${grade}年级" }
+    }
+
+    /** 单个学园的学习成长纪念册进度预览（`0x9fbf_0(tab=1)` + `0x9fc0_0` 精确单卡统计与学园毕业证书状态）。 */
     data class StudySchoolProgress(
         val stage: Int,
         val schoolName: String,
@@ -177,22 +195,43 @@ object CardCollectPolicy {
         val diplomaUnlocked: Boolean = false,
         val hasDiploma: Boolean = false,
         val unlocked: Boolean = false,
+        val exact: Boolean = true,
+        val totalGroups: Int = 0,
+        val grades: List<StudyGradeProgress> = emptyList(),
     ) {
-        val isCoursesComplete: Boolean get() = total > 0 && collected >= total
+        val isCoursesComplete: Boolean get() = total > 0 && exact && collected >= total
         val isComplete: Boolean get() = isCoursesComplete && (!hasDiploma || diplomaUnlocked)
         val displayTitle: String
             get() = schoolName.ifBlank { JobCatalog.V2701Schools.nameOf(stage) }.ifBlank { "学园$stage" }
+
+        fun gradeProgress(grade: Int): StudyGradeProgress? =
+            if (grade > 0) grades.firstOrNull { it.grade == grade } else null
     }
 
-    /** 全学园学习成长纪念册聚合汇总。 */
+    /** 全学园学习成长纪念册聚合汇总（按单卡口径：每门课 3 张纪念/珍藏/鎏金）。 */
     data class StudyAlbumTotals(
         val collected: Int = -1,
         val total: Int = -1,
         val diplomasCollected: Int = 0,
         val diplomasTotal: Int = 0,
+        val exact: Boolean = true,
+        val totalGroups: Int = 0,
     ) {
-        val isComplete: Boolean get() = total > 0 && collected >= total && diplomasCollected >= diplomasTotal
+        val isComplete: Boolean get() = total > 0 && exact && collected >= total && diplomasCollected >= diplomasTotal
     }
+
+    /** 学习纪念册「三档纪念卡（0/3 → 3/3）」选课纯逻辑结果。 */
+    data class StudyCardCourseSelection(
+        val target: StudyOfferPolicy.ScopedStudyOffer? = null,
+        val collectedCards: Int = 0,
+        val totalCards: Int = 0,
+        val missingLabels: List<String> = emptyList(),
+        val hasUncollectedCourses: Boolean = false,
+        val ownerNeedCare: Boolean = false,
+        val needStamina: Int = 0,
+        val needClean: Int = 0,
+        val reason: String = "",
+    )
 
     /** 纪念册实时进度快照（写入 `RunnerView.cardSnapshot` 并通过 `StatusSnapshot` 透传 UI）。 */
     data class CardProgressSnapshot(
@@ -216,7 +255,9 @@ object CardCollectPolicy {
         // —— 学习成长纪念册扩展字段（默认值向后兼容旧构造与旧快照） ——
         val track: String = Track.WORK.key,
         val targetSchoolStage: Int = 0,
+        val targetSchoolGrade: Int = 0,
         val activeSchoolStage: Int = 0,
+        val activeSchoolGrade: Int = 0,
         val activeSchoolName: String = "",
         val activeGradeName: String = "",
         val studyAlbumCollected: Int = -1,
@@ -526,16 +567,13 @@ object CardCollectPolicy {
     }
 
     /**
-     * 根据已拉取的 `0x9fc0_0` 详情自动判定 `0x9fbf_0` `o5/a.f7` 是卡组数（每组 3 张）还是单卡总数（倍率 1）。
-     * QQ 9.3.95 实包中 `o5/a.f7` 为工作委托组数（每组 3 张卡，如 8/15/19/23 组 = 24/45/57/69 张），缺省倍率 3。
+     * 根据已拉取的 `0x9fc0_0` 详情自动判定 `0x9fbf_0` `o5/a.f7` 是卡组数（每组 3 张：纪念/珍藏/鎏金）还是单卡总数（倍率 1）。
+     * QQ 9.3.95+ 实包中，职业图鉴与学习图鉴的 `o5/a.f7` 均为卡组数（每组 3 张单卡：纪念/珍藏/鎏金），缺省倍率均为 3。
      */
     internal fun resolveCardsPerGroup(
         albumList: V2701AlbumList?,
         albumDetails: Map<String, V2701AlbumDetail>,
     ): Int {
-        if (albumList?.tab == V2701Proto.COLLECTION_TAB_STUDY) {
-            return V2701AlbumSummary.DEFAULT_STUDY_CARDS_PER_GROUP
-        }
         if (albumList != null && albumDetails.isNotEmpty()) {
             for (alb in albumList.albums) {
                 val d = albumDetails[alb.albumId] ?: continue
@@ -547,7 +585,11 @@ object CardCollectPolicy {
                 }
             }
         }
-        return V2701AlbumSummary.DEFAULT_CARDS_PER_GROUP
+        return if (albumList?.tab == V2701Proto.COLLECTION_TAB_STUDY) {
+            V2701AlbumSummary.DEFAULT_STUDY_CARDS_PER_GROUP
+        } else {
+            V2701AlbumSummary.DEFAULT_CARDS_PER_GROUP
+        }
     }
 
     /**
@@ -724,8 +766,10 @@ object CardCollectPolicy {
     }
 
     /**
-     * 汇总 `0x9fbf_0(tab=1)` 学习成长纪念册各学园进度：
-     * - 学习页签每门课对应 1 张结课证书（`cpg = 1`，绝不乘 3）；
+     * 汇总 `0x9fbf_0(tab=1)` 学习成长纪念册各学园及下属各年级精确单卡进度：
+     * - 与打工职业图鉴同口径：每门课程对应 3 张单卡（纪念 / 珍藏 / 鎏金，默认 `cpg = 3`，亦由 `0x9fc0_0` 详情自适应校验）；
+     * - 某年级 `collectedCount == 0` 时零发包直接记 `0 / (课数 × cpg)` 且 `exact = true`；
+     * - 某年级 `collectedCount > 0` 且尚未拉取 `0x9fc0_0` 详情时记 `exact = false`，绝不把「每课仅 1/3」误判为已集齐；
      * - 同时汇总每个学园分区顶部 `o5/b.f6` 的毕业证书解锁状态。
      */
     fun aggregateStudySchools(
@@ -733,21 +777,52 @@ object CardCollectPolicy {
         albumDetails: Map<String, V2701AlbumDetail> = emptyMap(),
     ): List<StudySchoolProgress> {
         albumList ?: return emptyList()
+        val cpg = resolveCardsPerGroup(albumList, albumDetails).coerceAtLeast(1)
+
+        fun buildGrades(albums: List<V2701AlbumSummary>): List<StudyGradeProgress> =
+            albums.mapIndexed { idx, alb ->
+                val grade = V2701AlbumSummary.parseStudyGrade(alb.name, alb.albumId, fallbackIndex = idx + 1)
+                val d = albumDetails[alb.albumId]?.takeIf { it.hasCardBreakdown }
+                val gCol: Int
+                val gTot: Int
+                val gGroups: Int
+                val gExact: Boolean
+                if (d != null) {
+                    gCol = d.collectedCards.coerceAtLeast(0)
+                    gTot = d.totalCards.coerceAtLeast(0)
+                    gGroups = if (d.groupCount > 0) d.groupCount else alb.totalCount.coerceAtLeast(0)
+                    gExact = true
+                } else if (alb.collectedCount <= 0) {
+                    gCol = 0
+                    gTot = alb.totalCount.coerceAtLeast(0) * cpg
+                    gGroups = alb.totalCount.coerceAtLeast(0)
+                    gExact = true
+                } else {
+                    gCol = alb.collectedCount.coerceAtLeast(0)
+                    gTot = alb.totalCount.coerceAtLeast(0) * cpg
+                    gGroups = alb.totalCount.coerceAtLeast(0)
+                    gExact = cpg <= 1
+                }
+                StudyGradeProgress(
+                    grade = grade,
+                    gradeName = alb.name.trim().ifBlank { JobCatalog.V2701Schools.chineseGradeName(grade) },
+                    albumId = alb.albumId,
+                    collected = gCol,
+                    total = gTot,
+                    totalGroups = gGroups,
+                    exact = gExact,
+                    unlocked = alb.unlocked || gCol > 0,
+                )
+            }.sortedBy { if (it.grade > 0) it.grade else Int.MAX_VALUE }
+
         if (albumList.sections.isNotEmpty()) {
             return albumList.sections.mapIndexed { idx, sec ->
                 val stage = sec.resolveSchoolStage(fallbackIndex = idx + 1)
-                var col = 0
-                var tot = 0
-                for (alb in sec.albums) {
-                    val d = albumDetails[alb.albumId]?.takeIf { it.hasCardBreakdown }
-                    if (d != null) {
-                        col += d.collectedCards.coerceAtLeast(0)
-                        tot += d.totalCards.coerceAtLeast(0)
-                    } else {
-                        col += alb.collectedCount.coerceAtLeast(0)
-                        tot += alb.totalCount.coerceAtLeast(0)
-                    }
-                }
+                val grades = buildGrades(sec.albums)
+                val col = grades.sumOf { it.collected.coerceAtLeast(0) }
+                val tot = grades.sumOf { it.total.coerceAtLeast(0) }
+                val groups = grades.sumOf { it.totalGroups.coerceAtLeast(0) }
+                val exact = grades.isNotEmpty() && grades.all { it.exact }
                 StudySchoolProgress(
                     stage = stage,
                     schoolName = sec.name.ifBlank { JobCatalog.V2701Schools.nameOf(stage) },
@@ -756,6 +831,9 @@ object CardCollectPolicy {
                     diplomaUnlocked = sec.diplomaUnlocked,
                     hasDiploma = sec.hasDiploma,
                     unlocked = sec.unlocked || col > 0,
+                    exact = exact,
+                    totalGroups = groups,
+                    grades = grades,
                 )
             }
         }
@@ -768,18 +846,11 @@ object CardCollectPolicy {
         return grouped.entries.map { (key, list) ->
             idx++
             val stage = V2701AlbumSection.resolveSchoolStage(key.second, key.first, idx)
-            var col = 0
-            var tot = 0
-            for (alb in list) {
-                val d = albumDetails[alb.albumId]?.takeIf { it.hasCardBreakdown }
-                if (d != null) {
-                    col += d.collectedCards.coerceAtLeast(0)
-                    tot += d.totalCards.coerceAtLeast(0)
-                } else {
-                    col += alb.collectedCount.coerceAtLeast(0)
-                    tot += alb.totalCount.coerceAtLeast(0)
-                }
-            }
+            val grades = buildGrades(list)
+            val col = grades.sumOf { it.collected.coerceAtLeast(0) }
+            val tot = grades.sumOf { it.total.coerceAtLeast(0) }
+            val groups = grades.sumOf { it.totalGroups.coerceAtLeast(0) }
+            val exact = grades.isNotEmpty() && grades.all { it.exact }
             StudySchoolProgress(
                 stage = stage,
                 schoolName = key.second.ifBlank { JobCatalog.V2701Schools.nameOf(stage) },
@@ -788,18 +859,155 @@ object CardCollectPolicy {
                 diplomaUnlocked = false,
                 hasDiploma = false,
                 unlocked = list.any { it.unlocked } || col > 0,
+                exact = exact,
+                totalGroups = groups,
+                grades = grades,
             )
         }
     }
 
-    /** 汇总全学园学习纪念册总结课证书数与毕业证书数。 */
+    /** 汇总全学园学习纪念册单卡总数（每课 3 档）与毕业证书数。 */
     fun aggregateStudyAll(schools: List<StudySchoolProgress>): StudyAlbumTotals {
-        if (schools.isEmpty()) return StudyAlbumTotals(-1, -1, 0, 0)
+        if (schools.isEmpty()) return StudyAlbumTotals(-1, -1, 0, 0, exact = false, totalGroups = 0)
         return StudyAlbumTotals(
             collected = schools.sumOf { it.collected.coerceAtLeast(0) },
             total = schools.sumOf { it.total.coerceAtLeast(0) },
             diplomasCollected = schools.count { it.hasDiploma && it.diplomaUnlocked },
             diplomasTotal = schools.count { it.hasDiploma },
+            exact = schools.all { it.exact },
+            totalGroups = schools.sumOf { it.totalGroups.coerceAtLeast(0) },
+        )
+    }
+
+    /**
+     * 学习纪念册「三档纪念卡（纪念 / 珍藏 / 鎏金，每课 0/3 → 3/3）」选课纯逻辑：
+     * 结合当前年级的 `0x9fc1_0` 课程列表与 `0x9fc0_0` 单册卡组明细，挑出已解锁且尚未集齐全部三档卡的课程
+     * （包括已结课显示「进阶学习」但仅 1/3、2/3 缺珍藏/鎏金的课程），按 [strategy] 择优开课。
+     */
+    fun selectStudyCardCourse(
+        offers: List<V2701StudyOffer>,
+        albumDetail: V2701AlbumDetail?,
+        stage: Int,
+        grade: Int,
+        schoolName: String = "",
+        gradeName: String = "",
+        attrFilter: String = "auto",
+        strategy: Strategy = Strategy.SHORTEST,
+        goldAvailable: Int = -1,
+        maxDurationSec: Long = 0L,
+    ): StudyCardCourseSelection {
+        if (albumDetail == null || albumDetail.cardGroups.isEmpty()) {
+            return StudyCardCourseSelection(reason = "未获取到本年级学习纪念册三档卡明细")
+        }
+        val cleanAttr = attrFilter.trim().takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }.orEmpty()
+        data class Entry(
+            val offer: V2701StudyOffer,
+            val collected: Int,
+            val total: Int,
+            val missingLabels: List<String>,
+        ) {
+            val missing: Int get() = (total - collected).coerceAtLeast(0)
+        }
+        val uncollected = offers.mapNotNull { o ->
+            if (o.eventId.isBlank() || o.locked || o.buttonText == "未解锁") return@mapNotNull null
+            if (cleanAttr.isNotEmpty() && !StudyOfferPolicy.matchesAttr(o, cleanAttr)) return@mapNotNull null
+            val group = albumDetail.findCourseGroup(o.name, o.eventId) ?: return@mapNotNull null
+            if (group.totalCardCount <= 0 || group.isAllCollected) return@mapNotNull null
+            Entry(
+                offer = o,
+                collected = group.collectedCardCount,
+                total = group.totalCardCount,
+                missingLabels = group.missingQualityLabels(),
+            )
+        }
+        if (uncollected.isEmpty()) {
+            return StudyCardCourseSelection(
+                hasUncollectedCourses = false,
+                reason = "当前年级已解锁课程三档纪念卡均已集齐",
+            )
+        }
+        val timeValid = if (maxDurationSec > 0L) {
+            uncollected.filter { it.offer.durationSec in 1L..maxDurationSec }
+        } else {
+            uncollected.filter { it.offer.durationSec > 0L }
+        }
+        if (timeValid.isEmpty()) {
+            return StudyCardCourseSelection(
+                hasUncollectedCourses = true,
+                reason = "距 00:00 剩余时间不足以完成学习纪念卡课程",
+            )
+        }
+        val affordable = if (goldAvailable >= 0) {
+            timeValid.filter { it.offer.goldCost <= goldAvailable.toLong() }
+        } else {
+            timeValid
+        }
+        if (affordable.isEmpty()) {
+            return StudyCardCourseSelection(
+                hasUncollectedCourses = true,
+                reason = "当前可用金币不足以支付学习纪念卡课程学费",
+            )
+        }
+        val ready = affordable.filter { it.offer.canDo && !it.offer.ownerNeedCare }
+        if (ready.isEmpty()) {
+            val careBlocked = affordable.filter { it.offer.ownerNeedCare }
+            if (careBlocked.isNotEmpty()) {
+                val needStamina = careBlocked.filter { it.offer.staminaCost > 0L }.minOfOrNull { it.offer.staminaCost.toInt() } ?: 0
+                val needClean = careBlocked.filter { it.offer.cleanCost > 0L }.minOfOrNull { it.offer.cleanCost.toInt() } ?: 0
+                return StudyCardCourseSelection(
+                    hasUncollectedCourses = true,
+                    ownerNeedCare = true,
+                    needStamina = needStamina,
+                    needClean = needClean,
+                    reason = "学习纪念卡课程需先补给体力/清洁",
+                )
+            }
+            return StudyCardCourseSelection(
+                hasUncollectedCourses = true,
+                reason = "当前无可直接开课的学习纪念卡课程",
+            )
+        }
+        val durSec: (Entry) -> Long = { it.offer.durationSec.takeIf { d -> d > 0L } ?: Long.MAX_VALUE }
+        val goldPerHour: (Entry) -> Double = { e ->
+            val mins = e.offer.durationMin.coerceAtLeast(1)
+            e.offer.goldCost.toDouble() * 60.0 / mins
+        }
+        val cmp: Comparator<Entry> = when (strategy) {
+            Strategy.SHORTEST -> compareBy<Entry>(durSec)
+                .thenByDescending { it.missing }
+                .thenBy { it.offer.goldCost }
+                .thenByDescending { it.offer.studyCredit }
+                .thenBy { it.offer.eventId }
+            Strategy.MOST_MISSING -> compareByDescending<Entry> { it.missing }
+                .thenBy(durSec)
+                .thenBy { it.offer.goldCost }
+                .thenByDescending { it.offer.studyCredit }
+                .thenBy { it.offer.eventId }
+            Strategy.NET_GOLD -> compareBy<Entry>(goldPerHour)
+                .thenByDescending { it.missing }
+                .thenBy(durSec)
+                .thenByDescending { it.offer.studyCredit }
+                .thenBy { it.offer.eventId }
+        }
+        val best = ready.minWith(cmp)
+        val missTag = best.missingLabels.takeIf { it.isNotEmpty() }?.joinToString("/").orEmpty()
+        return StudyCardCourseSelection(
+            target = StudyOfferPolicy.ScopedStudyOffer(
+                stage = stage,
+                grade = grade,
+                schoolName = schoolName,
+                gradeName = gradeName,
+                offer = best.offer,
+            ),
+            collectedCards = best.collected,
+            totalCards = best.total,
+            missingLabels = best.missingLabels,
+            hasUncollectedCourses = true,
+            reason = buildString {
+                append("收集三档纪念卡「${best.offer.name}」（${best.collected}/${best.total}")
+                if (missTag.isNotEmpty()) append(" · 缺$missTag")
+                append(" · ${best.offer.durationMin}分）")
+            },
         )
     }
 

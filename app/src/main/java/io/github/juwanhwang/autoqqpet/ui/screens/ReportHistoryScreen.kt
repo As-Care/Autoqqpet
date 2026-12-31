@@ -71,6 +71,7 @@ internal enum class TrendMetric(val key: String, val label: String, val unit: St
     ATTR("attr", "三属性涨幅", ""),
     POINTS("points", "工分", ""),
     MINUTES("minutes", "学工时长", "分"),
+    CARDS("cards", "纪念卡", "张"),
 }
 
 internal data class ReportRow(
@@ -86,14 +87,19 @@ internal data class ReportRow(
     val intel: Long,
     val strength: Long,
     val points: Long,
+    val cardDrop: Int = 0,
+    val cardDropStudy: Int = 0,
+    val cardDropWork: Int = 0,
 ) {
     val attrTotal: Long get() = charm + intel + strength
+    val effectiveCardDrop: Int get() = maxOf(cardDrop.coerceAtLeast(0), cardDropStudy.coerceAtLeast(0) + cardDropWork.coerceAtLeast(0))
 
     fun valueOf(metric: TrendMetric): Long = when (metric) {
         TrendMetric.GOLD -> goldDelta
         TrendMetric.ATTR -> attrTotal
         TrendMetric.POINTS -> points
         TrendMetric.MINUTES -> studyWorkMin.toLong()
+        TrendMetric.CARDS -> effectiveCardDrop.toLong()
     }
 }
 
@@ -114,6 +120,9 @@ internal fun buildReportRows(full: FullSnapshot?, maxDays: Int): List<ReportRow>
             intel = rewardTotal(t.rewards, "智力"),
             strength = rewardTotal(t.rewards, "力量"),
             points = rewardTotal(t.rewards, "工分"),
+            cardDrop = t.cardDropTotal,
+            cardDropStudy = t.cardDropStudy,
+            cardDropWork = t.cardDropWork,
         )
     }
     val archived = full.reportHistory.ifEmpty { listOfNotNull(full.yesterday) }
@@ -132,6 +141,9 @@ internal fun buildReportRows(full: FullSnapshot?, maxDays: Int): List<ReportRow>
             intel = r.rewardGain("智力"),
             strength = r.rewardGain("力量"),
             points = r.rewardGain("工分"),
+            cardDrop = r.effectiveCardDropTotal,
+            cardDropStudy = r.cardDropStudy,
+            cardDropWork = r.cardDropWork,
         )
     }
     return byDay.values.sortedByDescending { it.day }.take(maxDays.coerceAtLeast(1))
@@ -228,6 +240,7 @@ fun ReportHistoryScreen(live: LiveState, onBack: () -> Unit) {
                     TrendMetric.ATTR -> c.study
                     TrendMetric.POINTS -> c.work
                     TrendMetric.MINUTES -> c.accent
+                    TrendMetric.CARDS -> c.care
                 }
 
                 item(key = "summary_card") {
@@ -534,7 +547,8 @@ private fun DailyHistoryRow(r: ReportRow, selected: Boolean = false, onClick: ()
             color = c.inkMuted,
         )
         Text(
-            "魅力 +${r.charm} · 智力 +${r.intel} · 力量 +${r.strength} · 工分 +${r.points}",
+            "魅力 +${r.charm} · 智力 +${r.intel} · 力量 +${r.strength} · 工分 +${r.points}" +
+                if (r.effectiveCardDrop > 0) " · ${formatCardDropSummary(r.effectiveCardDrop, r.cardDropStudy, r.cardDropWork)}" else "",
             style = AevumType.micro,
             color = c.inkFaint,
         )
@@ -553,12 +567,14 @@ internal fun formatSelectedBarReadout(r: ReportRow, m: TrendMetric): String = wh
     }
     TrendMetric.POINTS -> "工分 +${r.points}"
     TrendMetric.MINUTES -> "学工时长 ${if (r.studyWorkMin > 0) Copy.duration(r.studyWorkMin) else "0 分"}"
+    TrendMetric.CARDS -> formatCardDropSummary(r.effectiveCardDrop, r.cardDropStudy, r.cardDropWork)
 }
 
 private fun formatMetricValue(v: Long, m: TrendMetric): String = when (m) {
     TrendMetric.GOLD -> if (v >= 0L) "+$v" else "−${abs(v)}"
     TrendMetric.ATTR, TrendMetric.POINTS -> "+$v"
     TrendMetric.MINUTES -> if (v >= 60L) "${v / 60}h${if (v % 60L > 0L) "${v % 60}m" else ""}" else "${v}分"
+    TrendMetric.CARDS -> "+${v}张"
 }
 
 private fun shortDay(day: String): String = if (day.length >= 10) day.substring(5) else day

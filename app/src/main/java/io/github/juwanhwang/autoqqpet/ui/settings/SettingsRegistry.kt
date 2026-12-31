@@ -566,8 +566,8 @@ object SettingsRegistry {
             K.CARD_TRACK.key, Group.PLAN, "纪念册收集类型", Glyphs.Sparkle,
             options = listOf(
                 Option("work", "打工职业（职业纪念卡）", "自动收集各职业打工委托掉落的职业纪念卡"),
-                Option("study", "学习学园（学习纪念册）", "自动收集各学园课程的结课证书，并可选冲毕业证书"),
-                Option("both", "全部（学习 + 职业双轨）", "先清确定性的学习纪念册，再自动转刷职业纪念卡"),
+                Option("study", "学习学园（学习纪念册）", "自动收集各学园/年级课程的三档纪念卡（纪念/珍藏/鎏金 0/3），并可选冲毕业证书"),
+                Option("both", "全部（学习 + 职业双轨）", "先清学习纪念册，再自动转刷职业纪念卡"),
             ),
             default = sd(K.CARD_TRACK), action = Backend.SETOPT,
             visible = { env ->
@@ -579,10 +579,10 @@ object SettingsRegistry {
         Choice(
             K.CARD_STUDY_ATTR.key, Group.PLAN, "学习纪念册属性筛选", Glyphs.Target,
             options = listOf(
-                Option("auto", "全部属性", "力量、智力、魅力所有未结课课程都会自动收集"),
-                Option("力量", "仅力量", "只收集力量属性课程的结课证书"),
-                Option("智力", "仅智力", "只收集智力属性课程的结课证书"),
-                Option("魅力", "仅魅力", "只收集魅力属性课程的结课证书"),
+                Option("auto", "全部属性", "力量、智力、魅力所有课程的三档纪念卡都会自动收集"),
+                Option("力量", "仅力量", "只收集力量属性课程的纪念/珍藏/鎏金纪念卡"),
+                Option("智力", "仅智力", "只收集智力属性课程的纪念/珍藏/鎏金纪念卡"),
+                Option("魅力", "仅魅力", "只收集魅力属性课程的纪念/珍藏/鎏金纪念卡"),
             ),
             default = sd(K.CARD_STUDY_ATTR), action = Backend.SETOPT,
             visible = { env ->
@@ -595,8 +595,8 @@ object SettingsRegistry {
         ),
         Toggle(
             K.CARD_STUDY_GRADUATE_ON.key, Group.PLAN, "学习纪念册冲毕业证", Glyphs.Book,
-            on = "某学园课程全结课但尚未毕业时，自动修学分冲毕业证书并解锁下一年级/学园。",
-            off = "只补修未结课课程拿结课证书，不刷纯学分课。",
+            on = "某学园课程三档纪念卡均已集齐但尚未毕业时，自动修学分冲毕业证书并解锁下一年级/学园。",
+            off = "只收集课程三档纪念卡（纪念/珍藏/鎏金 0/3），不刷纯学分课。",
             action = Backend.SETOPT, default = bd(K.CARD_STUDY_GRADUATE_ON),
             visible = { env ->
                 val cardActive = env.string(K.ADV_MODE.key, sd(K.ADV_MODE)) == "card" ||
@@ -1229,6 +1229,21 @@ object SettingsRegistry {
             unit = "分钟", range = 1..60, default = id(K.COINBAG_EVERY_MIN), presets = listOf(5, 10, 20, 30),
             summary = { n -> "$n 分钟" },
             action = Backend.SETOPT,
+            visible = { env -> env.bool(K.COINBAG_ON.key, bd(K.COINBAG_ON)) },
+        ),
+        Action(
+            "coinbag_list", Group.FREEBIES, "好友福袋名单", Glyphs.Users,
+            summary = { env ->
+                val f = friends(env)
+                val n = csv(f.optString("coinbag_list")).size
+                val mode = f.optString("coinbag_list_mode").takeIf { it == "wl" || it == "bl" } ?: "bl"
+                when {
+                    n == 0 -> "不限 · 自动抢所有有福袋的好友（不影响领自己福袋）"
+                    mode == "wl" -> "白名单 · 只抢勾选的 $n 位好友福袋"
+                    else -> "黑名单 · 不抢勾选的 $n 位好友福袋"
+                }
+            },
+            run = { env -> env.openFriendList("coinbag") },
             visible = { env -> env.bool(K.COINBAG_ON.key, bd(K.COINBAG_ON)) },
         ),
         Toggle(

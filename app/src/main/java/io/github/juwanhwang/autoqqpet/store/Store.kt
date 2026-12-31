@@ -77,7 +77,10 @@ object Store {
      * （真机 2026-10-11 模拟重装验证：`work_career` 没恢复成 type=5）。设置部分由登记表派生，`pend.end` 是当日进度里的。
      */
     val LONG_KEYS: Set<String> = SettingKeys.ALL.filter { it.type == SettingKeys.Type.LONG }.map { it.key }.toSet() +
-        setOf("pend.end", "pend.sub", "pend.deducted_sec", "gold.start.at")
+        setOf(
+            "pend.at", "pend.end", "pend.sec", "pend.sub", "pend.career", "pend.deducted_sec",
+            "pend.enc_at", "pend.weather.next", "claim.at", "gold.start.at", "last_card_drop_at", "last_task_end",
+        )
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -741,6 +744,7 @@ object Store {
         "friend_list", "friend_list_mode",
         "pk_list", "pk_list_mode",
         "care_list", "care_list_mode",
+        "coinbag_list", "coinbag_list_mode",
         "hire_list", "hire_list_mode",
         "spark_bl", "spark_list_mode",
         "blacklist", "whitelist",

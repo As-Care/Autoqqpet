@@ -240,6 +240,24 @@ data class CardCareerSnap(
         }
 }
 
+/** 单个年级的学习成长纪念册进度（每门课纪念/珍藏/鎏金 3 档单卡）。 */
+@Immutable
+data class CardGradeSnap(
+    val grade: Int,
+    val gradeName: String = "",
+    val albumId: String = "",
+    val collected: Int = 0,
+    val total: Int = 0,
+    val totalGroups: Int = 0,
+    val exact: Boolean = true,
+    val unlocked: Boolean = false,
+) {
+    val isComplete: Boolean get() = total > 0 && exact && collected >= total
+    val displayTitle: String
+        get() = gradeName.ifBlank { io.github.juwanhwang.autoqqpet.pet.JobCatalog.V2701Schools.chineseGradeName(grade) }
+            .ifBlank { "${grade}年级" }
+}
+
 /** 单个学园的学习成长纪念册进度。 */
 @Immutable
 data class CardSchoolSnap(
@@ -250,12 +268,18 @@ data class CardSchoolSnap(
     val diplomaUnlocked: Boolean = false,
     val hasDiploma: Boolean = false,
     val unlocked: Boolean = false,
+    val exact: Boolean = true,
+    val totalGroups: Int = 0,
+    val grades: List<CardGradeSnap> = emptyList(),
 ) {
-    val isCoursesComplete: Boolean get() = total > 0 && collected >= total
+    val isCoursesComplete: Boolean get() = total > 0 && exact && collected >= total
     val isComplete: Boolean get() = isCoursesComplete && (!hasDiploma || diplomaUnlocked)
     val displayTitle: String
         get() = schoolName.ifBlank { io.github.juwanhwang.autoqqpet.pet.JobCatalog.V2701Schools.nameOf(stage) }
             .ifBlank { "学园$stage" }
+
+    fun gradeProgress(grade: Int): CardGradeSnap? =
+        if (grade > 0) grades.firstOrNull { it.grade == grade } else null
 }
 
 /** 「纪念册」收集实时进度快照（对齐 `StatusSnapshot.buildCardJson()`，涵盖职业纪念卡与学习纪念册）。 */
@@ -279,7 +303,9 @@ data class CardSnap(
     val careers: List<CardCareerSnap> = emptyList(),
     val track: String = "work",
     val targetSchool: Int = 0,
+    val targetSchoolGrade: Int = 0,
     val activeSchool: Int = 0,
+    val activeSchoolGrade: Int = 0,
     val activeSchoolName: String = "",
     val activeGradeName: String = "",
     val studyAlbumCollected: Int = -1,
@@ -379,6 +405,8 @@ data class PetSnapshot(
     val cardCareer: Long = 0L,
     /** 学习纪念册目标学园（0=不指定自动巡检；1..4=初级/中级/高级/进修）。 */
     val cardSchoolStage: Int = 0,
+    /** 学习纪念册目标年级（仅在选定学园时生效；0=全部年级；1..16=指定年级）。 */
+    val cardSchoolGrade: Int = 0,
     /** 学习纪念册补修属性筛选（auto=全部 / 力量 / 智力 / 魅力）。 */
     val cardStudyAttr: String = "auto",
     /** 学习纪念册课程全结课但未毕业时是否继续修学分冲毕业证。 */

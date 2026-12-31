@@ -49,6 +49,7 @@ import io.github.juwanhwang.autoqqpet.ui.components.SegmentOption
 import io.github.juwanhwang.autoqqpet.ui.components.SegmentedPicker
 import io.github.juwanhwang.autoqqpet.ui.data.Backend
 import io.github.juwanhwang.autoqqpet.ui.data.CardCareerSnap
+import io.github.juwanhwang.autoqqpet.ui.data.CardGradeSnap
 import io.github.juwanhwang.autoqqpet.ui.data.CardSchoolSnap
 import io.github.juwanhwang.autoqqpet.ui.data.CardSnap
 import io.github.juwanhwang.autoqqpet.ui.data.PetSnapshot
@@ -135,6 +136,19 @@ internal fun CardModePanel(
                     onRefresh()
                 },
             )
+            if (snap.cardSchoolStage > 0) {
+                Spacer(Modifier.height(Space.md))
+                CardGradePicker(
+                    selectedStage = snap.cardSchoolStage,
+                    selectedGrade = snap.cardSchoolGrade,
+                    card = snap.card,
+                    onSelect = { gr ->
+                        backend.setCardSchoolGrade(gr)
+                        backend.requestCardPreview(force = false)
+                        onRefresh()
+                    },
+                )
+            }
         }
         if (track.includesWork) {
             Spacer(Modifier.height(Space.md))
@@ -163,6 +177,7 @@ internal fun CardModePanel(
             track = track,
             targetCareer = snap.cardCareer,
             targetSchoolStage = snap.cardSchoolStage,
+            targetSchoolGrade = snap.cardSchoolGrade,
             onForcePreview = {
                 haptics.tick()
                 backend.requestCardPreview(force = true)
@@ -213,7 +228,7 @@ internal fun CardModePanel(
                     Column(Modifier.weight(1f)) {
                         Text("未毕业继续修学分冲毕业证", style = AevumType.bodyStrong, color = c.ink)
                         Text(
-                            "课程都已结课但学分未满时，自动选最高学分课冲毕业证书并解锁下一年级/学园；关闭则只补结课证书",
+                            "课程三档纪念卡（0/3）都已集齐但学分未满时，自动选最高学分课冲毕业证书并解锁下一年级/学园；关闭则只收集课程纪念卡",
                             style = AevumType.caption,
                             color = c.inkMuted,
                         )
@@ -428,6 +443,20 @@ internal fun FatigueCardQuickConfig(
                     onRefresh()
                 },
             )
+            if (snap.cardSchoolStage > 0) {
+                Spacer(Modifier.height(Space.sm))
+                CardGradePicker(
+                    selectedStage = snap.cardSchoolStage,
+                    selectedGrade = snap.cardSchoolGrade,
+                    card = snap.card,
+                    compactTitle = true,
+                    onSelect = { gr ->
+                        backend.setCardSchoolGrade(gr)
+                        backend.requestCardPreview(force = false)
+                        onRefresh()
+                    },
+                )
+            }
             Spacer(Modifier.height(Space.sm))
             Row(
                 Modifier.fillMaxWidth(),
@@ -713,6 +742,133 @@ private fun CardSchoolPicker(
 }
 
 @Composable
+private fun CardGradePicker(
+    selectedStage: Int,
+    selectedGrade: Int,
+    card: CardSnap?,
+    compactTitle: Boolean = false,
+    onSelect: (Int) -> Unit,
+) {
+    if (selectedStage <= 0) return
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val schoolName = JobCatalog.V2701Schools.nameOf(selectedStage)
+    val gradeItems = remember(card?.studySchools, selectedStage, selectedGrade) {
+        val merged = LinkedHashMap<Int, CardGradeSnap>()
+        card?.studySchools?.firstOrNull { it.stage == selectedStage }?.grades?.forEach { g ->
+            if (g.grade > 0) merged[g.grade] = g
+        }
+        val maxGrade = JobCatalog.V2701Schools.maxGradeOf(selectedStage)
+        for (gr in 1..maxGrade) {
+            if (gr !in merged) {
+                merged[gr] = CardGradeSnap(
+                    grade = gr,
+                    gradeName = JobCatalog.V2701Schools.chineseGradeName(gr),
+                )
+            }
+        }
+        if (selectedGrade > 0 && selectedGrade !in merged) {
+            merged[selectedGrade] = CardGradeSnap(
+                grade = selectedGrade,
+                gradeName = JobCatalog.V2701Schools.chineseGradeName(selectedGrade),
+            )
+        }
+        merged.values.sortedBy { it.grade }
+    }
+
+    Column {
+        if (compactTitle) {
+            Text(
+                "目标年级（$schoolName）",
+                style = AevumType.label,
+                color = c.inkMuted,
+                modifier = Modifier.padding(bottom = Space.xs),
+            )
+        } else {
+            SectionLabel("收集「$schoolName」哪个年级")
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(Space.sm),
+        ) {
+            val allSelected = selectedGrade <= 0
+            Box(
+                Modifier
+                    .heightIn(min = 38.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (allSelected) c.accentSoft else c.sunken)
+                    .border(
+                        BorderStroke(1.dp, if (allSelected) c.accent.copy(alpha = 0.45f) else c.line),
+                        RoundedCornerShape(50),
+                    )
+                    .selectable(
+                        selected = allSelected,
+                        role = Role.RadioButton,
+                        onClick = {
+                            if (!allSelected) {
+                                haptics.segment()
+                                onSelect(0)
+                            }
+                        },
+                    )
+                    .padding(horizontal = 13.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "不指定（全部年级）",
+                    style = AevumType.label,
+                    color = if (allSelected) c.accent else c.ink,
+                    maxLines = 1,
+                )
+            }
+            gradeItems.forEach { item ->
+                val sel = selectedGrade == item.grade
+                val suffix = when {
+                    item.total > 0 && item.isComplete -> " · 已齐"
+                    item.total > 0 -> " ${item.collected}/${item.total}"
+                    else -> ""
+                }
+                Box(
+                    Modifier
+                        .heightIn(min = 38.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (sel) c.accentSoft else c.sunken)
+                        .border(
+                            BorderStroke(1.dp, if (sel) c.accent.copy(alpha = 0.45f) else c.line),
+                            RoundedCornerShape(50),
+                        )
+                        .selectable(
+                            selected = sel,
+                            role = Role.RadioButton,
+                            onClick = {
+                                if (!sel) {
+                                    haptics.segment()
+                                    onSelect(item.grade)
+                                }
+                            },
+                        )
+                        .padding(horizontal = 13.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        item.displayTitle + suffix,
+                        style = AevumType.label,
+                        color = when {
+                            sel -> c.accent
+                            item.isComplete -> c.inkMuted
+                            else -> c.ink
+                        },
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CardCareerPicker(
     selectedCareer: Long,
     card: CardSnap?,
@@ -974,7 +1130,7 @@ private fun CardTotalOverviewCard(
         } else if (hasStudy && card.studySchools.isNotEmpty()) {
             val unlockedSchools = card.studySchools.count { it.unlocked || it.collected > 0 }
             if (unlockedSchools > 0) {
-                append("已解锁 $unlockedSchools 所学园结课证书")
+                append("已解锁 $unlockedSchools 所学园（每课纪念/珍藏/鎏金 3 档）")
             }
         }
         if (card.todayDrops > 0) {
@@ -1005,6 +1161,7 @@ private fun CardProgressCard(
     track: CardCollectPolicy.Track,
     targetCareer: Long,
     targetSchoolStage: Int,
+    targetSchoolGrade: Int = 0,
     onForcePreview: () -> Unit,
 ) {
     val c = Aevum.colors
@@ -1015,6 +1172,12 @@ private fun CardProgressCard(
         "blocked" -> "暂缓" to c.warning
         else -> "同步中" to c.inkMuted
     }
+    val targetStudyFallback = if (targetSchoolStage > 0) {
+        listOf(
+            JobCatalog.V2701Schools.nameOf(targetSchoolStage),
+            if (targetSchoolGrade > 0) JobCatalog.V2701Schools.chineseGradeName(targetSchoolGrade) else "",
+        ).filter { it.isNotBlank() }.joinToString(" · ")
+    } else ""
     AevumCard(contentPadding = PaddingValues(Space.lg)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -1025,7 +1188,7 @@ private fun CardProgressCard(
                     card == null -> "等待读取成长纪念册"
                     track == CardCollectPolicy.Track.STUDY -> when {
                         studyLoc.isNotBlank() -> studyLoc
-                        targetSchoolStage > 0 -> JobCatalog.V2701Schools.nameOf(targetSchoolStage)
+                        targetStudyFallback.isNotBlank() -> targetStudyFallback
                         else -> "全部已解锁学园纪念册"
                     }
                     track == CardCollectPolicy.Track.BOTH -> when {
@@ -1050,8 +1213,9 @@ private fun CardProgressCard(
                             else -> ""
                         }
                         CardCollectPolicy.Track.STUDY -> when {
-                            targetSchoolStage > 0 -> "当前指定学园 · 结课证书"
-                            card.activeSchoolName.isNotBlank() -> "自动巡检中 · 当前学园"
+                            targetSchoolStage > 0 && targetSchoolGrade > 0 -> "当前指定年级 · 三档纪念卡（纪念/珍藏/鎏金）"
+                            targetSchoolStage > 0 -> "当前指定学园 · 三档纪念卡（纪念/珍藏/鎏金）"
+                            card.activeSchoolName.isNotBlank() -> "自动巡检中 · 当前学园（每课 0/3）"
                             else -> ""
                         }
                         CardCollectPolicy.Track.BOTH -> "双轨收集 · 优先学习学园，再刷打工职业"
@@ -1066,13 +1230,19 @@ private fun CardProgressCard(
             Pill(phaseBadge.first, phaseBadge.second)
         }
 
-        // 学习纪念册进度条（仅展示当前聚焦学园的进度，全学园总览已在上方总图鉴卡呈现）
+        // 学习纪念册进度条（指定年级时展示该年级单卡进度，否则展示当前聚焦学园单卡进度）
         if (track.includesStudy && card != null && card.studyAlbumCollected >= 0 && card.studyAlbumTotal > 0) {
             Spacer(Modifier.height(Space.sm))
-            val sLabel = if (card.activeSchoolName.isNotBlank()) {
-                "${card.activeSchoolName}结课证书"
-            } else {
-                "当前学园结课证书"
+            val sLabel = when {
+                targetSchoolStage > 0 && targetSchoolGrade > 0 -> {
+                    val loc = listOf(
+                        card.activeSchoolName.ifBlank { JobCatalog.V2701Schools.nameOf(targetSchoolStage) },
+                        card.activeGradeName.ifBlank { JobCatalog.V2701Schools.chineseGradeName(targetSchoolGrade) },
+                    ).filter { it.isNotBlank() }.joinToString(" · ")
+                    "${loc}纪念卡"
+                }
+                card.activeSchoolName.isNotBlank() -> "${card.activeSchoolName}纪念卡"
+                else -> "当前学园纪念卡"
             }
             CardProgressBarRow(label = sLabel, collected = card.studyAlbumCollected, total = card.studyAlbumTotal)
         }
@@ -1088,7 +1258,7 @@ private fun CardProgressCard(
             CardProgressBarRow(label = wLabel, collected = card.albumCollected, total = card.albumTotal)
         }
 
-        // 学习课程芯片列表（study，或 both 且当前正在清学习时展示）
+        // 学习课程芯片列表（每门课显示纪念/珍藏/鎏金 0/3 ~ 3/3 收集进度，对齐打工职业纪念卡芯片口径）
         if (track.includesStudy && card != null && card.studyOffers.isNotEmpty()) {
             Spacer(Modifier.height(Space.md))
             val gradeHead = listOf(card.activeSchoolName, card.activeGradeName).filter { it.isNotBlank() }.joinToString(" · ")
@@ -1103,11 +1273,11 @@ private fun CardProgressCard(
                 horizontalArrangement = Arrangement.spacedBy(Space.xs),
                 verticalArrangement = Arrangement.spacedBy(Space.xs),
             ) {
-                card.studyOffers.take(8).forEach { of ->
+                card.studyOffers.take(24).forEach { of ->
                     val prog = when {
-                        of.done -> "已结课"
+                        of.done -> "已齐"
                         of.maxCount > 0 -> "${of.collected}/${of.maxCount}"
-                        else -> "未结课"
+                        else -> "待收集"
                     }
                     val muted = of.done
                     Box(

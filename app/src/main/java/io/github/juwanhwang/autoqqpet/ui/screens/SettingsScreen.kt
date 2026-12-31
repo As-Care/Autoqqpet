@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
@@ -44,6 +45,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.juwanhwang.autoqqpet.ui.Route
 import io.github.juwanhwang.autoqqpet.ui.components.AevumButton
@@ -296,6 +298,7 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = 
                         "hire" -> "雇佣名单已保存"
                         "pk" -> "PK 名单已保存"
                         "care" -> "照顾名单已保存"
+                        "coinbag" -> "好友福袋名单已保存"
                         else -> "名单已保存"
                     },
                 )
@@ -478,10 +481,14 @@ private fun SettingRow(s: Setting, env: SettingsEnv, version: Int, onChanged: ()
         } else {
             val cur = s.resolveCurrent?.invoke(env) ?: env.string(s.key, s.default)
             val label = s.options.firstOrNull { it.value == cur }?.label ?: s.options.first().label
+            val stackBelow = label.length > 6 || s.title.length > 8
             ListRow(
-                s.title, glyph = s.glyph, glyphTint = c.ink,
+                s.title,
+                summary = if (stackBelow) label else null,
+                glyph = s.glyph,
+                glyphTint = c.ink,
                 onClick = { openSheet(SheetReq.ChoiceSheet(s)) },
-                trailing = { ValueChevron(label) },
+                trailing = { ValueChevron(if (stackBelow) null else label) },
             )
         }
         is NumberSetting -> {
@@ -596,7 +603,14 @@ private fun ValueChevron(value: String?) {
     val c = Aevum.colors
     Row(verticalAlignment = Alignment.CenterVertically) {
         if (value != null) {
-            Text(value, style = AevumType.label, color = c.inkMuted)
+            Text(
+                value,
+                style = AevumType.label,
+                color = c.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 132.dp),
+            )
             Spacer(Modifier.width(Space.xs))
         }
         Icon(Glyphs.ChevronRight, null, tint = c.inkFaint, modifier = Modifier.size(18.dp))
@@ -712,6 +726,7 @@ private fun FriendListSheet(env: SettingsEnv, which: String, dataVersion: Int = 
                 "hire" -> friendsJson.optString("hire_list")
                 "pk" -> if (friendsJson.has("pk_list") || friendsJson.has("pk_list_mode")) friendsJson.optString("pk_list") else friendsJson.optString("friend_list")
                 "care" -> if (friendsJson.has("care_list") || friendsJson.has("care_list_mode")) friendsJson.optString("care_list") else friendsJson.optString("friend_list")
+                "coinbag" -> friendsJson.optString("coinbag_list")
                 else -> friendsJson.optString("friend_list")
             }
             SettingsRegistry.csv(raw).toSet()
@@ -722,6 +737,7 @@ private fun FriendListSheet(env: SettingsEnv, which: String, dataVersion: Int = 
             "hire" -> friendsJson.optString("hire_list_mode")
             "pk" -> if (friendsJson.has("pk_list_mode")) friendsJson.optString("pk_list_mode") else friendsJson.optString("friend_list_mode")
             "care" -> if (friendsJson.has("care_list_mode")) friendsJson.optString("care_list_mode") else friendsJson.optString("friend_list_mode")
+            "coinbag" -> friendsJson.optString("coinbag_list_mode")
             else -> friendsJson.optString("friend_list_mode")
         }
         mutableStateOf(rawMode.takeIf { it == "wl" || it == "bl" } ?: if (which == "hire") "wl" else "bl")
@@ -741,6 +757,7 @@ private fun FriendListSheet(env: SettingsEnv, which: String, dataVersion: Int = 
             "hire" -> "雇佣名单"
             "pk" -> "PK 名单"
             "care" -> "照顾名单"
+            "coinbag" -> "好友福袋名单"
             "link_partners" -> "信任的联动小号"
             else -> "互动名单"
         },
@@ -752,6 +769,8 @@ private fun FriendListSheet(env: SettingsEnv, which: String, dataVersion: Int = 
             which == "pk" -> "黑名单模式：不向勾选的好友发起 PK（输掉的对手也会自动加到这里，不影响照顾与雇佣）。"
             which == "care" && mode == "wl" -> "白名单模式：只帮勾选的好友喂食、洗澡或一键照顾（不影响 PK 与雇佣）；一个都不勾 = 不限。"
             which == "care" -> "黑名单模式：不帮勾选的好友喂食、洗澡或一键照顾（不影响 PK 与雇佣）。"
+            which == "coinbag" && mode == "wl" -> "白名单模式：只抢勾选好友的福袋（不影响领自己名下的福袋）；一个都不勾 = 不限。"
+            which == "coinbag" -> "黑名单模式：不抢勾选好友的福袋（不影响领自己名下的福袋）；一个都不勾 = 不限。"
             mode == "wl" -> "白名单模式：只和勾选的好友互动；一个都不勾 = 不限。"
             else -> "黑名单模式：勾选的好友不会被互动。"
         },

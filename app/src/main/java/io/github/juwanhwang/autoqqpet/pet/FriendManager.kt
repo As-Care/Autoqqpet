@@ -995,13 +995,14 @@ class FriendManager(
         }
         service.ensurePetId()
         // 好友开袋已达上限时绝不再拉 50 页 0x985d_0 好友栏，仅在自家未上限（例如手动命令触发）时轻量查自家福袋
-        val withBag = if (friendCapped) {
+        val allFriendBags = if (friendCapped) {
             log("🧧 今日好友开袋已达服务端上限，已跳过扫好友栏（次日自动恢复）")
             emptyList()
         } else {
-            freshCoinBagPool().filter { it.bagId.isNotEmpty() && it.uin != self && !policy.bagBlocked(it.uin) }
+            freshCoinBagPool().filter { it.bagId.isNotEmpty() && it.uin != self }
         }
-        val friendBagIds = withBag.map { it.bagId }.toSet()
+        val withBag = allFriendBags.filter { !policy.bagBlocked(it.uin) }
+        val friendBagIds = allFriendBags.map { it.bagId }.toSet()
         val ownIds = if (ownCapped) {
             emptyList()
         } else {

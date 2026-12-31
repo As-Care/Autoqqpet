@@ -54,11 +54,12 @@ object RedPacketRuntime {
     private const val WAKE_MIN_MS = 30_000L
     private const val WAKE_MAX_MS = 120_000L
     private const val KEEPALIVE_WAKE_MS = 12_000L
-    private const val KEEPALIVE_THROTTLE_MS = 45_000L
     private const val KEEPALIVE_LOG_GAP_MS = 5L * 60_000L
-    private const val PUSH_WAKE_LOCK_MS = 35_000L
+    private const val KEEPALIVE_ALARM_REQ_CODE = 1045
+    private const val PUSH_WAKE_LOCK_MS = 40_000L
     private const val PUSH_WAKE_WAIT_ONRECV_MS = 600L
-    private const val PUSH_WAKE_RETRY_WAIT_MS = 1_200L
+    private const val PUSH_WAKE_RETRY1_WAIT_MS = 1_200L
+    private const val PUSH_WAKE_RETRY2_WAIT_MS = 2_000L
     /** 推送唤醒查最近会话的窗口扩大至 24 小时，避免刚解冻时本地 recent 尚未刷新导致漏掉私聊或较久未发言的群。 */
     private const val PUSH_WAKE_RECENT_SEC = RedPacketPolicy.HISTORICAL_WINDOW_SEC
     private const val SKIP_LOG_CAP = 128
@@ -67,9 +68,14 @@ object RedPacketRuntime {
     private val recordLock = Any()
     private val runtimeLogLock = Any()
     private val grabPaceLock = Any()
+    private val keepAliveAlarmLock = Any()
     private var lastGrabDispatchMs: Long = 0L
     @Volatile private var lastKeepAlivePingMs: Long = 0L
     @Volatile private var lastKeepAliveLogMs: Long = 0L
+    @Volatile private var lastKeepAliveLogScreenOn: Boolean? = null
+    @Volatile private var armedKeepAliveIntervalMin: Int = 0
+    @Volatile private var armedKeepAliveAlarmClock: Boolean = false
+    @Volatile private var lastKeepAliveAlarmKind: String = ""
     private val pushWakeInFlight = AtomicBoolean(false)
     private val consecutiveRiskCount = AtomicInteger(0)
     @Volatile private var riskCooldownUntilMs: Long = 0L
@@ -141,10 +147,12 @@ object RedPacketRuntime {
         }
     }
 
-    /** 按当前设置同步监听器的注册/注销状态（支持启动、主存恢复、切号与设置热更新）。 */
+    /** 按当前设置同步监听器的注册/注销状态及 QQ 进程内保活闹钟（支持启动、主存恢复、切号与设置热更新）。 */
     fun sync(ctx: Context? = null) {
         val sp = HostRuntime.settings()
         val cfg = readConfig(sp)
+        val alarmClockOn = sp != null && SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
+        syncKeepAliveAlarm(ctx = ctx, cfg = cfg, alarmClockOn = alarmClockOn, forceRearm = false)
         synchronized(lock) {
             if (!cfg.enabled) {
                 consecutiveRiskCount.set(0)
@@ -188,6 +196,85 @@ object RedPacketRuntime {
         }
     }
 
+    /**
+     * QQ 进程内独立保活闹钟（利用 QQ 自身已具备的精确闹钟权限，零新增模块系统权限）：
+     *  - 打破模块 App 无 `SCHEDULE_EXACT_ALARM` 时 Android Doze 将 `setAndAllowWhileIdle` 限频至 9 分钟的硬约束；
+     *  - 开启 `alarm_clock_on`（强力唤醒）时升格为 `setAlarmClock`（Doze 零节流）；
+     *  - 否则优先 `setExactAndAllowWhileIdle`，无权限回退 `setAndAllowWhileIdle`；
+     *  - 关闭 `red_packet_on` 或 `red_packet_keepalive_on` 时立即取消闹钟，零残留。
+     */
+    private fun keepAliveAlarmPendingIntent(ctx: Context): android.app.PendingIntent {
+        val intent = android.content.Intent(HostEntry.ACTION_TICK)
+            .setPackage(ctx.packageName)
+            .putExtra("action", "red_packet_keepalive")
+            .putExtra("src", "qq_alarm")
+        val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) android.app.PendingIntent.FLAG_IMMUTABLE else 0)
+        return android.app.PendingIntent.getBroadcast(ctx, KEEPALIVE_ALARM_REQ_CODE, intent, flags)
+    }
+
+    private fun syncKeepAliveAlarm(
+        ctx: Context?,
+        cfg: RedPacketPolicy.Config,
+        alarmClockOn: Boolean,
+        forceRearm: Boolean,
+    ) {
+        val c = ctx ?: HostRuntime.appContext() ?: return
+        val am = c.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
+        synchronized(keepAliveAlarmLock) {
+            if (!cfg.enabled || !cfg.keepAliveOn) {
+                if (armedKeepAliveIntervalMin != 0) {
+                    runCatching { am.cancel(keepAliveAlarmPendingIntent(c)) }
+                    armedKeepAliveIntervalMin = 0
+                    armedKeepAliveAlarmClock = false
+                    lastKeepAliveAlarmKind = ""
+                }
+                return
+            }
+            val intervalMin = cfg.keepAliveIntervalMin.coerceIn(
+                RedPacketPolicy.KEEPALIVE_MIN_INTERVAL_MIN,
+                RedPacketPolicy.KEEPALIVE_MAX_INTERVAL_MIN,
+            )
+            if (!forceRearm && armedKeepAliveIntervalMin == intervalMin && armedKeepAliveAlarmClock == alarmClockOn) {
+                return
+            }
+            armedKeepAliveIntervalMin = intervalMin
+            armedKeepAliveAlarmClock = alarmClockOn
+            val triggerAt = System.currentTimeMillis() + intervalMin * 60_000L
+            val pi = keepAliveAlarmPendingIntent(c)
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || runCatching { am.canScheduleExactAlarms() }.getOrDefault(false)
+            lastKeepAliveAlarmKind = runCatching {
+                when {
+                    alarmClockOn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && canExact -> {
+                        am.setAlarmClock(android.app.AlarmManager.AlarmClockInfo(triggerAt, null), pi)
+                        "alarmClock"
+                    }
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && canExact -> {
+                        am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                        "exactIdle"
+                    }
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> {
+                        am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                        "idle"
+                    }
+                    else -> {
+                        am.set(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                        "set"
+                    }
+                }
+            }.getOrElse {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    } else {
+                        am.set(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    }
+                    "idle"
+                }.getOrDefault("none")
+            }
+        }
+    }
+
     /** 拉取当前号全部群聊与好友快照，供设置页勾选，同时顺手填充名称缓存供抢包记录展示。 */
     fun fetchContacts(ctx: Context? = null): RedPacketContactSnapshot? =
         ensureApi(ctx)?.fetchContactSnapshot()?.also { snap ->
@@ -199,7 +286,7 @@ object RedPacketRuntime {
     fun readLocalRecordsJson(ctx: Context? = null): String {
         val c = ctx ?: HostRuntime.appContext() ?: return "[]"
         return synchronized(recordLock) {
-            c.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE).getString(LOCAL_KEY, "[]") ?: "[]"
+            io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(c, LOCAL_PREFS).getString(LOCAL_KEY, "[]") ?: "[]"
         }
     }
 
@@ -207,7 +294,7 @@ object RedPacketRuntime {
     fun clearLocalRecords(ctx: Context? = null) {
         val c = ctx ?: HostRuntime.appContext() ?: return
         synchronized(recordLock) {
-            c.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE).edit().putString(LOCAL_KEY, "[]").commit()
+            io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(c, LOCAL_PREFS).edit().putString(LOCAL_KEY, "[]").commit()
         }
     }
 
@@ -215,7 +302,7 @@ object RedPacketRuntime {
     fun readLocalLogsJson(ctx: Context? = null): String {
         val c = ctx ?: HostRuntime.appContext() ?: return "[]"
         return synchronized(runtimeLogLock) {
-            c.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE).getString(LOCAL_LOG_KEY, "[]") ?: "[]"
+            io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(c, LOCAL_PREFS).getString(LOCAL_LOG_KEY, "[]") ?: "[]"
         }
     }
 
@@ -223,7 +310,7 @@ object RedPacketRuntime {
     fun clearLocalLogs(ctx: Context? = null) {
         val c = ctx ?: HostRuntime.appContext() ?: return
         synchronized(runtimeLogLock) {
-            c.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE).edit().putString(LOCAL_LOG_KEY, "[]").commit()
+            io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(c, LOCAL_PREFS).edit().putString(LOCAL_LOG_KEY, "[]").commit()
         }
     }
 
@@ -235,7 +322,7 @@ object RedPacketRuntime {
         runCatching {
             val entry = RedPacketLogEntry(atMs = atMs, cat = cat, source = RedPacketLogEntry.SRC_QQ, text = clean)
             synchronized(runtimeLogLock) {
-                val sp = ctx.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE)
+                val sp = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(ctx, LOCAL_PREFS)
                 val existing = RedPacketLogCodec.parseList(sp.getString(LOCAL_LOG_KEY, null))
                 val merged = RedPacketLogCodec.merge(existing, listOf(entry), cap = LOCAL_LOG_CAP)
                 sp.edit().putString(LOCAL_LOG_KEY, RedPacketLogCodec.encodeList(merged)).commit()
@@ -244,11 +331,24 @@ object RedPacketRuntime {
     }
 
     /** 后台与息屏长连接保活探测：复查并热修 `IKernelMsgListener` 绑定 + 维护 QQNT/MSF 连接活跃（零多余红包查询包）。 */
-    fun onKeepAlivePing() {
-        val cfg = readConfig(HostRuntime.settings())
-        if (!cfg.enabled || !cfg.keepAliveOn) return
+    fun onKeepAlivePing(source: String = "app") {
+        val sp = HostRuntime.settings()
+        val cfg = readConfig(sp)
+        val alarmClockOn = sp != null && SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
+        val fromQqAlarm = source == "qq_alarm"
+        if (!cfg.enabled || !cfg.keepAliveOn) {
+            syncKeepAliveAlarm(ctx = null, cfg = cfg, alarmClockOn = alarmClockOn, forceRearm = false)
+            return
+        }
+        // QQ 侧自驱动闹钟到点后立即续排下一次，确保息屏 Doze 下持续按精确间隔醒来
+        syncKeepAliveAlarm(ctx = null, cfg = cfg, alarmClockOn = alarmClockOn, forceRearm = fromQqAlarm)
+        val intervalMs = cfg.keepAliveIntervalMin.coerceIn(
+            RedPacketPolicy.KEEPALIVE_MIN_INTERVAL_MIN,
+            RedPacketPolicy.KEEPALIVE_MAX_INTERVAL_MIN,
+        ) * 60_000L
+        val throttleMs = (intervalMs / 2L).coerceIn(25_000L, 45_000L)
         val now = System.currentTimeMillis()
-        if (now - lastKeepAlivePingMs < KEEPALIVE_THROTTLE_MS) return
+        if (now - lastKeepAlivePingMs < throttleMs) return
         lastKeepAlivePingMs = now
         val wl = acquireGrabWakeLock(KEEPALIVE_WAKE_MS)
         try {
@@ -259,15 +359,23 @@ object RedPacketRuntime {
                     val rebound = handle !== beforeHandle && handle != null
                     val curApi = ensureApi(null) ?: return@execute
                     val res = curApi.keepAliveKernelAndMsf()
-                    val screenTag = if (isScreenInteractive()) "亮屏" else "熄屏"
-                    if (rebound || now - lastKeepAliveLogMs >= KEEPALIVE_LOG_GAP_MS) {
+                    val screenOn = isScreenInteractive()
+                    val screenTag = if (screenOn) "亮屏" else "熄屏"
+                    val srcLabel = when (source) {
+                        "qq_alarm" -> "QQ精确闹钟/${lastKeepAliveAlarmKind.ifBlank { "alarm" }}"
+                        "app_alarm" -> "本机闹钟"
+                        else -> "本机探测"
+                    }
+                    val screenFlipped = lastKeepAliveLogScreenOn != screenOn
+                    if (rebound || screenFlipped || now - lastKeepAliveLogMs >= KEEPALIVE_LOG_GAP_MS) {
                         lastKeepAliveLogMs = now
+                        lastKeepAliveLogScreenOn = screenOn
                         appendRuntimeLog(
                             RedPacketLogEntry.CAT_WAKE,
-                            "🔋 保活探测完成（${screenTag}·$res${if (rebound) "·已重绑监听" else ""}）",
+                            "🔋 保活探测完成（${screenTag}·$srcLabel·$res${if (rebound) "·已重绑监听" else ""}）",
                         )
                     }
-                    PLog.d(TAG, "🔋 后台/息屏保活探测完成（${screenTag}·$res）")
+                    PLog.d(TAG, "🔋 后台/息屏保活探测完成（${screenTag}·$srcLabel·$res）")
                 } catch (t: Throwable) {
                     appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "⚠️ 保活探测异常：${t.message}")
                     PLog.d(TAG, "保活探测异常：${t.message}")
@@ -377,8 +485,13 @@ object RedPacketRuntime {
 
                     var dispatched = pollTargetsOnce()
                     if (dispatched == 0) {
-                        // 刚从系统墓碑解冻时 MSF 可能还在重连，1.2 秒后再补查一次（已处理的由 seenBillNos 自动去重）
-                        Thread.sleep(PUSH_WAKE_RETRY_WAIT_MS)
+                        // 刚从系统墓碑解冻时 MSF 重连/TLS 握手常需 1~3 秒：分两轮阶梯复查（+1.2s、+2.0s），任一轮命中即止
+                        Thread.sleep(PUSH_WAKE_RETRY1_WAIT_MS)
+                        curApi.keepAliveKernelAndMsf()
+                        dispatched = pollTargetsOnce()
+                    }
+                    if (dispatched == 0) {
+                        Thread.sleep(PUSH_WAKE_RETRY2_WAIT_MS)
                         curApi.keepAliveKernelAndMsf()
                         dispatched = pollTargetsOnce()
                     }
@@ -701,7 +814,7 @@ object RedPacketRuntime {
         )
         runCatching {
             synchronized(recordLock) {
-                val sp = ctx.getSharedPreferences(LOCAL_PREFS, Context.MODE_PRIVATE)
+                val sp = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(ctx, LOCAL_PREFS)
                 val existing = RedPacketHistory.parseList(sp.getString(LOCAL_KEY, null))
                 val merged = RedPacketHistory.mergeRecords(
                     existing = existing,

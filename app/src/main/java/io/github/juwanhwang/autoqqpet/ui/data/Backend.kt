@@ -871,6 +871,9 @@ class Backend(context: Context) {
     val cardSchoolStage: Int
         get() = SettingKeys.int(prefs, SettingKeys.CARD_SCHOOL_STAGE)
 
+    val cardSchoolGrade: Int
+        get() = SettingKeys.int(prefs, SettingKeys.CARD_SCHOOL_GRADE)
+
     val cardStudyAttr: String
         get() = SettingKeys.string(prefs, SettingKeys.CARD_STUDY_ATTR)
 
@@ -910,10 +913,29 @@ class Backend(context: Context) {
 
     fun setCardSchoolStage(value: Int) = guard {
         val v = (SettingKeys.coerce(SettingKeys.CARD_SCHOOL_STAGE, value) as? Int) ?: return@guard
-        prefs.edit().putInt(SettingKeys.CARD_SCHOOL_STAGE.key, v).apply()
+        val prevStage = cardSchoolStage
+        val resetGrade = v != prevStage || v <= 0
+        prefs.edit().apply {
+            putInt(SettingKeys.CARD_SCHOOL_STAGE.key, v)
+            if (resetGrade) putInt(SettingKeys.CARD_SCHOOL_GRADE.key, 0)
+        }.apply()
         touched()
-        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_SCHOOL_STAGE.key to v))
+        val patch = LinkedHashMap<String, Any>().apply {
+            put(SettingKeys.CARD_SCHOOL_STAGE.key, v)
+            if (resetGrade) put(SettingKeys.CARD_SCHOOL_GRADE.key, 0)
+        }
+        Store.mergeSettingsLocal(ctx, patch)
         setOpt(SettingKeys.CARD_SCHOOL_STAGE.key, v.toString())
+        if (resetGrade) setOpt(SettingKeys.CARD_SCHOOL_GRADE.key, "0")
+    }
+
+    fun setCardSchoolGrade(value: Int) = guard {
+        val v = (SettingKeys.coerce(SettingKeys.CARD_SCHOOL_GRADE, value) as? Int) ?: return@guard
+        val eff = if (cardSchoolStage > 0) v else 0
+        prefs.edit().putInt(SettingKeys.CARD_SCHOOL_GRADE.key, eff).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CARD_SCHOOL_GRADE.key to eff))
+        setOpt(SettingKeys.CARD_SCHOOL_GRADE.key, eff.toString())
     }
 
     fun setCardStudyAttr(value: String) = guard {
@@ -1387,6 +1409,7 @@ class Backend(context: Context) {
             "hire" -> Triple("hire_list", "hire_list_mode", "hire")
             "pk" -> Triple("pk_list", "pk_list_mode", "pklist")
             "care" -> Triple("care_list", "care_list_mode", "carelist")
+            "coinbag" -> Triple("coinbag_list", "coinbag_list_mode", "coinbaglist")
             else -> Triple("friend_list", "friend_list_mode", which)
         }
         val entries = if (mode != null) mapOf(key to csv, modeKey to mode) else mapOf(key to csv)

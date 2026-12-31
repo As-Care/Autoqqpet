@@ -714,6 +714,54 @@ class OutdoorV2701CoreTest {
         assertTrue(WorkOfferPolicy.decideNext(careCatalog, cfg) is WorkOfferPolicy.StepAction.NeedCare)
     }
 
+    @Test
+    fun workOfferPolicyPrefersTargetQualityOverHigherHourlyLowerQualityWhenRefreshEnabled() {
+        // 复现真机截图场景：开启委托刷新 + 选单策略=净时薪金币 + 达标停刷=仅红色 + 允许耗心情长单=开
+        // 同板面出现 10 分钟紫单（50金 → 300金/时）与 240 分钟红单（328金 → 82金/时）时：
+        // 必须优先命中红单直接停刷开工，绝不能因紫单净时薪更高而把红单误刷飞或在疲劳兜底时跳过红单！
+        val cfg = WorkOfferPolicy.Config(
+            refreshEnabled = true,
+            freeRefreshEnabled = true,
+            ticketRefreshEnabled = true,
+            strategy = WorkOfferPolicy.Strategy.NET_GOLD_HR,
+            minQuality = WorkOfferPolicy.MinQuality.RED,
+            maxTicketsPerRound = 3,
+            ticketReserve = 5,
+            allowMoodCost = true,
+        )
+        val shortPurple = workOffer("purple-10m", quality = V2701Proto.QUALITY_PURPLE, durMin = 10, goldTotal = 50, hireBonus = 0, stamina = 5, clean = 5)
+        val longRed = workOffer("red-240m", quality = V2701Proto.QUALITY_RED, durMin = 240, goldTotal = 328, hireBonus = 0, stamina = 40, clean = 20, mood = 10)
+        val midRed = workOffer("red-45m", quality = V2701Proto.QUALITY_RED, durMin = 45, goldTotal = 200, hireBonus = 0, stamina = 15, clean = 10)
+
+        val catalogWithOneRed = V2701WorkCatalog(
+            freeRefreshLeft = 2,
+            refreshTicketCount = 10,
+            offers = listOf(shortPurple, longRed),
+        )
+        val act1 = WorkOfferPolicy.decideNext(catalogWithOneRed, cfg)
+        assertTrue("同板面已有红单时应直接停刷选中红单，不得继续刷掉红单", act1 is WorkOfferPolicy.StepAction.Pick)
+        assertEquals("red-240m", (act1 as WorkOfferPolicy.StepAction.Pick).offer.eventId)
+
+        // 疲劳期无免费次数且禁用刷新券时，板面有红单同样必须选红单而非紫短单
+        val fatiguedWithRed = catalogWithOneRed.copy(
+            freeRefreshLeft = 0,
+            offers = listOf(shortPurple.copy(isFatigue = true), longRed.copy(isFatigue = true)),
+        )
+        val actFatigue = WorkOfferPolicy.decideNext(fatiguedWithRed, cfg, WorkOfferPolicy.Context(fatigueMinutesToday = 520))
+        assertTrue(actFatigue is WorkOfferPolicy.StepAction.Pick)
+        assertEquals("red-240m", (actFatigue as WorkOfferPolicy.StepAction.Pick).offer.eventId)
+
+        // 同板面有多张红单时，仍在红单之间按净时薪金币择优（red-45m > red-240m）
+        val catalogWithTwoReds = catalogWithOneRed.copy(offers = listOf(shortPurple, longRed, midRed))
+        val act2 = WorkOfferPolicy.decideNext(catalogWithTwoReds, cfg)
+        assertTrue(act2 is WorkOfferPolicy.StepAction.Pick)
+        assertEquals("red-45m", (act2 as WorkOfferPolicy.StepAction.Pick).offer.eventId)
+
+        // 未开启自动刷新时保持纯策略评分（短紫单净时薪仍高于长红单）
+        val pickNoRefresh = WorkOfferPolicy.selectBest(listOf(shortPurple, longRed), cfg.copy(refreshEnabled = false))
+        assertEquals("purple-10m", pickNoRefresh.best?.eventId)
+    }
+
     // =========================================================================
     // 4. HourglassPolicy 批量规划、安全闸门、节流与隔离退避测试
     // =========================================================================

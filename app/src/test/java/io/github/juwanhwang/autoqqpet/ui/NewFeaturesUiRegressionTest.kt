@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -12,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
@@ -98,12 +100,12 @@ class NewFeaturesUiRegressionTest {
         val yestStr = LocalDate.now().minusDays(1).toString()
         val twoDaysStr = LocalDate.now().minusDays(2).toString()
         val histArr = JSONArray()
-            .put(JSONObject().put("day", yestStr).put("study", 5).put("work", 3).put("adventure", 10).put("study_work_min", 240).put("adventure_min", 30).put("gold_delta", 1200).put("rewards", JSONObject().put("魅力", 350).put("工分", 420)))
+            .put(JSONObject().put("day", yestStr).put("study", 5).put("work", 3).put("adventure", 10).put("study_work_min", 240).put("adventure_min", 30).put("gold_delta", 1200).put("card_drop", 4).put("card_drop_study", 1).put("card_drop_work", 3).put("rewards", JSONObject().put("魅力", 350).put("工分", 420)))
             .put(JSONObject().put("day", twoDaysStr).put("study", 4).put("work", 4).put("adventure", 8).put("study_work_min", 210).put("adventure_min", 20).put("gold_delta", -300).put("rewards", JSONObject().put("智力", 200).put("工分", 500)))
         val snap = JSONObject()
             .put("v", 2)
             .put("at", now)
-            .put("today", JSONObject().put("day", todayStr).put("counts", JSONObject().put("study", 2).put("work", 1)).put("study_work_min", 90).put("adventure_min", 0).put("gold_delta", 500).put("rewards", JSONObject().put("魅力", 120)))
+            .put("today", JSONObject().put("day", todayStr).put("counts", JSONObject().put("study", 2).put("work", 1).put("card_drop", 5).put("card_drop_study", 3).put("card_drop_work", 2)).put("study_work_min", 90).put("adventure_min", 0).put("gold_delta", 500).put("rewards", JSONObject().put("魅力", 120)))
             .put("report_last", histArr.getJSONObject(0))
             .put("report_history", histArr)
             .toString()
@@ -148,6 +150,12 @@ class NewFeaturesUiRegressionTest {
         compose.onNodeWithText("学工时长").performClick()
         compose.waitForIdle()
         compose.onNode(hasTestTag("trend_bar_callout") and hasText("学工时长 4 小时")).assertExists()
+        compose.onNodeWithText("纪念卡").performClick()
+        compose.waitForIdle()
+        compose.onNode(hasTestTag("trend_bar_callout") and hasText("纪念卡 4 张（学习1 / 打工3）")).assertExists()
+        assertTrue(
+            compose.onAllNodesWithText("纪念卡 5 张（学习3 / 打工2）", substring = true).fetchSemanticsNodes().isNotEmpty(),
+        )
 
         // 再点同一柱子取消选中，图表位置依然保持零跳动
         compose.onNodeWithTag("trend_bar_chart").performTouchInput {
@@ -314,5 +322,252 @@ class NewFeaturesUiRegressionTest {
         val wrongShaInfo = validInfo.copy(apkSha256 = "0".repeat(64))
         assertNotNull("wrong sha256 must fail", UpdateChecker.verifyApkFile(ctx, good, wrongShaInfo))
         dir.deleteRecursively()
+    }
+
+    @Test
+    fun studyCardPanelShowsGradePickerThreeTierProgressAndResetsGradeOnSchoolSwitch() {
+        val now = System.currentTimeMillis()
+        val cardObj = JSONObject()
+            .put("at", now)
+            .put("track", "study")
+            .put("target_school", 1)
+            .put("target_school_grade", 0)
+            .put("active_school", 1)
+            .put("active_school_grade", 1)
+            .put("active_school_name", "初级学园")
+            .put("active_grade_name", "一年级")
+            .put("phase", "collecting")
+            .put("reason", "「初级学园 · 一年级」还有 1 门已结课课程未集齐 3/3（纪念/珍藏/鎏金）")
+            .put("study_album_collected", 18)
+            .put("study_album_total", 126)
+            .put("study_total_collected", 18)
+            .put("study_total_cards", 1461)
+            .put(
+                "study_offers",
+                JSONArray()
+                    .put(JSONObject().put("name", "色彩搭配").put("dur", 10).put("collected", 2).put("max", 3).put("done", false))
+                    .put(JSONObject().put("name", "基础跨栏").put("dur", 10).put("collected", 3).put("max", 3).put("done", true)),
+            )
+            .put(
+                "study_schools",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("stage", 1)
+                            .put("name", "初级学园")
+                            .put("collected", 18)
+                            .put("total", 126)
+                            .put("unlocked", true)
+                            .put("exact", true)
+                            .put(
+                                "grades",
+                                JSONArray()
+                                    .put(JSONObject().put("grade", 1).put("name", "一年级").put("album_id", "st_1_1").put("collected", 8).put("total", 9).put("exact", true).put("unlocked", true))
+                                    .put(JSONObject().put("grade", 2).put("name", "二年级").put("album_id", "st_1_2").put("collected", 10).put("total", 18).put("exact", true).put("unlocked", true)),
+                            ),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("stage", 2)
+                            .put("name", "中级学园")
+                            .put("collected", 0)
+                            .put("total", 150)
+                            .put("unlocked", false)
+                            .put("exact", true),
+                    ),
+            )
+        val snap = JSONObject()
+            .put("v", 2)
+            .put("at", now)
+            .put("card", cardObj)
+            .toString()
+        ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(ModulePrefs.KEY_AUTO_ON, true)
+            .putString("adv_mode", "card")
+            .putString("card_track", "study")
+            .putInt("card_school_stage", 1)
+            .putInt("card_school_grade", 0)
+            .putString(ModulePrefs.KEY_STATUS_SNAPSHOT, snap)
+            .commit()
+        StatusStore.snapshotJson = snap
+        StatusStore.lastHeartbeat = now
+
+        val live = LiveState(ctx)
+        live.refresh()
+        compose.setContent {
+            AevumTheme {
+                CompositionLocalProvider(LocalReducedMotion provides true) {
+                    HomeScreen(live, onOpen = {})
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        // 选中初级学园后，下方出现年级选择器与每课 0/3 三档卡片进度
+        compose.onNodeWithText("收集「初级学园」哪个年级").assertExists()
+        compose.onNodeWithText("不指定（全部年级）").assertExists()
+        compose.onNodeWithText("一年级 8/9").assertExists()
+        compose.onNodeWithText("二年级 10/18").assertExists()
+        compose.onNodeWithText("色彩搭配 · 10分 · 2/3").assertExists()
+        compose.onNodeWithText("基础跨栏 · 10分 · 已齐").assertExists()
+
+        // 点选「一年级 8/9」→ 写入 card_school_grade=1
+        compose.onNodeWithText("一年级 8/9").performClick()
+        compose.waitForIdle()
+        assertEquals(1, live.backend.cardSchoolGrade)
+
+        // 切换学园至「中级学园 0/150」→ 自动归零 card_school_grade=0 并联动切换年级选择器标题
+        compose.onNodeWithText("中级学园 0/150").performClick()
+        compose.waitForIdle()
+        assertEquals(2, live.backend.cardSchoolStage)
+        assertEquals(0, live.backend.cardSchoolGrade)
+        compose.onNodeWithText("收集「中级学园」哪个年级").assertExists()
+    }
+
+    @Test
+    fun settingsLongChoiceRowAvoidsVerticalCrushingAndCoinBagListSavesWhitelist() {
+        ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
+            .putString("fatigue_action", "study_unfinished")
+            .putString("heavy_fatigue_action", "study_unfinished")
+            .putBoolean("coinbag_on", true)
+            .commit()
+        Store.prefs(ctx).edit().putString(
+            Store.EXTRACT_FRIENDS,
+            """{"roster":"111⋄小明~222⋄小红"}""",
+        ).commit()
+
+        val live = LiveState(ctx)
+        live.start()
+        live.refresh()
+        compose.setContent {
+            AevumTheme {
+                CompositionLocalProvider(LocalReducedMotion provides true) {
+                    SettingsScreen(live, onBack = {}, onOpen = {})
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        // 1) 长标题 + 长选中值（8h / 12h 疲劳动作）：标题必须在横向舒展显示，绝不被挤成单字竖排！
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("到达 12h 重度疲劳线后动作"))
+        compose.waitForIdle()
+        val title12Bounds = compose.onNodeWithText("到达 12h 重度疲劳线后动作").fetchSemanticsNode().boundsInRoot
+        val title8Bounds = compose.onNodeWithText("到达 8h 疲劳线后动作").fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "12h 疲劳动作标题不应被挤成竖排（宽=${title12Bounds.width}px, 高=${title12Bounds.height}px）",
+            title12Bounds.width > title12Bounds.height * 2f,
+        )
+        assertTrue(
+            "8h 疲劳动作标题不应被挤成竖排（宽=${title8Bounds.width}px, 高=${title8Bounds.height}px）",
+            title8Bounds.width > title8Bounds.height * 2f,
+        )
+        assertTrue(
+            compose.onAllNodesWithText("补修未结课课程（拿结课奖励）").fetchSemanticsNodes().size >= 2,
+        )
+
+        // 2) 好友福袋名单：点开 → 切白名单 → 勾选小明 → 保存 → 主存写入 coinbag_list + coinbag_list_mode=wl 且副标题即时刷新
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("好友福袋名单"))
+        compose.waitForIdle()
+        compose.onNodeWithText("好友福袋名单").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("白名单").performClick()
+        compose.onNodeWithText("小明").performClick()
+        compose.onNodeWithText("保存").performClick()
+        compose.waitForIdle()
+        val saved = Store.prefs(ctx).getString(Store.EXTRACT_FRIENDS, "") ?: ""
+        assertTrue("coinbag_list 应保存 111：$saved", saved.contains("\"coinbag_list\":\"111\""))
+        assertTrue("coinbag_list_mode 应保存 wl：$saved", saved.contains("\"coinbag_list_mode\":\"wl\""))
+        org.robolectric.shadows.ShadowLooper.shadowMainLooper().idleFor(600, java.util.concurrent.TimeUnit.MILLISECONDS)
+        compose.waitForIdle()
+        compose.onNodeWithText("白名单 · 只抢勾选的 1 位好友福袋").assertExists()
+    }
+
+    @Test
+    fun dailyEarningsAndYesterdayShowStudyAndWorkCardDropsSeparately() {
+        val ds = DailyStore(ctx, accountUin = { "888890" })
+        ds.noteCardDrop("色彩搭配（鎏金）", kind = "study")
+        ds.noteCardDrop("图形分类（珍藏）", kind = "study")
+        ds.noteCardDrop("色彩搭配（纪念）", kind = "study")
+        ds.noteCardDrop("占卜失物（鎏金）", kind = "work")
+        ds.noteCardDrop("破解幻境（珍藏）", kind = "work")
+        assertEquals(5, ds.count(DailyStore.COUNT_CARD_DROP))
+        assertEquals(3, ds.count(DailyStore.COUNT_CARD_DROP_STUDY))
+        assertEquals(2, ds.count(DailyStore.COUNT_CARD_DROP_WORK))
+
+        val built = JSONObject(ds.todayReport(currentGold = 1500))
+        assertEquals(5, built.getInt("card_drop"))
+        assertEquals(3, built.getInt("card_drop_study"))
+        assertEquals(2, built.getInt("card_drop_work"))
+        assertTrue(DailyReport.oneLine(built.toString()).contains("纪念卡5(学3/工2)"))
+
+        val now = System.currentTimeMillis()
+        val todayStr = LocalDate.now().toString()
+        val yestStr = LocalDate.now().minusDays(1).toString()
+        val snap = JSONObject()
+            .put("v", 2)
+            .put("at", now)
+            .put(
+                "today",
+                JSONObject()
+                    .put("day", todayStr)
+                    .put(
+                        "counts",
+                        JSONObject()
+                            .put("study", 4)
+                            .put("work", 3)
+                            .put("card_drop", 5)
+                            .put("card_drop_study", 3)
+                            .put("card_drop_work", 2),
+                    )
+                    .put("study_work_min", 120)
+                    .put("adventure_min", 0)
+                    .put("gold_start", 1000)
+                    .put("gold_now", 1500)
+                    .put("gold_delta", 500)
+                    .put("rewards", JSONObject().put("金币", 500)),
+            )
+            .put(
+                "report_last",
+                JSONObject()
+                    .put("day", yestStr)
+                    .put("study", 6)
+                    .put("work", 4)
+                    .put("adventure", 2)
+                    .put("study_work_min", 240)
+                    .put("adventure_min", 10)
+                    .put("gold_delta", 800)
+                    .put("card_drop", 4)
+                    .put("card_drop_study", 1)
+                    .put("card_drop_work", 3),
+            )
+            .toString()
+        ctx.getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(ModulePrefs.KEY_AUTO_ON, true)
+            .putString("adv_mode", "preset")
+            .putString(ModulePrefs.KEY_STATUS_SNAPSHOT, snap)
+            .commit()
+        StatusStore.snapshotJson = snap
+        StatusStore.lastHeartbeat = now
+
+        val live = LiveState(ctx)
+        live.refresh()
+        compose.setContent {
+            AevumTheme {
+                CompositionLocalProvider(LocalReducedMotion provides true) {
+                    HomeScreen(live, onOpen = {})
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithText("共 5 张").assertExists()
+        compose.onNodeWithText("学习纪念卡 3 张").assertExists()
+        compose.onNodeWithText("打工纪念卡 2 张").assertExists()
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("昨天"))
+        compose.waitForIdle()
+        assertTrue(
+            compose.onAllNodesWithText("纪念卡 4 张（学习1 / 打工3）", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
     }
 }

@@ -44,6 +44,9 @@ class MainActivity : ComponentActivity() {
         live.start()
         live.refresh()
         live.bumpData()   // 从系统设置页回来时，电池/闹钟等状态型摘要要当场重读（同“名单摘要不刷新”一类）
+        if (io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService.shouldKeepAliveForRedPacket(this)) {
+            io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService.start(this)
+        }
         gate.recheck()
     }
 

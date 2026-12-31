@@ -176,6 +176,22 @@ internal fun EarningsCard(e: FullSnapshot.Earnings, hero: EarningsHero = Earning
                 Spacer(Modifier.height(Space.sm))
                 RewardChips(shownRewards)
             }
+            // 今日纪念卡（区分学习与打工，兼容旧版本已记在总量里的未分类张数）
+            Spacer(Modifier.height(Space.lg))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("纪念卡", style = AevumType.label, color = c.inkMuted, modifier = Modifier.weight(1f))
+                Text(
+                    "共 ${e.cardDropTotal} 张",
+                    style = AevumType.caption,
+                    color = if (e.cardDropTotal > 0) c.accent else c.inkMuted,
+                )
+            }
+            Spacer(Modifier.height(Space.sm))
+            CardDropChips(
+                total = e.cardDropTotal,
+                study = e.cardDropStudy,
+                work = e.cardDropWork,
+            )
         }
     }
 }
@@ -269,6 +285,7 @@ internal fun YesterdayCard(r: FullSnapshot.DayReport, onOpenHistory: (() -> Unit
                 if (r.hire > 0) add("雇佣 ${r.hire} 次")
                 if (r.friendCare > 0) add("帮好友 ${r.friendCare} 次")
                 if (r.coinbag > 0) add("福袋 ${r.coinbag} 个")
+                if (r.effectiveCardDropTotal > 0) add(formatCardDropSummary(r.effectiveCardDropTotal, r.cardDropStudy, r.cardDropWork))
                 if (r.goldExternalOut > 0) add("场外/活动支出 ${r.goldExternalOut}（已剔除）")
             }
             if (extras.isNotEmpty()) {
@@ -412,6 +429,79 @@ private fun RewardChips(rewards: List<Pair<String, Long>>) {
                 Icon(glyph, null, tint = c.inkMuted, modifier = Modifier.size(13.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("$name +$n", style = AevumType.label, color = c.ink)
+            }
+        }
+    }
+}
+
+/** 格式化单日纪念卡摘要（区分学习与打工，并兼容旧记录中未区分来源的余量）。 */
+internal fun formatCardDropSummary(total: Int, study: Int, work: Int): String {
+    val safeStudy = study.coerceAtLeast(0)
+    val safeWork = work.coerceAtLeast(0)
+    val safeTotal = maxOf(total.coerceAtLeast(0), safeStudy + safeWork)
+    if (safeTotal <= 0) return "纪念卡 0 张"
+    val other = (safeTotal - safeStudy - safeWork).coerceAtLeast(0)
+    return when {
+        safeStudy > 0 || safeWork > 0 -> {
+            val detail = buildString {
+                append("学习$safeStudy / 打工$safeWork")
+                if (other > 0) append(" / 其余$other")
+            }
+            "纪念卡 $safeTotal 张（$detail）"
+        }
+        else -> "纪念卡 $safeTotal 张"
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CardDropChips(total: Int, study: Int, work: Int) {
+    val c = Aevum.colors
+    val safeStudy = study.coerceAtLeast(0)
+    val safeWork = work.coerceAtLeast(0)
+    val other = (total.coerceAtLeast(0) - safeStudy - safeWork).coerceAtLeast(0)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .background(c.sunken)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Glyphs.Book, null, tint = if (safeStudy > 0) c.study else c.inkMuted, modifier = Modifier.size(13.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(
+                "学习纪念卡 $safeStudy 张",
+                style = AevumType.label,
+                color = if (safeStudy > 0) c.ink else c.inkMuted,
+            )
+        }
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .background(c.sunken)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Glyphs.Briefcase, null, tint = if (safeWork > 0) c.work else c.inkMuted, modifier = Modifier.size(13.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(
+                "打工纪念卡 $safeWork 张",
+                style = AevumType.label,
+                color = if (safeWork > 0) c.ink else c.inkMuted,
+            )
+        }
+        if (other > 0) {
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(c.sunken)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Glyphs.Sparkle, null, tint = c.accent, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("其他纪念卡 $other 张", style = AevumType.label, color = c.ink)
             }
         }
     }

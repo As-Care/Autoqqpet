@@ -436,6 +436,7 @@ object StatusSnapshot {
             totalGroups = allFallback.totalGroups,
             track = cfg?.cardTrack ?: io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.Track.WORK.key,
             targetSchoolStage = cfg?.cardSchoolStage ?: 0,
+            targetSchoolGrade = if ((cfg?.cardSchoolStage ?: 0) > 0) (cfg?.cardSchoolGrade ?: 0).coerceAtLeast(0) else 0,
             studyTotalCollected = studyTotalsFallback.collected,
             studyTotalCards = studyTotalsFallback.total,
             studyDiplomasCollected = studyTotalsFallback.diplomasCollected,
@@ -450,7 +451,9 @@ object StatusSnapshot {
             .put("active_career_name", snap.activeCareerName)
             .put("active_album_name", snap.activeAlbumName)
             .put("target_school", snap.targetSchoolStage)
+            .put("target_school_grade", snap.targetSchoolGrade)
             .put("active_school", snap.activeSchoolStage)
+            .put("active_school_grade", snap.activeSchoolGrade)
             .put("active_school_name", snap.activeSchoolName)
             .put("active_grade_name", snap.activeGradeName)
             .put("phase", snap.phase)
@@ -528,7 +531,27 @@ object StatusSnapshot {
                                 .put("total", sc.total)
                                 .put("diploma", sc.diplomaUnlocked)
                                 .put("has_diploma", sc.hasDiploma)
-                                .put("unlocked", sc.unlocked),
+                                .put("unlocked", sc.unlocked)
+                                .put("exact", sc.exact)
+                                .put("total_groups", sc.totalGroups)
+                                .put(
+                                    "grades",
+                                    JSONArray().apply {
+                                        sc.grades.forEach { g ->
+                                            put(
+                                                JSONObject()
+                                                    .put("grade", g.grade)
+                                                    .put("name", g.gradeName)
+                                                    .put("album_id", g.albumId)
+                                                    .put("collected", g.collected)
+                                                    .put("total", g.total)
+                                                    .put("total_groups", g.totalGroups)
+                                                    .put("exact", g.exact)
+                                                    .put("unlocked", g.unlocked),
+                                            )
+                                        }
+                                    },
+                                ),
                         )
                     }
                 },

@@ -43,6 +43,12 @@ object DailyReport {
         o.put("friend_care", counts["friend_care"] ?: 0)
         o.put("coinbag", counts["coinbag"] ?: 0)
         o.put("coinbag_gold", counts["coinbag_gold"] ?: 0)
+        val cardStudy = (counts[DailyStore.COUNT_CARD_DROP_STUDY] ?: 0).coerceAtLeast(0)
+        val cardWork = (counts[DailyStore.COUNT_CARD_DROP_WORK] ?: 0).coerceAtLeast(0)
+        val cardTotal = maxOf((counts[DailyStore.COUNT_CARD_DROP] ?: 0).coerceAtLeast(0), cardStudy + cardWork)
+        o.put("card_drop", cardTotal)
+        o.put("card_drop_study", cardStudy)
+        o.put("card_drop_work", cardWork)
         o.put("checkin", counts["checkin"] ?: 0)
         o.put("study_work_min", studyWorkMin)
         o.put("adventure_min", adventureMin)
@@ -61,8 +67,17 @@ object DailyReport {
         val rw = o.optJSONObject("rewards")
         val rewards = rw?.keys()?.asSequence()?.filter { !isStatusReward(it) }?.joinToString(" ") { "$it+${rw.optInt(it)}" }.orEmpty()
         val extOut = o.optInt("gold_external_out", 0)
+        val cardStudy = o.optInt("card_drop_study", 0).coerceAtLeast(0)
+        val cardWork = o.optInt("card_drop_work", 0).coerceAtLeast(0)
+        val cardTotal = maxOf(o.optInt("card_drop", 0).coerceAtLeast(0), cardStudy + cardWork)
+        val cardText = when {
+            cardTotal <= 0 -> ""
+            cardStudy > 0 || cardWork > 0 -> " 纪念卡$cardTotal(学$cardStudy/工$cardWork)"
+            else -> " 纪念卡$cardTotal"
+        }
         "${o.optString("day")} 学${o.optInt("study")} 工${o.optInt("work")} 冒险${o.optInt("adventure")} PK${o.optInt("pk")}" +
             " 学工${o.optInt("study_work_min")}min 金币${signed(o.optInt("gold_delta"))}" +
+            cardText +
             (if (extOut > 0) " 场外-$extOut" else "") +
             (if (o.optInt("hire_spent") > 0) " 雇佣-${o.optInt("hire_spent")}" else "") +
             (if (rewards.isNotEmpty()) " 实收[$rewards]" else "")

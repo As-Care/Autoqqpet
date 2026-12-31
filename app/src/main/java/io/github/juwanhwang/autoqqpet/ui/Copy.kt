@@ -99,8 +99,8 @@ object Copy {
     /** 纪念册收集类型：key 写进 card_track。 */
     val cardTracks = listOf(
         Mode("work", "打工职业", "收集各职业打工委托掉落的职业纪念卡，支持指定职业或自动巡检。"),
-        Mode("study", "学习学园", "收集各学园课程的结课证书，并可选在未毕业时继续修学分冲毕业证书。"),
-        Mode("both", "全部", "先清确定性的学习成长纪念册，集齐或金币触底时自动转刷职业纪念卡，双轨全齐才算集齐。"),
+        Mode("study", "学习学园", "收集各学园课程的纪念、珍藏、鎏金三档纪念卡（每课 0/3），支持指定学园与年级，并可选冲毕业证书。"),
+        Mode("both", "全部", "先清学习成长纪念册（每课三档 0/3 与毕业证），集齐或金币触底时自动转刷职业纪念卡，双轨全齐才算集齐。"),
     )
 
     fun cardTrackLabel(key: String): String = cardTracks.firstOrNull { it.key == key }?.label ?: "打工职业"

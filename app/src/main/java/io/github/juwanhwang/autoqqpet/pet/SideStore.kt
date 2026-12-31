@@ -167,10 +167,11 @@ object SideStore {
 
     /** 拼装设置上交 JSON（纯函数，便于单测）；可选附带 `__changed_keys` 标明本次实际变更键。 */
     internal fun buildSettingsBackupJson(sp: SharedPreferences, changedKeys: Set<String> = emptySet()): String {
+        val safe = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.wrap(sp)
         val obj = JSONObject()
-        sp.all.forEach { (k, v) -> if (v != null && k in Store.SETTINGS_KEYS) obj.put(k, v) }
-        obj.put(SettingsStamp.KEY, sp.getLong(SettingsStamp.KEY, 0L))
-        if (sp.contains(SettingsStamp.MODE)) obj.put(SettingsStamp.MODE, sp.getLong(SettingsStamp.MODE, 0L))
+        safe.all.forEach { (k, v) -> if (v != null && k in Store.SETTINGS_KEYS) obj.put(k, v) }
+        obj.put(SettingsStamp.KEY, safe.getLong(SettingsStamp.KEY, 0L))
+        if (safe.contains(SettingsStamp.MODE)) obj.put(SettingsStamp.MODE, safe.getLong(SettingsStamp.MODE, 0L))
         if (changedKeys.isNotEmpty()) {
             val arr = org.json.JSONArray()
             changedKeys.filter { it in Store.SETTINGS_KEYS }.forEach { arr.put(it) }
@@ -245,7 +246,7 @@ object SideStore {
 
     /** 把主存里那份设置灌回本地 prefs（键名与类型与本地完全一致，所以决策代码不用改）。与 [HostRuntime.persist] 共用 `settingsLock` 防并发乱序。 */
     internal fun applySettings(ctx: Context, json: String): Int = synchronized(io.github.juwanhwang.autoqqpet.hook.HostRuntime.settingsLock) {
-        val sp = ctx.getSharedPreferences("autoqqpet_settings", Context.MODE_PRIVATE)
+        val sp = io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(ctx, "autoqqpet_settings")
         val obj = runCatching { JSONObject(json) }.getOrDefault(JSONObject())
         // R10：时间戳守卫——主存那份比本地旧就整份拒收，并把本地这份上交让主存自愈
         val inAt = obj.optLong(SettingsStamp.KEY, 0L)

@@ -36,6 +36,7 @@ object ConfigBackup {
         "friend_list", "friend_list_mode",
         "pk_list", "pk_list_mode",
         "care_list", "care_list_mode",
+        "coinbag_list", "coinbag_list_mode",
         "hire_list", "hire_list_mode",
         "spark_bl", "spark_list_mode",
         "blacklist", "whitelist",
@@ -254,7 +255,7 @@ object ConfigBackup {
             ?.let { runCatching { ScheduleLibrary.parse(it).plans.size }.getOrDefault(0) }
             ?: 0
 
-        val friendListGroups = listOf("hire_list", "pk_list", "care_list", "spark_bl", "friend_list")
+        val friendListGroups = listOf("hire_list", "pk_list", "care_list", "coinbag_list", "spark_bl", "friend_list")
             .count { !friends[it].isNullOrBlank() }
 
         return Result.success(

@@ -105,7 +105,7 @@ class StatusReceiver : BroadcastReceiver() {
                 }
             }
         }
-        if (auto) KeepAliveService.start(context)
+        if (auto || KeepAliveService.shouldKeepAliveForRedPacket(context)) KeepAliveService.start(context)
         KeepAliveService.refresh(context)
     }
 }

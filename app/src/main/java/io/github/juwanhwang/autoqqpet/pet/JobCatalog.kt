@@ -159,6 +159,20 @@ object JobCatalog {
             else -> "${grade}年级"
         }
 
+        /** 官方纪念册风格中文年级名（1→一年级、2→二年级…16→十六年级）。 */
+        fun chineseGradeName(grade: Int): String {
+            if (grade <= 0) return ""
+            val digits = arrayOf("", "一", "二", "三", "四", "五", "六", "七", "八", "九")
+            val cn = when {
+                grade in 1..9 -> digits[grade]
+                grade == 10 -> "十"
+                grade in 11..19 -> "十${digits[grade - 10]}"
+                grade == 20 -> "二十"
+                else -> grade.toString()
+            }
+            return "${cn}年级"
+        }
+
         fun formatStageGrade(stage: Int, grade: Int, gradeName: String = ""): String {
             val s = nameOf(stage)
             val g = gradeName.trim().ifBlank { defaultGradeName(stage, grade) }

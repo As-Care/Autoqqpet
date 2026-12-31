@@ -314,27 +314,30 @@ class AdHistorySweeper internal constructor(
         return Outcome(scanned, work, tried, ok, refused, failed, skippedDone, stop, scope)
     }
 
+    private fun sweepPrefs() =
+        io.github.juwanhwang.autoqqpet.store.SafeSharedPreferences.open(context, PREFS)
+
     private fun doneSet(): Set<String> =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sweepPrefs()
             .getString(KEY_DONE, "").orEmpty()
             .split(',').filter { it.isNotBlank() }.toSet()
 
     private fun savedCursor(): Long =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_CURSOR, 0L)
+        sweepPrefs().getLong(KEY_CURSOR, 0L)
 
     private fun savedScope(): String? =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_SCOPE, null)
+        sweepPrefs().getString(KEY_SCOPE, null)
 
     private fun stamp(ms: Long): String =
         java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(ms))
 
     private fun pendingIds(): Set<String> =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sweepPrefs()
             .getString(KEY_PENDING, "").orEmpty()
             .split(',').filter { it.isNotBlank() }.toSet()
 
     private fun scanDoneFlag(): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SCAN_DONE, false)
+        sweepPrefs().getBoolean(KEY_SCAN_DONE, false)
 
     /** 游标与待处理条目一起提交，避免取消后只推进了游标。不限条数时也不能截掉队尾。 */
     private fun saveCheckpoint(
@@ -344,7 +347,7 @@ class AdHistorySweeper internal constructor(
         done: Set<String>? = null,
         scope: String? = null,
     ) {
-        val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        val edit = sweepPrefs().edit()
             .putLong(KEY_CURSOR, cursor)
             .putString(KEY_PENDING, pending.joinToString(","))
             .putBoolean(KEY_SCAN_DONE, scanComplete && pending.isNotEmpty())
