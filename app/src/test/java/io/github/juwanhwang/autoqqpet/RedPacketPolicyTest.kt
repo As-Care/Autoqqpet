@@ -714,16 +714,21 @@ class RedPacketPolicyTest {
             enabled = true,
             listMode = RedPacketPolicy.ListMode.BLACKLIST,
         )
-        // 120s 前发出的红包：默认 90s 实时窗口跳过，但 180s 推送唤醒窗口放行；300s 前两者都跳过
+        // 120s/240s 前发出的红包：默认 90s 实时窗口跳过，但 300s 推送唤醒窗口放行；360s 前两者都跳过
         val delayed120 = basePacket(msgTimeSec = now - 120L)
         assertTrue(RedPacketPolicy.decide(cfg, delayed120, now) is RedPacketPolicy.Decision.Skip)
         assertTrue(
             RedPacketPolicy.decide(cfg, delayed120, now, freshWindowSec = RedPacketPolicy.PUSH_WAKE_FRESH_WINDOW_SEC)
                 is RedPacketPolicy.Decision.Grab,
         )
-        val old300 = basePacket(msgTimeSec = now - 300L)
+        val delayed240 = basePacket(msgTimeSec = now - 240L)
         assertTrue(
-            RedPacketPolicy.decide(cfg, old300, now, freshWindowSec = RedPacketPolicy.PUSH_WAKE_FRESH_WINDOW_SEC)
+            RedPacketPolicy.decide(cfg, delayed240, now, freshWindowSec = RedPacketPolicy.PUSH_WAKE_FRESH_WINDOW_SEC)
+                is RedPacketPolicy.Decision.Grab,
+        )
+        val old360 = basePacket(msgTimeSec = now - 360L)
+        assertTrue(
+            RedPacketPolicy.decide(cfg, old360, now, freshWindowSec = RedPacketPolicy.PUSH_WAKE_FRESH_WINDOW_SEC)
                 is RedPacketPolicy.Decision.Skip,
         )
 
@@ -883,5 +888,70 @@ class RedPacketPolicyTest {
         )
         assertNotNull(fullWidthVoice)
         assertTrue(fullWidthVoice!!.isVoiceHint)
+    }
+
+    @Test
+    fun delayedDeliveryAfterListenerBoundRescuesPacketAndSuppressesLateThanks() {
+        val boundAt = 1_798_100_000L
+        val sentAt = boundAt + 300L       // 监听已在线 5 分钟后才发出的红包
+        val deliveredAt = sentAt + 125L   // 后台/息屏延迟 125s 才送达 onRecvMsg（复现真机 12:28:03 场景）
+        val cfg = RedPacketPolicy.Config(
+            enabled = true,
+            listMode = RedPacketPolicy.ListMode.BLACKLIST,
+            thanksOn = true,
+            thanksText = "谢谢老板",
+        )
+        val delayedPkt = basePacket(msgTimeSec = sentAt)
+
+        // 1. 未传 listenerBoundAtSec 时（冷启动场景），125s 超过 90s 仍跳过且日志带上精确秒数
+        val coldSkip = RedPacketPolicy.decide(cfg, delayedPkt, deliveredAt) as RedPacketPolicy.Decision.Skip
+        assertTrue("跳过日志应写明已发出秒数，实际=${coldSkip.reason}", coldSkip.reason.contains("125s"))
+
+        // 2. 监听早已在线（sentAt >= listenerBoundAtSec）：125s 延迟在 10 分钟兜底窗口内应放行补抢
+        val rescued = RedPacketPolicy.decide(
+            cfg = cfg,
+            pkt = delayedPkt,
+            nowSec = deliveredAt,
+            listenerBoundAtSec = boundAt,
+            delayedWindowSec = RedPacketPolicy.delayedDeliveryWindowSec(keepAliveIntervalMin = 3),
+        ) as RedPacketPolicy.Decision.Grab
+        assertEquals(125L, rescued.delayedDeliverySec)
+
+        // 3. 延迟兜底抢到的红包抑制迟到感谢文案，实时新鲜包仍正常发感谢
+        val ok = RedPacketPolicy.GrabOutcome.Grabbed(amountFen = 1L)
+        assertFalse(
+            "延迟 125s 补抢到的红包不应迟发感谢文案",
+            RedPacketPolicy.shouldSendThanks(cfg, ok, isFromSelf = false, delayedDeliverySec = rescued.delayedDeliverySec),
+        )
+        assertTrue(
+            "实时新鲜红包应正常发感谢文案",
+            RedPacketPolicy.shouldSendThanks(cfg, ok, isFromSelf = false, delayedDeliverySec = 0L),
+        )
+
+        // 4. 监听绑定前早就发出的真正历史红包仍必须严格跳过（防冷启动/切号误抢旧消息）
+        val beforeBindPkt = basePacket(msgTimeSec = boundAt - 120L)
+        val skipHistorical = RedPacketPolicy.decide(
+            cfg = cfg,
+            pkt = beforeBindPkt,
+            nowSec = deliveredAt,
+            listenerBoundAtSec = boundAt,
+        )
+        assertTrue("绑定前发出的历史红包不得放行", skipHistorical is RedPacketPolicy.Decision.Skip)
+
+        // 5. 超过延迟兜底窗口上限（如 10 分钟）即使绑定后发出也不再补抢
+        val tooOldAfterBind = basePacket(msgTimeSec = sentAt)
+        val skipTooOld = RedPacketPolicy.decide(
+            cfg = cfg,
+            pkt = tooOldAfterBind,
+            nowSec = sentAt + 601L,
+            listenerBoundAtSec = boundAt,
+            delayedWindowSec = RedPacketPolicy.delayedDeliveryWindowSec(keepAliveIntervalMin = 3),
+        )
+        assertTrue("超过 600s 延迟兜底上限应跳过", skipTooOld is RedPacketPolicy.Decision.Skip)
+
+        // 6. 动态延迟窗口按保活间隔扩展并封顶 900s
+        assertEquals(600L, RedPacketPolicy.delayedDeliveryWindowSec(3))
+        assertEquals(780L, RedPacketPolicy.delayedDeliveryWindowSec(10))
+        assertEquals(900L, RedPacketPolicy.delayedDeliveryWindowSec(15))
     }
 }

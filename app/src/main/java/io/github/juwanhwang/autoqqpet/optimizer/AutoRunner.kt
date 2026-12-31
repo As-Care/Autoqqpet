@@ -154,6 +154,27 @@ class AutoRunner(
     internal var linkPkHireThrottleMs: Long = AccountLinkPolicy.PK_HIRE_THROTTLE_MIN_MS
     internal var linkPkLoseThrottleMs: Long = AccountLinkPolicy.PK_LOSE_THROTTLE_MIN_MS
 
+    /** v2701 带某位好友查 `0x9fc2_0` 返回全不可执行（如对方宠物需照顾/状态异常）时的短冷却表，避免每轮重复撞墙。 */
+    private val unplayableV2701HireUntilMs = LinkedHashMap<String, Long>()
+    private fun cooledDownUnplayableHireUins(nowMs: Long = System.currentTimeMillis()): Set<String> {
+        val prefix = "${currentOwnerKey()}:"
+        val out = LinkedHashSet<String>()
+        val it = unplayableV2701HireUntilMs.entries.iterator()
+        while (it.hasNext()) {
+            val (k, until) = it.next()
+            if (until <= nowMs) {
+                it.remove()
+            } else if (k.startsWith(prefix)) {
+                out += k.removePrefix(prefix)
+            }
+        }
+        return out
+    }
+    private fun markHireUnplayableV2701(uin: String, nowMs: Long = System.currentTimeMillis()) {
+        if (uin.isBlank()) return
+        unplayableV2701HireUntilMs["${currentOwnerKey()}:$uin"] = nowMs + 5 * 60_000L
+    }
+
     init {
         syncLinkProtectedUins()
     }
@@ -331,6 +352,27 @@ class AutoRunner(
             val needFeed = if (feedFullOn) 100 else maxOf(staminaFloor, (staminaFloor + staminaCost.coerceAtLeast(0)).coerceAtMost(95))
             val needClean = maxOf(cleanFloor, (cleanFloor + cleanCost.coerceAtLeast(0)).coerceAtMost(95))
             return needFeed to needClean
+        }
+
+        /**
+         * 服务端显式返回 `ownerNeedCare=true` 时的强制补给目标（破除低地板下「当前 >= 地板+消耗 → 拒不照顾 → 死循环稍作休息」）：
+         * - 哪项低于 80 就先补到至少 80（不浪费已 ≥80 的另一项）；
+         * - 若两项均已 ≥80 仍被服务端判需照顾，则把较低一项（或相等时两项）向上再推 +10（封顶 95）。
+         */
+        internal fun serverCareTargets(
+            currentStamina: Int,
+            currentClean: Int,
+            baseNeedFeed: Int,
+            baseNeedClean: Int,
+        ): Pair<Int, Int> {
+            if (currentStamina < 80 || currentClean < 80) {
+                val feed = if (currentStamina < 80) maxOf(baseNeedFeed, 80).coerceAtMost(95) else baseNeedFeed
+                val clean = if (currentClean < 80) maxOf(baseNeedClean, 80).coerceAtMost(95) else baseNeedClean
+                return feed to clean
+            }
+            val feed = if (currentStamina <= currentClean) maxOf(baseNeedFeed, (currentStamina + 10).coerceAtMost(95)) else baseNeedFeed
+            val clean = if (currentClean <= currentStamina) maxOf(baseNeedClean, (currentClean + 10).coerceAtMost(95)) else baseNeedClean
+            return feed to clean
         }
 
         /**
@@ -3483,16 +3525,22 @@ class AutoRunner(
         estCleanCost: Int,
         currentStamina: Int = snap.stamina,
         currentClean: Int = snap.clean,
+        forceServerCare: Boolean = false,
     ): String? {
-        if (estStaminaCost <= 0 && estCleanCost <= 0) return null
-        val (needFeed, needClean) = preTaskCareTargets(
+        if (!forceServerCare && estStaminaCost <= 0 && estCleanCost <= 0) return null
+        val (baseFeed, baseClean) = preTaskCareTargets(
             config.effectiveStaminaFloor, config.effectiveCleanFloor, config.feedFullOn, estStaminaCost, estCleanCost,
         )
+        val (needFeed, needClean) = if (forceServerCare) {
+            serverCareTargets(currentStamina, currentClean, baseFeed, baseClean)
+        } else {
+            baseFeed to baseClean
+        }
         if (currentStamina >= needFeed && currentClean >= needClean) return null
         var curHunger = currentStamina.toDouble()
         var curClean = currentClean.toDouble()
         if (curHunger < needFeed && canFeedNow(snap) && !care.feedBlocked()) {
-            log("🍖 开工前预补体力（${curHunger.toInt()} → ≥$needFeed，预防「$taskName」消耗约 $estStaminaCost 后跌破 ${config.staminaFloor}）")
+            log("🍖 开工前预补体力（${curHunger.toInt()} → ≥$needFeed，${if (forceServerCare) "服务端提示「$taskName」需先照顾" else "预防「$taskName」消耗约 $estStaminaCost 后跌破 ${config.staminaFloor}"}）")
             val fr = care.feedToTarget(curHunger, needFeed.toDouble(), CARE_MAX_ACTIONS)
             curHunger = fr.value
             view.values?.let { view.noteValues(it.copy(hunger = curHunger)) }
@@ -3501,7 +3549,7 @@ class AutoRunner(
             }
         }
         if (curClean < needClean && canBathNow(snap) && !care.bathBlocked()) {
-            log("🛁 开工前预补清洁（${curClean.toInt()} → ≥$needClean，预防「$taskName」消耗约 $estCleanCost 后跌破 ${config.cleanFloor}）")
+            log("🛁 开工前预补清洁（${curClean.toInt()} → ≥$needClean，${if (forceServerCare) "服务端提示「$taskName」需先照顾" else "预防「$taskName」消耗约 $estCleanCost 后跌破 ${config.cleanFloor}"}）")
             val br = care.bathToTarget(curClean, needClean.toDouble(), CARE_MAX_ACTIONS)
             curClean = br.value
             view.values?.let { view.noteValues(it.copy(clean = curClean)) }
@@ -3556,8 +3604,18 @@ class AutoRunner(
                         duration = activeStep?.dur?.takeIf { it > 0 }?.let { "${it}分钟" }.orEmpty(),
                         v2701EventId = d.v2701EventId,
                     )
+                } else if (kind == Kind.WORK && d.v2701EventId.isNotEmpty()) {
+                    SceneOption(
+                        name = d.detail,
+                        subEventType = 0L,
+                        canDo = true,
+                        duration = activeStep?.dur?.takeIf { it > 0 }?.let { "${it}分钟" }.orEmpty(),
+                        v2701EventId = d.v2701EventId,
+                    )
                 } else {
-                    log("⚠️ 找不到决策指定的动作(${kind}/${d.detail})"); arm(60_000, "retry"); return "plan-mismatch"
+                    log("⚠️ 找不到决策指定的动作(${kind}/${d.detail})")
+                    view.noteActivity("waiting", "计划动作不在当前目录，60s 后重算")
+                    arm(60_000, "retry"); return "plan-mismatch"
                 }
             }
         }
@@ -3664,27 +3722,82 @@ class AutoRunner(
                 }
             }
         }
-        val hire = if (kind == Kind.WORK && effStrictTarget == null) hirePlan(hireTarget) else null
+        var effectiveHire = if (kind == Kind.WORK && effStrictTarget == null) hirePlan(hireTarget) else null
         val useV2701 = view.v2701Enabled || raw.v2701EventId.isNotEmpty() || d.v2701EventId.isNotEmpty() || d.schoolStage > 0 || d.schoolGrade > 0
         // v2701 打工委托选单与自动刷新：通过强约束大号闸门后触发（绝不在大号不可雇时烧券）；
-        // 被时间窗口/跨零点/照顾条件拦截时直接暂缓，绝不违规降级回旧版 startWork！
+        // 普通自动雇佣若因某位好友宠物需照顾/状态异常导致该好友板面全不可执行，按排名顺延下一位好友或退回独自打工，绝不堵死整条打工线；
+        // 被自身照顾/时间窗口/跨零点条件拦截时直接暂缓，绝不违规降级回旧版 startWork！
         val v2701Offer: V2701WorkOffer? = if (kind == Kind.WORK && (useV2701 || preResolvedV2701Work != null)) {
             preResolvedV2701Work?.second ?: run {
                 val targetCareer = hireTarget?.careerType?.takeIf { it > 0L }
                     ?: config.activeWorkCareer.takeIf { it > 0L }
                     ?: snap.jobs.firstOrNull { it.canDo && it.careerType > 0L }?.careerType
                     ?: 0L
-                val firstHiredPetId = effStrictTarget?.second ?: hire?.candidates?.firstOrNull()?.petId.orEmpty()
                 if (targetCareer > 0L) {
-                    when (val wr = resolveV2701WorkOffer(targetCareer, firstHiredPetId, snap, raw, d)) {
-                        is V2701ResolveResult.Selected -> wr.value
-                        is V2701ResolveResult.Blocked -> {
-                            log("⏸ v2701 打工暂缓：${wr.reason}")
-                            view.noteActivity("waiting", wr.reason.take(40))
-                            arm(wr.waitMs, "v2701-work-blocked")
-                            return "v2701-blocked:${wr.reason}"
+                    if (effStrictTarget != null) {
+                        when (val wr = resolveV2701WorkOffer(targetCareer, effStrictTarget.second, snap, raw, d)) {
+                            is V2701ResolveResult.Selected -> wr.value
+                            is V2701ResolveResult.Blocked -> {
+                                if (wr.hireUnplayable) {
+                                    return handleStrictWorkUnavailable(
+                                        effStrictTarget.first,
+                                        StrictHireCheck.Busy(wr.reason, isCappedToday = false),
+                                        snap,
+                                    )
+                                }
+                                log("⏸ v2701 打工暂缓：${wr.reason}")
+                                view.noteActivity("waiting", wr.reason.take(40))
+                                arm(wr.waitMs, "v2701-work-blocked")
+                                return "v2701-blocked:${wr.reason}"
+                            }
+                            V2701ResolveResult.NotSupported -> null
                         }
-                        V2701ResolveResult.NotSupported -> null
+                    } else {
+                        var (wr, chosenHire) = resolveV2701WorkOfferWithHireFallback(
+                            targetCareer = targetCareer,
+                            initialPlan = effectiveHire,
+                            hireTarget = hireTarget,
+                            snap = snap,
+                            raw = raw,
+                            d = d,
+                        )
+                        // 未钉死单一职业（activeWorkCareer<=0）且当前排班步未锁职业时，若首选职业整板受阻（生病/超窗/不可用），
+                        // 自动尝试快照里其他已解锁职业，避免单职业异常拖垮整条打工线陷入「稍作休息」。
+                        val stepPinnedCareer = activeStep?.takeIf { it.kind == StepKind.WORK }?.career?.takeIf { it > 0L } ?: 0L
+                        if (wr is V2701ResolveResult.Blocked && config.activeWorkCareer <= 0L && stepPinnedCareer <= 0L) {
+                            val altCareers = (snap.v2701WorkCatalogs.keys + snap.jobs.mapNotNull { it.careerType.takeIf { ct -> ct > 0L } })
+                                .distinct()
+                                .filter { it != targetCareer }
+                                .take(2)
+                            for (altCt in altCareers) {
+                                val altJob = snap.jobs.firstOrNull { it.careerType == altCt }
+                                val (altWr, altHire) = resolveV2701WorkOfferWithHireFallback(
+                                    targetCareer = altCt,
+                                    initialPlan = effectiveHire,
+                                    hireTarget = altJob,
+                                    snap = snap,
+                                    raw = raw,
+                                    d = d,
+                                )
+                                if (altWr is V2701ResolveResult.Selected) {
+                                    log("🔄 首选职业(type=$targetCareer)委托受阻，自动改用已解锁职业(type=$altCt)「${altWr.value.name}」开工")
+                                    wr = altWr
+                                    chosenHire = altHire
+                                    break
+                                }
+                            }
+                        }
+                        effectiveHire = chosenHire
+                        when (wr) {
+                            is V2701ResolveResult.Selected -> wr.value
+                            is V2701ResolveResult.Blocked -> {
+                                log("⏸ v2701 打工暂缓：${wr.reason}")
+                                view.noteActivity("waiting", wr.reason.take(40))
+                                arm(wr.waitMs, "v2701-work-blocked")
+                                return "v2701-blocked:${wr.reason}"
+                            }
+                            V2701ResolveResult.NotSupported -> null
+                        }
                     }
                 } else null
             }
@@ -3724,6 +3837,7 @@ class AutoRunner(
                     estCleanCost = offerCleanCost,
                     currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                     currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                    forceServerCare = v2701Offer.ownerNeedCare,
                 )?.let { return it }
             }
         } else if (v2701Study != null) {
@@ -3737,6 +3851,7 @@ class AutoRunner(
                     estCleanCost = studyCleanCost,
                     currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                     currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                    forceServerCare = v2701Study.ownerNeedCare,
                 )?.let { return it }
             }
         }
@@ -3780,7 +3895,7 @@ class AutoRunner(
         daily.noteStartClaim(when (kind) { Kind.STUDY -> "study"; Kind.WORK -> "work"; else -> "adventure" }, effTaskName, sentAt)
         // 派单：打工带强约束大号时走双闸门绝不换人/绝不独自开工；v2701 学习走 0x975e_1(f100=4) 生成 6100_10_*；其余走原有通道
         val outcome = when {
-            kind == Kind.WORK -> startWorkWalking(raw, hire, hireTarget, effStrictTarget, effStrictCaps, v2701Offer)
+            kind == Kind.WORK -> startWorkWalking(raw, effectiveHire, hireTarget, effStrictTarget, effStrictCaps, v2701Offer)
             kind == Kind.STUDY && v2701Study != null -> StartOutcome(
                 PetResult.write {
                     service.outdoorV2701.startEvent(
@@ -3821,6 +3936,15 @@ class AutoRunner(
         if (sid.isEmpty() && r is PetResult.Rejected) {
             // 服务器明确拒绝 = 真失败（不是“未确认”）；认领同步作废，免得误领用户随后手动开的同类任务
             daily.clearStartClaim()
+            // 若服务端拒因提示宠物已在外出/忙碌（如 135054 或刚被好友抢先雇走），立即回查一次状态接管，不白睡 1~10 分钟卡「稍作休息」
+            if (r.code == 135054 || r.message.contains("外出") || r.message.contains("进行中") || r.message.contains("忙碌")) {
+                currentStory()?.takeIf { it.storyId.isNotEmpty() && it.remainingSeconds > 0 }?.let { liveNow ->
+                    log("🔁 开工被拒(${r.describe()})后复查发现已有进行中任务 sid=${liveNow.storyId} → 立即接管")
+                    rejectCode = 0; rejectStreak = 0
+                    view.noteStory(liveNow, recall.isMine(liveNow))
+                    return busy(liveNow)
+                }
+            }
             rejectStreak = if (r.code == rejectCode) rejectStreak + 1 else 1
             rejectCode = r.code
             if (r.code != io.github.juwanhwang.autoqqpet.net.Commands.CODE_WRONG_SUB &&
@@ -3832,8 +3956,11 @@ class AutoRunner(
             val n = daily.bumpPendingRetry()
             log("❌ 启动失败（服务器拒绝，retry=$n）: ${d.detail} ${r.describe()}")
             val delayMs = startRetryDelayMs(rejectStreak)
+            val waitMs = if (n >= config.maxStartRetry) maxOf(delayMs, 10 * 60_000L) else delayMs
+            val rejHint = r.message.trim().ifBlank { "${waitMs / 1000}s 后重试" }.take(28)
+            view.noteActivity("waiting", "开工被拒(${r.code})：$rejHint")
             log("  开工被拒退避：code=${r.code} 连续第 $rejectStreak 次被拒，${delayMs / 1000} 秒后再试")
-            if (n >= config.maxStartRetry) { daily.clearPending(); arm(maxOf(delayMs, 10 * 60_000L), "backoff") } else arm(delayMs, "startretry")
+            if (n >= config.maxStartRetry) { daily.clearPending(); arm(waitMs, "backoff") } else arm(delayMs, "startretry")
             return "start-failed"
         }
         if (sid.isEmpty()) {
@@ -4295,7 +4422,12 @@ class AutoRunner(
 
     private sealed interface V2701ResolveResult<out T> {
         data class Selected<T>(val value: T) : V2701ResolveResult<T>
-        data class Blocked(val reason: String, val waitMs: Long = 60_000L) : V2701ResolveResult<Nothing>
+        data class Blocked(
+            val reason: String,
+            val waitMs: Long = 60_000L,
+            /** 带 `hiredPetId` 查目录时整板不可执行（非自身需照顾/非时间窗），允许普通自动雇佣换下一位好友或退回独自打工。 */
+            val hireUnplayable: Boolean = false,
+        ) : V2701ResolveResult<Nothing>
         data object NotSupported : V2701ResolveResult<Nothing>
     }
 
@@ -4415,6 +4547,7 @@ class AutoRunner(
                             estCleanCost = target.cleanCost.toInt(),
                             currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                             currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                            forceServerCare = true,
                         )
                         fetchV2701StudyStageGrade(pinnedStage, pinnedGrade)?.offers
                             ?.firstOrNull { it.eventId == pinnedEventId }
@@ -4524,7 +4657,7 @@ class AutoRunner(
         }
 
         var sel = selectFrom(offers)
-        if (sel.offer == null && sel.ownerNeedCare && (sel.needStamina > 0 || sel.needClean > 0)) {
+        if (sel.offer == null && sel.ownerNeedCare) {
             ensurePreTaskCare(
                 taskName = "v2701 新版学习",
                 snap = snap,
@@ -4532,6 +4665,7 @@ class AutoRunner(
                 estCleanCost = sel.needClean,
                 currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                 currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                forceServerCare = true,
             )
             fetchV2701StudyStageGrade(pinnedStage, pinnedGrade)?.let { refreshed ->
                 if (refreshed.offers.isNotEmpty()) {
@@ -4541,33 +4675,40 @@ class AutoRunner(
                 }
             }
         }
-        // 未钉学院时，最高年级无合适课（例如同属性前置课未完、跨零点需长课或尾盘只剩短窗口）：顺手探测前置年级或上一已解锁年级（最多 1 次额外读包）
+        // 未钉学院时，最高年级无合适课（例如同属性前置课未完、刚升入新学园一年级缺目标属性课、跨零点需长课或尾盘只剩短窗口）：
+        // 依次探测前置年级 / 同阶上一已解锁年级 / 上一学园（最多 2 次额外读包），避免升学后卡「稍作休息」
         val baseCat = catalog
         if (sel.offer == null && pinnedStage == 0 && baseCat != null) {
+            val altTargets = LinkedHashSet<Pair<Int, Int>>()
             val prereq = baseCat.offers.firstOrNull {
                 it.locked && it.prereq != null && (!strictAttr || StudyOfferPolicy.matchesAttr(it, prefAttr))
             }?.prereq ?: baseCat.offers.firstOrNull { it.locked && it.prereq != null }?.prereq
-            val altStageGrade: Pair<Int, Int>? = when {
-                prereq != null && prereq.stage > 0 && prereq.grade > 0 -> prereq.stage to prereq.grade
-                baseCat.stage > 0 -> {
-                    val curGrade = baseCat.currentGrade?.grade ?: 0
-                    val prevUnlocked = baseCat.grades
-                        .filter { !it.locked && it.grade > 0 && (curGrade <= 0 || it.grade < curGrade) }
-                        .maxByOrNull { it.grade }
-                    prevUnlocked?.let { baseCat.stage to it.grade }
-                }
-                else -> null
+            if (prereq != null && prereq.stage > 0 && prereq.grade > 0) {
+                altTargets += prereq.stage to prereq.grade
             }
-            if (altStageGrade != null) {
-                PetResult.read {
-                    service.outdoorV2701.studyCatalog(stage = altStageGrade.first, grade = altStageGrade.second, forceHighest = false)
-                }.getOrNull()?.takeIf { it.offers.isNotEmpty() }?.let { altCat ->
+            if (baseCat.stage > 0) {
+                val curGrade = baseCat.currentGrade?.grade ?: 0
+                baseCat.grades
+                    .filter { !it.locked && it.grade > 0 && (curGrade <= 0 || it.grade < curGrade) }
+                    .maxByOrNull { it.grade }
+                    ?.let { altTargets += baseCat.stage to it.grade }
+            }
+            if (baseCat.stage > 1) {
+                altTargets += (baseCat.stage - 1) to 0
+            }
+            var triedAlt = 0
+            for ((altStage, altGrade) in altTargets) {
+                if (triedAlt >= 2) break
+                triedAlt++
+                fetchV2701StudyStageGrade(altStage, altGrade)?.takeIf { it.offers.isNotEmpty() }?.let { altCat ->
                     val altSel = StudyOfferPolicy.selectBest(altCat.offers, ctx)
                     if (altSel.offer != null) {
                         catalog = altCat
                         sel = altSel
+                        return@let
                     }
                 }
+                if (sel.offer != null) break
             }
         }
         val picked = sel.offer ?: return V2701ResolveResult.Blocked(
@@ -4930,7 +5071,7 @@ class AutoRunner(
             }
 
             var sel = StudyOfferPolicy.selectUnfinishedBonus(scoped, ctx)
-            if (sel.target == null && sel.ownerNeedCare && (sel.needStamina > 0 || sel.needClean > 0)) {
+            if (sel.target == null && sel.ownerNeedCare) {
                 ensurePreTaskCare(
                     taskName = "${logTag}课程",
                     snap = snap,
@@ -4938,6 +5079,7 @@ class AutoRunner(
                     estCleanCost = sel.needClean,
                     currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                     currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                    forceServerCare = true,
                 )
                 val reread = PetResult.read {
                     service.outdoorV2701.studyCatalog(stage = st, grade = gr, forceHighest = false)
@@ -6016,7 +6158,7 @@ class AutoRunner(
                     )
                 }
                 var sel = StudyOfferPolicy.selectUnfinishedBonus(toScoped(curCat), unfinishedCtx)
-                if (sel.target == null && sel.ownerNeedCare && (sel.needStamina > 0 || sel.needClean > 0)) {
+                if (sel.target == null && sel.ownerNeedCare) {
                     ensurePreTaskCare(
                         taskName = "学习纪念册课程",
                         snap = snap,
@@ -6024,6 +6166,7 @@ class AutoRunner(
                         estCleanCost = sel.needClean,
                         currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                         currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                        forceServerCare = true,
                     )
                     fetchStudyCatalogForStage(st, gr, allowGrade1Fallback = false)?.let { reread ->
                         curCat = reread
@@ -6059,7 +6202,7 @@ class AutoRunner(
                     goldAvailable = goldBudget,
                     maxDurationSec = maxDurSec,
                 )
-                if (csel.target == null && csel.ownerNeedCare && (csel.needStamina > 0 || csel.needClean > 0)) {
+                if (csel.target == null && csel.ownerNeedCare) {
                     ensurePreTaskCare(
                         taskName = "学习纪念卡课程",
                         snap = snap,
@@ -6067,6 +6210,7 @@ class AutoRunner(
                         estCleanCost = csel.needClean,
                         currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                         currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                        forceServerCare = true,
                     )
                     fetchStudyCatalogForStage(st, gr, allowGrade1Fallback = false)?.let { reread ->
                         curCat = reread
@@ -6118,7 +6262,7 @@ class AutoRunner(
                             goldAvailable = goldBudget,
                             maxDurationSec = maxDurSec,
                         )
-                        if (gsel.target == null && gsel.ownerNeedCare && (gsel.needStamina > 0 || gsel.needClean > 0)) {
+                        if (gsel.target == null && gsel.ownerNeedCare) {
                             ensurePreTaskCare(
                                 taskName = "冲毕业证书课程",
                                 snap = snap,
@@ -6126,6 +6270,7 @@ class AutoRunner(
                                 estCleanCost = gsel.needClean,
                                 currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
                                 currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                                forceServerCare = true,
                             )
                             fetchStudyCatalogForStage(st, gr, allowGrade1Fallback = false)?.let { reread ->
                                 curCat = reread
@@ -6667,17 +6812,16 @@ class AutoRunner(
             if (firstSel.ownerNeedCare) {
                 val needStamina = cur.offers.filter { !it.isSick && it.staminaCost > 0L }.minOfOrNull { it.staminaCost.toInt() } ?: 0
                 val needClean = cur.offers.filter { !it.isSick && it.cleanCost > 0L }.minOfOrNull { it.cleanCost.toInt() } ?: 0
-                if (needStamina > 0 || needClean > 0) {
-                    ensurePreTaskCare(
-                        taskName = "纪念册委托",
-                        snap = snap,
-                        estStaminaCost = needStamina,
-                        estCleanCost = needClean,
-                        currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
-                        currentClean = view.values?.clean?.toInt() ?: snap.clean,
-                    )
-                    fetchWorkCatalog(ct, forceFresh = true)?.let { cur = it }
-                }
+                ensurePreTaskCare(
+                    taskName = "纪念册委托",
+                    snap = snap,
+                    estStaminaCost = needStamina,
+                    estCleanCost = needClean,
+                    currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                    currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                    forceServerCare = true,
+                )
+                fetchWorkCatalog(ct, forceFresh = true)?.let { cur = it }
             }
             val res = CardCollectPolicy.runCareerSession(
                 initial = cur,
@@ -6760,6 +6904,7 @@ class AutoRunner(
         var isUncollectedTarget = false
         var refreshSummary = ""
         var blockedReason = ""
+        var blockedByStrictHiree = false
 
         if (config.cardCareer > 0L) {
             val ct = config.cardCareer
@@ -6793,7 +6938,10 @@ class AutoRunner(
                 if (chosenOffer == null) {
                     blockedReason = when (val act = session.action) {
                         is CardCollectPolicy.StepAction.NeedCare -> act.reason
-                        is CardCollectPolicy.StepAction.NoneAvailable -> act.reason
+                        is CardCollectPolicy.StepAction.NoneAvailable -> {
+                            if (strictTarget != null && (act.hireeNeedCare || act.unplayableBoard)) blockedByStrictHiree = true
+                            act.reason
+                        }
                         else -> "当前「$chosenCareerName」没有满足条件的打工委托"
                     }
                 }
@@ -6844,19 +6992,18 @@ class AutoRunner(
                 if (sel.ownerNeedCare) {
                     val needStamina = curCat.offers.filter { !it.isSick && it.staminaCost > 0L }.minOfOrNull { it.staminaCost.toInt() } ?: 0
                     val needClean = curCat.offers.filter { !it.isSick && it.cleanCost > 0L }.minOfOrNull { it.cleanCost.toInt() } ?: 0
-                    if (needStamina > 0 || needClean > 0) {
-                        ensurePreTaskCare(
-                            taskName = "纪念册委托",
-                            snap = snap,
-                            estStaminaCost = needStamina,
-                            estCleanCost = needClean,
-                            currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
-                            currentClean = view.values?.clean?.toInt() ?: snap.clean,
-                        )
-                        fetchWorkCatalog(ct, forceFresh = true)?.let { refreshed ->
-                            curCat = refreshed
-                            sel = CardCollectPolicy.selectBest(curCat.offers, cardCfg, cardCtx)
-                        }
+                    ensurePreTaskCare(
+                        taskName = "纪念册委托",
+                        snap = snap,
+                        estStaminaCost = needStamina,
+                        estCleanCost = needClean,
+                        currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                        currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                        forceServerCare = true,
+                    )
+                    fetchWorkCatalog(ct, forceFresh = true)?.let { refreshed ->
+                        curCat = refreshed
+                        sel = CardCollectPolicy.selectBest(curCat.offers, cardCfg, cardCtx)
                     }
                 }
                 if (sel.isUncollectedTarget && sel.offer != null) {
@@ -6870,8 +7017,9 @@ class AutoRunner(
                 if (sel.offer != null) {
                     val missingAlb = if (agg.total > 0) agg.missingCount else Int.MAX_VALUE
                     fullBoardCands += FullBoardCand(ct, resolvedName, curCat, missingAlb)
-                } else if (blockedReason.isEmpty()) {
-                    blockedReason = sel.reason
+                } else {
+                    if (strictTarget != null && (sel.hireeNeedCare || sel.unplayableBoard)) blockedByStrictHiree = true
+                    if (blockedReason.isEmpty()) blockedReason = sel.reason
                 }
             }
 
@@ -6913,6 +7061,13 @@ class AutoRunner(
         val offer = chosenOffer
         if (offer == null) {
             val why = blockedReason.ifBlank { "当前暂无满足条件的纪念册委托" }
+            if (blockedByStrictHiree && strictTarget != null && !fromFatigue) {
+                return handleStrictWorkUnavailable(
+                    strictTarget.first,
+                    StrictHireCheck.Busy(why, isCappedToday = false),
+                    snap,
+                )
+            }
             view.cardSnapshot = buildCardProgressSnapshot(
                 nowMs = nowMs,
                 phase = "blocked",
@@ -6998,7 +7153,13 @@ class AutoRunner(
             snap?.v2701WorkCatalogs?.get(careerType)?.takeIf { it.offers.isNotEmpty() }
         } else null) ?: PetResult.read { service.outdoorV2701.workCatalog(careerType, hiredPetId) }.getOrNull()
         if (loaded == null || loaded.offers.isEmpty()) {
-            return if (raw?.v2701EventId?.isNotEmpty() == true || d.v2701EventId.isNotEmpty()) {
+            val knownV2701 = raw?.v2701EventId?.isNotEmpty() == true ||
+                d.v2701EventId.isNotEmpty() ||
+                snap?.v2701WorkCatalogs?.isNotEmpty() == true ||
+                view.v2701Enabled
+            return if (hiredPetId.isNotEmpty() && knownV2701) {
+                V2701ResolveResult.Blocked("雇佣好友的 v2701 打工委托目录为空", hireUnplayable = true)
+            } else if (raw?.v2701EventId?.isNotEmpty() == true || d.v2701EventId.isNotEmpty()) {
                 V2701ResolveResult.Blocked("v2701 打工委托目录为空，稍后重试")
             } else {
                 V2701ResolveResult.NotSupported
@@ -7063,24 +7224,23 @@ class AutoRunner(
             fatigueMinutesToday = daily.fatigueMinutes(),
             goalOverrideStrategy = goalOverride,
         )
-        // 若所有委托都因体力/清洁门槛暂时不可接，先按最低需要量补给后重读一次目录，再跑选单/刷新
+        // 若所有委托都因体力/清洁门槛暂时不可接，先按服务端强制照顾目标补给后重读一次目录，再跑选单/刷新
         if (snap != null && WorkOfferPolicy.selectBest(initial.offers, config.workOfferConfig, ctx).ownerNeedCare) {
             val needStamina = initial.offers.filter { !it.isSick && it.staminaCost > 0L }.minOfOrNull { it.staminaCost.toInt() } ?: 0
             val needClean = initial.offers.filter { !it.isSick && it.cleanCost > 0L }.minOfOrNull { it.cleanCost.toInt() } ?: 0
-            if (needStamina > 0 || needClean > 0) {
-                ensurePreTaskCare(
-                    taskName = "v2701 打工委托",
-                    snap = snap,
-                    estStaminaCost = needStamina,
-                    estCleanCost = needClean,
-                    currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
-                    currentClean = view.values?.clean?.toInt() ?: snap.clean,
-                )
-                PetResult.read { service.outdoorV2701.workCatalog(careerType, hiredPetId) }.getOrNull()?.let { refreshed ->
-                    if (refreshed.offers.isNotEmpty()) {
-                        initial = refreshed
-                        view.noteV2701Catalog(initial.freeRefreshLeft, initial.refreshTicketCount)
-                    }
+            ensurePreTaskCare(
+                taskName = "v2701 打工委托",
+                snap = snap,
+                estStaminaCost = needStamina,
+                estCleanCost = needClean,
+                currentStamina = view.values?.hunger?.toInt() ?: snap.stamina,
+                currentClean = view.values?.clean?.toInt() ?: snap.clean,
+                forceServerCare = true,
+            )
+            PetResult.read { service.outdoorV2701.workCatalog(careerType, hiredPetId) }.getOrNull()?.let { refreshed ->
+                if (refreshed.offers.isNotEmpty()) {
+                    initial = refreshed
+                    view.noteV2701Catalog(initial.freeRefreshLeft, initial.refreshTicketCount)
                 }
             }
         }
@@ -7130,15 +7290,90 @@ class AutoRunner(
                     stopDetail,
             )
         }
-        val chosen = session.chosen ?: return V2701ResolveResult.Blocked(
-            reason = when (val act = session.action) {
+        val chosen = session.chosen ?: run {
+            val act = session.action
+            val isUnplayable = (act as? WorkOfferPolicy.StepAction.NoneAvailable)?.unplayableBoard == true
+            val isOwnerCare = act is WorkOfferPolicy.StepAction.NeedCare
+            val reason = when (act) {
                 is WorkOfferPolicy.StepAction.NeedCare -> act.reason
                 is WorkOfferPolicy.StepAction.NoneAvailable -> act.reason
                 else -> "当前无满足条件的 v2701 打工委托"
-            },
-            waitMs = if (maxDurSec in 1L..30 * 60L) (maxDurSec * 1000L).coerceAtMost(5 * 60_000L) else 60_000L,
-        )
+            }
+            return V2701ResolveResult.Blocked(
+                reason = reason,
+                waitMs = if (maxDurSec in 1L..30 * 60L) (maxDurSec * 1000L).coerceAtMost(5 * 60_000L) else 60_000L,
+                hireUnplayable = hiredPetId.isNotEmpty() && isUnplayable && !isOwnerCare,
+            )
+        }
         return V2701ResolveResult.Selected(chosen)
+    }
+
+    /**
+     * 普通自动雇佣下的 v2701 打工委托解析（与 [startWorkWalking] 保持同一铁律：雇佣只是加成，绝不能把开工堵死）：
+     * - 依次尝试候选好友的 `0x9fc2_0(career, hiredPetId)`（最多探测 3 位）；
+     * - 若某位好友因宠物需照顾/状态异常导致 4 张委托全部不可执行（`hireUnplayable == true`），不烧刷新券、记入 5 分钟短冷却并顺延下一位好友；
+     * - 若候选好友均不可随行，则自动退回独自打工（`hiredPetId = ""`），并把最终生效的 [HirePlan]（或 `null`）透传给 [startWorkWalking]。
+     */
+    private fun resolveV2701WorkOfferWithHireFallback(
+        targetCareer: Long,
+        initialPlan: HirePlan?,
+        hireTarget: io.github.juwanhwang.autoqqpet.pet.JobInfo?,
+        snap: Snapshot,
+        raw: SceneOption,
+        d: Decision,
+    ): Pair<V2701ResolveResult<V2701WorkOffer>, HirePlan?> {
+        if (initialPlan == null || initialPlan.candidates.isEmpty()) {
+            return resolveV2701WorkOffer(targetCareer, "", snap, raw, d) to null
+        }
+        val tried = LinkedHashSet<String>(cooledDownUnplayableHireUins())
+        val queue = ArrayList(initialPlan.candidates)
+        var idx = 0
+        var extraLoaded = false
+        var probed = 0
+        val maxHireProbes = 3
+        while (probed < maxHireProbes) {
+            val cand = when {
+                idx < queue.size -> queue[idx++]
+                !extraLoaded -> {
+                    extraLoaded = true
+                    val more = HirePolicy.rankedHireable(
+                        service, policy, service.selfUin(), log = log,
+                        targetCareer = hireTarget?.careerType ?: targetCareer,
+                        targetDurationMin = hireTarget?.durationMin ?: 0,
+                        exclude = tried,
+                        maxCollect = maxHireProbes,
+                    )
+                    queue.addAll(more)
+                    if (idx < queue.size) queue[idx++] else null
+                }
+                else -> null
+            } ?: break
+            if (!tried.add(cand.uin)) continue
+            probed++
+            when (val wr = resolveV2701WorkOffer(targetCareer, cand.petId, snap, raw, d)) {
+                is V2701ResolveResult.Selected -> {
+                    val reused = initialPlan.active == (cand.uin to cand.petId)
+                    val remaining = buildList {
+                        add(cand)
+                        for (j in idx until queue.size) add(queue[j])
+                    }
+                    return wr to HirePlan(remaining, if (reused) initialPlan.active else null)
+                }
+                V2701ResolveResult.NotSupported -> return wr to initialPlan
+                is V2701ResolveResult.Blocked -> {
+                    if (!wr.hireUnplayable) {
+                        return wr to initialPlan
+                    }
+                    markHireUnplayableV2701(cand.uin)
+                    if (initialPlan.active == (cand.uin to cand.petId)) {
+                        policy?.clearActiveHire()
+                    }
+                    log("🤝 雇佣 ${cand.uin} 的打工委托不可执行（${wr.reason}），跳过该好友")
+                }
+            }
+        }
+        log("🤝 当前可雇好友的委托均暂不可执行，改为自己直接开工")
+        return resolveV2701WorkOffer(targetCareer, "", snap, raw, d) to null
     }
 
     /**
@@ -7305,9 +7540,10 @@ class AutoRunner(
      * 新雇看开关与金币留底，不按工时算回本；能不能雇先由 0x9875 说了算，派工被拒再由排名往下试。
      */
     private fun hirePlan(target: io.github.juwanhwang.autoqqpet.pet.JobInfo?): HirePlan? {
+        val excludedUnplayable = cooledDownUnplayableHireUins()
         val active = policy?.activeHire()
         val v = HirePolicy.judge(config.effectiveAutoHireFriend, daily.count("hire"), config.hireMaxPerDay,
-            reusable = active != null)
+            reusable = active != null && active.first !in excludedUnplayable)
         if (!v.hire) { if (config.effectiveAutoHireFriend) log("🤝 本轮不雇佣：${v.reason}"); return null }
         if (v.reuse && active != null) {
             // 先按当前名单复检：人是早些时候挑的，名单可能已经变了（拉黑、移出白名单）——名单说不行就不再复用（2026-11-10 群友实报）
@@ -7325,7 +7561,8 @@ class AutoRunner(
             }
         }
         val first = HirePolicy.rankedHireable(service, policy, service.selfUin(), log = log,
-            targetCareer = target?.careerType ?: 0, targetDurationMin = target?.durationMin ?: 0, maxCollect = 1)
+            targetCareer = target?.careerType ?: 0, targetDurationMin = target?.durationMin ?: 0,
+            exclude = excludedUnplayable, maxCollect = 1)
         return if (first.isEmpty()) null else HirePlan(first, null)
     }
 
@@ -7380,7 +7617,7 @@ class AutoRunner(
                     freshLoaded = true
                     queue = queue + HirePolicy.rankedHireable(service, policy, service.selfUin(), log = log,
                         targetCareer = target?.careerType ?: 0, targetDurationMin = target?.durationMin ?: 0,
-                        exclude = tried)
+                        exclude = tried + cooledDownUnplayableHireUins())
                     continue
                 }
                 else -> null   // 候选试遍 → 自己开工（最后一发）
@@ -7388,6 +7625,10 @@ class AutoRunner(
             if (cand != null) tried += cand.uin
             val attempt = dispatchWorkOnce(cand?.let { it.uin to it.petId })
             if (attempt is PetResult.Rejected && cand != null) {
+                markHireUnplayableV2701(cand.uin)
+                if (plan?.active == (cand.uin to cand.petId)) {
+                    policy?.clearActiveHire()
+                }
                 log("🤝 雇佣 ${cand.uin} 开工被服务器拒绝（${attempt.describe()}），换下一位")
                 continue
             }

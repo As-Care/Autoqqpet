@@ -2522,4 +2522,427 @@ class OutdoorV2701IntegrationTest {
         assertNotNull(note)
         assertTrue("v2701 职业提示应展示新版动态委托与金币：$note", note!!.contains("新版动态委托") && note.contains("云朵梦舍"))
     }
+
+    @Test
+    fun v2701AutoHireFallsBackToSoloWhenHireeBoardUnplayableWithoutBurningTickets() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        ctx.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE).edit().clear().commit()
+        ctx.getSharedPreferences("autoqqpet_friends", Context.MODE_PRIVATE).edit().clear().commit()
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "30001"
+
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) = Unit
+            override fun scheduleAfter(delayMillis: Long, tag: String) = Unit
+            override fun cancel() = Unit
+        }
+
+        // 带好友「球球」(pet_qiuqiu) 查 0x9fc2_0：全部委托 canDo=false, hireeNeedCare=true（且 240m 标疲劳）
+        val hireeBlockedCatalog = pb {
+            str(1, "画师"); num(8, 1); num(9, 400); num(21, 1) // freeRefreshLeft=1
+            msg(20) {
+                msg(1) { num(1, 6); msg(2) { num(5, 24) } } // 24 张刷新券
+                num(7, 357)
+            }
+            msg(10) {
+                str(1, "手绘贺卡"); str(3, "paint-10"); num(6, 2); num(7, 600)
+                msg(10) {
+                    str(13, "10分钟")
+                    msg(12) { msg(2) { str(1, "gold"); str(2, "金币"); num(4, 74); num(10, 1) } }
+                    msg(30) { num(21, 1); num(22, 0); str(24, "不可打工") } // hireeNeedCare=1, canDo=0
+                }
+            }
+            msg(10) {
+                str(1, "临摹古画"); str(3, "paint-240"); num(6, 2); num(7, 14400)
+                msg(10) {
+                    str(13, "240分钟"); num(20, 1) // 240m 跨 8h 线标疲劳
+                    msg(12) { msg(2) { str(1, "gold"); str(2, "金币"); num(4, 872); num(10, 1) } }
+                    msg(30) { num(21, 1); num(22, 0); str(24, "不可打工") }
+                }
+            }
+        }
+        // 独自查 0x9fc2_0（hiredPetId=""）：全部可执行，含达标金单「美术课助教」
+        val soloCatalog = pb {
+            str(1, "画师"); num(8, 1); num(9, 400); num(21, 1)
+            msg(20) {
+                msg(1) { num(1, 6); msg(2) { num(5, 24) } }
+                num(7, 357)
+            }
+            msg(10) {
+                str(1, "美术课助教"); str(3, "paint-45-gold"); num(6, 4); num(7, 2700)
+                msg(10) {
+                    str(13, "45分钟")
+                    msg(11) { msg(2) { str(1, "体力"); num(3, -10L) }; msg(2) { str(1, "清洁"); num(3, -4L) } }
+                    msg(12) {
+                        msg(2) { str(1, "gold"); str(2, "金币"); num(4, 386); num(10, 1) }
+                        msg(2) { str(1, "work_credit"); str(2, "工分"); num(4, 54); num(10, 2) }
+                    }
+                    msg(30) { num(22, 1); str(24, "去打工") }
+                }
+            }
+        }
+
+        var refreshPackets = 0
+        var startedEventId = ""
+        var startedHiredPetId = "UNSET"
+        val queriedHireIds = mutableListOf<String>()
+
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "30001"); str(8, "pet_owner") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb {
+                        msg(1) { num(1, 0); num(2, 0); num(30, 4) }
+                        msg(101) { num(1, 4) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.FRIEND_STATUS.name ->
+                    // 0x9875 返回球球表面可雇（f2=1, f5=10）
+                    cb.onResult(0, pb { num(2, 1); num(5, 10) }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.WORK_V2701_CATALOG.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    val doRefresh = ProtoBuf.firstVarint(req, 30, 0L) != 0L
+                    if (doRefresh) refreshPackets++
+                    val hiredPet = ProtoBuf.firstString(req, 3)
+                    queriedHireIds += hiredPet
+                    cb.onResult(0, if (hiredPet == "pet_qiuqiu") hireeBlockedCatalog else soloCatalog, null)
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    startedEventId = ProtoBuf.firstString(req, 8)
+                    val f4 = ProtoBuf.sub(req, 4)
+                    startedHiredPetId = ProtoBuf.firstString(f4, 1)
+                    cb.onResult(0, pb {
+                        str(1, "6400_10_solo_ok")
+                        msg(4) { num(1, 51); num(2, 2700); num(3, 2700); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val fPolicy = io.github.juwanhwang.autoqqpet.pet.FriendPolicy(ctx)
+        // 预设「球球」为已建立可复用雇佣对象，复现真机每次都命中球球并卡死 1 小时的场景
+        fPolicy.setActiveHire("38000052", "pet_qiuqiu")
+
+        val rawJob = io.github.juwanhwang.autoqqpet.pet.SceneOption("美术课助教", 6411002L, true, duration = "45分钟", reward = "386", extra = "+54点")
+        val jobInfo = io.github.juwanhwang.autoqqpet.pet.JobInfo(
+            name = "美术课助教", subEventType = 6411002L, careerType = 1L,
+            income = 386, incomeKnown = true, points = 54, staminaCost = 10, cleanCost = 4,
+            durationMin = 45, durationSec = 2700L, credit = 54, canDo = true,
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 56121, stamina = 80, clean = 75, fatigueMin = 380,
+            courses = emptyList(), jobs = listOf(jobInfo), biscuits = 0, soap = 0,
+            rawJobs = listOf(rawJob),
+        )
+        val cfg = RunnerConfig(
+            solverMode = true,
+            autoGoal = io.github.juwanhwang.autoqqpet.optimizer.AutoGoal.GOLD,
+            autoHireFriend = true,
+            workRefreshOn = true,
+            workRefreshTicketOn = true,
+            pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, workItemOn = false, hourglassOn = false,
+        )
+        val logs = mutableListOf<String>()
+        val runner = AutoRunner(
+            svc, DailyStore(ctx), null, fPolicy, sched, cfg, { logs += it },
+            io.github.juwanhwang.autoqqpet.optimizer.Alerts(),
+            RunnerView().apply { v2701Enabled = true },
+        )
+
+        val res = runner.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, "美术课助教", "最优调度", sub = 6411002L),
+            snap,
+        )
+        assertEquals("好友不可随行时不得卡死 v2701-blocked，应自动退回独自开工", "started:work:美术课助教", res)
+        assertEquals("绝不应对不可执行的好友板面烧刷新包", 0, refreshPackets)
+        assertEquals("paint-45-gold", startedEventId)
+        assertEquals("退回独自开工时 0x975e_1 不得再携带不可用的球球 petId", "", startedHiredPetId)
+        assertTrue("应先查球球再退回独自查单: $queriedHireIds", queriedHireIds.contains("pet_qiuqiu") && queriedHireIds.contains(""))
+        assertNull("不可随行的已复用雇佣应被清理，避免下轮反复撞墙", fPolicy.activeHire())
+        assertTrue("日志应清晰记录跳过球球并改为独自开工: $logs", logs.any { it.contains("雇佣好友宠物需先照顾") } && logs.any { it.contains("自己直接开工") })
+    }
+
+    @Test
+    fun startMainOwnerNeedCareAboveLowFloorFeedsPastServerThresholdAndStartsWork() {
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "30002"
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) = Unit
+            override fun scheduleAfter(delayMillis: Long, tag: String) = Unit
+            override fun cancel() = Unit
+        }
+
+        var stamina = 42
+        var clean = 85
+        var feedCount = 0
+        var started = false
+
+        fun catalogBytes(): ByteArray = pb {
+            str(1, "画师"); num(8, 1); num(9, 400)
+            msg(10) {
+                str(1, "美术课助教"); str(3, "paint-45-care"); num(6, 4); num(7, 2700)
+                msg(10) {
+                    str(13, "45分钟")
+                    msg(11) { msg(2) { str(1, "体力"); num(3, -10L) }; msg(2) { str(1, "清洁"); num(3, -4L) } }
+                    msg(12) { msg(2) { str(1, "gold"); str(2, "金币"); num(4, 386); num(10, 1) } }
+                    if (stamina < 60) {
+                        msg(30) { num(20, 1); num(22, 0); str(24, "需要照顾") } // ownerNeedCare=1
+                    } else {
+                        msg(30) { num(22, 1); str(24, "去打工") }
+                    }
+                }
+            }
+        }
+
+        fun f32(field: Int, v: Float): ByteArray {
+            val bits = v.toRawBits()
+            return byteArrayOf(
+                ((field shl 3) or 5).toByte(),
+                bits.toByte(),
+                (bits shr 8).toByte(),
+                (bits shr 16).toByte(),
+                (bits shr 24).toByte(),
+            )
+        }
+
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, _, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "30002"); str(8, "pet_care") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name ->
+                    cb.onResult(0, pb { msg(1) { num(1, 0); num(2, 0); num(30, 4) }; msg(101) { num(1, 4) } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.DISPLAY.name ->
+                    cb.onResult(0, pb {
+                        msg(1) {
+                            msg(1) { raw(f32(3, 90f)) }
+                            msg(2) { raw(f32(3, stamina.toFloat())) }
+                            msg(3) { raw(f32(3, clean.toFloat())) }
+                            msg(4) { raw(f32(3, 90f)) }
+                            msg(5) { raw(f32(3, 5000f)) }
+                        }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.FEED_TIMES.name ->
+                    cb.onResult(0, pb {
+                        msg(4) { num(1, 20L); str(3, "饼干"); str(4, io.github.juwanhwang.autoqqpet.net.Proto.BISCUIT_FOOD_ID) }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.BATH_INVENTORY.name ->
+                    cb.onResult(0, pb {
+                        msg(1) { msg(1) { str(1, io.github.juwanhwang.autoqqpet.net.Proto.SOAP_ITEM_ID); num(2, 20L) } }
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.FEED.name -> {
+                    feedCount++
+                    stamina = (stamina + 10).coerceAtMost(100)
+                    cb.onResult(0, pb { num(1, 0) }, null)
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.WORK_V2701_CATALOG.name ->
+                    cb.onResult(0, catalogBytes(), null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    started = true
+                    cb.onResult(0, pb {
+                        str(1, "6400_10_after_care")
+                        msg(4) { num(1, 51); num(2, 2700); num(3, 2700); num(4, System.currentTimeMillis() / 1000L) }
+                    }, null)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val rawJob = io.github.juwanhwang.autoqqpet.pet.SceneOption("美术课助教", 6411002L, true, duration = "45分钟")
+        val jobInfo = io.github.juwanhwang.autoqqpet.pet.JobInfo(
+            name = "美术课助教", subEventType = 6411002L, careerType = 1L,
+            income = 386, incomeKnown = true, points = 54, staminaCost = 10, cleanCost = 4,
+            durationMin = 45, durationSec = 2700L, credit = 54, canDo = true,
+        )
+        // stamina=42 >= floor(30)+cost(10)=40，旧代码会直接跳过照顾并陷入 60s 无限「稍作休息」
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 5000, stamina = 42, clean = 85, fatigueMin = 0,
+            courses = emptyList(), jobs = listOf(jobInfo), biscuits = 20, soap = 20,
+            rawJobs = listOf(rawJob),
+        )
+        val cfg = RunnerConfig(
+            staminaFloor = 30, cleanFloor = 30, feedFullOn = false, autoBuySupplies = true,
+            autoHireFriend = false, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, workItemOn = false, hourglassOn = false,
+        )
+        val runner = AutoRunner(
+            svc, DailyStore(ctx), null, null, sched, cfg, {},
+            io.github.juwanhwang.autoqqpet.optimizer.Alerts(),
+            RunnerView().apply { v2701Enabled = true },
+        )
+        val res = runner.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, "美术课助教", "test", sub = 6411002L),
+            snap,
+        )
+        assertEquals("应按服务端 ownerNeedCare 强制补给后成功开工，绝不卡稍作休息", "started:work:美术课助教", res)
+        assertTrue("应实际执行喂食补给，feedCount=$feedCount", feedCount >= 2)
+        assertTrue("应成功发出开工包", started)
+    }
+
+    @Test
+    fun startMainRejectedWith135054ImmediatelyTakesOverRunningStoryInsteadOfSleeping() {
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "30003"
+        val sched = object : io.github.juwanhwang.autoqqpet.optimizer.Scheduler {
+            override fun scheduleAt(wallMillis: Long, tag: String) = Unit
+            override fun scheduleAfter(delayMillis: Long, tag: String) = Unit
+            override fun cancel() = Unit
+        }
+
+        var statusCalls = 0
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, _, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "30003"); str(8, "pet_busy") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_STATUS.name -> {
+                    statusCalls++
+                    if (statusCalls == 1) {
+                        // 写前探活瞬间为空闲
+                        cb.onResult(0, pb { msg(1) { num(1, 0); num(2, 0) } }, null)
+                    } else {
+                        // 被 135054 拒后复查发现宠物已被抢先开跑
+                        cb.onResult(0, pb {
+                            msg(1) {
+                                num(1, 51L); num(2, 1800L); num(3, 2700L)
+                                num(4, System.currentTimeMillis() / 1000L - 900L); num(5, 1L)
+                            }
+                            str(2, "6400_10_hired_now")
+                        }, null)
+                    }
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.STORY_START.name -> {
+                    val b = android.os.Bundle().apply { putString("data_error_msg", "宠物正在外出中") }
+                    cb.onResult(135054, ByteArray(0), b)
+                }
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val rawJob = io.github.juwanhwang.autoqqpet.pet.SceneOption("普通打工", 101L, true, duration = "45分钟")
+        val jobInfo = io.github.juwanhwang.autoqqpet.pet.JobInfo(
+            name = "普通打工", subEventType = 101L, careerType = 1L,
+            income = 200, incomeKnown = true, points = 40, staminaCost = 5, cleanCost = 5,
+            durationMin = 45, durationSec = 2700L, credit = 40, canDo = true,
+        )
+        val snap = io.github.juwanhwang.autoqqpet.optimizer.Snapshot(
+            gold = 5000, stamina = 90, clean = 90, fatigueMin = 0,
+            courses = emptyList(), jobs = listOf(jobInfo), biscuits = 10, soap = 10,
+            rawJobs = listOf(rawJob),
+        )
+        val cfg = RunnerConfig(
+            autoHireFriend = false, pkOn = false, sparkOn = false, sparkTonightOn = false,
+            coinBagOn = false, encourageTimes = 0, workItemOn = false, hourglassOn = false,
+        )
+        val runner = AutoRunner(
+            svc, DailyStore(ctx), null, null, sched, cfg, {},
+            io.github.juwanhwang.autoqqpet.optimizer.Alerts(),
+            RunnerView(),
+        )
+        val res = runner.startMain(
+            io.github.juwanhwang.autoqqpet.optimizer.Decision(io.github.juwanhwang.autoqqpet.optimizer.Kind.WORK, "普通打工", "test", sub = 101L),
+            snap,
+        )
+        assertTrue("135054 拒后复查到在跑任务应立刻接管，而非返回 start-failed 卡稍作休息，实际=$res", res.startsWith("busy:6400_10_hired_now"))
+    }
+
+    @Test
+    fun hirePolicyRankedHireableSkipsV2701UnplayableHireeAndSelectsPlayableFriend() {
+        val loader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean) = when (name) {
+                "com.tencent.mobileqq.qqpet.delegate.m" -> StrictLinkedWorkHireTest.FakeDelegate::class.java
+                "mqq.app.MobileQQ" -> StrictLinkedWorkHireTest.FakeAccount::class.java
+                else -> super.loadClass(name, resolve)
+            }
+        }
+        StrictLinkedWorkHireTest.FakeAccount.sMobileQQ.uin = "30004"
+
+        StrictLinkedWorkHireTest.FakeDelegate.reply = { name, body, cb ->
+            when (name) {
+                io.github.juwanhwang.autoqqpet.net.Commands.OWN_PROFILE.name ->
+                    cb.onResult(0, pb { msg(1) { str(1, "团子"); str(5, "30004"); str(8, "pet_rank") } }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.PK_FRIEND_LIST.name ->
+                    cb.onResult(0, pb {
+                        msg(1) {
+                            msg(1) { str(1, "球球"); str(5, "80001"); str(8, "pet_bad_hire") }
+                            msg(2) { num(1, 80001); str(2, "球球") }
+                        }
+                        msg(1) {
+                            msg(1) { str(1, "小圆"); str(5, "80002"); str(8, "pet_good_hire") }
+                            msg(2) { num(1, 80002); str(2, "小圆") }
+                        }
+                        num(3, 0)
+                    }, null)
+                io.github.juwanhwang.autoqqpet.net.Commands.WORK_V2701_CATALOG.name -> {
+                    val req = ProtoBuf.parseMessage(body)
+                    val partnerPetId = ProtoBuf.firstString(req, 3)
+                    if (partnerPetId == "pet_bad_hire") {
+                        // 高加成但 hireeNeedCare=1（全部 canDo=0）
+                        cb.onResult(0, pb {
+                            str(1, "画师"); num(8, 1); num(9, 400)
+                            msg(10) {
+                                str(1, "美术课助教"); str(3, "bad-45"); num(6, 4); num(7, 2700)
+                                msg(10) {
+                                    str(13, "45分钟")
+                                    msg(12) { msg(2) { str(1, "gold"); str(2, "金币"); num(4, 386); num(10, 1); num(12, 999) } }
+                                    msg(30) { num(21, 1); num(22, 0); str(24, "需要照顾") }
+                                }
+                            }
+                        }, null)
+                    } else {
+                        cb.onResult(0, pb {
+                            str(1, "画师"); num(8, 1); num(9, 400)
+                            msg(10) {
+                                str(1, "美术课助教"); str(3, "good-45"); num(6, 4); num(7, 2700)
+                                msg(10) {
+                                    str(13, "45分钟")
+                                    msg(12) { msg(2) { str(1, "gold"); str(2, "金币"); num(4, 386); num(10, 1); num(12, 120) } }
+                                    msg(30) { num(22, 1); str(24, "去打工") }
+                                }
+                            }
+                        }, null)
+                    }
+                }
+                io.github.juwanhwang.autoqqpet.net.Commands.FRIEND_STATUS.name ->
+                    cb.onResult(0, pb { num(2, 1); num(5, 10) }, null)
+                else -> cb.onResult(0, ByteArray(0), null)
+            }
+        }
+
+        val svc = io.github.juwanhwang.autoqqpet.pet.QQPetService(io.github.juwanhwang.autoqqpet.pet.QQPetBridge(loader))
+        svc.ensurePetId()
+        val ranked = io.github.juwanhwang.autoqqpet.pet.HirePolicy.rankedHireable(
+            service = svc,
+            policy = null,
+            selfUin = "30004",
+            targetCareer = 1L,
+            targetDurationMin = 45,
+        )
+        assertEquals("排位阶段必须剔除 v2701 不可随行好友，仅保留可随行好友", listOf("80002"), ranked.map { it.uin })
+    }
 }

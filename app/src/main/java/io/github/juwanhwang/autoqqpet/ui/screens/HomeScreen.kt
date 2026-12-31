@@ -868,8 +868,11 @@ internal fun offlineStageText(s: PetSnapshot, now: Long): Pair<String, String> {
 }
 
 /**
- * 主页 `Phase.IDLE` 舞台文案解析：在「开职业」模式下若有明确的等待解锁、重读错误、已达成或休眠原因，
- * 直接展示真实 `career.reason`，避免笼统显示「稍作休息 · 下一次 HH:mm 醒来」。
+ * 主页 `Phase.IDLE` 舞台文案解析：
+ * - 在「开职业 / 冲榜 / 纪念册」模式下优先展示模式自身阶段与真实原因；
+ * - 在其他模式（最优排班 / 最优调度 / 自定义排班 / 只冒险等）下同样按真实后端状态与 `activityText` 分类展示
+ *   （等待结算 / 已按规则暂停 / 等待雇佣大号 / 等待补给 / 暂缓等待 / 核对开工结果 / 等待 QQ 就绪），
+ *   彻底避免各种可解释等待期被笼统隐藏为「稍作休息 · 下一次 HH:mm 醒来」。
  * @return `(主标题, 副标题, 语气色键 accent|warning|success)`
  */
 internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String, String> {
@@ -919,6 +922,66 @@ internal fun idleStageLookSpec(s: PetSnapshot, now: Long): Triple<String, String
             "rotating" -> return Triple("等待换池收集", reason.ifEmpty { defaultSub }, "accent")
             "syncing" -> return Triple("同步纪念册图鉴", reason.ifEmpty { "正在读取成长纪念册进度" }, "accent")
             else -> if (reason.isNotEmpty()) return Triple("收集纪念册", reason, "accent")
+        }
+    }
+
+    // 上一轮任务刚到 00:00、正等待结算缓冲或 Doze 唤醒结案时，显式提示「等待结算」而非误导成「稍作休息」
+    val endedTask = s.full?.task
+    val endedAt = endedTask?.endsAt
+    if (endedAt != null && endedAt <= now && (now - endedAt) <= 180_000L) {
+        val kindLabel = when (endedTask.kind) {
+            TaskKind.STUDY -> "学习"
+            TaskKind.WORK -> "打工"
+            TaskKind.ADVENTURE -> "冒险"
+            else -> ""
+        }
+        val label = endedTask.name?.trim().orEmpty().ifEmpty { kindLabel }
+        val sub = if (label.isNotEmpty()) "「$label」刚到期，正在自动结算并衔接下一轮" else "上一轮刚到期，正在自动结算并衔接下一轮"
+        return Triple("等待结算", sub, "accent")
+    }
+
+    val rawStatus = s.status?.trim().orEmpty().let { t ->
+        if (t.startsWith("续跑·") || t.startsWith("启动·")) t.substring(3).trim() else t
+    }
+    val actText = s.full?.activityText?.trim().orEmpty().takeIf {
+        it.isNotEmpty() && !it.startsWith("busy:") && !it.startsWith("进行中")
+    }.orEmpty()
+    when {
+        rawStatus.startsWith("paused:") -> {
+            val sub = rawStatus.removePrefix("paused:").trim().ifEmpty { actText }.ifEmpty { defaultSub }
+            return Triple("已按规则暂停", sub, "accent")
+        }
+        rawStatus.startsWith("link-work-wait:") -> {
+            val why = rawStatus.removePrefix("link-work-wait:").trim()
+            val sub = actText.ifEmpty { if (why.isNotEmpty()) "大号暂不可雇（$why）" else defaultSub }
+            return Triple("等待雇佣大号", sub, "accent")
+        }
+        rawStatus == "care-ban" || rawStatus == "care-bath-no-rise" ||
+            rawStatus.contains("喂食未生效") || rawStatus.contains("洗澡未生效") -> {
+            val sub = actText.ifEmpty { rawStatus.ifEmpty { defaultSub } }
+            return Triple("等待补给", sub, "warning")
+        }
+        rawStatus.startsWith("v2701-blocked:") -> {
+            val why = rawStatus.removePrefix("v2701-blocked:").trim()
+            val sub = why.ifEmpty { actText }.ifEmpty { defaultSub }
+            return Triple("暂缓等待", sub, "warning")
+        }
+        rawStatus == "start-failed" || rawStatus == "plan-mismatch" -> {
+            val sub = actText.ifEmpty { defaultSub }
+            return Triple("暂缓等待", sub, "warning")
+        }
+        rawStatus == "start-unconfirmed" || rawStatus == "busy-pending" -> {
+            val sub = actText.ifEmpty { "开工指令已发出，稍后核对结果" }
+            return Triple("核对开工结果", sub, "accent")
+        }
+        rawStatus.startsWith("not-ready") -> {
+            val sub = actText.ifEmpty { "等待 QQ 宠物资料就绪" }
+            return Triple("等待 QQ 就绪", sub, "warning")
+        }
+        rawStatus.startsWith("idle:") -> {
+            val why = rawStatus.removePrefix("idle:").trim()
+            val sub = actText.ifEmpty { why }.ifEmpty { defaultSub }
+            return Triple("稍作休息", sub, "accent")
         }
     }
     return Triple("稍作休息", defaultSub, "accent")

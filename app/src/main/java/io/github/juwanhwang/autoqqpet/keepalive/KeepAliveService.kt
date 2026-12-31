@@ -323,6 +323,7 @@ class KeepAliveService : Service() {
     private var lastSilentWakeAt = 0L
     private var lastRpKeepAliveAt = 0L
     private var lastRpKeepAliveArmedIntervalMin = 0
+    private var lastRpKeepAliveNextAtMs = 0L
     private var reviveAttempts = 0
     /**
      * 本次“出事”是否已经发过红色提醒。**一次事故只发一次**：用户划掉就是看到了，不再重发；
@@ -402,13 +403,17 @@ class KeepAliveService : Service() {
             if (lastRpKeepAliveArmedIntervalMin != 0) {
                 runCatching { am.cancel(rpKeepAlivePendingIntent()) }
                 lastRpKeepAliveArmedIntervalMin = 0
+                lastRpKeepAliveNextAtMs = 0L
             }
             return
         }
         val intervalMin = redPacketKeepAliveIntervalMin(this)
-        if (!forceRearm && lastRpKeepAliveArmedIntervalMin == intervalMin) return
+        val now = System.currentTimeMillis()
+        val overdue = lastRpKeepAliveNextAtMs <= 0L || now > lastRpKeepAliveNextAtMs + 30_000L
+        if (!forceRearm && !overdue && lastRpKeepAliveArmedIntervalMin == intervalMin) return
         lastRpKeepAliveArmedIntervalMin = intervalMin
-        val triggerAt = System.currentTimeMillis() + intervalMin * 60_000L
+        val triggerAt = now + intervalMin * 60_000L
+        lastRpKeepAliveNextAtMs = triggerAt
         val pi = rpKeepAlivePendingIntent()
         runCatching {
             val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
@@ -421,6 +426,12 @@ class KeepAliveService : Service() {
     }
 
     private fun runRedPacketKeepAliveTick(fromAlarm: Boolean) {
+        val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        if (sp.getBoolean(SettingKeys.RED_PACKET_ON.key, false) &&
+            sp.getBoolean(SettingKeys.RED_PACKET_PUSH_WAKE_ON.key, false)
+        ) {
+            RedPacketPushListenerService.ensureBound(this)
+        }
         if (!shouldKeepAliveForRedPacket(this)) {
             syncRedPacketKeepAliveAlarm()
             return
@@ -515,6 +526,7 @@ class KeepAliveService : Service() {
             am?.cancel(rpKeepAlivePendingIntent())
         }
         lastRpKeepAliveArmedIntervalMin = 0
+        lastRpKeepAliveNextAtMs = 0L
         if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()
     }

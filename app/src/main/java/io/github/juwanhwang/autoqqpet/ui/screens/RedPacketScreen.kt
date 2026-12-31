@@ -173,6 +173,9 @@ fun RedPacketScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 pushPermGranted = RedPacketPushListenerService.isPermissionGranted(context)
+                if (pushPermGranted && pushWakeOn && enabled) {
+                    RedPacketPushListenerService.ensureBound(context)
+                }
             }
         }
         lifecycleOwner?.lifecycle?.addObserver(observer)

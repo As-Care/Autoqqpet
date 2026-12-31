@@ -47,8 +47,17 @@ object RedPacketPolicy {
     const val DEFAULT_FILTER_KEYWORDS: String = "挂,瓜,外挂,卦,外卦,外瓜,桂,开桂,测挂,钓鱼"
     /** 仅处理新鲜消息，防止断线重连拉取离线历史消息时误抢旧红包或误发感谢。 */
     const val FRESH_WINDOW_SEC = 90L
-    /** 通知栏厂商推送唤醒后的新鲜窗口（略放宽至 3 分钟以覆盖厂商推送延迟与解冻同步耗时）。 */
-    const val PUSH_WAKE_FRESH_WINDOW_SEC = 180L
+    /**
+     * 监听已在线期间的延迟送达兜底窗口（10 分钟）：
+     * 后台/息屏期间若因系统省电或 MSF 休眠导致红包晚到超过 90s，只要该红包发出时间晚于监听绑定时刻，
+     * 仍允许在有效窗口内补抢（并自动抑制迟到的感谢文案），不再被 90s 窗口一刀切误杀。
+     */
+    const val DELAYED_DELIVERY_WINDOW_SEC = 600L
+    const val DELAYED_DELIVERY_MAX_WINDOW_SEC = 900L
+    /** 监听绑定时间容差（秒），吸收设备本地时钟与腾讯服务器之间的轻微偏差。 */
+    const val BOUND_CLOCK_SKEW_GRACE_SEC = 15L
+    /** 通知栏厂商推送唤醒后的新鲜窗口（放宽至 5 分钟以覆盖厂商推送延迟、Doze 节流与解冻同步耗时）。 */
+    const val PUSH_WAKE_FRESH_WINDOW_SEC = 300L
     /** 息屏长连接保活默认间隔与边界（分钟）。 */
     const val KEEPALIVE_DEFAULT_INTERVAL_MIN = 3
     const val KEEPALIVE_MIN_INTERVAL_MIN = 1
@@ -167,6 +176,8 @@ object RedPacketPolicy {
             val passwordText: String,
             /** 传递给财付通 `qpay_hb_na_grap` 的 `answer` 字段（文字口令红包携带）。 */
             val answerText: String = passwordText,
+            /** >0 表示消息超过实时新鲜窗口、经「监听在线延迟送达兜底」放行的延迟秒数（此时不自动发感谢文案）。 */
+            val delayedDeliverySec: Long = 0L,
         ) : Decision
 
         /** 无法后台免交互直拆的红包（如语音红包需真人录音过腾讯 ASR），仅发点击直达原消息的通知提醒。 */
@@ -332,6 +343,16 @@ object RedPacketPolicy {
         return if (chatType == CHAT_TYPE_C2C && self.isNotEmpty() && sender != self) self else peer
     }
 
+    /** 计算监听在线期间的延迟送达兜底窗口（秒）：至少覆盖 10 分钟与保活周期 + 3 分钟余量，封顶 15 分钟。 */
+    fun delayedDeliveryWindowSec(keepAliveIntervalMin: Int): Long {
+        val intervalSec = keepAliveIntervalMin.coerceIn(
+            KEEPALIVE_MIN_INTERVAL_MIN,
+            KEEPALIVE_MAX_INTERVAL_MIN,
+        ) * 60L
+        return maxOf(DELAYED_DELIVERY_WINDOW_SEC, intervalSec + 180L)
+            .coerceAtMost(DELAYED_DELIVERY_MAX_WINDOW_SEC)
+    }
+
     /** 综合判定是否抢该红包以及抢包参数。 */
     fun decide(
         cfg: Config,
@@ -339,6 +360,8 @@ object RedPacketPolicy {
         nowSec: Long = System.currentTimeMillis() / 1000L,
         rng: Random = Random.Default,
         freshWindowSec: Long = FRESH_WINDOW_SEC,
+        listenerBoundAtSec: Long = 0L,
+        delayedWindowSec: Long = DELAYED_DELIVERY_WINDOW_SEC,
     ): Decision {
         if (!cfg.enabled) return Decision.Skip("自动抢红包未开启")
         if (pkt.billNo.isBlank() || pkt.authkey.isBlank()) return Decision.Skip("红包参数不完整")
@@ -346,8 +369,20 @@ object RedPacketPolicy {
             return Decision.Skip("仅处理群聊与好友私聊红包（chatType=${pkt.chatType}）")
         }
         if (pkt.grabState != 0) return Decision.Skip("红包已被标记为已处理（grabState=${pkt.grabState}）")
-        if (pkt.msgTimeSec > 0L && nowSec > pkt.msgTimeSec && (nowSec - pkt.msgTimeSec) > freshWindowSec) {
-            return Decision.Skip("历史红包消息（超过 ${freshWindowSec}s），跳过防误抢")
+        var delayedDeliverySec = 0L
+        if (pkt.msgTimeSec > 0L && nowSec > pkt.msgTimeSec) {
+            val ageSec = nowSec - pkt.msgTimeSec
+            if (ageSec > freshWindowSec) {
+                val sentAfterBind = listenerBoundAtSec > 0L &&
+                    pkt.msgTimeSec >= (listenerBoundAtSec - BOUND_CLOCK_SKEW_GRACE_SEC)
+                val effectiveDelayedCap = maxOf(freshWindowSec, delayedWindowSec)
+                if (sentAfterBind && ageSec <= effectiveDelayedCap) {
+                    delayedDeliverySec = ageSec
+                } else {
+                    val limitSec = if (sentAfterBind) effectiveDelayedCap else freshWindowSec
+                    return Decision.Skip("历史红包消息（已发出 ${ageSec}s，超过 ${limitSec}s），跳过防误抢")
+                }
+            }
         }
         if (pkt.hbFrom >= HB_FROM_H5_MIN) {
             return Decision.Skip("跳过 H5 活动跳转红包（hb_from=${pkt.hbFrom}）")
@@ -422,6 +457,7 @@ object RedPacketPolicy {
             needSendPassword = kind == PacketKind.PASSWORD,
             passwordText = if (kind == PacketKind.PASSWORD) cleanTitle else "",
             answerText = if (kind == PacketKind.PASSWORD) cleanTitle else "",
+            delayedDeliverySec = delayedDeliverySec,
         )
     }
 
@@ -551,10 +587,16 @@ object RedPacketPolicy {
         }
     }
 
-    /** 是否应自动发送感谢文案（仅在开关开启、文案非空、确认抢到金额且非自己发出时发送）。 */
-    fun shouldSendThanks(cfg: Config, outcome: GrabOutcome, isFromSelf: Boolean): Boolean =
+    /** 是否应自动发送感谢文案（仅在开关开启、文案非空、确认抢到金额、非自己发出且非延迟补达时发送）。 */
+    fun shouldSendThanks(
+        cfg: Config,
+        outcome: GrabOutcome,
+        isFromSelf: Boolean,
+        delayedDeliverySec: Long = 0L,
+    ): Boolean =
         cfg.thanksOn &&
             !isFromSelf &&
+            delayedDeliverySec <= 0L &&
             cfg.thanksText.trim().isNotEmpty() &&
             outcome is GrabOutcome.Grabbed &&
             outcome.amountFen > 0L

@@ -75,7 +75,10 @@ object RedPacketRuntime {
     @Volatile private var lastKeepAliveLogScreenOn: Boolean? = null
     @Volatile private var armedKeepAliveIntervalMin: Int = 0
     @Volatile private var armedKeepAliveAlarmClock: Boolean = false
+    @Volatile private var armedKeepAliveNextAtMs: Long = 0L
     @Volatile private var lastKeepAliveAlarmKind: String = ""
+    /** 当前账号监听首次绑定时刻（秒）；同号服务重建时保留原时刻，供延迟送达红包兜底放行而不误杀。 */
+    @Volatile private var listenerBoundAtSec: Long = 0L
     private val pushWakeInFlight = AtomicBoolean(false)
     private val consecutiveRiskCount = AtomicInteger(0)
     @Volatile private var riskCooldownUntilMs: Long = 0L
@@ -157,6 +160,7 @@ object RedPacketRuntime {
             if (!cfg.enabled) {
                 consecutiveRiskCount.set(0)
                 riskCooldownUntilMs = 0L
+                listenerBoundAtSec = 0L
                 if (handle != null) {
                     api?.unregisterMsgListener(handle)
                     handle = null
@@ -187,6 +191,9 @@ object RedPacketRuntime {
             }
             handle = newHandle
             if (newHandle != null) {
+                if (!rebuilt || listenerBoundAtSec <= 0L || curUin != boundUin) {
+                    listenerBoundAtSec = System.currentTimeMillis() / 1000L
+                }
                 boundUin = curUin
                 val actionText = if (rebuilt) "🔄 检测到 QQNT 服务重建，已重新绑定监听" else "🔗 已绑定 QQNT 消息监听"
                 appendRuntimeLog(RedPacketLogEntry.CAT_WAKE, "$actionText（QQ=$curUin，id=${newHandle.listenerId}）")
@@ -227,6 +234,7 @@ object RedPacketRuntime {
                     runCatching { am.cancel(keepAliveAlarmPendingIntent(c)) }
                     armedKeepAliveIntervalMin = 0
                     armedKeepAliveAlarmClock = false
+                    armedKeepAliveNextAtMs = 0L
                     lastKeepAliveAlarmKind = ""
                 }
                 return
@@ -235,12 +243,16 @@ object RedPacketRuntime {
                 RedPacketPolicy.KEEPALIVE_MIN_INTERVAL_MIN,
                 RedPacketPolicy.KEEPALIVE_MAX_INTERVAL_MIN,
             )
-            if (!forceRearm && armedKeepAliveIntervalMin == intervalMin && armedKeepAliveAlarmClock == alarmClockOn) {
+            val nowMs = System.currentTimeMillis()
+            // 闹钟若被系统/Doze 吞掉或延迟超 30 秒未回调，由后续心跳/探测自动补排，绝不永久停摆
+            val overdue = armedKeepAliveNextAtMs <= 0L || nowMs > armedKeepAliveNextAtMs + 30_000L
+            if (!forceRearm && !overdue && armedKeepAliveIntervalMin == intervalMin && armedKeepAliveAlarmClock == alarmClockOn) {
                 return
             }
             armedKeepAliveIntervalMin = intervalMin
             armedKeepAliveAlarmClock = alarmClockOn
-            val triggerAt = System.currentTimeMillis() + intervalMin * 60_000L
+            val triggerAt = nowMs + intervalMin * 60_000L
+            armedKeepAliveNextAtMs = triggerAt
             val pi = keepAliveAlarmPendingIntent(c)
             val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || runCatching { am.canScheduleExactAlarms() }.getOrDefault(false)
             lastKeepAliveAlarmKind = runCatching {
@@ -330,23 +342,30 @@ object RedPacketRuntime {
         }
     }
 
-    /** 后台与息屏长连接保活探测：复查并热修 `IKernelMsgListener` 绑定 + 维护 QQNT/MSF 连接活跃（零多余红包查询包）。 */
+    /** 后台与息屏长连接保活探测：复查并热修 `IKernelMsgListener` 绑定 + 真实 MSF 心跳与 QQNT 消息同步（零 QWallet 红包查询包）。 */
     fun onKeepAlivePing(source: String = "app") {
         val sp = HostRuntime.settings()
         val cfg = readConfig(sp)
         val alarmClockOn = sp != null && SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
         val fromQqAlarm = source == "qq_alarm"
-        if (!cfg.enabled || !cfg.keepAliveOn) {
+        val fromHiddenPush = source == "push_hidden"
+        if (!cfg.enabled || (!cfg.keepAliveOn && !(fromHiddenPush && cfg.pushWakeOn))) {
             syncKeepAliveAlarm(ctx = null, cfg = cfg, alarmClockOn = alarmClockOn, forceRearm = false)
             return
         }
         // QQ 侧自驱动闹钟到点后立即续排下一次，确保息屏 Doze 下持续按精确间隔醒来
-        syncKeepAliveAlarm(ctx = null, cfg = cfg, alarmClockOn = alarmClockOn, forceRearm = fromQqAlarm)
+        if (cfg.keepAliveOn) {
+            syncKeepAliveAlarm(ctx = null, cfg = cfg, alarmClockOn = alarmClockOn, forceRearm = fromQqAlarm)
+        }
         val intervalMs = cfg.keepAliveIntervalMin.coerceIn(
             RedPacketPolicy.KEEPALIVE_MIN_INTERVAL_MIN,
             RedPacketPolicy.KEEPALIVE_MAX_INTERVAL_MIN,
         ) * 60_000L
-        val throttleMs = (intervalMs / 2L).coerceIn(25_000L, 45_000L)
+        val throttleMs = if (fromHiddenPush) {
+            8_000L
+        } else {
+            (intervalMs / 2L).coerceIn(25_000L, 45_000L)
+        }
         val now = System.currentTimeMillis()
         if (now - lastKeepAlivePingMs < throttleMs) return
         lastKeepAlivePingMs = now
@@ -364,10 +383,11 @@ object RedPacketRuntime {
                     val srcLabel = when (source) {
                         "qq_alarm" -> "QQ精确闹钟/${lastKeepAliveAlarmKind.ifBlank { "alarm" }}"
                         "app_alarm" -> "本机闹钟"
+                        "push_hidden" -> "通知折叠轻唤醒"
                         else -> "本机探测"
                     }
                     val screenFlipped = lastKeepAliveLogScreenOn != screenOn
-                    if (rebound || screenFlipped || now - lastKeepAliveLogMs >= KEEPALIVE_LOG_GAP_MS) {
+                    if (rebound || fromHiddenPush || screenFlipped || now - lastKeepAliveLogMs >= KEEPALIVE_LOG_GAP_MS) {
                         lastKeepAliveLogMs = now
                         lastKeepAliveLogScreenOn = screenOn
                         appendRuntimeLog(
@@ -862,6 +882,8 @@ object RedPacketRuntime {
     ) {
         val cfg = readConfig(HostRuntime.settings())
         if (!cfg.enabled) return
+        // 已进入拆包/提醒管线的 billNo 提前静默去重，避免重连补刷旧记录时误记「跳过（历史红包消息）」干扰排查
+        if (pkt.billNo.isNotBlank() && pkt.billNo in seenBillNos) return
         val srcLabel = if (pkt.chatType == RedPacketPolicy.CHAT_TYPE_GROUP) {
             "群「${pkt.peerName.ifBlank { groupNameCache[pkt.peerUin].orEmpty() }.ifBlank { pkt.peerUin }}」"
         } else {
@@ -880,7 +902,13 @@ object RedPacketRuntime {
         }
         val screenOn = isScreenInteractive()
         val screenWord = if (screenOn) "亮屏" else "熄屏"
-        val decision = RedPacketPolicy.decide(cfg, pkt, freshWindowSec = freshWindowSec)
+        val decision = RedPacketPolicy.decide(
+            cfg = cfg,
+            pkt = pkt,
+            freshWindowSec = freshWindowSec,
+            listenerBoundAtSec = listenerBoundAtSec,
+            delayedWindowSec = RedPacketPolicy.delayedDeliveryWindowSec(cfg.keepAliveIntervalMin),
+        )
         when (decision) {
             is RedPacketPolicy.Decision.Skip -> {
                 val dedupKey = "${pkt.billNo}|${decision.reason}"
@@ -919,14 +947,15 @@ object RedPacketRuntime {
             is RedPacketPolicy.Decision.Grab -> {
                 if (!seenBillNos.add(pkt.billNo)) return
                 // 必须在 onRecvMsg 返回前同步拿到短期 PARTIAL_WAKE_LOCK，彻底消除熄屏延迟（如 5000ms）期间 CPU 休眠挂起窗口
-                val thanksBudgetMs = if (cfg.thanksOn) {
+                val thanksBudgetMs = if (cfg.thanksOn && decision.delayedDeliverySec <= 0L) {
                     cfg.thanksDelaySec.coerceIn(0, RedPacketPolicy.MAX_THANKS_DELAY_SEC) * 1000L + 15_000L
                 } else {
                     0L
                 }
                 val wakeTimeoutMs = (decision.delayMs + thanksBudgetMs + WAKE_BUFFER_MS).coerceIn(WAKE_MIN_MS, WAKE_MAX_MS)
                 val wl = acquireGrabWakeLock(wakeTimeoutMs)
-                val captureText = "📥 捕获${decision.kind.label}：$srcLabel$titleTag（$channelTag·$screenWord·延迟 ${decision.delayMs}ms，wakeLock=${wl != null}）"
+                val delayedTag = if (decision.delayedDeliverySec > 0L) "·晚到 ${decision.delayedDeliverySec}s 兜底补抢" else ""
+                val captureText = "📥 捕获${decision.kind.label}：$srcLabel$titleTag（$channelTag·$screenWord$delayedTag·延迟 ${decision.delayMs}ms，wakeLock=${wl != null}）"
                 PLog.i(TAG, "$captureText billNo=${pkt.billNo.take(12)}")
                 appendRuntimeLog(RedPacketLogEntry.CAT_GRAB, captureText)
                 try {
@@ -1038,7 +1067,7 @@ object RedPacketRuntime {
                             resolvedSenderName = resolvedSenderName,
                         )
                     }
-                    if (RedPacketPolicy.shouldSendThanks(liveCfg, outcome, pkt.isFromSelf)) {
+                    if (RedPacketPolicy.shouldSendThanks(liveCfg, outcome, pkt.isFromSelf, decision.delayedDeliverySec)) {
                         val waitSec = liveCfg.thanksDelaySec.coerceIn(0, RedPacketPolicy.MAX_THANKS_DELAY_SEC)
                         if (waitSec > 0) Thread.sleep(waitSec * 1000L)
                         val cfgAfter = readConfig(HostRuntime.settings())

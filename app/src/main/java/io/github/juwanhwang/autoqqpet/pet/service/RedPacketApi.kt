@@ -474,26 +474,152 @@ class RedPacketApi(
     )
 
     /**
-     * 轻量级零 Hook 连接保活探针（不发多余红包查询包）：
+     * 轻量级零 Hook 连接保活与同步探针（不发任何 QWallet 红包查询包）：
      *  1. 校验登录态与 `IKernelMsgService` 可用性；
-     *  2. 沿 `MsfServiceSdk` 继承链与内部 proxy 反射获取远程 `IBinder` 执行 `pingBinder()`（跨进程同步 IPC 直接解冻 `com.tencent.mobileqq:MSF`），
+     *  2. 沿 `MsfServiceSdk` 继承链与内部 proxy 反射获取远程 `IBinder` 执行 `pingBinder()`（跨进程同步 IPC 解冻 `com.tencent.mobileqq:MSF`），
      *     若未连接或 ping 失败则沿父类链（含 `protected` 方法）调用 `bindMsfService` / `bindBaseService` / `startBaseService` 重绑；
-     *  3. 轻量触碰 `IKernelRecentContactService` 维持 QQNT C++ 内核消息管线唤醒。
+     *  3. 通过 `MsfServiceSdk.sendMsg` 发送 QQ 原生网络心跳 `Heartbeat.Alive`（`_msf_HeartbeatAlive`），真正探测并维持 `:MSF` TCP 长连接，
+     *     避免「本地 `pingBinder=true` 但后台 TCP 已假死/切入厂商推送休眠」的假健康现象；
+     *  4. 主动调用 QQNT `IKernelMsgService.startMsgSync()` 拉取后台休眠期间积压的新消息，使其直接进入 `IKernelMsgListener.onRecvMsg`；
+     *  5. 轻量触碰 `IKernelRecentContactService` 维持 QQNT C++ 内核消息管线唤醒。
      */
     fun keepAliveKernelAndMsf(): String {
         if (!isLoggedIn()) return "not_logged_in"
         val msgOk = kernelMsgService() != null
+        val uin = currentAccountUin().orEmpty().ifBlank { "0" }
+        var sdkObj: Any? = null
         val msfRes = runCatching {
             val sdkCls = loader.loadClass("com.tencent.mobileqq.msf.sdk.MsfServiceSdk")
             val sdk = sdkCls.getMethod("get").invoke(null)
                 ?: return@runCatching MsfProbeResult(ok = false, pingOk = false, detail = "sdk=null")
+            sdkObj = sdk
             probeMsfSdk(sdk, context)
         }.getOrElse { t ->
             MsfProbeResult(ok = false, pingOk = false, detail = "err=${t.javaClass.simpleName}")
         }
+        val hbRes = sdkObj?.let { sendMsfHeartbeat(it, uin) } ?: "no_sdk"
+        val syncRes = triggerKernelMsgSync()
         val recentCount = runCatching { fetchRecentChats(withinSec = 3600L).size }.getOrDefault(-1)
         val msfDesc = if (msfRes.detail.isNotEmpty()) "${msfRes.ok}(${msfRes.detail})" else "${msfRes.ok}"
-        return "msgOk=$msgOk msfBind=$msfDesc recent=$recentCount"
+        return "msgOk=$msgOk msfBind=$msfDesc hb=$hbRes sync=$syncRes recent=$recentCount"
+    }
+
+    /**
+     * 通过 `MsfServiceSdk.sendMsg` 发送 QQ 原生 `Heartbeat.Alive`（`MsfCommand._msf_HeartbeatAlive`）：
+     * - 仅发送标准连接层 4 字节空 WUP 心跳包，不涉及任何业务/钱包协议；
+     * - 设置 `needCallback=false` 防回调表泄漏，促使 `:MSF` 真实检测/刷新 TCP 连接并在半开断连时自行重连。
+     */
+    internal fun sendMsfHeartbeat(
+        sdk: Any,
+        uin: String = "0",
+        classLoader: ClassLoader = loader,
+    ): String {
+        return runCatching {
+            val toMsgCls = classLoader.loadClass("com.tencent.qphone.base.remote.ToServiceMsg")
+            val msfCmdCls = classLoader.loadClass("com.tencent.mobileqq.msf.sdk.MsfCommand")
+            val aliveCmd = runCatching { msfCmdCls.getField("_msf_HeartbeatAlive").get(null) }.getOrNull()
+                ?: runCatching {
+                    msfCmdCls.enumConstants?.firstOrNull { it?.toString() == "_msf_HeartbeatAlive" }
+                }.getOrNull()
+                ?: return@runCatching "no_cmd"
+
+            val targets = collectMsfTargets(sdk)
+            val sendTargetAndMethod = findMethodOnTargets(targets, "sendMsg", toMsgCls)
+                ?: return@runCatching "no_send"
+
+            val svcName = targets.firstNotNullOfOrNull { t ->
+                (invokeDeclaredNoArg(t, "getMsfServiceName") as? String)?.takeIf { it.isNotBlank() }
+            }.orEmpty()
+            val ctor = toMsgCls.getConstructor(String::class.java, String::class.java, String::class.java)
+            val msg = ctor.newInstance(svcName, uin.ifBlank { "0" }, "Heartbeat.Alive")
+
+            findMethod(toMsgCls, "setMsfCommand", msfCmdCls)?.invoke(msg, aliveCmd)
+            findMethod(toMsgCls, "setNeedCallback", java.lang.Boolean.TYPE)?.invoke(msg, false)
+            findMethod(toMsgCls, "setTimeout", java.lang.Long.TYPE)?.invoke(msg, 10_000L)
+            findMethod(toMsgCls, "putWupBuffer", ByteArray::class.java)?.invoke(msg, byteArrayOf(0, 0, 0, 4))
+            val appId = targets.firstNotNullOfOrNull { t ->
+                (invokeDeclaredNoArg(t, "getMsfAppid") as? Number)?.toInt()?.takeIf { it > 0 }
+                    ?: (invokeDeclaredNoArg(t, "getAppId") as? Number)?.toInt()?.takeIf { it > 0 }
+            }
+            if (appId != null) {
+                findMethod(toMsgCls, "setAppId", java.lang.Integer.TYPE)?.invoke(msg, appId)
+            }
+
+            val (target, sendMethod) = sendTargetAndMethod
+            val seq = (sendMethod.invoke(target, msg) as? Number)?.toInt()
+            if (seq == null || seq >= 0) "ok" else "ret:$seq"
+        }.getOrElse { t ->
+            val cause = t.cause ?: t
+            "err:${cause.javaClass.simpleName}"
+        }
+    }
+
+    /**
+     * 触发 QQNT `IKernelMsgService.startMsgSync()` 增量消息同步：
+     * 兼容无参 `startMsgSync()` 与单参 `startMsgSync(IOperateCallback)`，若后台期间漏收推送可即时拉回 `onRecvMsg`。
+     */
+    internal fun triggerKernelMsgSync(
+        targets: List<Any> = kernelMsgServiceCandidates(),
+        classLoader: ClassLoader = loader,
+    ): String {
+        if (targets.isEmpty()) return "no_svc"
+        val cbCls = runCatching { classLoader.loadClass(OPERATE_CB_CLASS) }.getOrNull()
+        for (target in targets) {
+            val noArg = findMethod(target.javaClass, "startMsgSync")
+            if (noArg != null) {
+                return runCatching {
+                    noArg.invoke(target)
+                    "ok"
+                }.getOrElse { t ->
+                    "err:${(t.cause ?: t).javaClass.simpleName}"
+                }
+            }
+            if (cbCls != null) {
+                val withCb = findMethod(target.javaClass, "startMsgSync", cbCls)
+                    ?: target.javaClass.methods.firstOrNull { m ->
+                        m.name == "startMsgSync" && m.parameterTypes.size == 1 && m.parameterTypes[0].isAssignableFrom(cbCls)
+                    }
+                if (withCb != null) {
+                    return runCatching {
+                        val cb = Proxy.newProxyInstance(classLoader, arrayOf(cbCls), InvocationHandler { proxy, method, args ->
+                            when (method.name) {
+                                "equals" -> proxy === args?.firstOrNull()
+                                "hashCode" -> System.identityHashCode(proxy)
+                                "toString" -> "AutoqqpetMsgSyncCb"
+                                else -> defaultReturnValue(method.returnType)
+                            }
+                        })
+                        withCb.invoke(target, cb)
+                        "ok(cb)"
+                    }.getOrElse { t ->
+                        "err:${(t.cause ?: t).javaClass.simpleName}"
+                    }
+                }
+            }
+        }
+        return "no_api"
+    }
+
+    private fun findMethodOnTargets(targets: List<Any>, methodName: String, paramType: Class<*>): Pair<Any, Method>? {
+        for (target in targets) {
+            val m = findMethod(target.javaClass, methodName, paramType)
+                ?: target.javaClass.methods.firstOrNull {
+                    it.name == methodName && it.parameterTypes.size == 1 && it.parameterTypes[0].isAssignableFrom(paramType)
+                }
+            if (m != null) return target to m
+        }
+        return null
+    }
+
+    private fun kernelMsgServiceCandidates(): List<Any> {
+        val out = ArrayList<Any>(2)
+        val rt = appRuntime() ?: return out
+        val ks = runtimeService(rt, KERNEL_SERVICE_CLASS) ?: return out
+        val wrapper = runCatching { ks.javaClass.getMethod("getMsgService").invoke(ks) }.getOrNull() ?: return out
+        val inner = runCatching { wrapper.javaClass.getMethod("getService").invoke(wrapper) }.getOrNull()
+        if (inner != null) out += inner
+        if (out.none { it === wrapper }) out += wrapper
+        return out
     }
 
     /**
@@ -699,7 +825,7 @@ class RedPacketApi(
                 PLog.w(TAG, "注册红包消息监听失败：未找到 addKernelMsgListener 方法")
                 return null
             }
-            val proxy = Proxy.newProxyInstance(loader, arrayOf(listenerCls), InvocationHandler { _, method, args ->
+            val proxy = Proxy.newProxyInstance(loader, arrayOf(listenerCls), InvocationHandler { proxy, method, args ->
                 try {
                     when (method.name) {
                         "onRecvMsg" -> {
@@ -729,8 +855,8 @@ class RedPacketApi(
                                 }
                             }
                         }
-                        "hashCode" -> return@InvocationHandler System.identityHashCode(this)
-                        "equals" -> return@InvocationHandler false
+                        "hashCode" -> return@InvocationHandler System.identityHashCode(proxy)
+                        "equals" -> return@InvocationHandler (proxy === args?.firstOrNull())
                         "toString" -> return@InvocationHandler "AutoqqpetRedPacketListener"
                     }
                 } catch (t: Throwable) {
@@ -792,7 +918,8 @@ class RedPacketApi(
             record, "sendRemarkName", "sendMemberName", "sendNickName",
             "getSendRemarkName", "getSendMemberName", "getSendNickName",
         ).trim()
-        val msgTime = readLongFieldOrGetter(record, "msgTime", "getMsgTime")
+        val msgTimeRaw = readLongFieldOrGetter(record, "msgTime", "getMsgTime")
+        val msgTime = if (msgTimeRaw > 10_000_000_000L) msgTimeRaw / 1000L else msgTimeRaw
         val msgSeq = readLongFieldOrGetter(record, "msgSeq", "getMsgSeq")
         val msgId = readLongFieldOrGetter(record, "msgId", "getMsgId")
         val sendType = readIntFieldOrGetter(record, "sendType", "getSendType")

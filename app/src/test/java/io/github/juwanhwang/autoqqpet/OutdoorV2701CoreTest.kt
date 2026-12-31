@@ -762,6 +762,83 @@ class OutdoorV2701CoreTest {
         assertEquals("purple-10m", pickNoRefresh.best?.eventId)
     }
 
+    @Test
+    fun workOfferPolicyNeverBurnsRefreshesOnUnplayableBoardAndDistinguishesPartialFatigue() {
+        val cfg = WorkOfferPolicy.Config(
+            refreshEnabled = true,
+            freeRefreshEnabled = true,
+            ticketRefreshEnabled = true,
+            strategy = WorkOfferPolicy.Strategy.NET_GOLD_HR,
+            minQuality = WorkOfferPolicy.MinQuality.GOLD,
+            maxTicketsPerRound = 3,
+            ticketReserve = 0,
+        )
+
+        // 1) 整板因被雇好友宠物需照顾（hireeNeedCare=true, canDo=false）不可执行时：
+        // 绝不消耗任何免费刷新或刷新券，直接返回 unplayableBoard=true 且带清晰原因
+        var refreshCalls = 0
+        val hireeCareCat = V2701WorkCatalog(
+            freeRefreshLeft = 2,
+            refreshTicketCount = 24,
+            offers = listOf(
+                workOffer("w10", quality = 2, durMin = 10, canDo = false).copy(hireeNeedCare = true),
+                workOffer("w45", quality = 4, durMin = 45, canDo = false).copy(hireeNeedCare = true),
+                workOffer("w240", quality = 2, durMin = 240, canDo = false, isFatigue = true).copy(hireeNeedCare = true),
+            ),
+        )
+        val hireeSession = WorkOfferPolicy.runSession(
+            initial = hireeCareCat,
+            cfg = cfg,
+            ctx = WorkOfferPolicy.Context(withHire = true, fatigueMinutesToday = 380),
+            refresh = { refreshCalls++; WorkOfferPolicy.RefreshOutcome.Ok(hireeCareCat) },
+        )
+        assertEquals("整板不可执行时绝不烧免费次数或刷新券", 0, refreshCalls)
+        assertNull(hireeSession.chosen)
+        assertTrue(hireeSession.action is WorkOfferPolicy.StepAction.NoneAvailable)
+        val na = hireeSession.action as WorkOfferPolicy.StepAction.NoneAvailable
+        assertTrue(na.unplayableBoard)
+        assertTrue("原因应指明好友宠物需照顾: ${na.reason}", na.reason.contains("雇佣好友宠物需先照顾"))
+
+        // 2) 服务端给 toastMsg（如对方出行中/体力不足）且全 canDo=false：同样 0 刷新且透出 toastMsg
+        val toastCat = V2701WorkCatalog(
+            freeRefreshLeft = 1,
+            refreshTicketCount = 20,
+            offers = listOf(
+                workOffer("t1", quality = 3, durMin = 10, canDo = false).copy(toastMsg = "好友宠物状态异常"),
+            ),
+        )
+        val toastAct = WorkOfferPolicy.decideNext(toastCat, cfg, WorkOfferPolicy.Context(withHire = true))
+        assertTrue(toastAct is WorkOfferPolicy.StepAction.NoneAvailable)
+        assertTrue((toastAct as WorkOfferPolicy.StepAction.NoneAvailable).unplayableBoard)
+        assertTrue(toastAct.reason.contains("好友宠物状态异常"))
+
+        // 3) 仅单张 240m 长单因跨 8 小时线标 isFatigue=true，而 10m/45m 未疲劳且当日仅 380m < 480m：
+        // 不算全员疲劳，仍允许消耗刷新券把蓝/紫短单刷出金单
+        val partialFatigueCat = V2701WorkCatalog(
+            freeRefreshLeft = 0,
+            refreshTicketCount = 24,
+            offers = listOf(
+                workOffer("s10", quality = 2, durMin = 10, canDo = true, isFatigue = false),
+                workOffer("s45", quality = 3, durMin = 45, canDo = true, isFatigue = false),
+                workOffer("l240", quality = 2, durMin = 240, canDo = true, isFatigue = true),
+            ),
+        )
+        assertFalse(WorkOfferPolicy.isInFatigue(partialFatigueCat, WorkOfferPolicy.Context(fatigueMinutesToday = 380)))
+        assertTrue(
+            "未满 8h 且存在未疲劳短单时应允许用券刷新",
+            WorkOfferPolicy.decideNext(partialFatigueCat, cfg, WorkOfferPolicy.Context(fatigueMinutesToday = 380))
+                is WorkOfferPolicy.StepAction.RefreshTicket,
+        )
+
+        // 全员均标 isFatigue=true 时仍严格禁烧刷新券
+        val allFatiguedCat = partialFatigueCat.copy(offers = partialFatigueCat.offers.map { it.copy(isFatigue = true) })
+        assertTrue(WorkOfferPolicy.isInFatigue(allFatiguedCat, WorkOfferPolicy.Context(fatigueMinutesToday = 380)))
+        assertTrue(
+            WorkOfferPolicy.decideNext(allFatiguedCat, cfg, WorkOfferPolicy.Context(fatigueMinutesToday = 380))
+                is WorkOfferPolicy.StepAction.Pick,
+        )
+    }
+
     // =========================================================================
     // 4. HourglassPolicy 批量规划、安全闸门、节流与隔离退避测试
     // =========================================================================
@@ -1611,5 +1688,136 @@ class OutdoorV2701CoreTest {
         assertEquals(5, course.totalLessons)
         assertTrue(course.isUnfinishedCourse)
         assertEquals("室内造景", course.prereqName)
+    }
+
+    @Test
+    fun serverCareTargetsCardHireeNeedCareAndHomeIdleStageLookSpecEliminateMisleadingRest() {
+        // 1) 服务端强制照顾目标：低地板下（当前 42 >= 地板30+消耗10）也必须把低项拉到 ≥80，不浪费已达标项
+        assertEquals(80 to 40, io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.serverCareTargets(currentStamina = 42, currentClean = 85, baseNeedFeed = 40, baseNeedClean = 40))
+        assertEquals(80 to 80, io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.serverCareTargets(currentStamina = 42, currentClean = 45, baseNeedFeed = 40, baseNeedClean = 40))
+        assertEquals(92 to 40, io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.serverCareTargets(currentStamina = 82, currentClean = 88, baseNeedFeed = 40, baseNeedClean = 40))
+        assertEquals(95 to 95, io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.serverCareTargets(currentStamina = 90, currentClean = 90, baseNeedFeed = 40, baseNeedClean = 40))
+
+        // 2) CardCollectPolicy 识别被雇好友需照顾（hireeNeedCare）与服务端提示文案
+        val hireeBlockedOffer = V2701WorkOffer(
+            eventId = "card_hiree_blocked",
+            name = "美术课助教",
+            quality = 4,
+            durationSec = 2700L,
+            canDo = false,
+            ownerNeedCare = false,
+            hireeNeedCare = true,
+            toastMsg = "好友宠物状态不佳",
+        )
+        val cardSel = io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.selectBest(
+            listOf(hireeBlockedOffer),
+            io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.Config(),
+            io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.Context(withHire = true),
+        )
+        assertNull(cardSel.offer)
+        assertTrue(cardSel.hireeNeedCare)
+        assertTrue(cardSel.unplayableBoard)
+        assertTrue(cardSel.reason.contains("雇佣好友宠物需先照顾"))
+        val cardStep = io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.decideStep(
+            V2701WorkCatalog(offers = listOf(hireeBlockedOffer), freeRefreshLeft = 2),
+            io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.Config(),
+            io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.Context(withHire = true),
+            ticketsUsedSoFar = 0,
+            stepsDoneSoFar = 0,
+        ) as io.github.juwanhwang.autoqqpet.optimizer.CardCollectPolicy.StepAction.NoneAvailable
+        assertTrue(cardStep.hireeNeedCare)
+        assertTrue(cardStep.unplayableBoard)
+
+        // 3) HomeScreen.idleStageLookSpec：各种真实非空闲等待态不再笼统显示「稍作休息」
+        val now = 1_798_200_000_000L
+        val base = io.github.juwanhwang.autoqqpet.ui.data.PetSnapshot.EMPTY.copy(
+            moduleEnabled = true,
+            agreed = true,
+            autoOn = true,
+            mode = "preset",
+            lastHeartbeatAt = now - 5_000L,
+            nextWakeAt = now + 60_000L,
+            phase = io.github.juwanhwang.autoqqpet.ui.data.Phase.IDLE,
+        )
+        val emptyHealth = io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot.Health(
+            feedBlocked = false,
+            bathBlocked = false,
+            payTired = false,
+            penalized = 0,
+            mailClaimable = 0,
+            lastError = null,
+            petReady = true,
+            lastTickAt = now - 5_000L,
+            alarmKind = "exactIdle",
+            exactAlarmOk = true,
+            netBadAt = 0L,
+        )
+        fun fullWith(act: String? = null, taskEndsAt: Long? = null) = io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot(
+            version = 2,
+            at = now - 1_000L,
+            pet = null,
+            task = taskEndsAt?.let {
+                io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot.SnapTask(
+                    kind = io.github.juwanhwang.autoqqpet.ui.data.TaskKind.WORK,
+                    rawKind = "work",
+                    name = "美术课助教",
+                    totalSec = 2700L,
+                    progress = 1f,
+                    startedAt = it - 2_700_000L,
+                    endsAt = it,
+                    mine = true,
+                    recallable = true,
+                    narrative = null,
+                )
+            },
+            today = null,
+            yesterday = null,
+            alerts = emptyList(),
+            health = emptyHealth,
+            activityText = act,
+            decision = null,
+        )
+
+        val settling = io.github.juwanhwang.autoqqpet.ui.screens.idleStageLookSpec(
+            base.copy(full = fullWith(taskEndsAt = now - 5_000L)),
+            now,
+        )
+        assertEquals("等待结算", settling.first)
+        assertTrue(settling.second.contains("美术课助教"))
+
+        val paused = io.github.juwanhwang.autoqqpet.ui.screens.idleStageLookSpec(
+            base.copy(status = "paused:夜间暂停中（至 07:00）"),
+            now,
+        )
+        assertEquals("已按规则暂停", paused.first)
+        assertTrue(paused.second.contains("夜间暂停"))
+
+        val linkWait = io.github.juwanhwang.autoqqpet.ui.screens.idleStageLookSpec(
+            base.copy(status = "link-work-wait:大号当前正在忙", full = fullWith(act = "等待雇佣大号「大团子」打工（约 60s 后重试）")),
+            now,
+        )
+        assertEquals("等待雇佣大号", linkWait.first)
+        assertTrue(linkWait.second.contains("大团子"))
+
+        val blocked = io.github.juwanhwang.autoqqpet.ui.screens.idleStageLookSpec(
+            base.copy(status = "v2701-blocked:当前无可执行打工委托"),
+            now,
+        )
+        assertEquals("暂缓等待", blocked.first)
+        assertEquals("warning", blocked.third)
+        assertTrue(blocked.second.contains("当前无可执行打工委托"))
+
+        val careBan = io.github.juwanhwang.autoqqpet.ui.screens.idleStageLookSpec(
+            base.copy(status = "care-ban", full = fullWith(act = "喂食被服务端临时禁止，等待冷却")),
+            now,
+        )
+        assertEquals("等待补给", careBan.first)
+        assertEquals("warning", careBan.third)
+
+        val pending = io.github.juwanhwang.autoqqpet.ui.screens.idleStageLookSpec(
+            base.copy(status = "busy-pending"),
+            now,
+        )
+        assertEquals("核对开工结果", pending.first)
     }
 }

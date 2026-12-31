@@ -94,6 +94,7 @@ object HirePolicy {
         }
         val byUin = pool.associateBy { it.uin }
         val capTables = HashMap<String, Map<Int, Int>>()
+        val unplayableV27Uins = HashSet<String>()
         val order: List<String>
         val walkLimit: Int
         if (targetCareer > 0) {
@@ -104,6 +105,16 @@ object HirePolicy {
                 val v27 = PetResult.read { service.outdoorV2701.workCatalog(targetCareer, f.petId) }
                     .getOrNull()?.takeIf { it.offers.isNotEmpty() }
                 if (v27 != null) {
+                    // 若带该好友查 0x9fc2_0 返回 4 张委托全不可执行且并非己方需照顾（例如对方宠物生病/需先照顾），
+                    // 在排位阶段即剔除，防止把不可随行的好友排成第 1 名导致重复撞墙或卡「稍作休息」。
+                    val anyPlayableOrSelfCare = v27.offers.any { !it.isSick && it.durationSec > 0L && (it.canDo || it.ownerNeedCare) }
+                    if (!anyPlayableOrSelfCare) {
+                        unplayableV27Uins += uin
+                        val hint = v27.offers.firstNotNullOfOrNull { it.toastMsg.trim().takeIf(String::isNotEmpty) }
+                            ?: if (v27.offers.any { it.hireeNeedCare }) "对方宠物需先照顾" else "全部委托不可随行"
+                        log("🤝 好友 ${f.displayName} 的委托暂不可随行（$hint），跳过")
+                        continue
+                    }
                     val table = LinkedHashMap<Int, Int>()
                     v27.offers.forEach { o ->
                         val b = o.goldHireBonus.toInt()
@@ -124,7 +135,8 @@ object HirePolicy {
                 parsed.firstOrNull { it.durationMin == targetDurationMin }?.hireBonusCap
                     ?.takeIf { it >= 0 }?.let { caps[uin] = it }
             }
-            order = rankByBonus(candidates) { caps[it] }
+            val viable = if (unplayableV27Uins.isEmpty()) candidates else candidates.filterNot { it in unplayableV27Uins }
+            order = rankByBonus(viable) { caps[it] }
             walkLimit = order.size
             val top = order.firstOrNull()?.let { caps[it] }
             if (top != null) log("🤝 按加成排队：最高上限 $top（${byUin.getValue(order.first()).displayName}），依次问可雇")

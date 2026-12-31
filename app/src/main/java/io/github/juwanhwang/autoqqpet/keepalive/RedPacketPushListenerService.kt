@@ -1,6 +1,7 @@
 package io.github.juwanhwang.autoqqpet.keepalive
 
 import android.app.Notification
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -51,7 +52,28 @@ class RedPacketPushListenerService : NotificationListenerService() {
         @Volatile private var lastHintKey = ""
         @Volatile private var lastHintAtMs = 0L
         @Volatile private var lastHiddenContentLogAtMs = 0L
+        @Volatile private var lastHiddenWakeAtMs = 0L
+        @Volatile private var listenerConnected = false
+        @Volatile private var lastRebindAttemptAtMs = 0L
         private const val HIDDEN_CONTENT_LOG_GAP_MS = 10L * 60_000L
+        private const val HIDDEN_WAKE_COOLDOWN_MS = 15_000L
+        private const val REBIND_COOLDOWN_MS = 5L * 60_000L
+
+        /** 若已获系统通知使用权但服务被国产 ROM 回收断连，节流调用标准 `requestRebind` 尝试自愈重连（API 24+）。 */
+        fun ensureBound(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+            if (listenerConnected) return
+            if (!isPermissionGranted(context)) return
+            val now = System.currentTimeMillis()
+            if (now - lastRebindAttemptAtMs < REBIND_COOLDOWN_MS) return
+            lastRebindAttemptAtMs = now
+            runCatching {
+                requestRebind(ComponentName(context.applicationContext, RedPacketPushListenerService::class.java))
+                PLog.i(TAG, "🔔 检测到通知栏监听未连接，已请求系统重绑 RedPacketPushListenerService")
+            }.onFailure {
+                PLog.d(TAG, "请求重绑通知栏监听失败：${it.message}")
+            }
+        }
 
         /** 检查当前是否已在系统设置授予「通知使用权」。 */
         fun isPermissionGranted(context: Context): Boolean = runCatching {
@@ -102,6 +124,7 @@ class RedPacketPushListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        listenerConnected = true
         val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
         if (!sp.getBoolean(SettingKeys.RED_PACKET_ON.key, false) ||
             !sp.getBoolean(SettingKeys.RED_PACKET_PUSH_WAKE_ON.key, false)
@@ -119,6 +142,7 @@ class RedPacketPushListenerService : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        listenerConnected = false
         val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
         if (!sp.getBoolean(SettingKeys.RED_PACKET_ON.key, false) ||
             !sp.getBoolean(SettingKeys.RED_PACKET_PUSH_WAKE_ON.key, false)
@@ -192,11 +216,15 @@ class RedPacketPushListenerService : NotificationListenerService() {
                     runCatching {
                         Store.appendRedPacketLog(
                             applicationContext,
-                            RedPacketLogEntry.CAT_SKIP,
-                            "收到 QQ 通知未含 [QQ红包] 标记（${joined.take(48)}）；若开了锁屏隐藏详情或群免打扰，推送唤醒无法识别红包",
+                            RedPacketLogEntry.CAT_WAKE,
+                            "🔔 收到折叠/隐藏详情 QQ 通知（${joined.take(48)}），已触发轻量静默同步（建议在系统设置允许 QQ 锁屏显示通知详情以获得更精准唤醒）",
                             RedPacketLogEntry.SRC_APP,
                         )
                     }
+                }
+                if (nowLog - lastHiddenWakeAtMs >= HIDDEN_WAKE_COOLDOWN_MS) {
+                    lastHiddenWakeAtMs = nowLog
+                    triggerLightweightSyncWake(applicationContext)
                 }
             }
             return
@@ -251,6 +279,38 @@ class RedPacketPushListenerService : NotificationListenerService() {
                 )
             } catch (t: Throwable) {
                 PLog.w(TAG, "推送唤醒 QQ 同步失败：${t.message}")
+            } finally {
+                runCatching { if (wl != null && wl.isHeld) wl.release() }
+            }
+        }
+    }
+
+    /** 收到锁屏隐藏详情/折叠通知时只做轻量解冻 + MSF 心跳与 QQNT 增量同步（零钱包查询包），由 `onRecvMsg` 自行筛选红包。 */
+    private fun triggerLightweightSyncWake(appCtx: Context) {
+        val wl = runCatching {
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_TAG)?.apply {
+                setReferenceCounted(false)
+                acquire(12_000L)
+            }
+        }.getOrNull()
+        worker.execute {
+            try {
+                runCatching {
+                    appCtx.contentResolver.query(
+                        Uri.parse("content://$QQ_PKG.openapi.provider"),
+                        null, null, null,
+                    )?.close()
+                }
+                appCtx.sendBroadcast(
+                    Intent(ACTION_CMD)
+                        .setPackage(QQ_PKG)
+                        .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                        .putExtra("action", "red_packet_keepalive")
+                        .putExtra("src", "push_hidden"),
+                )
+            } catch (t: Throwable) {
+                PLog.d(TAG, "折叠通知轻量静默同步失败：${t.message}")
             } finally {
                 runCatching { if (wl != null && wl.isHeld) wl.release() }
             }

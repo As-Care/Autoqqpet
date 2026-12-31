@@ -93,6 +93,8 @@ object CardCollectPolicy {
         val isUncollectedTarget: Boolean = false,
         val usedMoodFallback: Boolean = false,
         val ownerNeedCare: Boolean = false,
+        val hireeNeedCare: Boolean = false,
+        val unplayableBoard: Boolean = false,
         val allBoardCollected: Boolean = false,
         val reason: String = "",
     )
@@ -103,7 +105,11 @@ object CardCollectPolicy {
         data class RefreshFree(val reason: String) : StepAction
         data class RefreshTicket(val reason: String) : StepAction
         data class NeedCare(val reason: String) : StepAction
-        data class NoneAvailable(val reason: String) : StepAction
+        data class NoneAvailable(
+            val reason: String,
+            val hireeNeedCare: Boolean = false,
+            val unplayableBoard: Boolean = false,
+        ) : StepAction
     }
 
     data class SessionResult(
@@ -347,10 +353,21 @@ object CardCollectPolicy {
         val doable = timeFits.filter { it.canDo }
         if (doable.isEmpty()) {
             val needCare = timeFits.any { it.ownerNeedCare }
+            val hireeCare = timeFits.any { it.hireeNeedCare }
+            val hint = timeFits.firstNotNullOfOrNull { it.toastMsg.trim().takeIf(String::isNotEmpty) }.orEmpty()
+            val why = when {
+                needCare -> "体力或清洁不足，需先照顾后再开委托"
+                hireeCare && hint.isNotEmpty() -> "雇佣好友宠物需先照顾（$hint）"
+                hireeCare -> "雇佣好友宠物需先照顾"
+                hint.isNotEmpty() -> "当前职业委托均不可接（$hint）"
+                else -> "当前职业委托均不可接"
+            }
             return OfferSelection(
                 offer = null,
                 ownerNeedCare = needCare,
-                reason = if (needCare) "体力或清洁不足，需先照顾后再开委托" else "当前职业委托均不可接",
+                hireeNeedCare = hireeCare,
+                unplayableBoard = !needCare,
+                reason = why,
             )
         }
 
@@ -396,7 +413,7 @@ object CardCollectPolicy {
     ): StepAction {
         val sel = selectBest(catalog.offers, cfg, ctx)
         if (sel.ownerNeedCare) return StepAction.NeedCare(sel.reason)
-        if (sel.offer == null) return StepAction.NoneAvailable(sel.reason)
+        if (sel.offer == null) return StepAction.NoneAvailable(sel.reason, hireeNeedCare = sel.hireeNeedCare, unplayableBoard = sel.unplayableBoard)
         if (sel.isUncollectedTarget) return StepAction.PickUncollected(sel.offer, sel.reason)
 
         // 4 张委托全已集齐且仍可刷新 → 免费优先，其次刷新券（严格守预算和步数硬上限）

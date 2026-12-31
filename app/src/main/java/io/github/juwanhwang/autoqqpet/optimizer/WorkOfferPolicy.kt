@@ -107,6 +107,10 @@ object WorkOfferPolicy {
         val usedMoodFallback: Boolean = false,
         val matchedRequiredDuration: Boolean = true,
         val ownerNeedCare: Boolean = false,
+        val hireeNeedCare: Boolean = false,
+        /** 整板委托本身全部不可执行（无委托或全员 canDo=false/生病/被雇好友需照顾），刷新板面无法修复。 */
+        val unplayableBoard: Boolean = false,
+        val serverHint: String = "",
         val reason: String = "",
     )
 
@@ -115,7 +119,7 @@ object WorkOfferPolicy {
         data class RefreshFree(val reason: String) : StepAction
         data class RefreshTicket(val reason: String) : StepAction
         data class NeedCare(val reason: String) : StepAction
-        data class NoneAvailable(val reason: String) : StepAction
+        data class NoneAvailable(val reason: String, val unplayableBoard: Boolean = false) : StepAction
     }
 
     sealed interface RefreshOutcome {
@@ -170,13 +174,28 @@ object WorkOfferPolicy {
         cfg: Config,
         ctx: Context = Context(),
     ): PickResult {
-        if (offers.isEmpty()) return PickResult(best = null, reason = "当前目录无委托")
+        if (offers.isEmpty()) return PickResult(best = null, unplayableBoard = true, reason = "当前目录无委托")
 
         val playable = offers.filter { it.canDo && !it.isSick && it.durationSec > 0L }
         if (playable.isEmpty()) {
-            val needCare = offers.any { it.ownerNeedCare && !it.isSick }
-            val why = if (needCare) "全部委托需先照顾宠物" else "当前无可执行打工委托"
-            return PickResult(best = null, ownerNeedCare = needCare, reason = why)
+            val ownerCare = offers.any { it.ownerNeedCare && !it.isSick }
+            val hireeCare = offers.any { it.hireeNeedCare && !it.isSick }
+            val hint = offers.firstNotNullOfOrNull { it.toastMsg.trim().takeIf(String::isNotEmpty) }.orEmpty()
+            val why = when {
+                ownerCare -> "全部委托需先照顾宠物"
+                hireeCare && hint.isNotEmpty() -> "雇佣好友宠物需先照顾（$hint）"
+                hireeCare -> "雇佣好友宠物需先照顾"
+                hint.isNotEmpty() -> "当前无可执行打工委托（$hint）"
+                else -> "当前无可执行打工委托"
+            }
+            return PickResult(
+                best = null,
+                ownerNeedCare = ownerCare,
+                hireeNeedCare = hireeCare,
+                unplayableBoard = true,
+                serverHint = hint,
+                reason = why,
+            )
         }
 
         val timeBounded = playable.filter { o ->
@@ -266,9 +285,16 @@ object WorkOfferPolicy {
         )
     }
 
-    /** 判断当前是否处于疲劳期（服务端标记或当日累计 >= 8h）。 */
-    fun isInFatigue(catalog: V2701WorkCatalog, ctx: Context): Boolean =
-        ctx.fatigueMinutesToday >= FATIGUE_MINUTES_THRESHOLD || catalog.offers.any { it.isFatigue }
+    /**
+     * 判断当前是否处于全员疲劳期（当日累计 >= 8h，或板面所有有效委托均被服务端标为疲劳）：
+     * 当日未满 8h 时，仅 240m/120m 单张长单因“做完会跨 8h 线”被服务端标 `isFatigue=true` 并不算全员疲劳，
+     * 10m/45m 满额短单仍应允许正常刷新。
+     */
+    fun isInFatigue(catalog: V2701WorkCatalog, ctx: Context): Boolean {
+        if (ctx.fatigueMinutesToday >= FATIGUE_MINUTES_THRESHOLD) return true
+        val activeOffers = catalog.offers.filter { !it.isSick && it.durationSec > 0L }
+        return activeOffers.isNotEmpty() && activeOffers.all { it.isFatigue }
+    }
 
     /**
      * 单步决策：给定当前目录与本轮已刷计数，决定立刻开工、免费刷新、用券刷新还是照顾/放弃。
@@ -286,6 +312,12 @@ object WorkOfferPolicy {
         // 1. 若无可执行委托且原因仅为自身需照顾，先交 CareManager 处理而非空刷
         if (best == null && pick.ownerNeedCare) {
             return StepAction.NeedCare(pick.reason)
+        }
+
+        // 1b. 若整板委托均不可执行（全 canDo=false / 生病 / 被雇好友需照顾等），刷新板面无法改变状态，
+        // 绝不白烧免费次数或刷新券，直接返回交上层换好友或独自开工。
+        if (best == null && pick.unplayableBoard) {
+            return StepAction.NoneAvailable(pick.reason, unplayableBoard = true)
         }
 
         // 2. 达标停刷：品质 >= 阈值、未被迫走心情损耗兜底、且满足指定时长约束
